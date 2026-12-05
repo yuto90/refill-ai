@@ -28,3 +28,16 @@ staging サービスには `allUsers` に対する `roles/run.invoker` をサー
 手動で `bash scripts/verify-staging-tasks.sh` を実行すると、OIDC 付きタスクを 1 件投入し、そのタスク ID の完了ログ・リビジョン・トークン数を確認します。ワーカーは ADC と `@google/genai` で `global` の `gemini-3.1-flash-lite` に固定文字列の `countTokens` を送ります。LINE イベントや生成 API は使いません。再配送されても業務データの書き込みはありません。失敗時はキューが最大 3 回まで配信を試みます。
 
 署名済み Webhook の `events` が空なら疎通確認として 200 を返します。イベントがあるときは各 `webhookEventId` から作ったタスクを Cloud Tasks が受理してから 200 を返します。再配信で同じ ID が届いた場合は既存タスクを受理済みと扱い、登録障害は 503 を返します。Step 1 のワーカーは受領を記録するだけで、顧客本文・ユーザー ID・返信トークンをタスクに含めません。
+
+### LINE イベントの配送設定
+
+公開 Webhook には環境ごとに次の値を設定します。staging のリリースは GitHub の `staging` Environment Variables から配送設定を読みます。本番のリリース時は本番プロジェクトのキュー・内部ワーカー・配信用 SA を指定してください。
+
+| 実行時の環境変数 | 用途 |
+| --- | --- |
+| `GOOGLE_CLOUD_PROJECT`、`TASKS_REGION` | キューのプロジェクトとリージョン。staging の Actions は `GCP_PROJECT_ID`、`GCP_REGION` から設定します。 |
+| `LINE_TASK_QUEUE` | キューの短い名前。同じ値を受信ワーカーにも設定し、別キューからの配送を拒否します。 |
+| `LINE_WORKER_URL` | 対象 Cloud Run サービスの HTTPS オリジン。ここから配送先の `/internal/line-receipt` と OIDC audience を決めます。 |
+| `LINE_TASK_SERVICE_ACCOUNT` | 対象ワーカーを呼べる配信用 SA のメールアドレス。 |
+
+staging は既存の非公開 smoke ワーカーで受信します。本番では同じイメージを `REFILL_SERVICE_ROLE=line-receipt-worker` で内部 ingress・IAM 認証必須のサービスとして起動できます。このロールは受領処理のみを提供します。各環境で Webhook の実行 SA に対象キューのタスク作成と配信用 SA の actAs、配信用 SA に対象ワーカーの invoker が必要です。
