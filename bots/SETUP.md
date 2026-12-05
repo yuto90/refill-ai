@@ -10,6 +10,12 @@ GitHub Issue を作業の正本とし、状態ラベルは一つだけ付ける�
 
 各担当の目的と手順は同じディレクトリの `*/SOUL.md` にある。Orca の Bot ホームの Files で対象の SOUL.md を確認する。リポジトリ内のファイルを変更しただけで、以前作成した Bot の設定が更新されることはない。
 
+## Mac で使う既存の Bot
+
+開発者は Mac の Orca で表の3体のチャットを使います。各 Bot の名前、会話履歴、SOUL、選択したモデルをそのまま利用できます。GitHub への自動書き込みを伴う作業は、担当 Bot から同じ Mac 上の役割別ワーカーに引き渡します。ワーカーは作業単位で起動でき、別の会話用 Bot を作る必要はありません。
+
+`orca host list` で接続先を確認し、`orca orchestration worker-start` の `--on` に担当ロールのサーバー、`--repo` にそのサーバーへ登録したプロジェクトを指定します。ワーカーはリポジトリ限定の GitHub App と専用の作業ディレクトリを使います。引き渡しに失敗した場合は対象 Issue を保留し、開発者に知らせてください。[Orca のワーカー操作](https://orca.dev/docs/cli/orchestration)
+
 ## Mac での試運転
 
 1. Mac で Orca を起動し、デスクトップの Bots 一覧と `orca bot list` で既存の3体を照合する。
@@ -23,17 +29,19 @@ GitHub Issue を作業の正本とし、状態ラベルは一つだけ付ける�
 
 ## 書き込み権限と main の保護
 
-GitHub コネクタは操作により所有者として動き、Git の push はホストのログインを使用する。同じ OS ユーザーから読める鍵や管理者の GitHub CLI 認証は、Bot ごとの SOUL.md では分離できない。個人の管理者コネクタに接続した Mac ではチャット試験までとし、以下の分離が整ったホストで書き込みを有効にする。[Orca の権限仕様](https://orca.dev/docs/bots/security)
+GitHub コネクタは操作により所有者として動き、Git の push はホストのログインを使用する。同じ OS ユーザーから読める鍵や管理者の GitHub CLI 認証は、Bot ごとの SOUL.md では分離できない。Mac 側の Bot は指示と結果を受け渡し、GitHub の更新は専用ワーカー内で実行する。[Orca の権限仕様](https://orca.dev/docs/bots/security)
 
 | 担当 | refill-ai 限定の GitHub App トークンに与えるリポジトリ権限 |
 | --- | --- |
 | 設計 | Issues の読み書き。仕様・コードを参照する場合のみ Contents の読み取り |
 | 実装 | Issues・Contents・Pull requests の読み書き、Actions・Checks の読み取り |
-| QA | Issues の読み書き（PR の通常コメントを含む）、Actions・Contents・Pull requests の読み取り |
+| QA | Issues・Pull requests の読み書き（Issue のラベル更新と PR の検証コメント）、Actions・Contents の読み取り |
+
+QA App で PR に通常の検証コメントを投稿する場合も Pull requests の読み書きが必要。このリポジトリで Issues の読み書き・Pull requests の読み取りだけを付けた QA App は、Issue に投稿できたが、PR への同じ REST API 呼び出しでは 403 になった。QA の Contents は読み取りのため、ブランチ更新やマージ権限は付与しない。
 
 各ロールの OS アカウントまたは同等に隔離された実行環境を使い、個人の Git 認証・Orca コネクタ・クラウド管理者の認証・他ロールのトークンにアクセスできないようにする。GitHub App のインストール対象はこの1リポジトリに限定する。署名鍵は Bot 外に置き、ロールに必要な権限だけを指定して短命トークンを発行する。Bot はオーナーからの要求のみ受ける。QA 用の LINE シークレットは QA の検証プロセスだけに渡す。[GitHub App の登録](https://github.com/settings/apps/new) ・ [インストールトークンの仕様](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
 
-main の更新を人間に限定するには、main を対象とする Ruleset で Restrict updates を使い、人間だけが持つ Repository admin ロールに For pull requests only を設定する。Bot を管理者や例外には追加しない。別の Ruleset に共通の PR・force-push 制限を置き、承認方法を決めてから有効にする。開発者が1人でも、別の権限主体が作ったリリース PR は開発者がレビューできる。開発者自身が作る PR に独立した1承認を必須とする場合は別の人間のレビュアーを用意する。コードオーナー承認を使う場合は main 上で対象全体と CODEOWNERS 自身を人間オーナーに割り当てる。[リポジトリの Rulesets](https://github.com/yuto90/refill-ai/settings/rules) ・ [GitHub の制限と例外](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
+main には承認1件を必須とするルールと、オーナーだけが PR 経由で更新できるルールを併用します。Bot が本番候補の PR を起票し、人間が差分を確認して承認・マージします。オーナー自身が起票した PR には別の適格なレビュアーが必要です。[リポジトリのルール](https://github.com/yuto90/refill-ai/settings/rules)
 
 ## 引き継ぎルールの登録
 
