@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # A manual, single synthetic task. Always target this repository's staging project.
-project=refill-ai-stg-58bedd
+project=$(gh variable get GCP_PROJECT_ID --repo yuto90/refill-ai --env staging)
+: "${project:?Missing staging project ID}"
 region=asia-northeast1
 worker=refill-staging-smoke
 url=$(gcloud run services describe "$worker" --project="$project" --region="$region" --format='value(status.url)')
