@@ -1,0 +1,19 @@
+name: PR Terraform plan
+
+on:
+  pull_request:
+    branches: [staging, main]
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: staging-plan-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  staging:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    uses: yuto90/refill-ai/.github/workflows/staging-plan.yml@staging
