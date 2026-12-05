@@ -101,6 +101,7 @@ jobs:
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Release the merged revision
+        id: deploy
         env:
           TF_IN_AUTOMATION: "true"
           STAGING_LINE_SECRET_VERSION: ${{ vars.STAGING_LINE_SECRET_VERSION }}
@@ -110,7 +111,9 @@ jobs:
         run: bash scripts/deploy-staging-worker.sh
 
       - name: Check public staging /health
+        env:
+          EXPECTED_REVISION: ${{ steps.deploy.outputs.revision }}
         run: |
           url=$(gcloud run services describe "$STAGING_CLOUD_RUN_SERVICE" \
             --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --format='value(status.url)')
-          bash scripts/check-health.sh "${url:?Cloud Run returned an empty service URL}"
+          bash scripts/check-health.sh "${url:?Cloud Run returned an empty service URL}" "${EXPECTED_REVISION:?}"

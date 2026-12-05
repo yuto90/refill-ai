@@ -30,8 +30,14 @@ terraform -chdir=infra/envs/staging init -input=false -backend-config="bucket=${
 terraform -chdir=infra/envs/staging apply -input=false -lock-timeout=5m -auto-approve
 
 # Public invocation is configured once on the service and survives revision updates.
-gcloud run deploy "$STAGING_CLOUD_RUN_SERVICE" \
+revision=$(gcloud run deploy "$STAGING_CLOUD_RUN_SERVICE" \
   --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --source="$source_dir" \
   --service-account="refill-runtime@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
   --build-service-account="projects/${GCP_PROJECT_ID}/serviceAccounts/refill-build@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
-  --update-env-vars="$app_env" "$@" --quiet
+  --update-env-vars="$app_env" "$@" --quiet --format='value(status.latestCreatedRevisionName)')
+[[ "$revision" == "$STAGING_CLOUD_RUN_SERVICE"-* && "$revision" =~ ^[a-z0-9-]+$ ]] || {
+  echo "Cloud Run returned an invalid public revision name" >&2
+  exit 1
+}
+printf 'Deployed public revision: %s\n' "$revision"
+printf 'revision=%s\n' "$revision" >> "${GITHUB_OUTPUT:?}"

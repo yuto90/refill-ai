@@ -15,3 +15,10 @@ echo "GET /health returned HTTP $status"
 jq -ces 'if . == [{"status":"ok"}] then .[0] else error("unexpected /health response") end' "$body"
 jq -er 'if .["cache-control"] == ["no-store"] then "Cache-Control: " + .["cache-control"][0]
         else error("expected Cache-Control: no-store") end' <<< "${response#*$'\n'}"
+
+if (( $# >= 2 )); then
+  jq -er --arg expected "${2:?expected a Cloud Run revision}" '
+    if .["x-cloud-run-revision"] == [$expected] then "Serving revision: " + $expected
+    else error("unexpected or missing X-Cloud-Run-Revision") end
+  ' <<< "${response#*$'\n'}"
+fi
