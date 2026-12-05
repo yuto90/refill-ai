@@ -1,0 +1,109 @@
+name: Staging Terraform plan
+
+on: workflow_call
+
+permissions: {}
+
+jobs:
+  plan:
+    # This gate lives in the staging-branch workflow trusted by the WIF provider.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.base_ref == 'staging' || github.base_ref == 'main')
+    permissions:
+      contents: read
+      id-token: write
+    environment: staging-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      summary: ${{ steps.plan.outputs.summary }}
+    defaults:
+      run:
+        working-directory: infra/envs/staging
+        shell: bash
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - name: Authenticate to the staging state bucket
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+
+      - name: Initialize staging backend
+        env:
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          terraform init -no-color -backend-config="bucket=${PROJECT_ID:?}-tfstate" > /dev/null 2>&1 || {
+            echo "::error::Terraform init failed. Check the staging backend, module sources and WIF access."
+            exit 1
+          }
+
+      - name: Plan staging infrastructure
+        id: plan
+        run: |
+          # Only publish numeric change counts. Values and diagnostics may contain private data.
+          result=0
+          terraform plan -lock=false -detailed-exitcode -json > "$RUNNER_TEMP/plan.jsonl" 2>/dev/null || result=$?
+          case "$result" in
+            0) summary="差分なし" ;;
+            2)
+              counts=$(jq -er 'select(.type == "change_summary") | .changes |
+                [.add, .change, .remove, (.import // 0)] | select(all(.[]; type == "number")) |
+                "追加 \(.[0])、変更 \(.[1])、削除 \(.[2])、インポート \(.[3])"' "$RUNNER_TEMP/plan.jsonl")
+              summary="差分あり（リソース: $counts）"
+              ;;
+            *) echo "::error::Terraform plan failed. Check the staging configuration and read permissions."; exit 1 ;;
+          esac
+          echo "summary=$summary" >> "$GITHUB_OUTPUT"
+
+  comment:
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'failure') }}
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Update the plan comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RESULT: ${{ needs.plan.result }}
+          SUMMARY: ${{ needs.plan.outputs.summary }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+          [[ "$current" == "$HEAD_SHA" ]] || exit 0
+          marker='<!-- refill-ai:staging-terraform-plan -->'
+          body="$RUNNER_TEMP/comment.md"
+          if [[ "$RESULT" != success ]]; then SUMMARY="失敗（実行ログで失敗したステップを確認してください）"; fi
+          {
+            echo "$marker"
+            echo "### Terraform plan · staging"
+            echo
+            printf '**%s**\n\n' "$SUMMARY"
+            printf '対象コミット %s · [実行ログ](%s/%s/actions/runs/%s/attempts/%s)\n' \
+              "$HEAD_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } > "$body"
+          comments="repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"
+          id=$(gh api --paginate "$comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- refill-ai:staging-terraform-plan -->"))) | .id' | head -n 1)
+          if [[ -n "$id" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" --silent
+          else
+            gh api --method POST "$comments" -F "body=@$body" --silent
+          fi
