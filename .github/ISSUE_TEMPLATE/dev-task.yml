@@ -1,0 +1,69 @@
+name: 開発タスク（Botオーケストレーション用）
+description: 設計・Issue管理Botが作成し、実装Bot・動作検証Botへ引き継ぐ標準タスクテンプレート
+title: "[Task] "
+labels: []
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 概要・背景
+      description: 何を実現するタスクか（合意済みの仕様をこのIssueに記載）
+      placeholder: 例）Step 1：LINE Webhookを受信して署名検証後に即時200 OKを返し、Cloud Tasksへ積む
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: layers
+    attributes:
+      label: 対象レイヤー
+      options:
+        - label: LINE Messaging API / Flex Message
+        - label: Cloud Run（TypeScript / Hono）
+        - label: Cloud Tasks / Cloud Scheduler
+        - label: Vertex AI（Gemini / Tool Calling）
+        - label: Firestore（データモデル / Adapter）
+        - label: インフラ / CI / 検証スクリプト
+
+  - type: textarea
+    id: target_files
+    attributes:
+      label: 変更対象ファイルの目安
+      description: 並列ワーカー間のコンフリクトを避けるため、触る予定のパスを明記
+      placeholder: |
+        - src/routes/webhook.ts
+        - src/services/line-signature.ts
+        - tests/webhook.test.ts
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: 受け入れ条件（Acceptance Criteria）
+      description: 実装Botが完了とみなす条件（型チェック・単体テスト・仕様要件）
+      placeholder: |
+        - [ ] 不正な X-Line-Signature の場合は 401 を返す
+        - [ ] 正当な署名の場合は 1 秒以内に 200 OK を返す
+        - [ ] 単体テストおよび型チェックが通る
+    validations:
+      required: true
+
+  - type: textarea
+    id: staging_verification
+    attributes:
+      label: ステージング検証シナリオ
+      description: 動作検証Botがステージング環境で確認すべき具体的な手順・期待結果
+      placeholder: |
+        1. scripts/verify-staging-webhook.mjs を実行し、全シナリオが PASS すること
+        2. 対象の配備リビジョンと、非同期処理の完了証跡を照合する
+    validations:
+      required: true
+
+  - type: input
+    id: retry_count
+    attributes:
+      label: 差し戻し回数カウンタ（上限 3）
+      description: 動作検証BotがNG差し戻しのたびに更新する（3到達で status:needs-human）
+      value: "0/3"
+    validations:
+      required: true
