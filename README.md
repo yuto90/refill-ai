@@ -26,3 +26,5 @@ staging サービスには `allUsers` に対する `roles/run.invoker` をサー
 - 疎通を実行する担当者には、キューへのタスク作成、配信用 SA に対する `iam.serviceAccounts.actAs`、ワーカーサービスの取得、ログ読み取り権限が必要です。
 
 手動で `bash scripts/verify-staging-tasks.sh` を実行すると、OIDC 付きタスクを 1 件投入し、そのタスク ID の完了ログ・リビジョン・トークン数を確認します。ワーカーは ADC と `@google/genai` で `global` の `gemini-3.1-flash-lite` に固定文字列の `countTokens` を送ります。LINE イベントや生成 API は使いません。再配送されても業務データの書き込みはありません。失敗時はキューが最大 3 回まで配信を試みます。
+
+署名済み Webhook の `events` が空なら疎通確認として 200 を返します。イベントがあるときは各 `webhookEventId` から作ったタスクを Cloud Tasks が受理してから 200 を返します。再配信で同じ ID が届いた場合は既存タスクを受理済みと扱い、登録障害は 503 を返します。Step 1 のワーカーは受領を記録するだけで、顧客本文・ユーザー ID・返信トークンをタスクに含めません。

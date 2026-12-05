@@ -1,10 +1,11 @@
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
-import { webhook } from './routes/webhook.js'
+import { enqueueLineReceipt } from './line-receipt.js'
+import { createWebhook } from './routes/webhook.js'
 
 const app = new Hono()
 
-app.route('/', webhook)
+app.route('/', createWebhook(enqueueLineReceipt))
 app.get('/health', (c) => c.json({ status: 'ok' }))
 
 serve({
