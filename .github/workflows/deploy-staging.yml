@@ -103,6 +103,7 @@ jobs:
       - name: Release the merged revision
         env:
           TF_IN_AUTOMATION: "true"
+          STAGING_LINE_SECRET_VERSION: ${{ vars.STAGING_LINE_SECRET_VERSION }}
         run: bash scripts/deploy-staging.sh
 
       - name: Check public staging /health
