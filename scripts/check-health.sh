@@ -15,6 +15,9 @@ echo "GET /health returned HTTP $status"
 jq -ces 'if . == [{"status":"ok"}] then .[0] else error("unexpected /health response") end' "$body"
 jq -er 'if .["cache-control"] == ["no-store"] then "Cache-Control: " + .["cache-control"][0]
         else error("expected Cache-Control: no-store") end' <<< "${response#*$'\n'}"
+jq -er 'if ((.["x-content-type-options"] // []) | map(ascii_downcase)) == ["nosniff"]
+        then "X-Content-Type-Options: nosniff"
+        else error("expected X-Content-Type-Options: nosniff") end' <<< "${response#*$'\n'}"
 
 if (( $# >= 2 )); then
   jq -er --arg expected "${2:?expected a Cloud Run revision}" '
