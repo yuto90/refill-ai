@@ -14,8 +14,9 @@ fi
 terraform -chdir=infra/envs/staging init -input=false -backend-config="bucket=${GCP_PROJECT_ID}-tfstate"
 terraform -chdir=infra/envs/staging apply -input=false -lock-timeout=5m -auto-approve
 
+# Public invocation is configured once on the service and survives revision updates.
 gcloud run deploy "$STAGING_CLOUD_RUN_SERVICE" \
   --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --source="$source_dir" \
   --service-account="refill-runtime@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
   --build-service-account="projects/${GCP_PROJECT_ID}/serviceAccounts/refill-build@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
-  --allow-unauthenticated --update-env-vars=APP_ENV=staging --quiet
+  --update-env-vars=APP_ENV=staging --quiet
