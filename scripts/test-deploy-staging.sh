@@ -6,6 +6,7 @@ fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 export RUNNER_TEMP="$fixture/tmp" CALLS="$fixture/calls" PATH="$fixture/bin:$PATH"
 export GCP_PROJECT_ID=fixture-project GCP_REGION=asia-northeast1 STAGING_CLOUD_RUN_SERVICE=fixture-service
+export LINE_TASK_QUEUE=fixture-events LINE_WORKER_URL=https://fixture.run.app LINE_TASK_SERVICE_ACCOUNT=dispatcher@fixture.invalid
 mkdir -p "$fixture/bin" "$fixture/repo" "$RUNNER_TEMP"
 
 cat > "$fixture/bin/terraform" <<'MOCK'
@@ -23,10 +24,6 @@ MOCK
 cat > "$fixture/bin/gcloud" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
-if [[ "$1 $2 $3" == 'run services describe' && "$4" == refill-staging-smoke ]]; then
-  echo https://fixture.run.app
-  exit 0
-fi
 [[ "$1 $2 $3" == 'run deploy fixture-service' ]]
 echo deploy >> "$CALLS"
 for arg in "$@"; do
@@ -39,8 +36,8 @@ done
 [[ "$*" == *"--region=asia-northeast1"* && "$*" == *"--project=fixture-project"* ]]
 [[ "$*" == *"--service-account=refill-runtime@fixture-project.iam.gserviceaccount.com"* ]]
 [[ "$*" == *"--build-service-account=projects/fixture-project/serviceAccounts/refill-build@fixture-project.iam.gserviceaccount.com"* ]]
+[[ "$*" == *"LINE_TASK_QUEUE=fixture-events,LINE_WORKER_URL=https://fixture.run.app,LINE_TASK_SERVICE_ACCOUNT=dispatcher@fixture.invalid"* ]]
 if [[ -n "${STAGING_LINE_SECRET_VERSION:-}" ]]; then
-  [[ "$*" == *"LINE_WORKER_URL=https://fixture.run.app"* ]]
   [[ "$*" == *"--update-secrets=LINE_CHANNEL_SECRET=line-channel-secret:$STAGING_LINE_SECRET_VERSION"* ]]
 else
   [[ "$*" != *"--update-secrets"* ]]

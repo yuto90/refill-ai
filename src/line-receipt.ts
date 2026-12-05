@@ -4,12 +4,21 @@ import { createHash } from 'node:crypto'
 const tasks = new CloudTasksClient()
 
 export async function enqueueLineReceipt(eventId: string) {
-  const { GOOGLE_CLOUD_PROJECT: project, TASKS_REGION: region, LINE_WORKER_URL: url } = process.env
-  if (!project || !region || !url) throw new Error('LINE queue is not configured')
+  const {
+    GOOGLE_CLOUD_PROJECT: project, TASKS_REGION: region, LINE_TASK_QUEUE: queue,
+    LINE_WORKER_URL: workerUrl, LINE_TASK_SERVICE_ACCOUNT: serviceAccountEmail,
+  } = process.env
+  if (!project || !region || !queue || !workerUrl || !serviceAccountEmail) {
+    throw new Error('LINE task routing is not configured')
+  }
+  const worker = new URL(workerUrl)
+  if (worker.protocol !== 'https:' || workerUrl.replace(/\/$/, '') !== worker.origin) {
+    throw new Error('LINE_WORKER_URL must be an HTTPS origin')
+  }
 
   // The same event may be delivered in a different batch on redelivery.
   const id = 'line-' + createHash('sha256').update(eventId).digest('hex')
-  const parent = tasks.queuePath(project, region, 'refill-staging-smoke')
+  const parent = tasks.queuePath(project, region, queue)
   try {
     await tasks.createTask({
       parent,
@@ -17,8 +26,8 @@ export async function enqueueLineReceipt(eventId: string) {
         name: `${parent}/tasks/${id}`,
         httpRequest: {
           httpMethod: 'POST',
-          url: `${url}/internal/line-receipt`,
-          oidcToken: { serviceAccountEmail: `refill-smoke-dispatch@${project}.iam.gserviceaccount.com`, audience: url },
+          url: `${worker.origin}/internal/line-receipt`,
+          oidcToken: { serviceAccountEmail, audience: worker.origin },
         },
       },
     }, { timeout: 3000, retry: null })

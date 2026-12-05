@@ -78,6 +78,9 @@ jobs:
       GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
       GCP_REGION: ${{ vars.GCP_REGION }}
       STAGING_CLOUD_RUN_SERVICE: ${{ vars.STAGING_CLOUD_RUN_SERVICE }}
+      LINE_TASK_QUEUE: ${{ vars.LINE_TASK_QUEUE }}
+      LINE_WORKER_URL: ${{ vars.LINE_WORKER_URL }}
+      LINE_TASK_SERVICE_ACCOUNT: ${{ vars.LINE_TASK_SERVICE_ACCOUNT }}
     permissions:
       contents: read
       id-token: write
