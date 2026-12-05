@@ -6,9 +6,12 @@ body=$(mktemp)
 trap 'rm -f "$body"' EXIT
 
 # Use a plain GET without credentials or redirects, including when run after WIF auth.
-status=$(curl -q --silent --show-error --retry 5 --retry-delay 2 --retry-connrefused \
+response=$(curl -q --silent --show-error --retry 5 --retry-delay 2 --retry-connrefused \
   --connect-timeout 5 --max-time 10 --retry-max-time 30 \
-  --output "$body" --write-out '%{http_code}' "${url%/}/health")
+  --output "$body" --write-out '%{http_code}\n%{header_json}' "${url%/}/health")
+status=${response%%$'\n'*}
 echo "GET /health returned HTTP $status"
 [[ "$status" == 200 ]]
 jq -ces 'if . == [{"status":"ok"}] then .[0] else error("unexpected /health response") end' "$body"
+jq -er 'if .["cache-control"] == ["no-store"] then "Cache-Control: " + .["cache-control"][0]
+        else error("expected Cache-Control: no-store") end' <<< "${response#*$'\n'}"
