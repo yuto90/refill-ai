@@ -6,7 +6,10 @@ import { createWebhook } from './routes/webhook.js'
 const app = new Hono()
 
 app.route('/', createWebhook(enqueueLineReceipt))
-app.get('/health', (c) => c.json({ status: 'ok' }))
+app.get('/health', (c) => {
+  c.header('Cache-Control', 'no-store')
+  return c.json({ status: 'ok' })
+})
 
 serve({
   fetch: app.fetch,
