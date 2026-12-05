@@ -105,6 +105,9 @@ jobs:
           TF_IN_AUTOMATION: "true"
         run: bash scripts/deploy-staging.sh
 
+      - name: Deploy the private staging worker from the released image
+        run: bash scripts/deploy-staging-worker.sh
+
       - name: Check public staging /health
         run: |
           url=$(gcloud run services describe "$STAGING_CLOUD_RUN_SERVICE" \

@@ -23,6 +23,7 @@ jobs:
 
       - run: npm ci
       - run: npm run build
+      - run: node --test scripts/test-smoke-worker.mjs
 
       - name: Check health and LINE webhook signatures over HTTP
         env:
@@ -35,4 +36,5 @@ jobs:
           trap 'kill -- "-$server" 2>/dev/null || true' EXIT
 
           bash scripts/check-health.sh "http://127.0.0.1:$PORT"
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/smoke")" == 404 ]]
           node scripts/verify-staging-webhook.mjs "http://127.0.0.1:$PORT"
