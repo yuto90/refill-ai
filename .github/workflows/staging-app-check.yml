@@ -1,0 +1,40 @@
+name: Staging app check
+
+on:
+  pull_request:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: Build and check /health
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Check GET /health on the built app
+        env:
+          PORT: '8080'
+        run: |
+          setsid npm start &
+          server=$!
+          trap 'kill -- "-$server" 2>/dev/null || true' EXIT
+
+          body="$RUNNER_TEMP/health.json"
+          status=$(curl --silent --show-error --retry 10 --retry-delay 1 --retry-connrefused \
+            --max-time 3 --output "$body" --write-out '%{http_code}' "http://127.0.0.1:$PORT/health")
+          echo "GET /health returned HTTP $status"
+          test "$status" = 200
+          jq -e 'select(. == {"status":"ok"})' "$body"
