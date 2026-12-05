@@ -46,6 +46,7 @@ else
   [[ "$*" != *"--update-secrets"* ]]
 fi
 [[ "${FAIL_AT:-}" != deploy ]]
+echo fixture-service-00001-abc
 MOCK
 chmod +x "$fixture/bin/terraform" "$fixture/bin/gcloud"
 cd "$fixture/repo"
@@ -53,7 +54,7 @@ git init -q
 git config user.name fixture
 git config user.email fixture@example.invalid
 git -c commit.gpgsign=false commit -q --allow-empty -m empty
-export GITHUB_SHA
+export GITHUB_SHA GITHUB_OUTPUT="$fixture/outputs"
 GITHUB_SHA=$(git rev-parse HEAD)
 : > "$CALLS"
 if bash "$release"; then echo 'Missing application was accepted'; exit 1; fi
@@ -76,6 +77,7 @@ for failure in init apply deploy none; do
   [[ "$(paste -sd ' ' "$CALLS")" == "$expected" ]]
   if [[ "$failure" == none ]]; then
     [[ "$result" == 0 ]]
+    grep -qx 'revision=fixture-service-00001-abc' "$GITHUB_OUTPUT"
   else
     [[ "$result" != 0 ]]
   fi

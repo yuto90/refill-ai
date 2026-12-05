@@ -28,6 +28,8 @@ jobs:
       - name: Check health and LINE webhook signatures over HTTP
         env:
           PORT: '8080'
+          APP_ENV: staging
+          K_REVISION: fixture-staging-00001-abc
         run: |
           LINE_CHANNEL_SECRET=$(openssl rand -hex 32)
           export LINE_CHANNEL_SECRET
@@ -35,6 +37,10 @@ jobs:
           server=$!
           trap 'kill -- "-$server" 2>/dev/null || true' EXIT
 
-          bash scripts/check-health.sh "http://127.0.0.1:$PORT"
+          bash scripts/check-health.sh "http://127.0.0.1:$PORT" "$K_REVISION"
+          if bash scripts/check-health.sh "http://127.0.0.1:$PORT" wrong-revision; then
+            echo "A different revision passed the staging health check" >&2
+            exit 1
+          fi
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/smoke")" == 404 ]]
           node scripts/verify-staging-webhook.mjs "http://127.0.0.1:$PORT"
