@@ -24,12 +24,15 @@ jobs:
       - run: npm ci
       - run: npm run build
 
-      - name: Check GET /health on the built app
+      - name: Check health and LINE webhook signatures over HTTP
         env:
           PORT: '8080'
         run: |
+          LINE_CHANNEL_SECRET=$(openssl rand -hex 32)
+          export LINE_CHANNEL_SECRET
           setsid npm start &
           server=$!
           trap 'kill -- "-$server" 2>/dev/null || true' EXIT
 
           bash scripts/check-health.sh "http://127.0.0.1:$PORT"
+          node scripts/verify-staging-webhook.mjs "http://127.0.0.1:$PORT"
