@@ -8,6 +8,7 @@ const app = new Hono()
 app.route('/', createWebhook(enqueueLineReceipt))
 app.get('/health', (c) => {
   c.header('Cache-Control', 'no-store')
+  c.header('X-Content-Type-Options', 'nosniff')
   if (process.env.APP_ENV === 'staging' && process.env.K_REVISION) {
     c.header('X-Cloud-Run-Revision', process.env.K_REVISION)
   }
