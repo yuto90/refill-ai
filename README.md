@@ -13,3 +13,16 @@ staging サービスには `allUsers` に対する `roles/run.invoker` をサー
 ビルド済みのアプリを起動し、同じテスト用シークレットを設定したシェルで `node scripts/verify-staging-webhook.mjs http://127.0.0.1:8080` を実行すると、署名の正常系と拒否応答を確認できます。GitHub Actions は実行ごとに生成した鍵でこの検証を行います。
 
 テストチャネルを接続するときは、staging の Secret Manager の `line-channel-secret` に値を直接登録し、GitHub の staging Environment Variable `STAGING_LINE_SECRET_VERSION` にバージョン番号を設定します。次回のデプロイで Cloud Run がこのバージョンを参照します。ローテーション時も同じ手順で新しい番号を指定します。
+
+## staging の非同期疎通
+
+公開サービスとは別に、同じリリースイメージから内部 ingress・IAM 認証必須の Cloud Run サービス `refill-staging-smoke` を起動します。WIF の staging リリースが Terraform で同名キューを作成し、ワーカーをデプロイします。両者は東京リージョンを使用します。
+
+初回セットアップでは Cloud Tasks・Vertex AI API を有効にし、次の権限を staging に用意します。
+
+- 配信用 SA `refill-smoke-dispatch` に、作成済みのワーカーサービスだけの `roles/run.invoker` を付与します。Cloud Tasks サービスエージェントには通常の `roles/cloudtasks.serviceAgent` と、配信用 SA に対する `iam.serviceAccounts.actAs` が必要です。
+- ワーカー用 SA `refill-smoke-worker` は `aiplatform.endpoints.predict` を使います。デプロイ用 SA にはこのワーカー用 SA の `iam.serviceAccounts.actAs` と、ワーカーをデプロイする権限が必要です。
+- Terraform の適用にはキューの作成・取得・更新権限、PR plan には対象キューの取得権限が必要です。初回作成後、取得・更新は対象キュー単位で付与できます。
+- 疎通を実行する担当者には、キューへのタスク作成、配信用 SA に対する `iam.serviceAccounts.actAs`、ワーカーサービスの取得、ログ読み取り権限が必要です。
+
+手動で `bash scripts/verify-staging-tasks.sh` を実行すると、OIDC 付きタスクを 1 件投入し、そのタスク ID の完了ログ・リビジョン・トークン数を確認します。ワーカーは ADC と `@google/genai` で `global` の `gemini-3.1-flash-lite` に固定文字列の `countTokens` を送ります。LINE イベントや生成 API は使いません。再配送されても業務データの書き込みはありません。失敗時はキューが最大 3 回まで配信を試みます。

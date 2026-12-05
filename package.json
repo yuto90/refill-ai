@@ -7,9 +7,10 @@
   },
   "scripts": {
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/start.js"
   },
   "dependencies": {
+    "@google/genai": "3.7.0",
     "@hono/node-server": "^2.1.11",
     "hono": "^4.13.23"
   },
