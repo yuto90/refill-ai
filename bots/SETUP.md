@@ -47,20 +47,11 @@ main には承認1件を必須とするルールと、オーナーだけが PR �
 
 `scripts/setup-github-labels.sh` で状態ラベルを作成する。Orca の GitHub ラベルイベントは自分で付けたラベルを除外するため、定期チェックを使う。既存のルールは `orca automations list` で確認し、二重登録を避ける。対象が空のときと GitHub の読み取りエラー時は precheck がモデルの起動をスキップする。手動の Run now は precheck を通らない。[Orca の自動化](https://orca.dev/docs/cli/automations)
 
-以下は信頼済みの運用ファイルがある clone のルートで、対象ロールのアカウントから実行する例。Bot が所属するホストにインストールする。
+無人の実装・検証は、それぞれの隔離環境にある `refill-ai` プロジェクトの定期実行として登録します。Mac 上の同じ役割の Bot スケジュールは停止し、二重起動を避けます。実装は10分ごと、検証は5分ずらして10分ごとに対象を調べます。
 
-```sh
-install -d "$HOME/.local/share/refill-ai-orca"
-install -m 755 scripts/orca-next-issue.sh "$HOME/.local/share/refill-ai-orca/next-issue"
-install -m 644 bots/implementer-bot/SOUL.md "$HOME/.local/share/refill-ai-orca/implementer.md"
-install -m 644 bots/qa-verifier-bot/SOUL.md "$HOME/.local/share/refill-ai-orca/qa.md"
-orca automations create --disabled --bot '実装Bot' --name 'refill-ai 実装待ち Issue' \
-  --trigger '*/10 * * * *' --precheck '"$HOME/.local/share/refill-ai-orca/next-issue" implementer' \
-  --prompt '~/.local/share/refill-ai-orca/implementer.md に従い、対象 Issue を再確認して着手する。' --runs-in new --results-to chat
-orca automations create --disabled --bot 'E2E動作検証Bot' --name 'refill-ai staging 検証待ち Issue' \
-  --trigger '5-55/10 * * * *' --precheck '"$HOME/.local/share/refill-ai-orca/next-issue" qa' \
-  --prompt '~/.local/share/refill-ai-orca/qa.md に従い、Issue と配備済み SHA を照合して検証する。' --runs-in new --results-to chat
-```
+- 各環境に GitHub App 用の Git/CLI 認証、信頼済みの `scripts/orca-next-issue.sh`、担当の `SOUL.md` を配置します。
+- `orca automations create` の `--provider`、`--project` と `--precheck` を使い、実装なら `orca-next-issue.sh implementer`、検証なら `orca-next-issue.sh qa` を指定します。対象 Issue の作成者、現在の状態、ラベルを付けた人または App を確認します。
+- Orca の Automations で環境ごとに登録先と有効状態を確認します。Mac のスリープや Docker の停止中は自動処理も停止します。
 
 ロール別認証・main 保護の確認後、該当ルールを Orca の Automations で有効にする。最初の1件は開発者が追跡し、Issue 番号、PR、マージ SHA、Deploy staging の release ジョブ、QA の判定を順に照合する。`in-progress` のままセッションが中断した場合は既存作業と PR を確認し、その作業を再開する。調査中は同じ Issue へ二重にワーカーを割り当てない。
 
