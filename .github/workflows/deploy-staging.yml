@@ -9,6 +9,7 @@ on:
       - .github/workflows/deploy-staging.yml
       - scripts/deploy-staging.sh
       - scripts/test-deploy-staging.sh
+      - scripts/check-health.sh
 
 permissions: {}
 
@@ -73,6 +74,10 @@ jobs:
     environment: staging
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      STAGING_CLOUD_RUN_SERVICE: ${{ vars.STAGING_CLOUD_RUN_SERVICE }}
     permissions:
       contents: read
       id-token: write
@@ -97,8 +102,11 @@ jobs:
 
       - name: Release the merged revision
         env:
-          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-          GCP_REGION: ${{ vars.GCP_REGION }}
-          STAGING_CLOUD_RUN_SERVICE: ${{ vars.STAGING_CLOUD_RUN_SERVICE }}
           TF_IN_AUTOMATION: "true"
         run: bash scripts/deploy-staging.sh
+
+      - name: Check public staging /health
+        run: |
+          url=$(gcloud run services describe "$STAGING_CLOUD_RUN_SERVICE" \
+            --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --format='value(status.url)')
+          bash scripts/check-health.sh "${url:?Cloud Run returned an empty service URL}"

@@ -26,7 +26,10 @@ set -eu
 [[ "$1 $2 $3" == 'run deploy fixture-service' ]]
 echo deploy >> "$CALLS"
 for arg in "$@"; do
-  case "$arg" in --source=*) src=${arg#--source=} ;; esac
+  case "$arg" in
+    --source=*) src=${arg#--source=} ;;
+    *allow-unauthenticated*|*invoker-iam-check*) exit 1 ;;
+  esac
 done
 [[ -f "$src/package.json" && ! -e "$src/gha-creds-test.json" && ! -e "$src/.git" ]]
 [[ "$*" == *"--region=asia-northeast1"* && "$*" == *"--project=fixture-project"* ]]

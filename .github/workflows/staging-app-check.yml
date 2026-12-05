@@ -32,9 +32,4 @@ jobs:
           server=$!
           trap 'kill -- "-$server" 2>/dev/null || true' EXIT
 
-          body="$RUNNER_TEMP/health.json"
-          status=$(curl --silent --show-error --retry 10 --retry-delay 1 --retry-connrefused \
-            --max-time 3 --output "$body" --write-out '%{http_code}' "http://127.0.0.1:$PORT/health")
-          echo "GET /health returned HTTP $status"
-          test "$status" = 200
-          jq -e 'select(. == {"status":"ok"})' "$body"
+          bash scripts/check-health.sh "http://127.0.0.1:$PORT"
