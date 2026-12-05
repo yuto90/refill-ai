@@ -6,6 +6,3 @@ terraform {
     }
   }
 }
-
-# google-github-actions/auth exports GOOGLE_CLOUD_PROJECT in both WIF workflows.
-provider "google" {}

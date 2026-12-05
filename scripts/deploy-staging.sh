@@ -2,6 +2,16 @@
 set -euo pipefail
 : "${GCP_PROJECT_ID:?}" "${GCP_REGION:?}" "${STAGING_CLOUD_RUN_SERVICE:?}" "${GITHUB_SHA:?}"
 
+# A numeric version opts the service into the real test channel once it is provisioned.
+set --
+if [[ -n "${STAGING_LINE_SECRET_VERSION:-}" ]]; then
+  if [[ ! "$STAGING_LINE_SECRET_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+    echo 'STAGING_LINE_SECRET_VERSION must be a positive version number.' >&2
+    exit 1
+  fi
+  set -- "--update-secrets=LINE_CHANNEL_SECRET=line-channel-secret:$STAGING_LINE_SECRET_VERSION"
+fi
+
 # Stage only committed source. WIF credentials and Terraform's working files stay on the runner.
 source_dir=$(mktemp -d "${RUNNER_TEMP:?}/cloud-run-source.XXXXXXXX")
 trap 'rm -rf "$source_dir"' EXIT
@@ -19,4 +29,4 @@ gcloud run deploy "$STAGING_CLOUD_RUN_SERVICE" \
   --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --source="$source_dir" \
   --service-account="refill-runtime@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
   --build-service-account="projects/${GCP_PROJECT_ID}/serviceAccounts/refill-build@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
-  --update-env-vars=APP_ENV=staging --quiet
+  --update-env-vars=APP_ENV=staging "$@" --quiet

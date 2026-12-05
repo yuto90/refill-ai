@@ -12,6 +12,8 @@ staging サービスには `allUsers` に対する `roles/run.invoker` をサー
 
 ビルド済みのアプリを起動し、同じテスト用シークレットを設定したシェルで `node scripts/verify-staging-webhook.mjs http://127.0.0.1:8080` を実行すると、署名の正常系と拒否応答を確認できます。GitHub Actions は実行ごとに生成した鍵でこの検証を行います。
 
+テストチャネルを接続するときは、staging の Secret Manager の `line-channel-secret` に値を直接登録し、GitHub の staging Environment Variable `STAGING_LINE_SECRET_VERSION` にバージョン番号を設定します。次回のデプロイで Cloud Run がこのバージョンを参照します。ローテーション時も同じ手順で新しい番号を指定します。
+
 ## staging の非同期疎通
 
 公開サービスとは別に、同じリリースイメージから内部 ingress・IAM 認証必須の Cloud Run サービス `refill-staging-smoke` を起動します。WIF の staging リリースが Terraform で同名キューを作成し、ワーカーをデプロイします。両者は東京リージョンを使用します。

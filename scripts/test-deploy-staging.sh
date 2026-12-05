@@ -35,6 +35,11 @@ done
 [[ "$*" == *"--region=asia-northeast1"* && "$*" == *"--project=fixture-project"* ]]
 [[ "$*" == *"--service-account=refill-runtime@fixture-project.iam.gserviceaccount.com"* ]]
 [[ "$*" == *"--build-service-account=projects/fixture-project/serviceAccounts/refill-build@fixture-project.iam.gserviceaccount.com"* ]]
+if [[ -n "${STAGING_LINE_SECRET_VERSION:-}" ]]; then
+  [[ "$*" == *"--update-secrets=LINE_CHANNEL_SECRET=line-channel-secret:$STAGING_LINE_SECRET_VERSION"* ]]
+else
+  [[ "$*" != *"--update-secrets"* ]]
+fi
 [[ "${FAIL_AT:-}" != deploy ]]
 MOCK
 chmod +x "$fixture/bin/terraform" "$fixture/bin/gcloud"
@@ -71,3 +76,8 @@ for failure in init apply deploy none; do
   fi
   echo "$failure: $expected"
 done
+
+: > "$CALLS"
+if STAGING_LINE_SECRET_VERSION=latest bash "$release"; then exit 1; fi
+[[ ! -s "$CALLS" ]]
+STAGING_LINE_SECRET_VERSION=3 bash "$release"
