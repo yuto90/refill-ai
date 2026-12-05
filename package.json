@@ -10,6 +10,7 @@
     "start": "node dist/start.js"
   },
   "dependencies": {
+    "@google-cloud/tasks": "^7.3.1",
     "@google/genai": "3.7.0",
     "@hono/node-server": "^2.1.11",
     "hono": "^4.13.23"

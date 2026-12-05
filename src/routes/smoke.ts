@@ -21,5 +21,13 @@ export function createSmokeHandler(countTokens: () => Promise<number | undefined
       return c.body(null, 503)
     }
   })
+  // Only the task name is recorded. Message text and user IDs are never queued.
+  app.post('/internal/line-receipt', async (c) => {
+    const task = c.req.header('X-CloudTasks-TaskName')
+    if (c.req.header('X-CloudTasks-QueueName') !== 'refill-staging-smoke' ||
+        !task || !/^line-[0-9a-f]{64}$/.test(task)) return c.body(null, 400)
+    console.log(JSON.stringify({ event: 'line_receipt_complete', task }))
+    return c.body(null, 204)
+  })
   return app
 }

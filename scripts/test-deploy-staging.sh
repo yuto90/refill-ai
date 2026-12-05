@@ -23,6 +23,10 @@ MOCK
 cat > "$fixture/bin/gcloud" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
+if [[ "$1 $2 $3" == 'run services describe' && "$4" == refill-staging-smoke ]]; then
+  echo https://fixture.run.app
+  exit 0
+fi
 [[ "$1 $2 $3" == 'run deploy fixture-service' ]]
 echo deploy >> "$CALLS"
 for arg in "$@"; do
@@ -36,6 +40,7 @@ done
 [[ "$*" == *"--service-account=refill-runtime@fixture-project.iam.gserviceaccount.com"* ]]
 [[ "$*" == *"--build-service-account=projects/fixture-project/serviceAccounts/refill-build@fixture-project.iam.gserviceaccount.com"* ]]
 if [[ -n "${STAGING_LINE_SECRET_VERSION:-}" ]]; then
+  [[ "$*" == *"LINE_WORKER_URL=https://fixture.run.app"* ]]
   [[ "$*" == *"--update-secrets=LINE_CHANNEL_SECRET=line-channel-secret:$STAGING_LINE_SECRET_VERSION"* ]]
 else
   [[ "$*" != *"--update-secrets"* ]]
