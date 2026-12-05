@@ -1,0 +1,10 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfbackend
+*.tfvars
+*.tfvars.json
+*.tfplan
+gha-creds-*.json
+node_modules/
+/dist/
