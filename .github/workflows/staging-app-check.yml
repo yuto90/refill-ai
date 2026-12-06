@@ -1,0 +1,46 @@
+name: Staging app check
+
+on:
+  pull_request:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: Build and check /health
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+
+      - run: npm ci
+      - run: npm run build
+      - run: node --test scripts/test-smoke-worker.mjs scripts/test-line-receipts.mjs
+
+      - name: Check health and LINE webhook signatures over HTTP
+        env:
+          PORT: '8080'
+          APP_ENV: staging
+          K_REVISION: fixture-staging-00001-abc
+        run: |
+          LINE_CHANNEL_SECRET=$(openssl rand -hex 32)
+          export LINE_CHANNEL_SECRET
+          setsid npm start &
+          server=$!
+          trap 'kill -- "-$server" 2>/dev/null || true' EXIT
+
+          bash scripts/check-health.sh "http://127.0.0.1:$PORT" "$K_REVISION"
+          if bash scripts/check-health.sh "http://127.0.0.1:$PORT" wrong-revision; then
+            echo "A different revision passed the staging health check" >&2
+            exit 1
+          fi
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/smoke")" == 404 ]]
+          node scripts/verify-staging-webhook.mjs "http://127.0.0.1:$PORT"

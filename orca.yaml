@@ -1,0 +1,4 @@
+# Each worktree owns the dependencies selected by its package-lock.json.
+scripts:
+  setup: npm ci --prefer-offline --offline=false --no-audit
+setupAgentStartupPolicy: wait-for-setup
