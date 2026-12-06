@@ -50,3 +50,21 @@ gcloud run services update "$SERVICE" --project="$PROJECT" --region="$REGION" \
 | `LINE_TASK_SERVICE_ACCOUNT` | 対象ワーカーを呼べる配信用 SA のメールアドレス。 |
 
 staging は既存の非公開 smoke ワーカーで受信します。本番では同じイメージを `REFILL_SERVICE_ROLE=line-receipt-worker` で内部 ingress・IAM 認証必須のサービスとして起動できます。このロールは受領処理のみを提供します。各環境で Webhook の実行 SA に対象キューのタスク作成と配信用 SA の actAs、配信用 SA に対象ワーカーの invoker が必要です。
+
+## staging の Firestore 初回セットアップ
+
+管理者が staging プロジェクトで Firestore API を有効にします。
+
+```sh
+gcloud services enable firestore.googleapis.com --project='<STAGING_PROJECT_ID>'
+```
+
+既定の staging デプロイを実行する前に、用途別のサービスアカウントに Firestore の権限を付与します。プロジェクト IAM は管理者が設定し、Terraform では DB と TTL ポリシーを管理します。
+
+| 用途 | サービスアカウント | Firestore のロール |
+| --- | --- | --- |
+| Terraform apply | `<STAGING_TERRAFORM_APPLY_SA_EMAIL>` | `roles/datastore.owner`（DB の作成、TTL の設定と反映状況の確認） |
+| Terraform plan | `<STAGING_TERRAFORM_PLAN_SA_EMAIL>` | `roles/datastore.viewer`（DB メタデータと TTL 設定の参照） |
+| アプリ実行 | `<STAGING_APP_RUNTIME_SA_EMAIL>` | `roles/datastore.user`（ドキュメントの読み書き。対象の `(default)` DB に絞って付与） |
+
+TTL は店舗配下を含む `webhookEvents` コレクショングループ全体に適用されます。`expiresAt` は Firestore の Timestamp 型で保存します。未設定や null のドキュメントは TTL 削除の対象外です。期限切れから削除までは通常 24 時間以内で、削除までドキュメントは参照できます。TTL はサブコレクションを削除しません。[Firestore の TTL 仕様](https://docs.cloud.google.com/firestore/native/docs/ttl)
