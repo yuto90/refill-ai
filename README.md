@@ -49,7 +49,20 @@ gcloud run services update "$SERVICE" --project="$PROJECT" --region="$REGION" \
 | `LINE_WORKER_URL` | 対象 Cloud Run サービスの HTTPS オリジン。ここから配送先の `/internal/line-receipt` と OIDC audience を決めます。 |
 | `LINE_TASK_SERVICE_ACCOUNT` | 対象ワーカーを呼べる配信用 SA のメールアドレス。 |
 
-staging は既存の非公開 smoke ワーカーで受信します。本番では同じイメージを `REFILL_SERVICE_ROLE=line-receipt-worker` で内部 ingress・IAM 認証必須のサービスとして起動できます。このロールは受領処理のみを提供します。各環境で Webhook の実行 SA に対象キューのタスク作成と配信用 SA の actAs、配信用 SA に対象ワーカーの invoker が必要です。
+staging は既存の非公開 smoke ワーカーで受信します。本番では同じイメージを `REFILL_SERVICE_ROLE=line-receipt-worker` で内部 ingress・IAM 認証必須のサービスとして起動できます。このロールは LINE イベントの受領と空き枠通知を処理します。各環境で Webhook の実行 SA に対象キューのタスク作成と配信用 SA の actAs、配信用 SA に対象ワーカーの invoker が必要です。
+
+### キャンセル待ち通知のワーカー設定
+
+非公開ワーカーにも `TASKS_REGION`、`LINE_WORKER_URL`、`LINE_TASK_SERVICE_ACCOUNT` を設定します。キャンセル確定後にワーカーが同じキューへ `POST /internal/refill-notify` を投入します。送信先は登録順の上位 3 名です。ワーカーの `REFILL_NOTIFY_LIMIT` に正の整数を設定して変更できます。既存の店舗別 LINE アクセストークン設定を使います。
+
+初回に管理者が、ワーカー実行 SA に対象キュー単位の `roles/cloudtasks.enqueuer`、配信用 SA 単位の `roles/iam.serviceAccountUser`（`iam.serviceAccounts.actAs`）を付与します。staging ではワーカー実行 SA は `refill-smoke-worker` です。以下の変数には staging の値を指定します。
+
+```sh
+gcloud tasks queues add-iam-policy-binding "$LINE_TASK_QUEUE" --location="$REGION" --project="$PROJECT" \
+  --member="serviceAccount:$WORKER_SA" --role=roles/cloudtasks.enqueuer
+gcloud iam service-accounts add-iam-policy-binding "$LINE_TASK_SERVICE_ACCOUNT" --project="$PROJECT" \
+  --member="serviceAccount:$WORKER_SA" --role=roles/iam.serviceAccountUser
+```
 
 ## staging の Firestore 初回セットアップ
 

@@ -48,6 +48,7 @@ export function createLineMessagingClient({
     tenantId: string,
     recipient: { replyToken: string } | { to: string },
     messages: readonly LineMessage[],
+    retryKey?: string,
   ): Promise<void> {
     try {
       assertTenantId(tenantId);
@@ -91,6 +92,7 @@ export function createLineMessagingClient({
           headers: {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
+            ...(retryKey && { 'X-Line-Retry-Key': retryKey }),
           },
           body,
           redirect: 'error',
@@ -105,7 +107,7 @@ export function createLineMessagingClient({
 
     // The caller only needs the status. Never read or surface LINE response bodies.
     void response.body?.cancel().catch(() => {});
-    if (!response.ok) {
+    if (!response.ok && !(retryKey && response.status === 409 && response.headers.has('X-Line-Accepted-Request-Id'))) {
       throw new LineMessagingError('http', response.status);
     }
   }
@@ -114,8 +116,8 @@ export function createLineMessagingClient({
     replyMessage(tenantId: string, replyToken: string, messages: readonly LineMessage[]) {
       return send('reply', tenantId, { replyToken }, messages);
     },
-    pushMessage(tenantId: string, toUserId: string, messages: readonly LineMessage[]) {
-      return send('push', tenantId, { to: toUserId }, messages);
+    pushMessage(tenantId: string, toUserId: string, messages: readonly LineMessage[], retryKey?: string) {
+      return send('push', tenantId, { to: toUserId }, messages, retryKey);
     },
   };
 }
