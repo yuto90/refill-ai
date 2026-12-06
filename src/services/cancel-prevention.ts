@@ -1,5 +1,6 @@
 import {
   isScheduleDocumentId,
+  type ActiveReservation,
   type ScheduleRepository,
   type ScheduledSlot,
   type WebhookEventData,
@@ -26,6 +27,7 @@ interface Options {
 
 const noReservation = '現在変更できる予約が見つかりませんでした';
 const slotTaken = '申し訳ありません。選択した枠は埋まってしまいました。';
+const slotTooShort = '選択した枠は施術に必要な時間が足りません。';
 const formatDate = new Intl.DateTimeFormat('ja-JP', {
   dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Tokyo',
 });
@@ -76,17 +78,22 @@ export function createCancelPrevention({
 }: Options) {
   const text = (message: string): LineMessage => ({ type: 'text', text: message });
 
-  async function offer(intent: CancelIntent, reservationId: string, notice?: string) {
-    const slots = await getSchedule().listOpenSlots(intent.tenantId, { after: now(), limit: 3 });
+  async function offer(intent: CancelIntent, reservation: ActiveReservation, notice?: string) {
+    const minDurationMinutes = reservation.menu?.durationMinutes;
+    const slots = reservation.menuId !== undefined && minDurationMinutes === undefined
+      ? []
+      : await getSchedule().listOpenSlots(intent.tenantId, {
+        after: now(), limit: 3, ...(minDurationMinutes !== undefined && { minDurationMinutes }),
+      });
     await reply(intent.tenantId, intent.replyToken, [
       ...(notice ? [text(notice)] : []),
-      proposal(reservationId, slots),
+      proposal(reservation.id, slots),
     ]);
   }
 
   async function handleCancelIntent(intent: CancelIntent): Promise<void> {
     const reservation = await getSchedule().findActiveReservationByUser(intent.tenantId, intent.userId);
-    if (reservation) await offer(intent, reservation.id);
+    if (reservation) await offer(intent, reservation);
     else await reply(intent.tenantId, intent.replyToken, [text(noReservation)]);
   }
 
@@ -106,7 +113,12 @@ export function createCancelPrevention({
       const newSlotId = parameters.get('slotId');
       if (!isScheduleDocumentId(newSlotId)) return;
       const result = await getSchedule().rescheduleReservation(tenantId, { ...owner, newSlotId });
-      if (result.status === 'already_taken') return offer(intent, reservationId, slotTaken);
+      if (result.status === 'already_taken' || result.status === 'duration_too_short') {
+        const reservation = await getSchedule().findActiveReservationByUser(tenantId, userId, reservationId);
+        if (reservation?.id === reservationId) {
+          return offer(intent, reservation, result.status === 'already_taken' ? slotTaken : slotTooShort);
+        }
+      }
       await reply(tenantId, replyToken, [text(result.status === 'rescheduled'
         ? `${slotTime(result.slot)} に予約を変更しました。`
         : noReservation)]);
