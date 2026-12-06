@@ -27,10 +27,14 @@ export interface WebhookEvent extends WebhookEventData {
 
 export interface Slot {
   status: 'open' | 'reserved';
+  startAt?: Date;
+  label?: string;
 }
 
 export interface Reservation {
   slotId: string;
+  userId?: string;
+  status?: 'confirmed' | 'cancelled';
 }
 
 export interface Waitlist {
@@ -41,3 +45,35 @@ export type ClaimOpenSlotResult =
   | { status: 'reserved'; reservationId: string }
   | { status: 'already_taken' }
   | { status: 'not_found' };
+
+export interface ScheduledSlot extends Slot {
+  id: string;
+  startAt: Date;
+}
+
+export interface ActiveReservation extends Reservation {
+  id: string;
+  slot: Slot;
+}
+
+export interface ReservationOwner {
+  reservationId: string;
+  userId: string;
+}
+
+export interface ScheduleRepository {
+  findActiveReservationByUser(tenantId: string, userId: string): Promise<ActiveReservation | undefined>;
+  listOpenSlots(tenantId: string, options: { after: Date; limit: number }): Promise<ScheduledSlot[]>;
+  rescheduleReservation(tenantId: string, options: ReservationOwner & { newSlotId: string }): Promise<
+    { status: 'rescheduled'; slot: ScheduledSlot } | { status: 'already_taken' | 'not_found' }
+  >;
+  cancelReservation(tenantId: string, options: ReservationOwner): Promise<
+    { status: 'cancelled'; slotId: string } | { status: 'already_cancelled' | 'not_found' }
+  >;
+}
+
+export function isScheduleDocumentId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && !id.includes('/') &&
+    id !== '.' && id !== '..' && !(id.startsWith('__') && id.endsWith('__')) &&
+    Buffer.byteLength(id, 'utf8') <= 1500;
+}

@@ -1,8 +1,11 @@
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   assertTenantId,
+  isScheduleDocumentId,
   type ClaimOpenSlotResult,
   type Reservation,
+  type ReservationOwner,
+  type ScheduleRepository,
   type Slot,
   type Waitlist,
   type WebhookEvent,
@@ -22,11 +25,13 @@ type Collection = keyof Collections;
 interface Transaction {
   get(path: string): Promise<unknown>;
   create(path: string, data: RecordData): void;
-  update(path: string, data: Slot): void;
+  update(path: string, data: Partial<Slot> | Partial<Reservation>): void;
   completeWebhookEvent(path: string, processedAt: Date): void;
 }
 
 interface Store {
+  query<K extends Collection>(path: string, field: keyof Collections[K], value: string):
+    Promise<{ id: string; data: Collections[K] }[]>;
   get(path: string): Promise<unknown>;
   create(path: string, data: RecordData): Promise<void>;
   runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T>;
@@ -34,23 +39,29 @@ interface Store {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function documentPath(tenantId: string, collection: Collection, id: string): string {
+function collectionPath(tenantId: string, collection: Collection): string {
   assertTenantId(tenantId);
-  if (
-    typeof id !== 'string' || id.length === 0 || id.includes('/') ||
-    id === '.' || id === '..' || (id.startsWith('__') && id.endsWith('__')) ||
-    Buffer.byteLength(id, 'utf8') > 1500
-  ) {
-    throw new TypeError('Invalid document ID');
-  }
-  return `tenants/${tenantId}/${collection}/${id}`;
+  return `tenants/${tenantId}/${collection}`;
+}
+
+function documentPath(tenantId: string, collection: Collection, id: string): string {
+  const path = collectionPath(tenantId, collection);
+  if (!isScheduleDocumentId(id)) throw new TypeError('Invalid document ID');
+  return `${path}/${id}`;
 }
 
 function asDate(value: Date | Timestamp): Date {
   return value instanceof Timestamp ? value.toDate() : value;
 }
 
-class TenantAdapter {
+function readSlot(value: unknown): Slot | undefined {
+  const slot = value as (Omit<Slot, 'startAt'> & { startAt?: Date | Timestamp }) | undefined;
+  if (!slot) return undefined;
+  const { startAt, ...data } = slot;
+  return startAt ? { ...data, startAt: asDate(startAt) } : data;
+}
+
+class TenantAdapter implements ScheduleRepository {
   constructor(private readonly store: Store, private readonly now: () => Date) {}
 
   async createWebhookEventOnce(
@@ -82,6 +93,7 @@ class TenantAdapter {
     tenantId: string,
     slotId: string,
     reservationId: string,
+    userId?: string,
   ): Promise<ClaimOpenSlotResult> {
     const slotPath = documentPath(tenantId, 'slots', slotId);
     const reservationPath = documentPath(tenantId, 'reservations', reservationId);
@@ -91,14 +103,92 @@ class TenantAdapter {
       if (!slot) return { status: 'not_found' };
       if (slot.status !== 'open') return { status: 'already_taken' };
 
-      transaction.create(reservationPath, { slotId });
+      transaction.create(reservationPath, userId ? { slotId, userId, status: 'confirmed' } : { slotId });
       transaction.update(slotPath, { status: 'reserved' });
       return { status: 'reserved', reservationId };
     });
   }
 
-  async createSlot(tenantId: string, slotId: string): Promise<void> {
-    await this.store.create(documentPath(tenantId, 'slots', slotId), { status: 'open' });
+  async createSlot(tenantId: string, slotId: string, { startAt, label }: Omit<Slot, 'status'> = {}): Promise<void> {
+    await this.store.create(documentPath(tenantId, 'slots', slotId), {
+      status: 'open', ...(startAt && { startAt }), ...(label !== undefined && { label }),
+    });
+  }
+
+  async findActiveReservationByUser(tenantId: string, userId: string) {
+    const rows = await this.store.query<'reservations'>(collectionPath(tenantId, 'reservations'), 'userId', userId);
+    const confirmed = await Promise.all(rows.filter(({ data }) => data.status === 'confirmed')
+      .map(async ({ id, data }) => {
+        const slot = await this.getSlot(tenantId, data.slotId);
+        return slot?.status === 'reserved' ? { ...data, id, slot } : undefined;
+      }));
+    const now = this.now().getTime();
+    return confirmed.filter((row) => row !== undefined).sort((a, b) => {
+      const first = a.slot.startAt?.getTime() ?? Number.POSITIVE_INFINITY;
+      const second = b.slot.startAt?.getTime() ?? Number.POSITIVE_INFINITY;
+      return Number(first < now) - Number(second < now)
+        || (first < now && second < now ? second - first : first - second)
+        || a.id.localeCompare(b.id);
+    })[0];
+  }
+
+  async listOpenSlots(tenantId: string, { after, limit }: { after: Date; limit: number }) {
+    const rows = await this.store.query<'slots'>(collectionPath(tenantId, 'slots'), 'status', 'open');
+    return rows.flatMap(({ id, data }) => {
+      const slot = readSlot(data);
+      return slot?.startAt && slot.startAt > after ? [{ ...slot, id, startAt: slot.startAt }] : [];
+    }).sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.id.localeCompare(b.id))
+      .slice(0, Math.max(0, limit));
+  }
+
+  async rescheduleReservation(
+    tenantId: string,
+    { reservationId, userId, newSlotId }: ReservationOwner & { newSlotId: string },
+  ): ReturnType<ScheduleRepository['rescheduleReservation']> {
+    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
+    const newPath = documentPath(tenantId, 'slots', newSlotId);
+    return this.store.runTransaction(async (transaction) => {
+      const reservation = await transaction.get(reservationPath) as Reservation | undefined;
+      if (!userId || reservation?.userId !== userId || reservation.status !== 'confirmed') {
+        return { status: 'not_found' };
+      }
+
+      const newSlot = readSlot(await transaction.get(newPath));
+      if (!newSlot?.startAt) return { status: 'not_found' };
+      const slot = { ...newSlot, id: newSlotId, startAt: newSlot.startAt, status: 'reserved' as const };
+      if (reservation.slotId === newSlotId && newSlot.status === 'reserved') {
+        return { status: 'rescheduled', slot };
+      }
+      if (newSlot.status !== 'open' || newSlot.startAt <= this.now()) return { status: 'already_taken' };
+
+      const oldPath = documentPath(tenantId, 'slots', reservation.slotId);
+      const oldSlot = readSlot(await transaction.get(oldPath));
+      if (oldSlot?.status !== 'reserved') return { status: 'not_found' };
+      transaction.update(oldPath, { status: 'open' });
+      transaction.update(newPath, { status: 'reserved' });
+      transaction.update(reservationPath, { slotId: newSlotId });
+      return { status: 'rescheduled', slot };
+    });
+  }
+
+  async cancelReservation(
+    tenantId: string,
+    { reservationId, userId }: ReservationOwner,
+  ): ReturnType<ScheduleRepository['cancelReservation']> {
+    const path = documentPath(tenantId, 'reservations', reservationId);
+    return this.store.runTransaction(async (transaction) => {
+      const reservation = await transaction.get(path) as Reservation | undefined;
+      if (!userId || reservation?.userId !== userId) return { status: 'not_found' };
+      if (reservation.status === 'cancelled') return { status: 'already_cancelled' };
+      if (reservation.status !== 'confirmed') return { status: 'not_found' };
+
+      const slotPath = documentPath(tenantId, 'slots', reservation.slotId);
+      const slot = readSlot(await transaction.get(slotPath));
+      if (slot?.status !== 'reserved') return { status: 'not_found' };
+      transaction.update(path, { status: 'cancelled' });
+      transaction.update(slotPath, { status: 'open' });
+      return { status: 'cancelled', slotId: reservation.slotId };
+    });
   }
 
   async createWaitlist(tenantId: string, waitlistId: string, slotId: string): Promise<void> {
@@ -128,7 +218,7 @@ class TenantAdapter {
   }
 
   async getSlot(tenantId: string, slotId: string): Promise<Slot | undefined> {
-    return await this.store.get(documentPath(tenantId, 'slots', slotId)) as Slot | undefined;
+    return readSlot(await this.store.get(documentPath(tenantId, 'slots', slotId)));
   }
 
   async getReservation(tenantId: string, reservationId: string): Promise<Reservation | undefined> {
@@ -145,10 +235,14 @@ class TenantAdapter {
 export type FirestoreAdapter = Pick<TenantAdapter, keyof TenantAdapter>;
 
 export function createFirestoreAdapter(
-  firestore: Pick<Firestore, 'doc' | 'runTransaction'>,
+  firestore: Pick<Firestore, 'collection' | 'doc' | 'runTransaction'>,
   now = () => new Date(),
 ): FirestoreAdapter {
   return new TenantAdapter({
+    async query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
+      const snapshot = await firestore.collection(path).where(String(field), '==', value).get();
+      return snapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() as Collections[K] }));
+    },
     async get(path) {
       return (await firestore.doc(path).get()).data();
     },
@@ -193,7 +287,7 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
         },
         update(path, data) {
           if (!records.has(path)) throw new Error('Document does not exist');
-          pending.set(path, { ...records.get(path), ...structuredClone(data) });
+          pending.set(path, { ...records.get(path), ...structuredClone(data) } as RecordData);
         },
         completeWebhookEvent(path, processedAt) {
           const event = { ...records.get(path) as WebhookEvent };
@@ -209,6 +303,15 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
   }
 
   return new TenantAdapter({
+    async query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
+      const prefix = path + '/';
+      return [...records].flatMap(([key, record]) => {
+        const data = record as Collections[K];
+        return key.startsWith(prefix) && data[field] === value
+          ? [{ id: key.slice(prefix.length), data: structuredClone(data) }]
+          : [];
+      });
+    },
     async get(path) {
       return structuredClone(records.get(path));
     },
