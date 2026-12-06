@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Timestamp } from '@google-cloud/firestore';
+import {
+  createFirestoreAdapter,
+  createInMemoryFirestoreAdapter,
+} from '../dist/data/firestore-adapter.js';
+
+function mockFirestore() {
+  let records = new Map();
+  let revision = 0;
+  const paths = new Set();
+  const snapshot = (data) => ({
+    data: () => data && Object.fromEntries(
+      Object.entries(data).map(([key, value]) => [
+        key, value instanceof Date ? Timestamp.fromDate(value) : value,
+      ]),
+    ),
+  });
+  const create = (target, path, data) => {
+    if (target.has(path)) throw new Error('Document already exists');
+    target.set(path, data);
+  };
+
+  return {
+    paths,
+    doc(path) {
+      paths.add(path);
+      return {
+        path,
+        async get() {
+          return snapshot(records.get(path));
+        },
+        async create(data) {
+          create(records, path, data);
+          revision++;
+        },
+      };
+    },
+    async runTransaction(operation) {
+      // Concurrent transactions read the same snapshot. A conflicting commit
+      // retries from the current snapshot, as the Firestore client would.
+      for (;;) {
+        const readRevision = revision;
+        const staged = new Map(records);
+        let hasWrites = false;
+        const result = await operation({
+          async get({ path }) {
+            assert.equal(hasWrites, false, 'Firestore reads must precede writes');
+            return snapshot(staged.get(path));
+          },
+          create({ path }, data) {
+            create(staged, path, data);
+            hasWrites = true;
+          },
+          update({ path }, data) {
+            assert.ok(staged.has(path));
+            staged.set(path, { ...staged.get(path), ...data });
+            hasWrites = true;
+          },
+        });
+        if (revision !== readRevision) continue;
+        if (hasWrites) {
+          records = staged;
+          revision++;
+        }
+        return result;
+      }
+    },
+  };
+}
+
+for (const storage of ['in-memory', 'Firestore SDK mock']) {
+  test(storage, async (t) => {
+    const firestore = mockFirestore();
+    const registeredAt = new Date('2026-01-01T06:00:00Z');
+    let currentTime = registeredAt;
+    const now = () => currentTime;
+    const adapter = storage === 'in-memory'
+      ? createInMemoryFirestoreAdapter(now)
+      : createFirestoreAdapter(firestore, now);
+
+    await t.test('rejects invalid tenant IDs before accessing storage in every operation', async () => {
+      const operations = {
+        createWebhookEventOnce: ['event'],
+        claimOpenSlot: ['slot', 'reservation'],
+        createSlot: ['slot'],
+        createWaitlist: ['wait', 'slot'],
+        getWebhookEvent: ['event'],
+        getSlot: ['slot'],
+        getReservation: ['reservation'],
+        getWaitlist: ['wait'],
+      };
+      for (const tenant of [
+        undefined, null, 42, {}, ['salon-a'], '', 'A', 'a/b', '..', 'a'.repeat(49), 'salon-a\n',
+      ]) {
+        for (const [name, args] of Object.entries(operations)) {
+          await assert.rejects(adapter[name](tenant, ...args), /Invalid tenantId/);
+        }
+      }
+      await assert.rejects(adapter.getSlot('salon-a', 'slot/tenants/salon-b'), /Invalid document ID/);
+      assert.equal(firestore.paths.size, 0);
+    });
+
+    await t.test('creates each event once and preserves the original status and TTL', async () => {
+      const registrations = await Promise.all([
+        adapter.createWebhookEventOnce('salon-a', 'event'),
+        adapter.createWebhookEventOnce('salon-a', 'event'),
+      ]);
+      assert.equal(registrations.filter(({ created }) => created).length, 1);
+      currentTime = new Date('2026-01-01T08:00:00Z');
+      assert.deepEqual(await adapter.createWebhookEventOnce('salon-a', 'event'), { created: false });
+      assert.deepEqual(await adapter.getWebhookEvent('salon-a', 'event'), {
+        status: 'queued',
+        createdAt: registeredAt,
+        expiresAt: new Date('2026-01-02T06:00:00Z'),
+      });
+      assert.equal(await adapter.getWebhookEvent('salon-b', 'event'), undefined);
+      assert.deepEqual(await adapter.createWebhookEventOnce('salon-b', 'event'), { created: true });
+      assert.deepEqual((await adapter.getWebhookEvent('salon-b', 'event')).createdAt, currentTime);
+    });
+
+    await t.test('commits one reservation and its slot update, scoped to the tenant', async () => {
+      await adapter.createSlot('salon-a', 'slot');
+      assert.equal(await adapter.getSlot('salon-b', 'slot'), undefined);
+      await adapter.createSlot('salon-b', 'slot');
+      const attempts = await Promise.all(
+        ['r1', 'r2'].map((id) => adapter.claimOpenSlot('salon-a', 'slot', id)),
+      );
+      const winner = attempts.find(({ status }) => status === 'reserved');
+      assert.ok(winner);
+      assert.equal(attempts.filter(({ status }) => status === 'already_taken').length, 1);
+      assert.deepEqual(await adapter.getSlot('salon-a', 'slot'), { status: 'reserved' });
+      assert.deepEqual(await adapter.getReservation('salon-a', winner.reservationId), { slotId: 'slot' });
+      const loser = winner.reservationId === 'r1' ? 'r2' : 'r1';
+      assert.equal(await adapter.getReservation('salon-a', loser), undefined);
+      assert.deepEqual(await adapter.claimOpenSlot('salon-a', 'slot', 'r3'), { status: 'already_taken' });
+      assert.deepEqual(await adapter.getSlot('salon-b', 'slot'), { status: 'open' });
+      assert.equal(await adapter.getReservation('salon-b', winner.reservationId), undefined);
+      assert.equal((await adapter.claimOpenSlot('salon-b', 'slot', winner.reservationId)).status, 'reserved');
+
+      await adapter.createSlot('salon-a', 'second-slot');
+      await assert.rejects(
+        adapter.claimOpenSlot('salon-a', 'second-slot', winner.reservationId),
+        /already exists/,
+      );
+      assert.deepEqual(await adapter.getSlot('salon-a', 'second-slot'), { status: 'open' });
+      assert.deepEqual(await adapter.getReservation('salon-a', winner.reservationId), { slotId: 'slot' });
+      assert.deepEqual(await adapter.claimOpenSlot('salon-a', 'missing-slot', 'r4'), { status: 'not_found' });
+      assert.equal(await adapter.getReservation('salon-a', 'r4'), undefined);
+    });
+
+    await t.test('isolates waitlists with the same ID and uses the four tenant paths', async () => {
+      await adapter.createWaitlist('salon-a', 'wait', 'slot');
+      assert.equal(await adapter.getWaitlist('salon-b', 'wait'), undefined);
+      await adapter.createWaitlist('salon-b', 'wait', 'another-slot');
+      assert.deepEqual(await adapter.getWaitlist('salon-a', 'wait'), { slotId: 'slot' });
+      assert.deepEqual(await adapter.getWaitlist('salon-b', 'wait'), { slotId: 'another-slot' });
+
+      if (storage === 'Firestore SDK mock') {
+        for (const path of firestore.paths) {
+          assert.match(path, /^tenants\/salon-[ab]\/(webhookEvents|reservations|slots|waitlists)\/[^/]+$/);
+        }
+        for (const collection of ['webhookEvents', 'reservations', 'slots', 'waitlists']) {
+          assert.ok([...firestore.paths].some((path) => path.startsWith(`tenants/salon-a/${collection}/`)));
+        }
+      }
+    });
+  });
+}

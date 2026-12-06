@@ -23,7 +23,7 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/test-smoke-worker.mjs scripts/test-line-receipts.mjs
+      - run: node --test scripts/test-smoke-worker.mjs scripts/test-line-receipts.mjs scripts/test-firestore-adapter.mjs
 
       - name: Check health and LINE webhook signatures over HTTP
         env:
