@@ -115,3 +115,33 @@ export function isScheduleDocumentId(id: unknown): id is string {
     id !== '.' && id !== '..' && !(id.startsWith('__') && id.endsWith('__')) &&
     Buffer.byteLength(id, 'utf8') <= 1500;
 }
+
+export const REFILL_LEAD_MINUTES = 60;
+
+export function hasRefillLeadTime(startAt: Date | undefined, now: Date, minutes = REFILL_LEAD_MINUTES): startAt is Date {
+  return startAt instanceof Date && startAt.getTime() - now.getTime() >= minutes * 60_000;
+}
+
+export function refillTargetDate(startAt: Date): string {
+  return new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeZone: 'Asia/Tokyo' }).format(startAt);
+}
+
+export type RefillClaimResult =
+  | { status: 'reserved'; startAt: Date }
+  | { status: 'already_taken' | 'not_found' | 'too_close' | 'duration_too_short' };
+
+export interface RefillRecipient {
+  userId: string;
+  menuId: string;
+  menuName: string;
+}
+
+export interface RefillDispatch {
+  slotId: string;
+  cancelledReservationId: string;
+  recipients: RefillRecipient[];
+  notifiedUserIds: string[];
+  failedUserIds: string[];
+  leaseUntil: Date;
+  dispatchedAt?: Date;
+}
