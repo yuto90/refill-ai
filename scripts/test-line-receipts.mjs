@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createHmac } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import test from 'node:test'
 import { createWebhook } from '../dist/routes/webhook.js'
 import { createReceiptHandler } from '../dist/routes/line-receipt.js'
@@ -25,6 +25,34 @@ test('queue signed events; preserve redelivery when enqueue fails', async () => 
   assert.equal((await send(events)).status, 200)
   assert.deepEqual(seen, ['one', 'two'])
   assert.equal((await send([{ webhookEventId: 'unavailable' }])).status, 503)
+})
+
+test('route selects one tenant key before any event is queued', async t => {
+  const seen = []
+  const app = createWebhook(async (eventId, tenantId) => { seen.push({ eventId, tenantId }) })
+  const keys = { LINE_CHANNEL_SECRET: 'legacy', LINE_TENANT_SECRET_SALON_A: 'key-a', LINE_TENANT_SECRET_SALON_B: 'key-b' }
+  const original = { ...process.env }
+  Object.assign(process.env, keys)
+  t.after(() => {
+    for (const name of Object.keys(keys)) {
+      if (original[name] === undefined) delete process.env[name]
+      else process.env[name] = original[name]
+    }
+  })
+  const body = JSON.stringify({ events: [{ webhookEventId: 'same-event' }] })
+  const send = async (path, key) => (await app.request('/webhook/line' + path, {
+    method: 'POST', body, headers: { 'x-line-signature': createHmac('sha256', key).update(body).digest('base64') },
+  })).status
+  for (const [path, key] of [['/salon-a','key-b'], ['/salon-b','key-a'], ['/unknown','legacy'],
+    ['/salon-a','legacy'], ['','key-a'], ['/SALON_A','key-a']]) {
+    assert.equal(await send(path, key), 401)
+  }
+  assert.deepEqual(seen, [])
+  for (const [path, key, tenantId] of [['/salon-a','key-a','salon-a'], ['/salon-b','key-b','salon-b'],
+    ['','legacy','default'], ['/default','legacy','default']]) {
+    assert.equal(await send(path, key), 200)
+    assert.deepEqual(seen.at(-1), { eventId: 'same-event', tenantId })
+  }
 })
 
 test('the internal receipt handler does not invoke Vertex', async () => {
@@ -57,14 +85,19 @@ test('enqueue uses the selected project, queue, worker and OIDC identity', async
     const email = 'dispatcher@' + project + '.iam.gserviceaccount.com'
     Object.assign(process.env, { GOOGLE_CLOUD_PROJECT: project, TASKS_REGION: 'asia-northeast1',
       LINE_TASK_QUEUE: queue, LINE_WORKER_URL: url + '/', LINE_TASK_SERVICE_ACCOUNT: email })
-    await enqueueLineReceipt('same-event')
+    await enqueueLineReceipt('same-event', 'salon-a')
     const { parent, task } = send.mock.calls.at(-1).arguments[0]
     assert.equal(parent, 'projects/' + project + '/locations/asia-northeast1/queues/' + queue)
-    assert.ok(task.name.startsWith(parent + '/tasks/line-'))
+    assert.equal(task.httpRequest.headers['X-Refill-Tenant'], 'salon-a')
+    await enqueueLineReceipt('same-event', 'salon-b')
+    assert.notEqual(send.mock.calls.at(-1).arguments[0].task.name, task.name)
+    await enqueueLineReceipt('same-event', 'default')
+    assert.equal(send.mock.calls.at(-1).arguments[0].task.name,
+      parent + '/tasks/line-' + createHash('sha256').update('same-event').digest('hex'))
     assert.equal(task.httpRequest.url, url + '/internal/line-receipt')
     assert.deepEqual(task.httpRequest.oidcToken, { serviceAccountEmail: email, audience: url })
   }
   delete process.env.LINE_TASK_QUEUE
-  await assert.rejects(enqueueLineReceipt('no-queue'))
-  assert.equal(send.mock.callCount(), 2)
+  await assert.rejects(enqueueLineReceipt('no-queue', 'salon-a'))
+  assert.equal(send.mock.callCount(), 6)
 })

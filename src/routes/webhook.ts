@@ -2,12 +2,18 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 
-export function createWebhook(enqueueReceipt: (id: string) => Promise<void>) {
+export function createWebhook(enqueueReceipt: (id: string, tenantId: string) => Promise<void>) {
   const webhook = new Hono()
 
-  webhook.post('/webhook/line', bodyLimit({ maxSize: 2 * 1024 * 1024 }), async (c) => {
-    const secret = process.env.LINE_CHANNEL_SECRET
-    if (!secret) return c.body(null, 503)
+  webhook.post('/webhook/line/:tenantId?', bodyLimit({ maxSize: 2 * 1024 * 1024 }), async (c) => {
+    const tenantId = c.req.param('tenantId') ?? 'default'
+    if (!/^[a-z][a-z0-9-]{0,47}$/.test(tenantId)) return c.body(null, 401)
+
+    // The original URL and the reserved default tenant represent just the original channel.
+    const secret = tenantId === 'default'
+      ? process.env.LINE_CHANNEL_SECRET
+      : process.env['LINE_TENANT_SECRET_' + tenantId.toUpperCase().replaceAll('-', '_')]
+    if (!secret) return c.body(null, tenantId === 'default' ? 503 : 401)
 
     const signature = c.req.header('x-line-signature')
     if (!signature || !/^[A-Za-z0-9+/]{43}=$/.test(signature)) return c.body(null, 401)
@@ -29,7 +35,7 @@ export function createWebhook(enqueueReceipt: (id: string) => Promise<void>) {
     }
 
     try {
-      for (const event of events) await enqueueReceipt(event.webhookEventId)
+      for (const event of events) await enqueueReceipt(event.webhookEventId, tenantId)
     } catch {
       console.error('LINE receipt could not be queued')
       return c.body(null, 503)
