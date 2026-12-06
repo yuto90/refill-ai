@@ -1,4 +1,4 @@
-import { Timestamp, type Firestore } from '@google-cloud/firestore';
+import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   assertTenantId,
   type ClaimOpenSlotResult,
@@ -6,6 +6,7 @@ import {
   type Slot,
   type Waitlist,
   type WebhookEvent,
+  type WebhookEventData,
 } from './types.js';
 
 interface Collections {
@@ -22,6 +23,7 @@ interface Transaction {
   get(path: string): Promise<unknown>;
   create(path: string, data: RecordData): void;
   update(path: string, data: Slot): void;
+  completeWebhookEvent(path: string, processedAt: Date): void;
 }
 
 interface Store {
@@ -51,15 +53,28 @@ function asDate(value: Date | Timestamp): Date {
 class TenantAdapter {
   constructor(private readonly store: Store, private readonly now: () => Date) {}
 
-  async createWebhookEventOnce(tenantId: string, eventId: string): Promise<{ created: boolean }> {
+  async createWebhookEventOnce(
+    tenantId: string,
+    eventId: string,
+    data: WebhookEventData = { eventType: 'unknown' },
+  ): Promise<{ created: boolean }> {
     const path = documentPath(tenantId, 'webhookEvents', eventId);
     const createdAt = this.now();
     const expiresAt = new Date(createdAt.getTime() + DAY_MS);
 
     return this.store.runTransaction(async (transaction) => {
       if (await transaction.get(path) !== undefined) return { created: false };
-      transaction.create(path, { status: 'queued', createdAt, expiresAt });
+      transaction.create(path, { ...data, status: 'queued', createdAt, expiresAt });
       return { created: true };
+    });
+  }
+
+  async completeWebhookEvent(tenantId: string, eventId: string): Promise<void> {
+    const path = documentPath(tenantId, 'webhookEvents', eventId);
+    await this.store.runTransaction(async (transaction) => {
+      const event = await transaction.get(path) as WebhookEvent | undefined;
+      if (!event) throw new Error('Webhook event does not exist');
+      if (event.status !== 'processed') transaction.completeWebhookEvent(path, this.now());
     });
   }
 
@@ -94,13 +109,21 @@ class TenantAdapter {
 
   async getWebhookEvent(tenantId: string, eventId: string): Promise<WebhookEvent | undefined> {
     const event = await this.store.get(documentPath(tenantId, 'webhookEvents', eventId)) as
-      | (Omit<WebhookEvent, 'createdAt' | 'expiresAt'> & {
+      | (Omit<WebhookEvent, 'createdAt' | 'expiresAt' | 'processedAt'> & {
           createdAt: Date | Timestamp;
           expiresAt: Date | Timestamp;
+          processedAt?: Date | Timestamp;
         })
       | undefined;
     if (event) {
-      return { ...event, createdAt: asDate(event.createdAt), expiresAt: asDate(event.expiresAt) };
+      const { processedAt, ...data } = event;
+      return {
+        ...data,
+        eventType: data.eventType ?? 'unknown',
+        createdAt: asDate(data.createdAt),
+        expiresAt: asDate(data.expiresAt),
+        ...(processedAt && { processedAt: asDate(processedAt) }),
+      };
     }
   }
 
@@ -143,6 +166,11 @@ export function createFirestoreAdapter(
         update(path, data) {
           transaction.update(firestore.doc(path), data);
         },
+        completeWebhookEvent(path, processedAt) {
+          transaction.update(firestore.doc(path), {
+            status: 'processed', processedAt, replyToken: FieldValue.delete(),
+          });
+        },
       }));
     },
   }, now);
@@ -167,6 +195,11 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
           if (!records.has(path)) throw new Error('Document does not exist');
           pending.set(path, { ...records.get(path), ...structuredClone(data) });
         },
+        completeWebhookEvent(path, processedAt) {
+          const event = { ...records.get(path) as WebhookEvent };
+          delete event.replyToken;
+          pending.set(path, { ...event, status: 'processed', processedAt: new Date(processedAt) });
+        },
       });
       for (const [path, data] of pending) records.set(path, data);
       return value;
@@ -184,4 +217,10 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
     },
     runTransaction,
   }, now);
+}
+
+let runtimeAdapter: FirestoreAdapter | undefined;
+
+export function getRuntimeFirestoreAdapter(): FirestoreAdapter {
+  return runtimeAdapter ??= createFirestoreAdapter(new Firestore());
 }

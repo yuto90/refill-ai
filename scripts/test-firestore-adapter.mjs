@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Timestamp } from '@google-cloud/firestore';
+import { FieldValue, Timestamp } from '@google-cloud/firestore';
 import {
   createFirestoreAdapter,
   createInMemoryFirestoreAdapter,
@@ -55,7 +55,11 @@ function mockFirestore() {
           },
           update({ path }, data) {
             assert.ok(staged.has(path));
-            staged.set(path, { ...staged.get(path), ...data });
+            const updated = { ...staged.get(path), ...data };
+            for (const [key, value] of Object.entries(data)) {
+              if (value instanceof FieldValue && value.isEqual(FieldValue.delete())) delete updated[key];
+            }
+            staged.set(path, updated);
             hasWrites = true;
           },
         });
@@ -87,6 +91,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createSlot: ['slot'],
         createWaitlist: ['wait', 'slot'],
         getWebhookEvent: ['event'],
+        completeWebhookEvent: ['event'],
         getSlot: ['slot'],
         getReservation: ['reservation'],
         getWaitlist: ['wait'],
@@ -103,14 +108,19 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
     });
 
     await t.test('creates each event once and preserves the original status and TTL', async () => {
+      const data = {
+        eventType: 'postback', userId: 'fixture-user', replyToken: 'fixture-token',
+        text: 'fixture-text', postbackData: 'fixture-postback',
+      };
       const registrations = await Promise.all([
-        adapter.createWebhookEventOnce('salon-a', 'event'),
-        adapter.createWebhookEventOnce('salon-a', 'event'),
+        adapter.createWebhookEventOnce('salon-a', 'event', data),
+        adapter.createWebhookEventOnce('salon-a', 'event', data),
       ]);
       assert.equal(registrations.filter(({ created }) => created).length, 1);
       currentTime = new Date('2026-01-01T08:00:00Z');
       assert.deepEqual(await adapter.createWebhookEventOnce('salon-a', 'event'), { created: false });
       assert.deepEqual(await adapter.getWebhookEvent('salon-a', 'event'), {
+        ...data,
         status: 'queued',
         createdAt: registeredAt,
         expiresAt: new Date('2026-01-02T06:00:00Z'),

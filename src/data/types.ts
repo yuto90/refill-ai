@@ -4,10 +4,25 @@ export function assertTenantId(tenantId: unknown): asserts tenantId is string {
   }
 }
 
-export interface WebhookEvent {
-  status: 'queued';
+export function isWebhookEventId(value: unknown): value is string {
+  return typeof value === 'string' && /^[\x21-\x7e]{1,1500}(?![\s\S])/.test(value) &&
+    !value.includes('/') && !value.includes(',') && value !== '.' && value !== '..' &&
+    !(value.startsWith('__') && value.endsWith('__'));
+}
+
+export interface WebhookEventData {
+  eventType: string;
+  userId?: string;
+  replyToken?: string;
+  text?: string;
+  postbackData?: string;
+}
+
+export interface WebhookEvent extends WebhookEventData {
+  status: 'queued' | 'processed';
   createdAt: Date;
   expiresAt: Date;
+  processedAt?: Date;
 }
 
 export interface Slot {

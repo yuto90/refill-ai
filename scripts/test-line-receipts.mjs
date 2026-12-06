@@ -1,14 +1,23 @@
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
 import test from 'node:test'
+import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js'
+import { lineReceiptTaskId } from '../dist/line-receipt.js'
 import { createWebhook } from '../dist/routes/webhook.js'
 import { createReceiptHandler } from '../dist/routes/line-receipt.js'
 
 test('queue signed events; preserve redelivery when enqueue fails', async () => {
   const seen = []
-  const app = createWebhook(async id => {
-    if (id === 'unavailable') throw new Error('queue offline')
+  const store = createInMemoryFirestoreAdapter()
+  let lookupCount = 0
+  let queueOffline = true
+  const app = createWebhook(async (id, tenantId) => {
+    assert.ok(await store.getWebhookEvent(tenantId, id), 'persist before enqueue')
+    if (queueOffline && id === 'unavailable') throw new Error('queue offline')
     seen.push(id)
+  }, () => {
+    lookupCount++
+    return store
   })
   process.env.LINE_CHANNEL_SECRET = 'test-only'
   const send = (events, key = 'test-only') => {
@@ -22,14 +31,52 @@ test('queue signed events; preserve redelivery when enqueue fails', async () => 
   assert.equal((await send([])).status, 200)
   assert.equal((await send([events[0], {}])).status, 400)
   assert.deepEqual(seen, [])
+  assert.equal(lookupCount, 0)
   assert.equal((await send(events)).status, 200)
   assert.deepEqual(seen, ['one', 'two'])
-  assert.equal((await send([{ webhookEventId: 'unavailable' }])).status, 503)
+  const retry = {
+    webhookEventId: 'unavailable', type: 'message', source: { userId: 'fixture-user' },
+    replyToken: 'fixture-token', message: { type: 'text', text: 'fixture-text', id: 'ignored' },
+    postback: { data: 'fixture-postback' }, ignored: 'fixture-extra',
+  }
+  assert.equal((await send([retry])).status, 503)
+  const stored = await store.getWebhookEvent('default', retry.webhookEventId)
+  assert.deepEqual(stored, {
+    status: 'queued', eventType: 'message', userId: 'fixture-user',
+    replyToken: 'fixture-token', text: 'fixture-text', postbackData: 'fixture-postback',
+    createdAt: stored.createdAt, expiresAt: new Date(stored.createdAt.getTime() + 86_400_000),
+  })
+  queueOffline = false
+  assert.equal((await send([{ ...retry, replyToken: 'fixture-redelivery-token' }])).status, 200)
+  assert.deepEqual(seen, ['one', 'two', 'unavailable'])
+  assert.deepEqual(await store.getWebhookEvent('default', retry.webhookEventId), stored)
+})
+
+test('a Firestore write failure returns 503 before enqueue', async t => {
+  const key = 'fixture-write-failure'
+  const original = process.env.LINE_CHANNEL_SECRET
+  process.env.LINE_CHANNEL_SECRET = key
+  t.after(() => {
+    if (original === undefined) delete process.env.LINE_CHANNEL_SECRET
+    else process.env.LINE_CHANNEL_SECRET = original
+  })
+  t.mock.method(console, 'error', () => {})
+  const store = { async createWebhookEventOnce() { throw new Error('store offline') } }
+  const enqueue = t.mock.fn(async () => {})
+  const app = createWebhook(enqueue, () => store)
+  const body = JSON.stringify({ events: [{ webhookEventId: 'fixture-event' }] })
+  const signature = createHmac('sha256', key).update(body).digest('base64')
+  const response = await app.request('/webhook/line', {
+    method: 'POST', body, headers: { 'x-line-signature': signature },
+  })
+  assert.equal(response.status, 503)
+  assert.equal(enqueue.mock.callCount(), 0)
 })
 
 test('route selects one tenant key before any event is queued', async t => {
   const seen = []
-  const app = createWebhook(async (eventId, tenantId) => { seen.push({ eventId, tenantId }) })
+  const store = createInMemoryFirestoreAdapter()
+  const app = createWebhook(async (eventId, tenantId) => { seen.push({ eventId, tenantId }) }, () => store)
   const keys = { LINE_CHANNEL_SECRET: 'legacy', LINE_TENANT_SECRET_SALON_A: 'key-a', LINE_TENANT_SECRET_SALON_B: 'key-b' }
   const original = { ...process.env }
   Object.assign(process.env, keys)
@@ -57,10 +104,20 @@ test('route selects one tenant key before any event is queued', async t => {
 
 test('the internal receipt handler logs only validated receipt metadata', async t => {
   const queue = 'fixture-events'
-  const task = 'line-' + 'a'.repeat(64)
-  const app = createReceiptHandler(queue)
+  const eventId = 'fixture-event'
+  const tenantId = 'salon-a'
+  const task = lineReceiptTaskId(eventId, tenantId)
+  const store = createInMemoryFirestoreAdapter()
+  const processed = []
+  let handlerOffline = true
+  const app = createReceiptHandler(queue, () => store, async (event, ids) => {
+    if (handlerOffline) throw new Error('processor offline')
+    processed.push({ event, ids })
+  })
   const log = t.mock.method(console, 'log', () => {})
-  const headers = { 'X-CloudTasks-QueueName': queue, 'X-CloudTasks-TaskName': task }
+  const headers = {
+    'X-CloudTasks-QueueName': queue, 'X-CloudTasks-TaskName': task, 'X-Refill-Event-Id': eventId,
+  }
   const send = (receiptHeaders) => app.request('/internal/line-receipt', {
     method: 'POST',
     headers: receiptHeaders,
@@ -76,15 +133,30 @@ test('the internal receipt handler logs only validated receipt metadata', async 
   assert.equal((await send({ ...validHeaders, 'X-CloudTasks-TaskName': task + 'a' })).status, 400)
   assert.equal(log.mock.callCount(), 0)
 
-  const validTenants = ['salon-a', 'default', 'a'.repeat(48)]
-  for (const tenantId of validTenants) {
-    assert.equal((await send({ ...headers, 'X-Refill-Tenant': tenantId })).status, 204)
+  const { 'X-Refill-Event-Id': omitted, ...missingEvent } = validHeaders
+  assert.equal((await send(missingEvent)).status, 400)
+  for (const id of ['a/b', 'another-valid-event']) {
+    assert.equal((await send({ ...validHeaders, 'X-Refill-Event-Id': id })).status, 400)
   }
+  assert.equal((await send(validHeaders)).status, 404)
+  await store.createWebhookEventOnce(tenantId, eventId, {
+    eventType: 'message', text: 'fixture-text', replyToken: 'fixture-token', userId: 'fixture-user',
+  })
+  const queued = await store.getWebhookEvent(tenantId, eventId)
+  assert.equal((await send(validHeaders)).status, 503)
+  assert.deepEqual(await store.getWebhookEvent(tenantId, eventId), queued)
+  handlerOffline = false
+  assert.equal((await send(validHeaders)).status, 204)
+  assert.equal((await send(validHeaders)).status, 204)
+  assert.deepEqual(processed, [{ event: queued, ids: { tenantId, eventId } }])
+  const completed = await store.getWebhookEvent(tenantId, eventId)
+  assert.equal(completed.status, 'processed')
+  assert.equal(Object.hasOwn(completed, 'replyToken'), false)
   assert.deepEqual(log.mock.calls.map(call => call.arguments.map(value => JSON.parse(value))),
-    validTenants.map(tenantId => [{ event: 'line_receipt_complete', queue, task, tenantId }]))
+    [[{ event: 'line_receipt_complete', queue, task, tenantId }]])
 
   assert.equal((await app.request('/internal/smoke', { method: 'POST' })).status, 404)
-  assert.throws(() => createReceiptHandler(undefined))
+  assert.throws(() => createReceiptHandler(undefined, () => store))
 })
 
 test('enqueue uses the selected project, queue, worker and OIDC identity', async t => {
@@ -109,7 +181,10 @@ test('enqueue uses the selected project, queue, worker and OIDC identity', async
     await enqueueLineReceipt('same-event', 'salon-a')
     const { parent, task } = send.mock.calls.at(-1).arguments[0]
     assert.equal(parent, 'projects/' + project + '/locations/asia-northeast1/queues/' + queue)
-    assert.equal(task.httpRequest.headers['X-Refill-Tenant'], 'salon-a')
+    assert.deepEqual(task.httpRequest.headers, {
+      'X-Refill-Tenant': 'salon-a', 'X-Refill-Event-Id': 'same-event',
+    })
+    assert.equal(Object.hasOwn(task.httpRequest, 'body'), false)
     await enqueueLineReceipt('same-event', 'salon-b')
     assert.notEqual(send.mock.calls.at(-1).arguments[0].task.name, task.name)
     await enqueueLineReceipt('same-event', 'default')
