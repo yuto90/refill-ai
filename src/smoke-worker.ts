@@ -1,3 +1,4 @@
+import { getRuntimeFirestoreAdapter } from './data/firestore-adapter.js'
 import { createReceiptHandler } from './routes/line-receipt.js'
 import { GoogleGenAI } from '@google/genai'
 import { serve } from '@hono/node-server'
@@ -25,6 +26,6 @@ const app = createSmokeHandler(async () => {
   return result.totalTokens
 })
 
-app.route('/', createReceiptHandler(process.env.LINE_TASK_QUEUE))
+app.route('/', createReceiptHandler(process.env.LINE_TASK_QUEUE, getRuntimeFirestoreAdapter))
 
 serve({ fetch: app.fetch, hostname: '0.0.0.0', port: Number(process.env.PORT ?? 8080) })

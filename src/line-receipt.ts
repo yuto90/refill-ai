@@ -3,6 +3,12 @@ import { createHash } from 'node:crypto'
 
 const tasks = new CloudTasksClient()
 
+export function lineReceiptTaskId(eventId: string, tenantId: string): string {
+  // Preserve the existing task names for redeliveries to the original channel.
+  const identity = tenantId === 'default' ? eventId : JSON.stringify([tenantId, eventId])
+  return 'line-' + createHash('sha256').update(identity).digest('hex')
+}
+
 export async function enqueueLineReceipt(eventId: string, tenantId: string) {
   const {
     GOOGLE_CLOUD_PROJECT: project, TASKS_REGION: region, LINE_TASK_QUEUE: queue,
@@ -16,10 +22,7 @@ export async function enqueueLineReceipt(eventId: string, tenantId: string) {
     throw new Error('LINE_WORKER_URL must be an HTTPS origin')
   }
 
-  // The same event may be delivered in a different batch on redelivery.
-  // Keep existing task names for redeliveries to the original channel.
-  const identity = tenantId === 'default' ? eventId : JSON.stringify([tenantId, eventId])
-  const id = 'line-' + createHash('sha256').update(identity).digest('hex')
+  const id = lineReceiptTaskId(eventId, tenantId)
   const parent = tasks.queuePath(project, region, queue)
   try {
     await tasks.createTask({
@@ -28,7 +31,7 @@ export async function enqueueLineReceipt(eventId: string, tenantId: string) {
         name: `${parent}/tasks/${id}`,
         httpRequest: {
           httpMethod: 'POST',
-          headers: { 'X-Refill-Tenant': tenantId },
+          headers: { 'X-Refill-Tenant': tenantId, 'X-Refill-Event-Id': eventId },
           url: `${worker.origin}/internal/line-receipt`,
           oidcToken: { serviceAccountEmail, audience: worker.origin },
         },

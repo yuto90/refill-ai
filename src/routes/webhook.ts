@@ -2,7 +2,31 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 
-export function createWebhook(enqueueReceipt: (id: string, tenantId: string) => Promise<void>) {
+import { type FirestoreAdapter } from '../data/firestore-adapter.js'
+import { isWebhookEventId, type WebhookEventData } from '../data/types.js'
+
+interface LineEvent {
+  webhookEventId: string
+  type?: unknown
+  source?: { userId?: unknown }
+  replyToken?: unknown
+  message?: { type?: unknown; text?: unknown }
+  postback?: { data?: unknown }
+}
+
+function eventData(event: LineEvent): WebhookEventData {
+  const data: WebhookEventData = { eventType: typeof event.type === 'string' ? event.type : 'unknown' }
+  if (typeof event.source?.userId === 'string') data.userId = event.source.userId
+  if (typeof event.replyToken === 'string') data.replyToken = event.replyToken
+  if (event.message?.type === 'text' && typeof event.message.text === 'string') data.text = event.message.text
+  if (typeof event.postback?.data === 'string') data.postbackData = event.postback.data
+  return data
+}
+
+export function createWebhook(
+  enqueueReceipt: (id: string, tenantId: string) => Promise<void>,
+  getStore: () => Pick<FirestoreAdapter, 'createWebhookEventOnce'>,
+) {
   const webhook = new Hono()
 
   webhook.post('/webhook/line/:tenantId?', bodyLimit({ maxSize: 2 * 1024 * 1024 }), async (c) => {
@@ -30,14 +54,18 @@ export function createWebhook(enqueueReceipt: (id: string, tenantId: string) => 
       return c.body(null, 400)
     }
     const events: unknown = payload?.events
-    if (!Array.isArray(events) || !events.every((e) => typeof e?.webhookEventId === 'string' && e.webhookEventId.length > 0)) {
+    if (!Array.isArray(events) || !events.every((e) => isWebhookEventId(e?.webhookEventId))) {
       return c.body(null, 400)
     }
 
     try {
-      for (const event of events) await enqueueReceipt(event.webhookEventId, tenantId)
+      for (const event of events as LineEvent[]) {
+        await getStore().createWebhookEventOnce(tenantId, event.webhookEventId, eventData(event))
+        // A previous delivery may have saved the event before enqueue failed.
+        await enqueueReceipt(event.webhookEventId, tenantId)
+      }
     } catch {
-      console.error('LINE receipt could not be queued')
+      console.error('LINE receipt could not be saved or queued')
       return c.body(null, 503)
     }
     return c.body(null, 200)

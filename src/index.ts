@@ -1,3 +1,4 @@
+import { getRuntimeFirestoreAdapter } from './data/firestore-adapter.js'
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { enqueueLineReceipt } from './line-receipt.js'
@@ -5,7 +6,7 @@ import { createWebhook } from './routes/webhook.js'
 
 const app = new Hono()
 
-app.route('/', createWebhook(enqueueLineReceipt))
+app.route('/', createWebhook(enqueueLineReceipt, getRuntimeFirestoreAdapter))
 app.get('/health', (c) => {
   c.header('Cache-Control', 'no-store')
   c.header('X-Content-Type-Options', 'nosniff')
