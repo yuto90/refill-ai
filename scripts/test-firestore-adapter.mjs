@@ -25,17 +25,16 @@ function mockFirestore() {
   return {
     paths,
     collection(path) {
+      const docs = () => [...records].flatMap(([key, data]) => key.startsWith(path + '/')
+        ? [{ id: key.slice(path.length + 1), ...snapshot(data) }]
+        : []);
       return {
+        async get() { return { docs: docs() }; },
         where(field, operator, value) {
           assert.equal(operator, '==');
           return {
             async get() {
-              const prefix = path + '/';
-              return { docs: [...records].flatMap(([key, data]) =>
-                key.startsWith(prefix) && data[field] === value
-                  ? [{ id: key.slice(prefix.length), ...snapshot(data) }]
-                  : [],
-              ) };
+              return { docs: docs().filter((doc) => doc.data()[field] === value) };
             },
           };
         },
@@ -112,6 +111,10 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         getSlot: ['slot'],
         getReservation: ['reservation'],
         getWaitlist: ['wait'],
+        createMenu: ['menu', { name: 'Cut', durationMinutes: 30 }],
+        getMenu: ['menu'],
+        listMenus: [],
+        listMatchingWaitlists: [{ slotId: 'slot', targetDate: '2026-01-02', slotDurationMinutes: 30 }],
       };
       for (const tenant of [
         undefined, null, 42, {}, ['salon-a'], '', 'A', 'a/b', '..', 'a'.repeat(49), 'salon-a\n',
@@ -211,7 +214,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       assert.equal(await adapter.findActiveReservationByUser(tenant, winner.userId), undefined);
     });
 
-    await t.test('isolates waitlists with the same ID and uses the four tenant paths', async () => {
+    await t.test('isolates legacy waitlists with the same ID and uses tenant paths', async () => {
       await adapter.createWaitlist('salon-a', 'wait', 'slot');
       assert.equal(await adapter.getWaitlist('salon-b', 'wait'), undefined);
       await adapter.createWaitlist('salon-b', 'wait', 'another-slot');
@@ -226,6 +229,84 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           assert.ok([...firestore.paths].some((path) => path.startsWith(`tenants/salon-a/${collection}/`)));
         }
       }
+    });
+
+    await t.test('validates menus and slot durations and isolates menu documents by tenant', async () => {
+      const cut = { name: 'Cut', durationMinutes: 30, active: false };
+      const color = { name: 'Cut and color', durationMinutes: 60 };
+      await adapter.createMenu('salon-a', 'cut', cut);
+      await adapter.createMenu('salon-a', 'color', color);
+      await adapter.createMenu('salon-b', 'cut', color);
+      assert.deepEqual(await adapter.getMenu('salon-a', 'cut'), cut);
+      assert.deepEqual(await adapter.getMenu('salon-b', 'cut'), color);
+      assert.equal(await adapter.getMenu('salon-b', 'color'), undefined);
+      assert.deepEqual(await adapter.listMenus('salon-a'), [{ ...color, id: 'color' }, { ...cut, id: 'cut' }]);
+      assert.deepEqual(await adapter.listMenus('salon-b'), [{ ...color, id: 'cut' }]);
+      for (const durationMinutes of [0, -1, 1.5, NaN, Infinity, '30', null]) {
+        await assert.rejects(adapter.createMenu('salon-a', 'invalid', { ...cut, durationMinutes }), /positive integer/);
+        await assert.rejects(adapter.createSlot('salon-a', 'invalid', { durationMinutes }), /positive integer/);
+      }
+      for (const name of ['', '  ']) {
+        await assert.rejects(adapter.createMenu('salon-a', 'invalid', { ...cut, name }), /name/);
+      }
+      assert.equal(await adapter.getMenu('salon-a', 'invalid'), undefined);
+      assert.equal(await adapter.getSlot('salon-a', 'invalid'), undefined);
+    });
+
+    await t.test('matches dated and slot waitlists by tenant, status, menu, user and registration time', async () => {
+      const tenant = 'salon-a';
+      const date = '2026-01-02';
+      const earlier = { slotId: 'free', userId: 'short-user', menuId: 'cut', createdAt: registeredAt };
+      const later = { targetDate: date, userId: 'long-user', menuId: 'color' };
+      await adapter.createWaitlist(tenant, 'long', later);
+      await adapter.createWaitlist(tenant, 'short', earlier);
+      await adapter.createWaitlist(tenant, 'both', { ...later, slotId: 'free', createdAt: new Date(+currentTime + 1) });
+      await adapter.createWaitlist(tenant, 'other-date', { ...later, targetDate: '2026-01-03' });
+      await adapter.createWaitlist(tenant, 'unknown-menu', { ...earlier, menuId: 'unknown' });
+      await adapter.createMenu('salon-b', 'unknown', { name: 'Other menu', durationMinutes: 30 });
+      await adapter.createWaitlist(tenant, 'no-menu', { ...earlier, menuId: undefined });
+      for (const status of ['converted', 'cancelled']) {
+        await adapter.createWaitlist(tenant, status, { ...earlier, status });
+      }
+      await adapter.createWaitlist(tenant, 'legacy-free', 'free');
+      await adapter.createWaitlist('salon-b', 'other-tenant', { ...earlier });
+      await assert.rejects(adapter.createWaitlist(tenant, 'invalid', {}), /slotId or targetDate/);
+      await assert.rejects(adapter.createWaitlist(tenant, 'invalid', { targetDate: '2026-02-30' }), /targetDate/);
+      assert.deepEqual(await adapter.getWaitlist(tenant, 'long'), { ...later, status: 'waiting', createdAt: currentTime });
+
+      const ids = async (options) => (await adapter.listMatchingWaitlists(tenant, {
+        slotId: 'free', targetDate: date, slotDurationMinutes: 60, ...options,
+      })).map(({ id }) => id);
+      assert.deepEqual(await ids({ slotDurationMinutes: 30 }), ['short']);
+      assert.deepEqual(await ids({}), ['short', 'long', 'both']);
+      assert.deepEqual(await ids({ excludeUserId: 'short-user', limit: 1 }), ['long']);
+      assert.deepEqual(await ids({ limit: 0 }), []);
+    });
+
+    await t.test('checks menu duration in the reschedule transaction without changing a rejected booking', async () => {
+      const tenant = 'salon-a';
+      const startAt = new Date('2026-01-02T08:00:00Z');
+      const owner = { reservationId: 'with-menu', userId: 'menu-user' };
+      await adapter.createSlot(tenant, 'original-menu', { startAt, durationMinutes: 60 });
+      await adapter.claimOpenSlot(tenant, 'original-menu', owner.reservationId, owner.userId, 'color');
+      assert.deepEqual((await adapter.findActiveReservationByUser(tenant, owner.userId)).menu,
+        { name: 'Cut and color', durationMinutes: 60 });
+      for (const [id, durationMinutes] of [['short-menu', 30], ['legacy-menu', undefined], ['fit-menu', 60]]) {
+        await adapter.createSlot(tenant, id, { startAt, durationMinutes });
+      }
+      assert.deepEqual((await adapter.listOpenSlots(tenant, {
+        after: currentTime, limit: 3, minDurationMinutes: 60,
+      })).map(({ id }) => id), ['fit-menu']);
+      for (const newSlotId of ['short-menu', 'legacy-menu']) {
+        assert.deepEqual(await adapter.rescheduleReservation(tenant, { ...owner, newSlotId }),
+          { status: 'duration_too_short' });
+        assert.equal((await adapter.getSlot(tenant, newSlotId)).status, 'open');
+        assert.equal((await adapter.getSlot(tenant, 'original-menu')).status, 'reserved');
+        assert.equal((await adapter.getReservation(tenant, owner.reservationId)).slotId, 'original-menu');
+      }
+      assert.equal((await adapter.rescheduleReservation(tenant, { ...owner, newSlotId: 'fit-menu' })).status,
+        'rescheduled');
+      assert.equal((await adapter.getReservation(tenant, owner.reservationId)).menuId, 'color');
     });
   });
 }
