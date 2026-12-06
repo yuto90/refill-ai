@@ -8,7 +8,16 @@ staging サービスには `allUsers` に対する `roles/run.invoker` をサー
 
 ## LINE Webhook
 
-テストチャネルの受信 URL は `POST /webhook/line` です。Cloud Run ではチャネルシークレットを Secret Manager から環境変数 `LINE_CHANNEL_SECRET` として渡します。初期版は署名を検証して受領を返します。署名が不正または欠落した場合は HTTP 401、シークレットが未設定の場合は HTTP 503 を返します。
+各店舗の LINE Developers に `POST /webhook/line/<tenant-id>` を登録します。店舗 ID は小文字英字で始まる48文字以内の英小文字・数字・ハイフンです。店舗ごとに独立したチャネルシークレットを Secret Manager に登録し、対象の公開 Webhook サービスの実行 SA にそのシークレットの読み取り権限を付けます。Cloud Run の環境変数名は `LINE_TENANT_SECRET_` に店舗 ID の大文字表記（ハイフンはアンダースコア）を続けます。たとえば `salon-a` の設定は以下のとおりです。変数には配備先と Secret Manager の参照情報を指定します。
+
+```sh
+gcloud run services update "$SERVICE" --project="$PROJECT" --region="$REGION" \
+  --update-secrets="LINE_TENANT_SECRET_SALON_A=$SECRET_NAME:$VERSION"
+```
+
+版番号は数値に固定し、ローテーション時は新しい版に更新します。staging のリリースでは追加済みの店舗別参照を引き継ぎます。店舗の利用終了時には `--remove-secrets=LINE_TENANT_SECRET_SALON_A` で対応する参照を解除します。Webhook は URL に対応する1店舗の鍵で生の本文を検証します。登録のない店舗、別店舗の署名、署名の欠落はいずれも HTTP 401 です。
+
+既存のテストチャネルは `POST /webhook/line` と `LINE_CHANNEL_SECRET` を使い続けます。`default` はこのチャネル専用の予約 ID で、`/webhook/line/default` も同じチャネルと扱います。この鍵が未設定の場合、この2つの URL は HTTP 503 を返します。
 
 ビルド済みのアプリを起動し、同じテスト用シークレットを設定したシェルで `node scripts/verify-staging-webhook.mjs http://127.0.0.1:8080` を実行すると、署名の正常系と拒否応答を確認できます。GitHub Actions は実行ごとに生成した鍵でこの検証を行います。
 
@@ -27,7 +36,7 @@ staging サービスには `allUsers` に対する `roles/run.invoker` をサー
 
 手動で `bash scripts/verify-staging-tasks.sh` を実行すると、OIDC 付きタスクを 1 件投入し、そのタスク ID の完了ログ・リビジョン・トークン数を確認します。ワーカーは ADC と `@google/genai` で `global` の `gemini-3.1-flash-lite` に固定文字列の `countTokens` を送ります。LINE イベントや生成 API は使いません。再配送されても業務データの書き込みはありません。失敗時はキューが最大 3 回まで配信を試みます。
 
-署名済み Webhook の `events` が空なら疎通確認として 200 を返します。イベントがあるときは各 `webhookEventId` から作ったタスクを Cloud Tasks が受理してから 200 を返します。再配信で同じ ID が届いた場合は既存タスクを受理済みと扱い、登録障害は 503 を返します。Step 1 のワーカーは受領を記録するだけで、顧客本文・ユーザー ID・返信トークンをタスクに含めません。
+署名済み Webhook の `events` が空なら疎通確認として 200 を返します。イベントがあるときは署名検証済みの店舗 ID と `webhookEventId` で識別するタスクを Cloud Tasks が受理してから 200 を返します。同じ店舗に同じイベント ID が再配信された場合は既存タスクを受理済みと扱い、登録障害は 503 を返します。Step 1 のワーカーは受領を記録するだけで、顧客本文・ユーザー ID・返信トークンをタスクに含めません。
 
 ### LINE イベントの配送設定
 

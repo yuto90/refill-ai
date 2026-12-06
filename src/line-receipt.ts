@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 
 const tasks = new CloudTasksClient()
 
-export async function enqueueLineReceipt(eventId: string) {
+export async function enqueueLineReceipt(eventId: string, tenantId: string) {
   const {
     GOOGLE_CLOUD_PROJECT: project, TASKS_REGION: region, LINE_TASK_QUEUE: queue,
     LINE_WORKER_URL: workerUrl, LINE_TASK_SERVICE_ACCOUNT: serviceAccountEmail,
@@ -17,7 +17,9 @@ export async function enqueueLineReceipt(eventId: string) {
   }
 
   // The same event may be delivered in a different batch on redelivery.
-  const id = 'line-' + createHash('sha256').update(eventId).digest('hex')
+  // Keep existing task names for redeliveries to the original channel.
+  const identity = tenantId === 'default' ? eventId : JSON.stringify([tenantId, eventId])
+  const id = 'line-' + createHash('sha256').update(identity).digest('hex')
   const parent = tasks.queuePath(project, region, queue)
   try {
     await tasks.createTask({
@@ -26,6 +28,7 @@ export async function enqueueLineReceipt(eventId: string) {
         name: `${parent}/tasks/${id}`,
         httpRequest: {
           httpMethod: 'POST',
+          headers: { 'X-Refill-Tenant': tenantId },
           url: `${worker.origin}/internal/line-receipt`,
           oidcToken: { serviceAccountEmail, audience: worker.origin },
         },
