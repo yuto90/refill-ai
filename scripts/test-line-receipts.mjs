@@ -55,14 +55,35 @@ test('route selects one tenant key before any event is queued', async t => {
   }
 })
 
-test('the internal receipt handler does not invoke Vertex', async () => {
-  const app = createReceiptHandler('prod-events')
-  const headers = { 'X-CloudTasks-QueueName': 'prod-events', 'X-CloudTasks-TaskName': 'line-' + 'a'.repeat(64) }
-  assert.equal((await app.request('/internal/line-receipt', { method:'POST', headers })).status, 204)
-  assert.equal((await app.request('/internal/line-receipt', { method:'POST' })).status, 400)
-  headers['X-CloudTasks-QueueName'] = 'staging-events'
-  assert.equal((await app.request('/internal/line-receipt', { method:'POST', headers })).status, 400)
-  assert.equal((await app.request('/internal/smoke', { method:'POST' })).status, 404)
+test('the internal receipt handler logs only validated receipt metadata', async t => {
+  const queue = 'fixture-events'
+  const task = 'line-' + 'a'.repeat(64)
+  const app = createReceiptHandler(queue)
+  const log = t.mock.method(console, 'log', () => {})
+  const headers = { 'X-CloudTasks-QueueName': queue, 'X-CloudTasks-TaskName': task }
+  const send = (receiptHeaders) => app.request('/internal/line-receipt', {
+    method: 'POST',
+    headers: receiptHeaders,
+    body: JSON.stringify({ text: 'message fixture', userId: 'user fixture', replyToken: 'token fixture' }),
+  })
+
+  assert.equal((await send(headers)).status, 400, 'missing tenant ID')
+  for (const tenantId of ['Salon-a', 'salon_a', 'a'.repeat(49), 'a'.repeat(50), '1salon']) {
+    assert.equal((await send({ ...headers, 'X-Refill-Tenant': tenantId })).status, 400, tenantId)
+  }
+  const validHeaders = { ...headers, 'X-Refill-Tenant': 'salon-a' }
+  assert.equal((await send({ ...validHeaders, 'X-CloudTasks-QueueName': queue + '-other' })).status, 400)
+  assert.equal((await send({ ...validHeaders, 'X-CloudTasks-TaskName': task + 'a' })).status, 400)
+  assert.equal(log.mock.callCount(), 0)
+
+  const validTenants = ['salon-a', 'default', 'a'.repeat(48)]
+  for (const tenantId of validTenants) {
+    assert.equal((await send({ ...headers, 'X-Refill-Tenant': tenantId })).status, 204)
+  }
+  assert.deepEqual(log.mock.calls.map(call => call.arguments.map(value => JSON.parse(value))),
+    validTenants.map(tenantId => [{ event: 'line_receipt_complete', queue, task, tenantId }]))
+
+  assert.equal((await app.request('/internal/smoke', { method: 'POST' })).status, 404)
   assert.throws(() => createReceiptHandler(undefined))
 })
 
