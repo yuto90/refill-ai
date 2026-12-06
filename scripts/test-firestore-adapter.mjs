@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Timestamp } from '@google-cloud/firestore';
+import { FieldValue, Timestamp } from '@google-cloud/firestore';
 import {
   createFirestoreAdapter,
   createInMemoryFirestoreAdapter,
@@ -24,6 +24,23 @@ function mockFirestore() {
 
   return {
     paths,
+    collection(path) {
+      return {
+        where(field, operator, value) {
+          assert.equal(operator, '==');
+          return {
+            async get() {
+              const prefix = path + '/';
+              return { docs: [...records].flatMap(([key, data]) =>
+                key.startsWith(prefix) && data[field] === value
+                  ? [{ id: key.slice(prefix.length), ...snapshot(data) }]
+                  : [],
+              ) };
+            },
+          };
+        },
+      };
+    },
     doc(path) {
       paths.add(path);
       return {
@@ -55,7 +72,11 @@ function mockFirestore() {
           },
           update({ path }, data) {
             assert.ok(staged.has(path));
-            staged.set(path, { ...staged.get(path), ...data });
+            const updated = { ...staged.get(path), ...data };
+            for (const [key, value] of Object.entries(data)) {
+              if (value instanceof FieldValue && value.isEqual(FieldValue.delete())) delete updated[key];
+            }
+            staged.set(path, updated);
             hasWrites = true;
           },
         });
@@ -87,6 +108,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createSlot: ['slot'],
         createWaitlist: ['wait', 'slot'],
         getWebhookEvent: ['event'],
+        completeWebhookEvent: ['event'],
         getSlot: ['slot'],
         getReservation: ['reservation'],
         getWaitlist: ['wait'],
@@ -103,14 +125,19 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
     });
 
     await t.test('creates each event once and preserves the original status and TTL', async () => {
+      const data = {
+        eventType: 'postback', userId: 'fixture-user', replyToken: 'fixture-token',
+        text: 'fixture-text', postbackData: 'fixture-postback',
+      };
       const registrations = await Promise.all([
-        adapter.createWebhookEventOnce('salon-a', 'event'),
-        adapter.createWebhookEventOnce('salon-a', 'event'),
+        adapter.createWebhookEventOnce('salon-a', 'event', data),
+        adapter.createWebhookEventOnce('salon-a', 'event', data),
       ]);
       assert.equal(registrations.filter(({ created }) => created).length, 1);
       currentTime = new Date('2026-01-01T08:00:00Z');
       assert.deepEqual(await adapter.createWebhookEventOnce('salon-a', 'event'), { created: false });
       assert.deepEqual(await adapter.getWebhookEvent('salon-a', 'event'), {
+        ...data,
         status: 'queued',
         createdAt: registeredAt,
         expiresAt: new Date('2026-01-02T06:00:00Z'),
@@ -150,6 +177,40 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       assert.equal(await adapter.getReservation('salon-a', 'r4'), undefined);
     });
 
+    await t.test('queries tenant schedules and commits only one concurrent reschedule', async () => {
+      const tenant = 'schedule';
+      const first = new Date('2026-01-02T08:00:00Z');
+      const next = new Date('2026-01-02T09:00:00Z');
+      const later = new Date('2026-01-02T10:00:00Z');
+      for (const [id, startAt] of [['old-a', first], ['old-b', first], ['later', later], ['next', next]]) {
+        await adapter.createSlot(tenant, id, { startAt, label: id });
+      }
+      await adapter.createSlot(tenant, 'undated');
+      await adapter.claimOpenSlot(tenant, 'old-a', 'r-a', 'u-a');
+      await adapter.claimOpenSlot(tenant, 'old-b', 'r-b', 'u-b');
+      assert.equal((await adapter.findActiveReservationByUser(tenant, 'u-a')).id, 'r-a');
+      assert.deepEqual((await adapter.listOpenSlots(tenant, { after: next, limit: 3 })).map(({ id }) => id), ['later']);
+      assert.deepEqual(await adapter.listOpenSlots(tenant, { after: first, limit: 1 }), [
+        { id: 'next', startAt: next, label: 'next', status: 'open' },
+      ]);
+      const owners = ['a', 'b'].map((id) => ({ reservationId: 'r-' + id, userId: 'u-' + id }));
+      const results = await Promise.all(owners.map((owner) =>
+        adapter.rescheduleReservation(tenant, { ...owner, newSlotId: 'next' }),
+      ));
+      assert.deepEqual(results.map(({ status }) => status).sort(), ['already_taken', 'rescheduled']);
+      const index = results.findIndex(({ status }) => status === 'rescheduled');
+      const winner = owners[index];
+      assert.equal((await adapter.getSlot(tenant, index === 0 ? 'old-a' : 'old-b')).status, 'open');
+      assert.equal((await adapter.getSlot(tenant, index === 0 ? 'old-b' : 'old-a')).status, 'reserved');
+      assert.equal((await adapter.getReservation(tenant, winner.reservationId)).slotId, 'next');
+      assert.equal((await adapter.cancelReservation('other', winner)).status, 'not_found');
+      assert.equal((await adapter.cancelReservation(tenant, { ...winner, userId: 'wrong' })).status, 'not_found');
+      assert.deepEqual(await adapter.cancelReservation(tenant, winner), { status: 'cancelled', slotId: 'next' });
+      assert.equal((await adapter.cancelReservation(tenant, winner)).status, 'already_cancelled');
+      assert.deepEqual(await adapter.getSlot(tenant, 'next'), { status: 'open', startAt: next, label: 'next' });
+      assert.equal(await adapter.findActiveReservationByUser(tenant, winner.userId), undefined);
+    });
+
     await t.test('isolates waitlists with the same ID and uses the four tenant paths', async () => {
       await adapter.createWaitlist('salon-a', 'wait', 'slot');
       assert.equal(await adapter.getWaitlist('salon-b', 'wait'), undefined);
@@ -159,7 +220,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         for (const path of firestore.paths) {
-          assert.match(path, /^tenants\/salon-[ab]\/(webhookEvents|reservations|slots|waitlists)\/[^/]+$/);
+          assert.match(path, /^tenants\/(?:salon-[ab]|schedule|other)\/(webhookEvents|reservations|slots|waitlists)\/[^/]+$/);
         }
         for (const collection of ['webhookEvents', 'reservations', 'slots', 'waitlists']) {
           assert.ok([...firestore.paths].some((path) => path.startsWith(`tenants/salon-a/${collection}/`)));
