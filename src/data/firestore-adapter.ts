@@ -1,6 +1,10 @@
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   assertTenantId,
+  hasRefillLeadTime,
+  refillTargetDate,
+  type RefillClaimResult,
+  type RefillDispatch,
   isScheduleDocumentId,
   type ClaimOpenSlotResult,
   type Menu,
@@ -24,15 +28,17 @@ interface Collections {
   slots: Slot;
   waitlists: Waitlist;
   menus: Menu;
+  refillDispatches: RefillDispatch;
 }
 
 type RecordData = Collections[keyof Collections];
 type Collection = keyof Collections;
 
 interface Transaction {
+  queryWaitlists(path: string, userId: string): Promise<{ id: string; data: Waitlist }[]>;
   get(path: string): Promise<unknown>;
   create(path: string, data: RecordData): void;
-  update(path: string, data: Partial<Slot> | Partial<Reservation>): void;
+  update(path: string, data: Partial<Slot> | Partial<Reservation> | Partial<Waitlist> | Partial<RefillDispatch>): void;
   completeWebhookEvent(path: string, processedAt: Date): void;
 }
 
@@ -129,6 +135,101 @@ class TenantAdapter implements ScheduleRepository {
       });
       transaction.update(slotPath, { status: 'reserved' });
       return { status: 'reserved', reservationId };
+    });
+  }
+
+  async claimRefillSlot(
+    tenantId: string,
+    { slotId, reservationId, userId, menuId, leadMinutes }: {
+      slotId: string; reservationId: string; userId: string; menuId: string; leadMinutes?: number;
+    },
+  ): Promise<RefillClaimResult> {
+    const slotPath = documentPath(tenantId, 'slots', slotId);
+    const menuPath = documentPath(tenantId, 'menus', menuId);
+    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
+    const waitlistsPath = collectionPath(tenantId, 'waitlists');
+
+    return this.store.runTransaction(async (transaction) => {
+      const slot = readSlot(await transaction.get(slotPath));
+      if (!slot) return { status: 'not_found' };
+      const previous = await transaction.get(reservationPath) as Reservation | undefined;
+      if (previous?.status === 'confirmed' && previous.userId === userId &&
+        previous.slotId === slotId && previous.menuId === menuId && slot.startAt) {
+        return { status: 'reserved', startAt: slot.startAt };
+      }
+      if (slot.status !== 'open' || previous) return { status: 'already_taken' };
+      if (!hasRefillLeadTime(slot.startAt, this.now(), leadMinutes)) return { status: 'too_close' };
+
+      const menu = await transaction.get(menuPath) as Menu | undefined;
+      if (!isDuration(menu?.durationMinutes) || !isDuration(slot.durationMinutes) ||
+        menu.durationMinutes > slot.durationMinutes) return { status: 'duration_too_short' };
+
+      const waitlists = await transaction.queryWaitlists(waitlistsPath, userId);
+      if (!hasRefillLeadTime(slot.startAt, this.now(), leadMinutes)) return { status: 'too_close' };
+      const targetDate = refillTargetDate(slot.startAt);
+      transaction.create(reservationPath, { slotId, userId, menuId, status: 'confirmed' });
+      transaction.update(slotPath, { status: 'reserved' });
+      for (const { id, data } of waitlists) {
+        if (data.userId === userId && data.status === 'waiting' && data.menuId === menuId &&
+          (data.slotId === slotId || data.targetDate === targetDate)) {
+          transaction.update(documentPath(tenantId, 'waitlists', id), { status: 'converted' });
+        }
+      }
+      return { status: 'reserved', startAt: slot.startAt };
+    });
+  }
+
+  async getRefillDispatch(tenantId: string, dispatchId: string): Promise<RefillDispatch | undefined> {
+    return this.readRefillDispatch(await this.store.get(documentPath(tenantId, 'refillDispatches', dispatchId)));
+  }
+
+  private readRefillDispatch(value: unknown): RefillDispatch | undefined {
+    const record = value as RefillDispatch | undefined;
+    if (!record) return undefined;
+    return {
+      ...record, leaseUntil: asDate(record.leaseUntil),
+      ...(record.dispatchedAt && { dispatchedAt: asDate(record.dispatchedAt) }),
+    };
+  }
+
+  async acquireRefillDispatch(
+    tenantId: string, dispatchId: string, initial: Pick<RefillDispatch, 'slotId' | 'cancelledReservationId' | 'recipients'>,
+  ): Promise<RefillDispatch | 'busy' | 'complete'> {
+    const path = documentPath(tenantId, 'refillDispatches', dispatchId);
+    return this.store.runTransaction(async (transaction) => {
+      const current = this.readRefillDispatch(await transaction.get(path));
+      if (current?.dispatchedAt) return 'complete';
+      const now = this.now();
+      if (current && current.leaseUntil > now) return 'busy';
+      const leaseUntil = new Date(now.getTime() + 25_000);
+      const dispatch = {
+        ...(current ?? { ...initial, notifiedUserIds: [], failedUserIds: [] }),
+        leaseUntil,
+      };
+      if (current) transaction.update(path, { leaseUntil });
+      else transaction.create(path, dispatch);
+      return dispatch;
+    });
+  }
+
+  async updateRefillDispatch(
+    tenantId: string, dispatchId: string, leaseUntil: Date,
+    update: { userId: string; failed: boolean } | { complete: true },
+  ): Promise<void> {
+    const path = documentPath(tenantId, 'refillDispatches', dispatchId);
+    await this.store.runTransaction(async (transaction) => {
+      const dispatch = this.readRefillDispatch(await transaction.get(path));
+      const now = this.now();
+      if (!dispatch || dispatch.dispatchedAt || dispatch.leaseUntil.getTime() !== leaseUntil.getTime() ||
+        leaseUntil <= now) throw new Error('Refill dispatch lease expired');
+      if ('complete' in update) {
+        transaction.update(path, { dispatchedAt: now });
+      } else {
+        const field = update.failed ? 'failedUserIds' : 'notifiedUserIds';
+        if (!dispatch[field].includes(update.userId)) {
+          transaction.update(path, { [field]: [...dispatch[field], update.userId] });
+        }
+      }
     });
   }
 
@@ -355,6 +456,11 @@ export function createFirestoreAdapter(
     },
     runTransaction(operation) {
       return firestore.runTransaction((transaction) => operation({
+        async queryWaitlists(path, userId) {
+          const query = firestore.collection(path).where('userId', '==', userId);
+          const snapshot = await transaction.get(query);
+          return snapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() as Waitlist }));
+        },
         async get(path) {
           return (await transaction.get(firestore.doc(path))).data();
         },
@@ -382,6 +488,12 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
     const result = tail.then(async () => {
       const pending = new Map<string, RecordData>();
       const value = await operation({
+        async queryWaitlists(path, userId) {
+          const prefix = path + '/';
+          return [...records].flatMap(([key, data]) => key.startsWith(prefix) && (data as Waitlist).userId === userId
+            ? [{ id: key.slice(prefix.length), data: structuredClone(data as Waitlist) }]
+            : []);
+        },
         async get(path) {
           return structuredClone(records.get(path));
         },

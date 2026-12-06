@@ -1,3 +1,6 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { type FirestoreAdapter } from '../data/firestore-adapter.js';
+import { formatRefillTime } from './waitlist-refill.js';
 import {
   isScheduleDocumentId,
   type ActiveReservation,
@@ -14,7 +17,8 @@ interface CancelIntent {
 }
 
 interface Options {
-  getSchedule: () => ScheduleRepository;
+  getSchedule: () => ScheduleRepository & Partial<Pick<FirestoreAdapter, 'getReservation' | 'claimRefillSlot'>>;
+  retryCancelledEnqueue?: boolean;
   replyMessage: typeof replyMessage;
   now?: () => Date;
   onReservationCancelled?: (event: {
@@ -75,6 +79,7 @@ export function createCancelPrevention({
   replyMessage: reply,
   now = () => new Date(),
   onReservationCancelled,
+  retryCancelledEnqueue = false,
 }: Options) {
   const text = (message: string): LineMessage => ({ type: 'text', text: message });
 
@@ -97,7 +102,7 @@ export function createCancelPrevention({
     else await reply(intent.tenantId, intent.replyToken, [text(noReservation)]);
   }
 
-  async function handleEvent(event: WebhookEventData, { tenantId }: { tenantId: string }): Promise<void> {
+  async function handleEvent(event: WebhookEventData, { tenantId, eventId }: { tenantId: string; eventId?: string }): Promise<void> {
     const { userId, replyToken, postbackData } = event;
     if (event.eventType !== 'postback' || !userId || !replyToken || !postbackData) return;
     const intent = { tenantId, userId, replyToken };
@@ -105,6 +110,23 @@ export function createCancelPrevention({
 
     const parameters = new URLSearchParams(postbackData);
     const action = parameters.get('action');
+    if (action === 'claim_slot') {
+      const slotId = parameters.get('slotId');
+      const menuId = parameters.get('menuId');
+      if (!isScheduleDocumentId(slotId) || !isScheduleDocumentId(menuId)) return;
+      const reservationId = 'refill-' + (eventId
+        ? createHash('sha256').update(eventId).digest('hex')
+        : randomUUID());
+      const result = await getSchedule().claimRefillSlot?.(tenantId, { slotId, menuId, userId, reservationId });
+      if (!result) return;
+      const message = result.status === 'reserved'
+        ? `${formatRefillTime(result.startAt)} に予約が確定しました。`
+        : result.status === 'already_taken'
+          ? '申し訳ありません、この空き枠は先着で埋まってしまいました。また空きが出た際にご案内します。'
+          : 'この空き枠の受付は終了しました。';
+      await reply(tenantId, replyToken, [text(message)]);
+      return;
+    }
     const reservationId = parameters.get('reservationId');
     if (!isScheduleDocumentId(reservationId)) return;
     const owner = { reservationId, userId };
@@ -124,8 +146,13 @@ export function createCancelPrevention({
         : noReservation)]);
     } else if (action === 'confirm_cancel') {
       const result = await getSchedule().cancelReservation(tenantId, owner);
-      if (result.status === 'cancelled') {
-        await onReservationCancelled?.({ tenantId, ...owner, slotId: result.slotId });
+      if (onReservationCancelled) {
+        // A receipt retry must recover an enqueue failure after cancellation committed.
+        const slotId = result.status === 'cancelled' ? result.slotId
+          : result.status === 'already_cancelled' && retryCancelledEnqueue
+            ? (await getSchedule().getReservation?.(tenantId, reservationId))?.slotId
+            : undefined;
+        if (slotId) await onReservationCancelled({ tenantId, ...owner, slotId });
       }
       await reply(tenantId, replyToken, [text(result.status === 'not_found'
         ? noReservation

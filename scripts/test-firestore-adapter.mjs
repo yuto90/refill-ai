@@ -61,9 +61,9 @@ function mockFirestore() {
         const staged = new Map(records);
         let hasWrites = false;
         const result = await operation({
-          async get({ path }) {
+          async get(ref) {
             assert.equal(hasWrites, false, 'Firestore reads must precede writes');
-            return snapshot(staged.get(path));
+            return ref.get && !ref.path ? ref.get() : snapshot(staged.get(ref.path));
           },
           create({ path }, data) {
             create(staged, path, data);
@@ -99,6 +99,42 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
     const adapter = storage === 'in-memory'
       ? createInMemoryFirestoreAdapter(now)
       : createFirestoreAdapter(firestore, now);
+
+    await t.test('atomically claims a refill slot and records a scoped dispatch', async () => {
+      const refillAdapter = storage === 'in-memory'
+        ? createInMemoryFirestoreAdapter(now)
+        : createFirestoreAdapter(mockFirestore(), now);
+      const tenant = 'refill-store';
+      const startAt = new Date(+registeredAt + 3_600_000);
+      await refillAdapter.createMenu(tenant, 'cut', { name: 'Cut', durationMinutes: 45 });
+      await refillAdapter.createSlot(tenant, 'open', { startAt, durationMinutes: 45 });
+      for (const userId of ['u1', 'u2']) {
+        await refillAdapter.createWaitlist(tenant, userId, { slotId: 'open', menuId: 'cut', userId });
+      }
+      const outcomes = await Promise.all(['u1', 'u2'].map((userId) => refillAdapter.claimRefillSlot(tenant, {
+        slotId: 'open', menuId: 'cut', userId, reservationId: userId,
+      })));
+      const winner = outcomes.findIndex((outcome) => outcome.status === 'reserved');
+      assert.ok(winner >= 0);
+      assert.deepEqual(outcomes[winner], { status: 'reserved', startAt });
+      assert.equal(outcomes[1 - winner].status, 'already_taken');
+      const winningUserId = 'u' + (winner + 1);
+      assert.equal((await refillAdapter.getReservation(tenant, winningUserId)).status, 'confirmed');
+      assert.equal((await refillAdapter.getWaitlist(tenant, winningUserId)).status, 'converted');
+      assert.equal((await refillAdapter.getWaitlist(tenant, 'u' + (2 - winner))).status, 'waiting');
+
+      const data = { slotId: 'open', cancelledReservationId: 'old', recipients: [] };
+      const acquisitions = await Promise.all([
+        refillAdapter.acquireRefillDispatch(tenant, 'test-dispatch', data),
+        refillAdapter.acquireRefillDispatch(tenant, 'test-dispatch', data),
+      ]);
+      assert.equal(acquisitions.filter((value) => value === 'busy').length, 1);
+      const dispatch = acquisitions.find((value) => value !== 'busy');
+      await refillAdapter.updateRefillDispatch(tenant, 'test-dispatch', dispatch.leaseUntil, { complete: true });
+      assert.equal(await refillAdapter.acquireRefillDispatch(tenant, 'test-dispatch', data), 'complete');
+      assert.deepEqual((await refillAdapter.getRefillDispatch(tenant, 'test-dispatch')).dispatchedAt, registeredAt);
+      assert.equal(await refillAdapter.getRefillDispatch('other-store', 'test-dispatch'), undefined);
+    });
 
     await t.test('rejects invalid tenant IDs before accessing storage in every operation', async () => {
       const operations = {
