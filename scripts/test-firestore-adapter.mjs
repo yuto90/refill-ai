@@ -69,6 +69,10 @@ function mockFirestore() {
             create(staged, path, data);
             hasWrites = true;
           },
+          set({ path }, data) {
+            staged.set(path, data);
+            hasWrites = true;
+          },
           update({ path }, data) {
             assert.ok(staged.has(path));
             const updated = { ...staged.get(path), ...data };
@@ -99,6 +103,53 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
     const adapter = storage === 'in-memory'
       ? createInMemoryFirestoreAdapter(now)
       : createFirestoreAdapter(firestore, now);
+
+    await t.test('books upcoming JST slots transactionally and deduplicates date waitlists', async () => {
+      const adapter = storage === 'in-memory'
+        ? createInMemoryFirestoreAdapter(() => registeredAt)
+        : createFirestoreAdapter(mockFirestore(), () => registeredAt);
+      const tenant = 'booking-fixture';
+      const startAt = new Date('2026-01-01T15:00:00Z');
+      await adapter.createMenu(tenant, 'cut', { name: 'Cut', durationMinutes: 40 });
+      await adapter.createMenu(tenant, 'disabled', { name: 'Disabled', durationMinutes: 40, active: false });
+      for (const [slotId, time, durationMinutes] of [
+        ['before-midnight', new Date(+startAt - 1), 45],
+        ['first', startAt, 40], ['second', startAt, 45], ['third', startAt, 45], ['short', startAt, 39],
+        ['past', new Date(+registeredAt - 1), 45],
+      ]) await adapter.createSlot(tenant, slotId, { startAt: time, durationMinutes });
+      assert.deepEqual((await adapter.listOpenSlots(tenant, {
+        after: registeredAt, targetDate: '2026-01-02', limit: 10, minDurationMinutes: 40,
+      })).map(({ id }) => id), ['first', 'second', 'third']);
+
+      const book = (slotId, userId, reservationId, menuId = 'cut') =>
+        adapter.bookOpenSlot(tenant, { slotId, userId, reservationId, menuId });
+      await adapter.claimOpenSlot(tenant, 'past', 'past-reservation', 'user', 'cut');
+      assert.equal(await adapter.findUpcomingReservationByUser(tenant, 'user'), undefined);
+      const results = await Promise.all([book('first', 'user', 'one'), book('second', 'user', 'two')]);
+      assert.deepEqual(results.map(({ status }) => status).sort(), ['already_has_reservation', 'reserved']);
+      const [winner, reservationId] = results[0].status === 'reserved' ? ['first', 'one'] : ['second', 'two'];
+      assert.deepEqual(await book(winner, 'user', reservationId), { status: 'reserved', startAt });
+      assert.equal((await book(winner, 'other', 'same-slot')).status, 'already_taken');
+      assert.equal((await book('short', 'other', 'short-attempt')).status, 'duration_too_short');
+      assert.equal((await book('third', 'other', 'inactive', 'disabled')).status, 'not_found');
+      await adapter.createSlot(tenant, 'undated');
+      await adapter.claimOpenSlot(tenant, 'undated', 'undated-reservation', 'other');
+      assert.equal((await book('third', 'other', 'undated-block')).status, 'already_has_reservation');
+      await adapter.cancelReservation(tenant, { userId: 'user', reservationId });
+      assert.deepEqual(await book(winner, 'user', reservationId), { status: 'reserved', startAt });
+      assert.equal((await adapter.getSlot(tenant, winner)).status, 'open');
+
+      const wait = (waitlistId, targetDate = '2026-01-02', menuId = 'cut') =>
+        adapter.registerWaitlist(tenant, { waitlistId, targetDate, userId: 'user', menuId });
+      const waiting = await Promise.all([wait('wait-one'), wait('wait-two')]);
+      assert.deepEqual(waiting.map(({ status }) => status).sort(), ['already_waiting', 'registered']);
+      assert.equal((await wait('past-date', '2025-12-31')).status, 'invalid_date');
+      assert.equal((await wait('invalid-date', '2026-02-30')).status, 'invalid_date');
+      assert.equal((await wait('disabled-menu', '2026-01-02', 'disabled')).status, 'not_found');
+      assert.equal((await adapter.listMatchingWaitlists(tenant, {
+        slotId: winner, targetDate: '2026-01-02', slotDurationMinutes: 45,
+      })).length, 1);
+    });
 
     await t.test('atomically claims a refill slot and records a scoped dispatch', async () => {
       const refillAdapter = storage === 'in-memory'

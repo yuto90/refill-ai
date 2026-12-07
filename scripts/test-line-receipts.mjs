@@ -52,6 +52,33 @@ test('queue signed events; preserve redelivery when enqueue fails', async () => 
   assert.deepEqual(await store.getWebhookEvent('default', retry.webhookEventId), stored)
 })
 
+test('stores only a string calendar date alongside postback data', async (t) => {
+  const secret = 'calendar-test-only'
+  const previous = process.env.LINE_CHANNEL_SECRET
+  process.env.LINE_CHANNEL_SECRET = secret
+  t.after(() => {
+    if (previous === undefined) delete process.env.LINE_CHANNEL_SECRET
+    else process.env.LINE_CHANNEL_SECRET = previous
+  })
+  const store = createInMemoryFirestoreAdapter()
+  const app = createWebhook(async () => {}, () => store)
+  const body = JSON.stringify({ events: [
+    { webhookEventId: 'calendar', type: 'postback', postback: {
+      data: 'action=select_date&menuId=cut', params: { date: '2026-01-02', time: '08:00' },
+    } },
+    { webhookEventId: 'numeric', type: 'postback', postback: { params: { date: 20260102 } } },
+  ] })
+  const signature = createHmac('sha256', secret).update(body).digest('base64')
+  assert.equal((await app.request('/webhook/line', {
+    method: 'POST', body, headers: { 'x-line-signature': signature },
+  })).status, 200)
+  const event = await store.getWebhookEvent('default', 'calendar')
+  assert.equal(event.postbackData, 'action=select_date&menuId=cut')
+  assert.equal(event.postbackDate, '2026-01-02')
+  assert.equal(event.time, undefined)
+  assert.equal((await store.getWebhookEvent('default', 'numeric')).postbackDate, undefined)
+})
+
 test('a Firestore write failure returns 503 before enqueue', async t => {
   const key = 'fixture-write-failure'
   const original = process.env.LINE_CHANNEL_SECRET

@@ -16,6 +16,7 @@ export interface WebhookEventData {
   replyToken?: string;
   text?: string;
   postbackData?: string;
+  postbackDate?: string;
 }
 
 export interface WebhookEvent extends WebhookEventData {
@@ -47,6 +48,7 @@ export interface Reservation {
   userId?: string;
   menuId?: string;
   status?: 'confirmed' | 'cancelled';
+  bookedStartAt?: Date;
 }
 
 export interface Waitlist {
@@ -76,6 +78,7 @@ export interface OpenSlotOptions {
   after: Date;
   limit: number;
   minDurationMinutes?: number;
+  targetDate?: string;
 }
 
 export type ClaimOpenSlotResult =
@@ -110,6 +113,33 @@ export interface ScheduleRepository {
   >;
 }
 
+export interface BookingRepository extends Pick<ScheduleRepository, 'listOpenSlots'> {
+  findUpcomingReservationByUser(tenantId: string, userId: string): Promise<ActiveReservation | undefined>;
+  listMenus(tenantId: string): Promise<StoredMenu[]>;
+  getMenu(tenantId: string, menuId: string): Promise<Menu | undefined>;
+  getSlot(tenantId: string, slotId: string): Promise<Slot | undefined>;
+  bookOpenSlot(tenantId: string, options: ReservationOwner & { slotId: string; menuId: string }): Promise<
+    { status: 'reserved'; startAt: Date } |
+    { status: 'already_has_reservation' | 'already_taken' | 'not_found' | 'duration_too_short' }
+  >;
+  registerWaitlist(tenantId: string, options: {
+    waitlistId: string; targetDate: string; userId: string; menuId: string;
+  }): Promise<{ status: 'registered' | 'already_waiting' | 'invalid_date' | 'not_found' }>;
+}
+
+export function isScheduleDate(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}(?![\s\S])/.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+}
+
+export function isDuration(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+export function isBookableMenu(menu: Menu | undefined): menu is Menu {
+  return menu !== undefined && menu.active !== false && isDuration(menu.durationMinutes);
+}
+
 export function isScheduleDocumentId(id: unknown): id is string {
   return typeof id === 'string' && id.length > 0 && !id.includes('/') &&
     id !== '.' && id !== '..' && !(id.startsWith('__') && id.endsWith('__')) &&
@@ -122,8 +152,10 @@ export function hasRefillLeadTime(startAt: Date | undefined, now: Date, minutes 
   return startAt instanceof Date && startAt.getTime() - now.getTime() >= minutes * 60_000;
 }
 
+const targetDateFormat = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeZone: 'Asia/Tokyo' });
+
 export function refillTargetDate(startAt: Date): string {
-  return new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeZone: 'Asia/Tokyo' }).format(startAt);
+  return targetDateFormat.format(startAt);
 }
 
 export type RefillClaimResult =
