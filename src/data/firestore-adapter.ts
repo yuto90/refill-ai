@@ -7,6 +7,9 @@ import {
   isDuration,
   isScheduleDate,
   type BookingRepository,
+  type AdminRepository,
+  type DailyReservation,
+  type DailyScheduleSummary,
   refillTargetDate,
   type RefillClaimResult,
   type RefillDispatch,
@@ -49,7 +52,7 @@ interface Reader {
 interface Transaction extends Reader {
   set(path: string, data: Collections['bookingGuards']): void;
   create(path: string, data: RecordData): void;
-  update(path: string, data: Partial<Slot> | Partial<Reservation> | Partial<Waitlist> | Partial<RefillDispatch>): void;
+  update(path: string, data: Partial<Menu> | Partial<Slot> | Partial<Reservation> | Partial<Waitlist> | Partial<RefillDispatch>): void;
   completeWebhookEvent(path: string, processedAt: Date): void;
 }
 
@@ -99,7 +102,7 @@ function readWaitlist(value: unknown): Waitlist | undefined {
   return createdAt === undefined ? data : { ...data, createdAt: asDate(createdAt) };
 }
 
-class TenantAdapter implements ScheduleRepository, BookingRepository {
+class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepository {
   constructor(private readonly store: Store, private readonly now: () => Date) {}
 
   async createWebhookEventOnce(
@@ -251,6 +254,94 @@ class TenantAdapter implements ScheduleRepository, BookingRepository {
     if (typeof name !== 'string' || !name.trim()) throw new TypeError('Menu name must not be empty');
     if (!isDuration(durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
     await this.store.create(path, { name, durationMinutes, ...(active !== undefined && { active }) });
+  }
+
+  async setMenuActive(tenantId: string, menuId: string, active: boolean) {
+    const path = documentPath(tenantId, 'menus', menuId);
+    return this.store.runTransaction(async (transaction) => {
+      const menu = await transaction.get(path) as Menu | undefined;
+      if (!menu) return { status: 'not_found' as const };
+      const updated = { ...menu, active };
+      transaction.update(path, { active });
+      return { status: 'updated' as const, menu: updated };
+    });
+  }
+
+  async createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu) {
+    const path = documentPath(tenantId, 'menus', menuId);
+    if (typeof menu.name !== 'string' || !menu.name.trim()) throw new TypeError('Menu name must not be empty');
+    if (!isDuration(menu.durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
+    return this.store.runTransaction(async (transaction) => {
+      if (await transaction.get(path) !== undefined) return { status: 'exists' as const };
+      transaction.create(path, menu);
+      return { status: 'created' as const };
+    });
+  }
+
+  async createSlotIfAbsent(tenantId: string, slotId: string, slot: Omit<Slot, 'status'>) {
+    const path = documentPath(tenantId, 'slots', slotId);
+    if (slot.durationMinutes !== undefined && !isDuration(slot.durationMinutes)) {
+      throw new TypeError('durationMinutes must be a positive integer');
+    }
+    if (slot.startAt !== undefined && !(slot.startAt instanceof Date && Number.isFinite(slot.startAt.getTime()))) {
+      throw new TypeError('startAt must be a valid Date');
+    }
+    return this.store.runTransaction(async (transaction) => {
+      if (await transaction.get(path) !== undefined) return { status: 'exists' as const };
+      transaction.create(path, { status: 'open', ...slot });
+      return { status: 'created' as const };
+    });
+  }
+
+  async setSlotBlocked(tenantId: string, slotId: string, blocked: boolean) {
+    const path = documentPath(tenantId, 'slots', slotId);
+    return this.store.runTransaction(async (transaction) => {
+      const slot = readSlot(await transaction.get(path));
+      if (!slot) return { status: 'not_found' as const };
+      if (slot.status === 'reserved') return { status: 'reserved' as const };
+      const desired = blocked ? 'blocked' : 'open';
+      if (slot.status === desired) return { status: 'unchanged' as const };
+      transaction.update(path, { status: desired });
+      return { status: 'updated' as const };
+    });
+  }
+
+  async listSlotsByDate(tenantId: string, targetDate: string) {
+    if (!isScheduleDate(targetDate)) throw new TypeError('Invalid targetDate');
+    const path = collectionPath(tenantId, 'slots');
+    const rows = (await Promise.all(['open', 'reserved', 'blocked'].map((status) =>
+      this.store.query<'slots'>(path, 'status', status)))).flat();
+    return rows.flatMap(({ id, data }) => {
+      const slot = readSlot(data);
+      return slot?.startAt && refillTargetDate(slot.startAt) === targetDate
+        ? [{ ...slot, id, startAt: slot.startAt }]
+        : [];
+    }).sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.id.localeCompare(b.id));
+  }
+
+  async getDailyScheduleSummary(tenantId: string, targetDate: string): Promise<DailyScheduleSummary> {
+    if (!isScheduleDate(targetDate)) throw new TypeError('Invalid targetDate');
+    const slots = await this.listSlotsByDate(tenantId, targetDate);
+    const slotById = new Map(slots.map((slot) => [slot.id, slot]));
+    const [reservations, waitlists] = await Promise.all([
+      this.store.query<'reservations'>(collectionPath(tenantId, 'reservations'), 'status', 'confirmed'),
+      this.store.query<'waitlists'>(collectionPath(tenantId, 'waitlists'), 'status', 'waiting'),
+    ]);
+    const dailyReservations = (await Promise.all(reservations.map(async ({ id, data }) => {
+      if (data.status !== 'confirmed' || !isScheduleDocumentId(data.slotId)) return undefined;
+      const slot = slotById.get(data.slotId);
+      if (!slot) return undefined;
+      let menuName = '通常予約（30分）';
+      if (data.menuId && data.menuId !== '_default_30m' && isScheduleDocumentId(data.menuId)) {
+        const menu = await this.getMenu(tenantId, data.menuId);
+        menuName = menu?.name ?? 'メニュー不明';
+      }
+      return { ...data, id, startAt: slot.startAt, menuName } satisfies DailyReservation;
+    }))).filter((item): item is DailyReservation => item !== undefined)
+      .sort((a, b) => (a.startAt?.getTime() ?? Infinity) - (b.startAt?.getTime() ?? Infinity) || a.id.localeCompare(b.id));
+    const waitingCount = waitlists.filter(({ data }) => data.status === 'waiting' &&
+      (data.targetDate === targetDate || (data.slotId !== undefined && slotById.has(data.slotId)))).length;
+    return { targetDate, slots, reservations: dailyReservations, waitingCount };
   }
 
   async getMenu(tenantId: string, menuId: string): Promise<Menu | undefined> {

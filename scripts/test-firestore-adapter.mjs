@@ -199,6 +199,12 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         getReservation: ['reservation'],
         getWaitlist: ['wait'],
         createMenu: ['menu', { name: 'Cut', durationMinutes: 30 }],
+        createMenuIfAbsent: ['menu', { name: 'Cut', durationMinutes: 30 }],
+        setMenuActive: ['menu', true],
+        createSlotIfAbsent: ['slot', {}],
+        setSlotBlocked: ['slot', true],
+        listSlotsByDate: ['2026-01-02'],
+        getDailyScheduleSummary: ['2026-01-02'],
         getMenu: ['menu'],
         listMenus: [],
         listMatchingWaitlists: [{ slotId: 'slot', targetDate: '2026-01-02', slotDurationMinutes: 30 }],
@@ -267,6 +273,72 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       assert.equal(await adapter.getReservation('salon-a', 'r4'), undefined);
     });
 
+    await t.test('implements tenant scoped admin mutations, JST summaries and blocked slot isolation', async () => {
+      const tenant = 'admin-store';
+      const startAt = new Date('2026-01-02T00:00:00Z');
+      assert.deepEqual(await adapter.createMenuIfAbsent(tenant, 'menu-cut', {
+        name: 'Cut', durationMinutes: 30, active: true,
+      }), { status: 'created' });
+      assert.deepEqual(await adapter.createMenuIfAbsent(tenant, 'menu-cut', {
+        name: 'Replacement', durationMinutes: 60,
+      }), { status: 'exists' });
+      assert.deepEqual(await adapter.getMenu(tenant, 'menu-cut'), {
+        name: 'Cut', durationMinutes: 30, active: true,
+      });
+      assert.deepEqual(await adapter.setMenuActive(tenant, 'menu-cut', false), {
+        status: 'updated', menu: { name: 'Cut', durationMinutes: 30, active: false },
+      });
+      assert.deepEqual(await adapter.setMenuActive(tenant, 'missing', true), { status: 'not_found' });
+      assert.equal(await adapter.getMenu('other-store', 'menu-cut'), undefined);
+
+      for (const [id, at] of [
+        ['late', new Date(+startAt + 3_600_000)], ['early', startAt], ['same-time-b', startAt],
+      ]) assert.deepEqual(await adapter.createSlotIfAbsent(tenant, id, { startAt: at, durationMinutes: 30 }), { status: 'created' });
+      await adapter.claimOpenSlot(tenant, 'late', 'admin-reservation', 'admin-user', 'menu-cut');
+      assert.deepEqual(await adapter.createSlotIfAbsent(tenant, 'late', { startAt, durationMinutes: 90 }), { status: 'exists' });
+      assert.equal((await adapter.getSlot(tenant, 'late')).status, 'reserved');
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'early', true), { status: 'updated' });
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'early', true), { status: 'unchanged' });
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'early', false), { status: 'updated' });
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'missing', true), { status: 'not_found' });
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'late', true), { status: 'reserved' });
+      await adapter.createSlot(tenant, 'default-slot', {
+        startAt: new Date(+startAt + 4 * 3_600_000), durationMinutes: 30,
+      });
+      await adapter.claimOpenSlot(tenant, 'default-slot', 'default-reservation', 'default-user', '_default_30m');
+      await adapter.createWaitlist(tenant, 'daily-wait', { targetDate: '2026-01-02', status: 'waiting' });
+      const summary = await adapter.getDailyScheduleSummary(tenant, '2026-01-02');
+      assert.deepEqual(summary.slots.map(({ id }) => id), ['early', 'same-time-b', 'late', 'default-slot']);
+      assert.equal(summary.reservations[0].id, 'admin-reservation');
+      assert.equal(summary.reservations[0].startAt.getTime(), +startAt + 3_600_000);
+      assert.equal(summary.reservations[0].menuName, 'Cut');
+      assert.equal(summary.reservations[1].menuName, '通常予約（30分）');
+      assert.equal(summary.waitingCount, 1);
+      assert.deepEqual(await adapter.listSlotsByDate('other-store', '2026-01-02'), []);
+
+      await adapter.createMenu(tenant, 'booking-menu', { name: 'Booking', durationMinutes: 30 });
+      await adapter.createSlot(tenant, 'blocked-book', { startAt: new Date(+startAt + 2 * 3_600_000), durationMinutes: 30 });
+      await adapter.setSlotBlocked(tenant, 'blocked-book', true);
+      assert.ok(!(await adapter.listOpenSlots(tenant, {
+        after: currentTime, targetDate: '2026-01-02', limit: 10,
+      })).some(({ id }) => id === 'blocked-book'));
+      assert.equal((await adapter.bookOpenSlot(tenant, {
+        reservationId: 'blocked-booking', userId: 'book-user', slotId: 'blocked-book', menuId: 'booking-menu',
+      })).status, 'already_taken');
+      assert.equal((await adapter.claimRefillSlot(tenant, {
+        slotId: 'blocked-book', reservationId: 'blocked-refill', userId: 'refill-user', menuId: 'booking-menu',
+      })).status, 'already_taken');
+      await adapter.createSlot(tenant, 'reschedule-origin', {
+        startAt: new Date(+startAt + 5 * 3_600_000), durationMinutes: 30,
+      });
+      await adapter.claimOpenSlot(tenant, 'reschedule-origin', 'blocked-reschedule', 'reschedule-user');
+      assert.equal((await adapter.rescheduleReservation(tenant, {
+        reservationId: 'blocked-reschedule', userId: 'reschedule-user', newSlotId: 'blocked-book',
+      })).status, 'already_taken');
+      assert.equal(await adapter.getReservation(tenant, 'blocked-booking'), undefined);
+      assert.equal(await adapter.getReservation(tenant, 'blocked-refill'), undefined);
+    });
+
     await t.test('queries tenant schedules and commits only one concurrent reschedule', async () => {
       const tenant = 'schedule';
       const first = new Date('2026-01-02T08:00:00Z');
@@ -310,7 +382,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         for (const path of firestore.paths) {
-          assert.match(path, /^tenants\/(?:salon-[ab]|schedule|other)\/(webhookEvents|reservations|slots|waitlists)\/[^/]+$/);
+          assert.match(path, /^tenants\/(?:salon-[ab]|schedule|other|other-store|admin-store)\/(webhookEvents|reservations|slots|waitlists|menus|bookingGuards)\/[^/]+$/);
         }
         for (const collection of ['webhookEvents', 'reservations', 'slots', 'waitlists']) {
           assert.ok([...firestore.paths].some((path) => path.startsWith(`tenants/salon-a/${collection}/`)));
