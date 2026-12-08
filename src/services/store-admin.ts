@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
   assertTenantId,
+  DEFAULT_MENU_ID,
+  DEFAULT_SLOT_DURATION_MINUTES,
   isScheduleDate,
   type AdminRepository,
   type DailyScheduleSummary,
@@ -53,7 +55,7 @@ function slotId(date: string, minutes: number): string {
 }
 
 export function createStoreAdmin({ getAdmin }: { getAdmin: () => AdminRepository }) {
-  async function registerSlots(tenantId: string, { date, time, durationMinutes = 30 }: SlotInput) {
+  async function registerSlots(tenantId: string, { date, time, durationMinutes = DEFAULT_SLOT_DURATION_MINUTES }: SlotInput) {
     assertTenantId(tenantId);
     parseDate(date);
     if (!Number.isInteger(durationMinutes) || durationMinutes < 15 || durationMinutes > 480) {
@@ -93,7 +95,7 @@ export function createStoreAdmin({ getAdmin }: { getAdmin: () => AdminRepository
     }
     const key = input.menuId ?? randomUUID();
     const suffix = key.startsWith('menu-') ? key.slice(5) : key;
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(suffix) || suffix === '_default_30m') {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(suffix) || suffix === DEFAULT_MENU_ID) {
       throw new StoreAdminError('invalid_menu_id', 'メニュー ID は安全な英数字・ハイフン・アンダースコアで指定してください。');
     }
     const menuId = `menu-${suffix}`;

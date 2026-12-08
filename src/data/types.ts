@@ -162,6 +162,20 @@ export function isDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }
 
+export const DEFAULT_SLOT_DURATION_MINUTES = 30;
+export const DEFAULT_MENU_ID = '_default_30m';
+export const DEFAULT_MENU_NAME = '通常予約（30分）';
+export const DEFAULT_MENU: Readonly<Menu> = Object.freeze({
+  name: DEFAULT_MENU_NAME,
+  durationMinutes: DEFAULT_SLOT_DURATION_MINUTES,
+});
+
+export function effectiveSlotDuration(slot: Pick<Slot, 'durationMinutes'> | undefined): number | undefined {
+  if (!slot) return undefined;
+  if (slot.durationMinutes === undefined) return DEFAULT_SLOT_DURATION_MINUTES;
+  return isDuration(slot.durationMinutes) ? slot.durationMinutes : undefined;
+}
+
 export function isBookableMenu(menu: Menu | undefined): menu is Menu {
   return menu !== undefined && menu.active !== false && isDuration(menu.durationMinutes);
 }
