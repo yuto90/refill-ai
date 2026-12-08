@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CloudTasksClient } from '@google-cloud/tasks';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import { DEFAULT_MENU_ID, DEFAULT_MENU_NAME } from '../dist/data/types.js';
 import { enqueueRefillNotify, refillTaskId } from '../dist/refill-task.js';
 import { createRefillNotifyHandler } from '../dist/routes/refill-notify.js';
 import { createCancelPrevention } from '../dist/services/cancel-prevention.js';
@@ -206,4 +207,79 @@ test('recognizes prior acceptance of a LINE retry key via the Messaging API', as
     },
   });
   await client.pushMessage(tenantId, 'user', [{ type: 'text', text: 'fixture' }], key);
+});
+
+test('refills undefined-duration slots for 30m and existing _default_30m waitlists after formal menus are added', async () => {
+  const store = createInMemoryFirestoreAdapter(now);
+  const startAt = new Date(+now() + 3_600_000);
+  const undefSlot = 'undef-slot';
+  await store.createSlot(tenantId, undefSlot, { startAt });
+  await store.claimOpenSlot(tenantId, undefSlot, 'cancelled-default', 'holder', DEFAULT_MENU_ID);
+  await store.createWaitlist(tenantId, 'wait-default', {
+    targetDate: '2026-01-02', userId: 'u-default', menuId: DEFAULT_MENU_ID, createdAt: new Date(+now() + 1),
+  });
+  await store.createWaitlist('salon-b', 'wait-other-tenant', {
+    targetDate: '2026-01-02', userId: 'u-other', menuId: DEFAULT_MENU_ID, createdAt: new Date(+now() + 1),
+  });
+
+  // Register formal menus after the _default_30m waitlist was created.
+  await store.createMenu(tenantId, 'cut-30', { name: 'カット30', durationMinutes: 30 });
+  await store.createMenu(tenantId, 'long-31', { name: 'カラー31', durationMinutes: 31 });
+  await store.createWaitlist(tenantId, 'wait-30', {
+    targetDate: '2026-01-02', userId: 'u-30', menuId: 'cut-30', createdAt: new Date(+now() + 2),
+  });
+  await store.createWaitlist(tenantId, 'wait-31', {
+    targetDate: '2026-01-02', userId: 'u-31', menuId: 'long-31', createdAt: new Date(+now() + 3),
+  });
+
+  await store.cancelReservation(tenantId, { reservationId: 'cancelled-default', userId: 'holder' });
+
+  const pushed = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store, now,
+    push: async (...args) => { pushed.push(args); },
+  });
+  await notify({ tenantId, slotId: undefSlot, reservationId: 'cancelled-default' });
+
+  assert.deepEqual(pushed.map(([tenant, user]) => [tenant, user]), [
+    [tenantId, 'u-default'],
+    [tenantId, 'u-30'],
+  ]);
+  assert.match(JSON.stringify(pushed[0][2][0]), new RegExp(`${DEFAULT_MENU_NAME}.*action=claim_slot&slotId=${undefSlot}&menuId=${DEFAULT_MENU_ID}`));
+
+  const replies = new Map();
+  const service = createCancelPrevention({
+    getSchedule: () => store,
+    now,
+    replyMessage: async (tenant, token, messages) => {
+      assert.equal(tenant, tenantId);
+      replies.set(token, messages[0].text);
+    },
+  });
+  const claim = (userId, menu) => service.handleEvent({
+    eventType: 'postback', userId, replyToken: userId,
+    postbackData: new URLSearchParams({ action: 'claim_slot', slotId: undefSlot, menuId: menu }).toString(),
+  }, { tenantId, eventId: userId }).then(() => replies.get(userId));
+
+  // 31m+ menu cannot claim the undefined-duration slot (effective 30m).
+  assert.match(await claim('u-31', 'long-31'), /受付は終了/);
+  // Existing _default_30m waitlist user claims the undefined-duration slot first-come.
+  assert.match(await claim('u-default', DEFAULT_MENU_ID), /予約が確定しました/);
+  assert.match(await claim('u-30', 'cut-30'), /先着で埋まってしまいました/);
+  const reservation = await store.findActiveReservationByUser(tenantId, 'u-default');
+  assert.deepEqual([reservation.slotId, reservation.menuId, reservation.menu.name], [
+    undefSlot, DEFAULT_MENU_ID, DEFAULT_MENU_NAME,
+  ]);
+  assert.equal((await store.getWaitlist(tenantId, 'wait-default')).status, 'converted');
+  assert.equal((await store.getWaitlist(tenantId, 'wait-30')).status, 'waiting');
+  assert.equal((await store.getWaitlist('salon-b', 'wait-other-tenant')).status, 'waiting');
+});
+
+test('skips refill dispatch for blocked slots', async () => {
+  const f = await fixture();
+  await f.register('u1', 1);
+  await f.store.setSlotBlocked(tenantId, slotId, true);
+  const notify = createWaitlistRefill({ getStore: f.getStore, now, push: () => assert.fail('blocked slot must not push') });
+  await notify(initial);
+  assert.equal(await f.store.getRefillDispatch(tenantId, refillTaskId(initial)), undefined);
 });

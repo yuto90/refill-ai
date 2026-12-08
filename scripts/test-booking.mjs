@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import test from 'node:test';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import { DEFAULT_MENU_ID, DEFAULT_MENU_NAME } from '../dist/data/types.js';
 import { lineReceiptTaskId } from '../dist/line-receipt.js';
 import { refillTaskId } from '../dist/refill-task.js';
 import { createLineWorker } from '../dist/routes/line-worker.js';
@@ -14,13 +15,14 @@ const tenantId = 'salon';
 const queue = 'fixture';
 const hash = (id) => createHash('sha256').update(id).digest('hex');
 
-async function fixture(t) {
+async function fixture(t, { withDefaultMenu = true, tenant = tenantId } = {}) {
   const secret = 'fixture-booking-secret';
-  const previous = process.env.LINE_TENANT_SECRET_SALON;
-  process.env.LINE_TENANT_SECRET_SALON = secret;
+  const envKey = 'LINE_TENANT_SECRET_' + tenant.toUpperCase().replaceAll('-', '_');
+  const previous = process.env[envKey];
+  process.env[envKey] = secret;
   t.after(() => {
-    if (previous === undefined) delete process.env.LINE_TENANT_SECRET_SALON;
-    else process.env.LINE_TENANT_SECRET_SALON = previous;
+    if (previous === undefined) delete process.env[envKey];
+    else process.env[envKey] = previous;
   });
   const store = createInMemoryFirestoreAdapter(now);
   const replies = new Map();
@@ -29,28 +31,30 @@ async function fixture(t) {
   const receipts = new Set();
   const worker = createLineWorker(queue, {
     getStore: () => store, now,
-    reply: async (tenant, token, messages) => {
-      assert.equal(tenant, tenantId);
+    reply: async (replyTenant, token, messages) => {
+      assert.equal(replyTenant, tenant);
       if (messages[0].text?.includes('」の予約が確定しました')) {
-        assert.ok(await store.getReservation(tenant, 'booking-' + hash(token)), 'commit before reply');
+        assert.ok(await store.getReservation(replyTenant, 'booking-' + hash(token)), 'commit before reply');
       }
       replies.set(token, messages);
     },
     push: async (...args) => { pushed.push(args); },
     enqueue: async (event) => { notifications.push(event); },
   });
-  const webhook = createWebhook(async (id, tenant) => {
-    assert.equal(tenant, tenantId);
+  const webhook = createWebhook(async (id, webhookTenant) => {
+    assert.equal(webhookTenant, tenant);
     receipts.add(id);
   }, () => store);
-  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  if (withDefaultMenu) {
+    await store.createMenu(tenant, 'cut', { name: 'カット', durationMinutes: 45 });
+  }
 
   const addSlot = (id, time = startAt, durationMinutes = 45) =>
-    store.createSlot(tenantId, id, { startAt: time, durationMinutes });
+    store.createSlot(tenant, id, { startAt: time, ...(durationMinutes !== undefined && { durationMinutes }) });
   const deliver = (eventId) => worker.request('/internal/line-receipt', {
     method: 'POST', headers: {
-      'X-CloudTasks-QueueName': queue, 'X-CloudTasks-TaskName': lineReceiptTaskId(eventId, tenantId),
-      'X-Refill-Tenant': tenantId, 'X-Refill-Event-Id': eventId,
+      'X-CloudTasks-QueueName': queue, 'X-CloudTasks-TaskName': lineReceiptTaskId(eventId, tenant),
+      'X-Refill-Tenant': tenant, 'X-Refill-Event-Id': eventId,
     },
   });
   const send = async (eventId, userId, data, date) => {
@@ -58,7 +62,7 @@ async function fixture(t) {
       webhookEventId: eventId, type: 'postback', replyToken: eventId, source: { userId },
       postback: { data, ...(date !== undefined && { params: { date } }) },
     }] });
-    assert.equal((await webhook.request('/webhook/line/' + tenantId, {
+    assert.equal((await webhook.request('/webhook/line/' + tenant, {
       method: 'POST', body, headers: { 'x-line-signature': createHmac('sha256', secret).update(body).digest('base64') },
     })).status, 200);
     assert.ok(receipts.has(eventId));
@@ -68,8 +72,8 @@ async function fixture(t) {
   };
   const notify = ({ slotId, reservationId }) => worker.request('/internal/refill-notify', {
     method: 'POST', headers: {
-      'X-CloudTasks-QueueName': queue, 'X-CloudTasks-TaskName': refillTaskId({ slotId, reservationId, tenantId }),
-      'X-Refill-Tenant': tenantId, 'X-Refill-Slot-Id': slotId, 'X-Refill-Reservation-Id': reservationId,
+      'X-CloudTasks-QueueName': queue, 'X-CloudTasks-TaskName': refillTaskId({ slotId, reservationId, tenantId: tenant }),
+      'X-Refill-Tenant': tenant, 'X-Refill-Slot-Id': slotId, 'X-Refill-Reservation-Id': reservationId,
     },
   });
   return { store, addSlot, send, deliver, notify, notifications, pushed };
@@ -166,4 +170,94 @@ test('rejects invalid dates, inactive or cross-tenant menus and invalid IDs, and
   const slots = actions(await f.send('slots', 'u', 'action=select_date&menuId=cut', targetDate));
   assert.equal(slots.filter(({ data }) => data.startsWith('action=confirm_booking')).length, 10);
   assert.match(slots.at(-1).data, /^action=join_waitlist/);
+});
+
+test('supports default 30m booking, full-day waitlist, cancel-refill cycle and migration when 0 menus exist', async (t) => {
+  const f = await fixture(t, { withDefaultMenu: false });
+  await f.addSlot('undef', startAt, undefined);
+  await f.addSlot('short-29', startAt, 29);
+  await f.addSlot('blocked', startAt, undefined);
+  await f.store.setSlotBlocked(tenantId, 'blocked', true);
+
+  // start_booking skips menu list and returns a datetimepicker for _default_30m with 通常予約（30分）.
+  const startMsg = await f.send('d-start', 'holder', 'action=start_booking');
+  assert.ok(startMsg.altText.includes(DEFAULT_MENU_NAME));
+  const [picker] = actions(startMsg);
+  assert.deepEqual(picker, {
+    label: '日付を選ぶ', type: 'datetimepicker', mode: 'date',
+    data: `action=select_date&menuId=${DEFAULT_MENU_ID}`,
+    initial: targetDate, min: targetDate, max: '2026-02-01',
+  });
+
+  // select_date offers undefined-duration slot, excludes 29m and blocked slots, and mentions 通常予約（30分）.
+  const dayMsg = await f.send('d-day', 'holder', picker.data, targetDate);
+  assert.ok(dayMsg.altText.includes(DEFAULT_MENU_NAME));
+  const dayActions = actions(dayMsg);
+  assert.deepEqual(dayActions.map(({ data }) => data), [
+    `action=confirm_booking&slotId=undef&menuId=${DEFAULT_MENU_ID}`,
+    `action=join_waitlist&menuId=${DEFAULT_MENU_ID}&targetDate=${targetDate}`,
+  ]);
+
+  // confirm_booking confirms 通常予約（30分） on the undefined-duration slot and enforces 1-per-person.
+  const confirmed = await f.send('d-book', 'holder', dayActions[0].data);
+  assert.match(confirmed.text, /2026\/01\/02.*10:00.*「通常予約（30分）」の予約が確定しました。/);
+  assert.match((await f.send('d-start-again', 'holder', 'action=start_booking')).text, /すでに予約.*変更・キャンセル/);
+
+  // Another user sees full day with 通常予約（30分） and joins waitlist with 通常予約（30分） confirmation.
+  const fullMsg = await f.send('d-full', 'waiter', picker.data, targetDate);
+  assert.ok(fullMsg.altText.includes(DEFAULT_MENU_NAME));
+  assert.match(fullMsg.altText, /満席/);
+  const [waitAction, retryPicker] = actions(fullMsg);
+  assert.equal(retryPicker.type, 'datetimepicker');
+  const joined = await f.send('d-wait', 'waiter', waitAction.data);
+  assert.ok(joined.text.includes(DEFAULT_MENU_NAME));
+  assert.match(joined.text, /LINEでお知らせ/);
+
+  // Formal menu added later: new _default_30m operations are rejected, while existing waitlist still refills & claims!
+  await f.store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 30 });
+  const [menuButton] = actions(await f.send('formal-start', 'newcomer', 'action=start_booking'));
+  assert.equal(menuButton.data, 'action=select_menu&menuId=cut');
+  for (const [i, [data, date]] of [
+    [`action=select_menu&menuId=${DEFAULT_MENU_ID}`, undefined],
+    [`action=select_date&menuId=${DEFAULT_MENU_ID}`, targetDate],
+    [`action=confirm_booking&slotId=undef&menuId=${DEFAULT_MENU_ID}`, undefined],
+    [`action=join_waitlist&menuId=${DEFAULT_MENU_ID}&targetDate=${targetDate}`, undefined],
+  ].entries()) {
+    assert.equal((await f.send('stale-' + i, 'newcomer', data, date)).text,
+      '選択したメニューまたは予約枠は現在受付できません。');
+  }
+
+  // Holder cancels their _default_30m reservation on the undefined-duration slot -> waiter gets 通常予約（30分） refill & claims.
+  const holderBookingId = 'booking-' + hash('d-book');
+  assert.match((await f.send('d-cancel', 'holder', `action=confirm_cancel&reservationId=${holderBookingId}`)).text, /キャンセルしました/);
+  assert.equal(f.notifications.length, 1);
+  assert.equal((await f.notify(f.notifications[0])).status, 204);
+  assert.deepEqual(f.pushed.map(([tenant, user]) => [tenant, user]), [[tenantId, 'waiter']]);
+  assert.match(JSON.stringify(f.pushed[0][2][0]), /通常予約（30分）/);
+  const [claimAction] = actions(f.pushed[0][2][0]);
+  assert.match((await f.send('d-claim', 'waiter', claimAction.data)).text, /予約が確定しました/);
+});
+
+test('does not fall back to default 30m when all registered menus are inactive, while another tenant with 0 menus still works', async (t) => {
+  const f = await fixture(t, { withDefaultMenu: false });
+  await f.store.createMenu(tenantId, 'paused', { name: '休止中', durationMinutes: 30, active: false });
+  await f.addSlot('open-slot', startAt, undefined);
+
+  assert.equal((await f.send('paused-start', 'u1', 'action=start_booking')).text, '現在受付中のメニューはありません。');
+  for (const [i, [data, date]] of [
+    [`action=select_menu&menuId=${DEFAULT_MENU_ID}`, undefined],
+    [`action=select_date&menuId=${DEFAULT_MENU_ID}`, targetDate],
+    [`action=confirm_booking&slotId=open-slot&menuId=${DEFAULT_MENU_ID}`, undefined],
+    [`action=join_waitlist&menuId=${DEFAULT_MENU_ID}&targetDate=${targetDate}`, undefined],
+  ].entries()) {
+    assert.equal((await f.send('paused-stale-' + i, 'u1', data, date)).text,
+      '選択したメニューまたは予約枠は現在受付できません。');
+  }
+
+  // Separate tenant with 0 menus uses default 30m independently.
+  const other = await fixture(t, { withDefaultMenu: false, tenant: 'other-salon' });
+  await other.addSlot('other-slot', startAt, undefined);
+  const otherStart = await other.send('other-start', 'u1', 'action=start_booking');
+  assert.ok(otherStart.altText.includes(DEFAULT_MENU_NAME));
+  assert.equal(actions(otherStart)[0].data, `action=select_date&menuId=${DEFAULT_MENU_ID}`);
 });
