@@ -1,13 +1,28 @@
+import { createHash } from 'node:crypto';
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   assertTenantId,
+  hasRefillLeadTime,
+  isBookableMenu,
+  isDuration,
+  isScheduleDate,
+  type BookingRepository,
+  refillTargetDate,
+  type RefillClaimResult,
+  type RefillDispatch,
   isScheduleDocumentId,
   type ClaimOpenSlotResult,
+  type Menu,
+  type OpenSlotOptions,
   type Reservation,
   type ReservationOwner,
   type ScheduleRepository,
   type Slot,
+  type StoredMenu,
+  type StoredWaitlist,
   type Waitlist,
+  type WaitlistMatchOptions,
+  type WaitlistRegistration,
   type WebhookEvent,
   type WebhookEventData,
 } from './types.js';
@@ -17,22 +32,29 @@ interface Collections {
   reservations: Reservation;
   slots: Slot;
   waitlists: Waitlist;
+  menus: Menu;
+  refillDispatches: RefillDispatch;
+  bookingGuards: { operationId: string };
 }
 
 type RecordData = Collections[keyof Collections];
 type Collection = keyof Collections;
 
-interface Transaction {
-  get(path: string): Promise<unknown>;
-  create(path: string, data: RecordData): void;
-  update(path: string, data: Partial<Slot> | Partial<Reservation>): void;
-  completeWebhookEvent(path: string, processedAt: Date): void;
-}
-
-interface Store {
+interface Reader {
   query<K extends Collection>(path: string, field: keyof Collections[K], value: string):
     Promise<{ id: string; data: Collections[K] }[]>;
   get(path: string): Promise<unknown>;
+}
+
+interface Transaction extends Reader {
+  set(path: string, data: Collections['bookingGuards']): void;
+  create(path: string, data: RecordData): void;
+  update(path: string, data: Partial<Slot> | Partial<Reservation> | Partial<Waitlist> | Partial<RefillDispatch>): void;
+  completeWebhookEvent(path: string, processedAt: Date): void;
+}
+
+interface Store extends Reader {
+  listMenus(path: string): Promise<StoredMenu[]>;
   create(path: string, data: RecordData): Promise<void>;
   runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T>;
 }
@@ -61,7 +83,23 @@ function readSlot(value: unknown): Slot | undefined {
   return startAt ? { ...data, startAt: asDate(startAt) } : data;
 }
 
-class TenantAdapter implements ScheduleRepository {
+function guardPath(tenantId: string, key: string[]) {
+  const id = createHash('sha256').update(JSON.stringify(key)).digest('hex');
+  return documentPath(tenantId, 'bookingGuards', id);
+}
+
+function isUpcoming(slot: Slot, now: Date) {
+  return slot.startAt === undefined || slot.startAt > now;
+}
+
+function readWaitlist(value: unknown): Waitlist | undefined {
+  const record = value as (Omit<Waitlist, 'createdAt'> & { createdAt?: Date | Timestamp }) | undefined;
+  if (!record) return undefined;
+  const { createdAt, ...data } = record;
+  return createdAt === undefined ? data : { ...data, createdAt: asDate(createdAt) };
+}
+
+class TenantAdapter implements ScheduleRepository, BookingRepository {
   constructor(private readonly store: Store, private readonly now: () => Date) {}
 
   async createWebhookEventOnce(
@@ -94,51 +132,265 @@ class TenantAdapter implements ScheduleRepository {
     slotId: string,
     reservationId: string,
     userId?: string,
+    menuId?: string,
   ): Promise<ClaimOpenSlotResult> {
     const slotPath = documentPath(tenantId, 'slots', slotId);
     const reservationPath = documentPath(tenantId, 'reservations', reservationId);
+    if (menuId !== undefined) documentPath(tenantId, 'menus', menuId);
 
     return this.store.runTransaction(async (transaction) => {
       const slot = await transaction.get(slotPath) as Slot | undefined;
       if (!slot) return { status: 'not_found' };
       if (slot.status !== 'open') return { status: 'already_taken' };
 
-      transaction.create(reservationPath, userId ? { slotId, userId, status: 'confirmed' } : { slotId });
+      transaction.create(reservationPath, {
+        slotId, ...(userId && { userId, status: 'confirmed' }), ...(menuId !== undefined && { menuId }),
+      });
       transaction.update(slotPath, { status: 'reserved' });
       return { status: 'reserved', reservationId };
     });
   }
 
-  async createSlot(tenantId: string, slotId: string, { startAt, label }: Omit<Slot, 'status'> = {}): Promise<void> {
-    await this.store.create(documentPath(tenantId, 'slots', slotId), {
-      status: 'open', ...(startAt && { startAt }), ...(label !== undefined && { label }),
+  async claimRefillSlot(
+    tenantId: string,
+    { slotId, reservationId, userId, menuId, leadMinutes }: {
+      slotId: string; reservationId: string; userId: string; menuId: string; leadMinutes?: number;
+    },
+  ): Promise<RefillClaimResult> {
+    const slotPath = documentPath(tenantId, 'slots', slotId);
+    const menuPath = documentPath(tenantId, 'menus', menuId);
+    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
+    const waitlistsPath = collectionPath(tenantId, 'waitlists');
+
+    return this.store.runTransaction(async (transaction) => {
+      const slot = readSlot(await transaction.get(slotPath));
+      if (!slot) return { status: 'not_found' };
+      const previous = await transaction.get(reservationPath) as Reservation | undefined;
+      if (previous?.status === 'confirmed' && previous.userId === userId &&
+        previous.slotId === slotId && previous.menuId === menuId && slot.startAt) {
+        return { status: 'reserved', startAt: slot.startAt };
+      }
+      if (slot.status !== 'open' || previous) return { status: 'already_taken' };
+      if (!hasRefillLeadTime(slot.startAt, this.now(), leadMinutes)) return { status: 'too_close' };
+
+      const menu = await transaction.get(menuPath) as Menu | undefined;
+      if (!isDuration(menu?.durationMinutes) || !isDuration(slot.durationMinutes) ||
+        menu.durationMinutes > slot.durationMinutes) return { status: 'duration_too_short' };
+
+      const waitlists = await transaction.query<'waitlists'>(waitlistsPath, 'userId', userId);
+      if (!hasRefillLeadTime(slot.startAt, this.now(), leadMinutes)) return { status: 'too_close' };
+      const targetDate = refillTargetDate(slot.startAt);
+      transaction.create(reservationPath, { slotId, userId, menuId, status: 'confirmed' });
+      transaction.update(slotPath, { status: 'reserved' });
+      for (const { id, data } of waitlists) {
+        if (data.userId === userId && data.status === 'waiting' && data.menuId === menuId &&
+          (data.slotId === slotId || data.targetDate === targetDate)) {
+          transaction.update(documentPath(tenantId, 'waitlists', id), { status: 'converted' });
+        }
+      }
+      return { status: 'reserved', startAt: slot.startAt };
     });
   }
 
-  async findActiveReservationByUser(tenantId: string, userId: string) {
-    const rows = await this.store.query<'reservations'>(collectionPath(tenantId, 'reservations'), 'userId', userId);
-    const confirmed = await Promise.all(rows.filter(({ data }) => data.status === 'confirmed')
+  async getRefillDispatch(tenantId: string, dispatchId: string): Promise<RefillDispatch | undefined> {
+    return this.readRefillDispatch(await this.store.get(documentPath(tenantId, 'refillDispatches', dispatchId)));
+  }
+
+  private readRefillDispatch(value: unknown): RefillDispatch | undefined {
+    const record = value as RefillDispatch | undefined;
+    if (!record) return undefined;
+    return {
+      ...record, leaseUntil: asDate(record.leaseUntil),
+      ...(record.dispatchedAt && { dispatchedAt: asDate(record.dispatchedAt) }),
+    };
+  }
+
+  async acquireRefillDispatch(
+    tenantId: string, dispatchId: string, initial: Pick<RefillDispatch, 'slotId' | 'cancelledReservationId' | 'recipients'>,
+  ): Promise<RefillDispatch | 'busy' | 'complete'> {
+    const path = documentPath(tenantId, 'refillDispatches', dispatchId);
+    return this.store.runTransaction(async (transaction) => {
+      const current = this.readRefillDispatch(await transaction.get(path));
+      if (current?.dispatchedAt) return 'complete';
+      const now = this.now();
+      if (current && current.leaseUntil > now) return 'busy';
+      const leaseUntil = new Date(now.getTime() + 25_000);
+      const dispatch = {
+        ...(current ?? { ...initial, notifiedUserIds: [], failedUserIds: [] }),
+        leaseUntil,
+      };
+      if (current) transaction.update(path, { leaseUntil });
+      else transaction.create(path, dispatch);
+      return dispatch;
+    });
+  }
+
+  async updateRefillDispatch(
+    tenantId: string, dispatchId: string, leaseUntil: Date,
+    update: { userId: string; failed: boolean } | { complete: true },
+  ): Promise<void> {
+    const path = documentPath(tenantId, 'refillDispatches', dispatchId);
+    await this.store.runTransaction(async (transaction) => {
+      const dispatch = this.readRefillDispatch(await transaction.get(path));
+      const now = this.now();
+      if (!dispatch || dispatch.dispatchedAt || dispatch.leaseUntil.getTime() !== leaseUntil.getTime() ||
+        leaseUntil <= now) throw new Error('Refill dispatch lease expired');
+      if ('complete' in update) {
+        transaction.update(path, { dispatchedAt: now });
+      } else {
+        const field = update.failed ? 'failedUserIds' : 'notifiedUserIds';
+        if (!dispatch[field].includes(update.userId)) {
+          transaction.update(path, { [field]: [...dispatch[field], update.userId] });
+        }
+      }
+    });
+  }
+
+  async createMenu(tenantId: string, menuId: string, { name, durationMinutes, active }: Menu): Promise<void> {
+    const path = documentPath(tenantId, 'menus', menuId);
+    if (typeof name !== 'string' || !name.trim()) throw new TypeError('Menu name must not be empty');
+    if (!isDuration(durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
+    await this.store.create(path, { name, durationMinutes, ...(active !== undefined && { active }) });
+  }
+
+  async getMenu(tenantId: string, menuId: string): Promise<Menu | undefined> {
+    return await this.store.get(documentPath(tenantId, 'menus', menuId)) as Menu | undefined;
+  }
+
+  async listMenus(tenantId: string): Promise<StoredMenu[]> {
+    const menus = await this.store.listMenus(collectionPath(tenantId, 'menus'));
+    return menus.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async createSlot(
+    tenantId: string, slotId: string, { startAt, label, durationMinutes }: Omit<Slot, 'status'> = {},
+  ): Promise<void> {
+    const path = documentPath(tenantId, 'slots', slotId);
+    if (durationMinutes !== undefined && !isDuration(durationMinutes)) {
+      throw new TypeError('durationMinutes must be a positive integer');
+    }
+    await this.store.create(path, {
+      status: 'open', ...(startAt && { startAt }), ...(label !== undefined && { label }),
+      ...(durationMinutes !== undefined && { durationMinutes }),
+    });
+  }
+
+  async findActiveReservationByUser(tenantId: string, userId: string, reservationId?: string) {
+    return this.findReservation(tenantId, userId, reservationId, false);
+  }
+
+  async findUpcomingReservationByUser(tenantId: string, userId: string) {
+    return this.findReservation(tenantId, userId, undefined, true);
+  }
+
+  private async confirmedReservations(reader: Reader, tenantId: string, userId: string, reservationId?: string) {
+    const rows = await reader.query<'reservations'>(collectionPath(tenantId, 'reservations'), 'userId', userId);
+    const confirmed = await Promise.all(rows.filter(({ id, data }) =>
+      data.userId === userId && data.status === 'confirmed' && isScheduleDocumentId(data.slotId) &&
+      (reservationId === undefined || id === reservationId))
       .map(async ({ id, data }) => {
-        const slot = await this.getSlot(tenantId, data.slotId);
+        const slot = readSlot(await reader.get(documentPath(tenantId, 'slots', data.slotId)));
         return slot?.status === 'reserved' ? { ...data, id, slot } : undefined;
       }));
-    const now = this.now().getTime();
-    return confirmed.filter((row) => row !== undefined).sort((a, b) => {
+    return confirmed.filter((row) => row !== undefined);
+  }
+
+  private async findReservation(tenantId: string, userId: string, reservationId: string | undefined, upcomingOnly: boolean) {
+    const confirmed = await this.confirmedReservations(this.store, tenantId, userId, reservationId);
+    const currentTime = this.now();
+    const now = currentTime.getTime();
+    const reservation = confirmed.filter(({ slot }) => !upcomingOnly || isUpcoming(slot, currentTime)).sort((a, b) => {
       const first = a.slot.startAt?.getTime() ?? Number.POSITIVE_INFINITY;
       const second = b.slot.startAt?.getTime() ?? Number.POSITIVE_INFINITY;
       return Number(first < now) - Number(second < now)
         || (first < now && second < now ? second - first : first - second)
         || a.id.localeCompare(b.id);
     })[0];
+    if (!reservation || !isScheduleDocumentId(reservation.menuId)) return reservation;
+    const menu = await this.getMenu(tenantId, reservation.menuId);
+    return menu && isDuration(menu.durationMinutes) ? { ...reservation, menu } : reservation;
   }
 
-  async listOpenSlots(tenantId: string, { after, limit }: { after: Date; limit: number }) {
+  async listOpenSlots(tenantId: string, { after, limit, minDurationMinutes, targetDate }: OpenSlotOptions) {
     const rows = await this.store.query<'slots'>(collectionPath(tenantId, 'slots'), 'status', 'open');
     return rows.flatMap(({ id, data }) => {
       const slot = readSlot(data);
-      return slot?.startAt && slot.startAt > after ? [{ ...slot, id, startAt: slot.startAt }] : [];
+      if (minDurationMinutes !== undefined &&
+        !(typeof slot?.durationMinutes === 'number' && slot.durationMinutes >= minDurationMinutes &&
+          (targetDate === undefined || isDuration(slot.durationMinutes)))) return [];
+      return slot?.startAt && slot.startAt > after &&
+        (targetDate === undefined || refillTargetDate(slot.startAt) === targetDate) ? [{ ...slot, id, startAt: slot.startAt }] : [];
     }).sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.id.localeCompare(b.id))
       .slice(0, Math.max(0, limit));
+  }
+
+  async bookOpenSlot(
+    tenantId: string, { reservationId, userId, slotId, menuId }: ReservationOwner & { slotId: string; menuId: string },
+  ): ReturnType<BookingRepository['bookOpenSlot']> {
+    const slotPath = documentPath(tenantId, 'slots', slotId);
+    const menuPath = documentPath(tenantId, 'menus', menuId);
+    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
+    const guard = guardPath(tenantId, ['reservation', userId]);
+
+    return this.store.runTransaction(async (transaction) => {
+      // A point read and write also serialize concurrent attempts when the user query starts empty.
+      await transaction.get(guard);
+      const previous = await transaction.get(reservationPath) as Reservation | undefined;
+      if (!userId || (previous && (previous.userId !== userId || previous.menuId !== menuId))) {
+        return { status: 'not_found' };
+      }
+      if (previous?.bookedStartAt) return { status: 'reserved', startAt: asDate(previous.bookedStartAt) };
+
+      const slot = readSlot(await transaction.get(slotPath));
+      if (!slot?.startAt) return { status: 'not_found' };
+      if (previous?.status === 'confirmed' && previous.slotId === slotId) {
+        return { status: 'reserved', startAt: slot.startAt };
+      }
+      const confirmed = await this.confirmedReservations(transaction, tenantId, userId);
+      const menu = await transaction.get(menuPath) as Menu | undefined;
+      const now = this.now();
+      if (confirmed.some(({ slot }) => isUpcoming(slot, now))) return { status: 'already_has_reservation' };
+      if (previous || slot.status !== 'open' || !(slot.startAt > now)) return { status: 'already_taken' };
+      if (!isBookableMenu(menu)) return { status: 'not_found' };
+      if (!isDuration(slot.durationMinutes) || slot.durationMinutes < menu.durationMinutes) {
+        return { status: 'duration_too_short' };
+      }
+      transaction.set(guard, { operationId: reservationId });
+      transaction.create(reservationPath, { slotId, userId, menuId, status: 'confirmed', bookedStartAt: slot.startAt });
+      transaction.update(slotPath, { status: 'reserved' });
+      return { status: 'reserved', startAt: slot.startAt };
+    });
+  }
+
+  async registerWaitlist(
+    tenantId: string, { waitlistId, targetDate, userId, menuId }: {
+      waitlistId: string; targetDate: string; userId: string; menuId: string;
+    },
+  ): ReturnType<BookingRepository['registerWaitlist']> {
+    const path = documentPath(tenantId, 'waitlists', waitlistId);
+    const menuPath = documentPath(tenantId, 'menus', menuId);
+    const waitlists = collectionPath(tenantId, 'waitlists');
+    const guard = guardPath(tenantId, ['waitlist', userId, menuId, targetDate]);
+
+    return this.store.runTransaction(async (transaction) => {
+      if (!isScheduleDate(targetDate)) return { status: 'invalid_date' };
+      await transaction.get(guard);
+      const previous = await transaction.get(path) as Waitlist | undefined;
+      const rows = await transaction.query<'waitlists'>(waitlists, 'userId', userId);
+      const menu = await transaction.get(menuPath) as Menu | undefined;
+      const createdAt = this.now();
+      if (targetDate < refillTargetDate(createdAt)) return { status: 'invalid_date' };
+      if (!userId || !isBookableMenu(menu)) return { status: 'not_found' };
+      const matches = (data: Waitlist) =>
+        data.userId === userId && data.targetDate === targetDate && data.menuId === menuId;
+      if ((previous && matches(previous)) || rows.some(({ data }) => data.status === 'waiting' && matches(data))) {
+        return { status: 'already_waiting' };
+      }
+      if (previous) return { status: 'not_found' };
+      transaction.set(guard, { operationId: waitlistId });
+      transaction.create(path, { targetDate, userId, menuId, status: 'waiting', createdAt });
+      return { status: 'registered' };
+    });
   }
 
   async rescheduleReservation(
@@ -160,6 +412,16 @@ class TenantAdapter implements ScheduleRepository {
         return { status: 'rescheduled', slot };
       }
       if (newSlot.status !== 'open' || newSlot.startAt <= this.now()) return { status: 'already_taken' };
+
+      if (reservation.menuId !== undefined) {
+        const menu = isScheduleDocumentId(reservation.menuId)
+          ? await transaction.get(documentPath(tenantId, 'menus', reservation.menuId)) as Menu | undefined
+          : undefined;
+        if (!isDuration(menu?.durationMinutes) ||
+          !(typeof newSlot.durationMinutes === 'number' && newSlot.durationMinutes >= menu.durationMinutes)) {
+          return { status: 'duration_too_short' };
+        }
+      }
 
       const oldPath = documentPath(tenantId, 'slots', reservation.slotId);
       const oldSlot = readSlot(await transaction.get(oldPath));
@@ -191,10 +453,46 @@ class TenantAdapter implements ScheduleRepository {
     });
   }
 
-  async createWaitlist(tenantId: string, waitlistId: string, slotId: string): Promise<void> {
+  async createWaitlist(tenantId: string, waitlistId: string, registration: string | WaitlistRegistration): Promise<void> {
     const path = documentPath(tenantId, 'waitlists', waitlistId);
-    documentPath(tenantId, 'slots', slotId);
-    await this.store.create(path, { slotId });
+    if (typeof registration === 'string') {
+      documentPath(tenantId, 'slots', registration);
+      await this.store.create(path, { slotId: registration });
+      return;
+    }
+    const { slotId, targetDate, userId, menuId, status = 'waiting', createdAt = this.now() } = registration;
+    if (slotId === undefined && targetDate === undefined) throw new TypeError('A slotId or targetDate is required');
+    if (slotId !== undefined) documentPath(tenantId, 'slots', slotId);
+    if (menuId !== undefined) documentPath(tenantId, 'menus', menuId);
+    if (targetDate !== undefined && !isScheduleDate(targetDate)) throw new TypeError('Invalid targetDate');
+    await this.store.create(path, {
+      status, createdAt,
+      ...(slotId !== undefined && { slotId }), ...(targetDate !== undefined && { targetDate }),
+      ...(userId !== undefined && { userId }), ...(menuId !== undefined && { menuId }),
+    });
+  }
+
+  async listMatchingWaitlists(
+    tenantId: string, { slotId, targetDate, slotDurationMinutes, excludeUserId, limit }: WaitlistMatchOptions,
+  ): Promise<StoredWaitlist[]> {
+    const rows = await this.store.query<'waitlists'>(collectionPath(tenantId, 'waitlists'), 'status', 'waiting');
+    const candidates = rows.flatMap(({ id, data }) => {
+      const record = readWaitlist(data);
+      return record && isScheduleDocumentId(record.menuId) &&
+        (record.slotId === slotId || record.targetDate === targetDate) &&
+        (excludeUserId === undefined || record.userId !== excludeUserId)
+        ? [{ ...record, id, menuId: record.menuId }]
+        : [];
+    });
+    const menuIds = new Set(candidates.map(({ menuId }) => menuId));
+    const eligibleMenus = new Set(await Promise.all([...menuIds].map(async (id) => {
+      const menu = await this.getMenu(tenantId, id);
+      return isDuration(menu?.durationMinutes) && menu.durationMinutes <= slotDurationMinutes ? id : undefined;
+    })));
+    return candidates.filter(({ menuId }) => eligibleMenus.has(menuId))
+      .sort((a, b) => (a.createdAt?.getTime() ?? Infinity) - (b.createdAt?.getTime() ?? Infinity)
+        || a.id.localeCompare(b.id))
+      .slice(0, Math.max(0, limit ?? candidates.length));
   }
 
   async getWebhookEvent(tenantId: string, eventId: string): Promise<WebhookEvent | undefined> {
@@ -222,13 +520,15 @@ class TenantAdapter implements ScheduleRepository {
   }
 
   async getReservation(tenantId: string, reservationId: string): Promise<Reservation | undefined> {
-    return await this.store.get(documentPath(tenantId, 'reservations', reservationId)) as
+    const reservation = await this.store.get(documentPath(tenantId, 'reservations', reservationId)) as
       Reservation | undefined;
+    return reservation?.bookedStartAt
+      ? { ...reservation, bookedStartAt: asDate(reservation.bookedStartAt) }
+      : reservation;
   }
 
   async getWaitlist(tenantId: string, waitlistId: string): Promise<Waitlist | undefined> {
-    return await this.store.get(documentPath(tenantId, 'waitlists', waitlistId)) as
-      Waitlist | undefined;
+    return readWaitlist(await this.store.get(documentPath(tenantId, 'waitlists', waitlistId)));
   }
 }
 
@@ -239,6 +539,10 @@ export function createFirestoreAdapter(
   now = () => new Date(),
 ): FirestoreAdapter {
   return new TenantAdapter({
+    async listMenus(path) {
+      const snapshot = await firestore.collection(path).get();
+      return snapshot.docs.map((doc) => ({ ...doc.data() as Menu, id: doc.id }));
+    },
     async query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
       const snapshot = await firestore.collection(path).where(String(field), '==', value).get();
       return snapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() as Collections[K] }));
@@ -251,6 +555,14 @@ export function createFirestoreAdapter(
     },
     runTransaction(operation) {
       return firestore.runTransaction((transaction) => operation({
+        async query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
+          const query = firestore.collection(path).where(String(field), '==', value);
+          const snapshot = await transaction.get(query);
+          return snapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() as Collections[K] }));
+        },
+        set(path, data) {
+          transaction.set(firestore.doc(path), data);
+        },
         async get(path) {
           return (await transaction.get(firestore.doc(path))).data();
         },
@@ -274,10 +586,24 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
   const records = new Map<string, RecordData>();
   let tail = Promise.resolve();
 
+  async function query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
+    const prefix = path + '/';
+    return [...records].flatMap(([key, record]) => {
+      const data = record as Collections[K];
+      return key.startsWith(prefix) && data[field] === value
+        ? [{ id: key.slice(prefix.length), data: structuredClone(data) }]
+        : [];
+    });
+  }
+
   function runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T> {
     const result = tail.then(async () => {
       const pending = new Map<string, RecordData>();
       const value = await operation({
+        query,
+        set(path, data) {
+          pending.set(path, structuredClone(data));
+        },
         async get(path) {
           return structuredClone(records.get(path));
         },
@@ -303,15 +629,13 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
   }
 
   return new TenantAdapter({
-    async query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
+    async listMenus(path) {
       const prefix = path + '/';
-      return [...records].flatMap(([key, record]) => {
-        const data = record as Collections[K];
-        return key.startsWith(prefix) && data[field] === value
-          ? [{ id: key.slice(prefix.length), data: structuredClone(data) }]
-          : [];
-      });
+      return [...records].flatMap(([key, data]) => key.startsWith(prefix)
+        ? [{ ...structuredClone(data as Menu), id: key.slice(prefix.length) }]
+        : []);
     },
+    query,
     async get(path) {
       return structuredClone(records.get(path));
     },

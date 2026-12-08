@@ -25,12 +25,18 @@ async function fixture() {
 
   return {
     ...service, store, replies, cancelled,
-    async reserve() {
-      await store.createSlot(tenantId, 'original', { startAt: new Date('2026-10-01T01:00:00Z') });
-      await store.claimOpenSlot(tenantId, 'original', reservationId, userId);
+    async reserve(durationMinutes) {
+      const menuId = durationMinutes === undefined ? undefined : 'menu';
+      if (menuId) await store.createMenu(tenantId, menuId, { name: 'Fixture menu', durationMinutes });
+      await store.createSlot(tenantId, 'original', {
+        startAt: new Date('2026-10-01T01:00:00Z'), durationMinutes,
+      });
+      await store.claimOpenSlot(tenantId, 'original', reservationId, userId, menuId);
     },
-    async open(id, hour) {
-      await store.createSlot(tenantId, id, { startAt: new Date(Date.UTC(2026, 9, 1, hour)), label: id });
+    async open(id, hour, durationMinutes) {
+      await store.createSlot(tenantId, id, {
+        startAt: new Date(Date.UTC(2026, 9, 1, hour)), label: id, durationMinutes,
+      });
     },
     async event(data, event = {}, tenant = tenantId) {
       await service.handleEvent({ eventType: 'postback', userId, replyToken, postbackData: data, ...event }, {
@@ -98,6 +104,36 @@ test('replies with an apology and current alternatives when another booking wins
   assert.deepEqual(buttons(flex).map(({ data }) => data), [
     postback('reschedule', { slotId: 'remaining' }), confirm,
   ]);
+});
+
+test('filters the initial offer and both retry offers by the selected reservation menu duration', async () => {
+  const f = await fixture();
+  await f.reserve(60);
+  await f.open('short', 2, 30);
+  await f.open('legacy', 3);
+  await f.open('taken', 4, 60);
+  await f.open('fit', 5, 90);
+  const move = (slotId) => postback('reschedule', { slotId });
+  const offered = (flex) => buttons(flex).map(({ data }) => data);
+
+  const [initial] = await f.event(start);
+  assert.deepEqual(offered(initial), [move('taken'), move('fit'), confirm]);
+
+  // A second reservation for the same user must not change the duration
+  // used when retrying a postback for the first reservation.
+  await f.store.createSlot(tenantId, 'earlier', { startAt: new Date('2026-10-01T00:30:00Z') });
+  await f.store.claimOpenSlot(tenantId, 'earlier', 'other-reservation', userId);
+  const [shortNotice, shortRetry] = await f.event(move('short'));
+  assert.match(shortNotice.text, /時間が足りません/);
+  assert.deepEqual(offered(shortRetry), [move('taken'), move('fit'), confirm]);
+  assert.equal((await f.store.getReservation(tenantId, reservationId)).slotId, 'original');
+  assert.equal((await f.store.getSlot(tenantId, 'short')).status, 'open');
+
+  await f.store.claimOpenSlot(tenantId, 'taken', 'other-booking', 'other-user');
+  const [takenNotice, takenRetry] = await f.event(move('taken'));
+  assert.match(takenNotice.text, /埋まって/);
+  assert.deepEqual(offered(takenRetry), [move('fit'), confirm]);
+  assert.match((await f.event(move('fit')))[0].text, /予約を変更しました/);
 });
 
 test('cancels a booking once, releases the original slot and invokes the hook once', async () => {

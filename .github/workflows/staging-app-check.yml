@@ -23,7 +23,7 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/test-smoke-worker.mjs scripts/test-line-receipts.mjs scripts/test-firestore-adapter.mjs scripts/test-line-messaging.mjs scripts/test-cancel-prevention.mjs
+      - run: node --test scripts/test-smoke-worker.mjs scripts/test-line-receipts.mjs scripts/test-firestore-adapter.mjs scripts/test-line-messaging.mjs scripts/test-cancel-prevention.mjs scripts/test-waitlist-refill.mjs scripts/test-booking.mjs
 
       - name: Check health and LINE webhook signatures over HTTP
         env:
@@ -43,4 +43,5 @@ jobs:
             exit 1
           fi
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/smoke")" == 404 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/refill-notify")" == 404 ]]
           node scripts/verify-staging-webhook.mjs "http://127.0.0.1:$PORT"
