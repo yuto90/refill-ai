@@ -37,7 +37,7 @@ export interface StoredMenu extends Menu {
 }
 
 export interface Slot {
-  status: 'open' | 'reserved';
+  status: 'open' | 'reserved' | 'blocked';
   startAt?: Date;
   label?: string;
   durationMinutes?: number;
@@ -89,6 +89,32 @@ export type ClaimOpenSlotResult =
 export interface ScheduledSlot extends Slot {
   id: string;
   startAt: Date;
+}
+
+export interface DailyReservation extends Reservation {
+  id: string;
+  startAt: Date;
+  menuName: string;
+}
+
+export interface DailyScheduleSummary {
+  targetDate: string;
+  slots: ScheduledSlot[];
+  reservations: DailyReservation[];
+  waitingCount: number;
+}
+
+export type MenuActiveResult = { status: 'updated'; menu: Menu } | { status: 'not_found' };
+export type CreateSlotResult = { status: 'created' | 'exists' };
+export type SetSlotBlockedResult = { status: 'updated' | 'unchanged' | 'reserved' | 'not_found' };
+
+export interface AdminRepository {
+  createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu): Promise<{ status: 'created' | 'exists' }>;
+  setMenuActive(tenantId: string, menuId: string, active: boolean): Promise<MenuActiveResult>;
+  createSlotIfAbsent(tenantId: string, slotId: string, slot: Omit<Slot, 'status'>): Promise<CreateSlotResult>;
+  setSlotBlocked(tenantId: string, slotId: string, blocked: boolean): Promise<SetSlotBlockedResult>;
+  listSlotsByDate(tenantId: string, targetDate: string): Promise<ScheduledSlot[]>;
+  getDailyScheduleSummary(tenantId: string, targetDate: string): Promise<DailyScheduleSummary>;
 }
 
 export interface ActiveReservation extends Reservation {
