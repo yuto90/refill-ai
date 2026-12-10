@@ -37,7 +37,7 @@ export interface StoredMenu extends Menu {
 }
 
 export interface Slot {
-  status: 'open' | 'reserved';
+  status: 'open' | 'reserved' | 'blocked';
   startAt?: Date;
   label?: string;
   durationMinutes?: number;
@@ -91,6 +91,32 @@ export interface ScheduledSlot extends Slot {
   startAt: Date;
 }
 
+export interface DailyReservation extends Reservation {
+  id: string;
+  startAt: Date;
+  menuName: string;
+}
+
+export interface DailyScheduleSummary {
+  targetDate: string;
+  slots: ScheduledSlot[];
+  reservations: DailyReservation[];
+  waitingCount: number;
+}
+
+export type MenuActiveResult = { status: 'updated'; menu: Menu } | { status: 'not_found' };
+export type CreateSlotResult = { status: 'created' | 'exists' };
+export type SetSlotBlockedResult = { status: 'updated' | 'unchanged' | 'reserved' | 'not_found' };
+
+export interface AdminRepository {
+  createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu): Promise<{ status: 'created' | 'exists' }>;
+  setMenuActive(tenantId: string, menuId: string, active: boolean): Promise<MenuActiveResult>;
+  createSlotIfAbsent(tenantId: string, slotId: string, slot: Omit<Slot, 'status'>): Promise<CreateSlotResult>;
+  setSlotBlocked(tenantId: string, slotId: string, blocked: boolean): Promise<SetSlotBlockedResult>;
+  listSlotsByDate(tenantId: string, targetDate: string): Promise<ScheduledSlot[]>;
+  getDailyScheduleSummary(tenantId: string, targetDate: string): Promise<DailyScheduleSummary>;
+}
+
 export interface ActiveReservation extends Reservation {
   id: string;
   slot: Slot;
@@ -134,6 +160,20 @@ export function isScheduleDate(value: unknown): value is string {
 
 export function isDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+export const DEFAULT_SLOT_DURATION_MINUTES = 30;
+export const DEFAULT_MENU_ID = '_default_30m';
+export const DEFAULT_MENU_NAME = '通常予約（30分）';
+export const DEFAULT_MENU: Readonly<Menu> = Object.freeze({
+  name: DEFAULT_MENU_NAME,
+  durationMinutes: DEFAULT_SLOT_DURATION_MINUTES,
+});
+
+export function effectiveSlotDuration(slot: Pick<Slot, 'durationMinutes'> | undefined): number | undefined {
+  if (!slot) return undefined;
+  if (slot.durationMinutes === undefined) return DEFAULT_SLOT_DURATION_MINUTES;
+  return isDuration(slot.durationMinutes) ? slot.durationMinutes : undefined;
 }
 
 export function isBookableMenu(menu: Menu | undefined): menu is Menu {

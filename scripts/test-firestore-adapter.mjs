@@ -5,6 +5,14 @@ import {
   createFirestoreAdapter,
   createInMemoryFirestoreAdapter,
 } from '../dist/data/firestore-adapter.js';
+import {
+  DEFAULT_MENU,
+  DEFAULT_MENU_ID,
+  DEFAULT_MENU_NAME,
+  DEFAULT_SLOT_DURATION_MINUTES,
+  effectiveSlotDuration,
+  isScheduleDocumentId,
+} from '../dist/data/types.js';
 
 function mockFirestore() {
   let records = new Map();
@@ -199,6 +207,12 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         getReservation: ['reservation'],
         getWaitlist: ['wait'],
         createMenu: ['menu', { name: 'Cut', durationMinutes: 30 }],
+        createMenuIfAbsent: ['menu', { name: 'Cut', durationMinutes: 30 }],
+        setMenuActive: ['menu', true],
+        createSlotIfAbsent: ['slot', {}],
+        setSlotBlocked: ['slot', true],
+        listSlotsByDate: ['2026-01-02'],
+        getDailyScheduleSummary: ['2026-01-02'],
         getMenu: ['menu'],
         listMenus: [],
         listMatchingWaitlists: [{ slotId: 'slot', targetDate: '2026-01-02', slotDurationMinutes: 30 }],
@@ -267,6 +281,72 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       assert.equal(await adapter.getReservation('salon-a', 'r4'), undefined);
     });
 
+    await t.test('implements tenant scoped admin mutations, JST summaries and blocked slot isolation', async () => {
+      const tenant = 'admin-store';
+      const startAt = new Date('2026-01-02T00:00:00Z');
+      assert.deepEqual(await adapter.createMenuIfAbsent(tenant, 'menu-cut', {
+        name: 'Cut', durationMinutes: 30, active: true,
+      }), { status: 'created' });
+      assert.deepEqual(await adapter.createMenuIfAbsent(tenant, 'menu-cut', {
+        name: 'Replacement', durationMinutes: 60,
+      }), { status: 'exists' });
+      assert.deepEqual(await adapter.getMenu(tenant, 'menu-cut'), {
+        name: 'Cut', durationMinutes: 30, active: true,
+      });
+      assert.deepEqual(await adapter.setMenuActive(tenant, 'menu-cut', false), {
+        status: 'updated', menu: { name: 'Cut', durationMinutes: 30, active: false },
+      });
+      assert.deepEqual(await adapter.setMenuActive(tenant, 'missing', true), { status: 'not_found' });
+      assert.equal(await adapter.getMenu('other-store', 'menu-cut'), undefined);
+
+      for (const [id, at] of [
+        ['late', new Date(+startAt + 3_600_000)], ['early', startAt], ['same-time-b', startAt],
+      ]) assert.deepEqual(await adapter.createSlotIfAbsent(tenant, id, { startAt: at, durationMinutes: 30 }), { status: 'created' });
+      await adapter.claimOpenSlot(tenant, 'late', 'admin-reservation', 'admin-user', 'menu-cut');
+      assert.deepEqual(await adapter.createSlotIfAbsent(tenant, 'late', { startAt, durationMinutes: 90 }), { status: 'exists' });
+      assert.equal((await adapter.getSlot(tenant, 'late')).status, 'reserved');
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'early', true), { status: 'updated' });
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'early', true), { status: 'unchanged' });
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'early', false), { status: 'updated' });
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'missing', true), { status: 'not_found' });
+      assert.deepEqual(await adapter.setSlotBlocked(tenant, 'late', true), { status: 'reserved' });
+      await adapter.createSlot(tenant, 'default-slot', {
+        startAt: new Date(+startAt + 4 * 3_600_000), durationMinutes: 30,
+      });
+      await adapter.claimOpenSlot(tenant, 'default-slot', 'default-reservation', 'default-user', '_default_30m');
+      await adapter.createWaitlist(tenant, 'daily-wait', { targetDate: '2026-01-02', status: 'waiting' });
+      const summary = await adapter.getDailyScheduleSummary(tenant, '2026-01-02');
+      assert.deepEqual(summary.slots.map(({ id }) => id), ['early', 'same-time-b', 'late', 'default-slot']);
+      assert.equal(summary.reservations[0].id, 'admin-reservation');
+      assert.equal(summary.reservations[0].startAt.getTime(), +startAt + 3_600_000);
+      assert.equal(summary.reservations[0].menuName, 'Cut');
+      assert.equal(summary.reservations[1].menuName, '通常予約（30分）');
+      assert.equal(summary.waitingCount, 1);
+      assert.deepEqual(await adapter.listSlotsByDate('other-store', '2026-01-02'), []);
+
+      await adapter.createMenu(tenant, 'booking-menu', { name: 'Booking', durationMinutes: 30 });
+      await adapter.createSlot(tenant, 'blocked-book', { startAt: new Date(+startAt + 2 * 3_600_000), durationMinutes: 30 });
+      await adapter.setSlotBlocked(tenant, 'blocked-book', true);
+      assert.ok(!(await adapter.listOpenSlots(tenant, {
+        after: currentTime, targetDate: '2026-01-02', limit: 10,
+      })).some(({ id }) => id === 'blocked-book'));
+      assert.equal((await adapter.bookOpenSlot(tenant, {
+        reservationId: 'blocked-booking', userId: 'book-user', slotId: 'blocked-book', menuId: 'booking-menu',
+      })).status, 'already_taken');
+      assert.equal((await adapter.claimRefillSlot(tenant, {
+        slotId: 'blocked-book', reservationId: 'blocked-refill', userId: 'refill-user', menuId: 'booking-menu',
+      })).status, 'already_taken');
+      await adapter.createSlot(tenant, 'reschedule-origin', {
+        startAt: new Date(+startAt + 5 * 3_600_000), durationMinutes: 30,
+      });
+      await adapter.claimOpenSlot(tenant, 'reschedule-origin', 'blocked-reschedule', 'reschedule-user');
+      assert.equal((await adapter.rescheduleReservation(tenant, {
+        reservationId: 'blocked-reschedule', userId: 'reschedule-user', newSlotId: 'blocked-book',
+      })).status, 'already_taken');
+      assert.equal(await adapter.getReservation(tenant, 'blocked-booking'), undefined);
+      assert.equal(await adapter.getReservation(tenant, 'blocked-refill'), undefined);
+    });
+
     await t.test('queries tenant schedules and commits only one concurrent reschedule', async () => {
       const tenant = 'schedule';
       const first = new Date('2026-01-02T08:00:00Z');
@@ -310,7 +390,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         for (const path of firestore.paths) {
-          assert.match(path, /^tenants\/(?:salon-[ab]|schedule|other)\/(webhookEvents|reservations|slots|waitlists)\/[^/]+$/);
+          assert.match(path, /^tenants\/(?:salon-[ab]|schedule|other|other-store|admin-store)\/(webhookEvents|reservations|slots|waitlists|menus|bookingGuards)\/[^/]+$/);
         }
         for (const collection of ['webhookEvents', 'reservations', 'slots', 'waitlists']) {
           assert.ok([...firestore.paths].some((path) => path.startsWith(`tenants/salon-a/${collection}/`)));
@@ -394,6 +474,156 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       assert.equal((await adapter.rescheduleReservation(tenant, { ...owner, newSlotId: 'fit-menu' })).status,
         'rescheduled');
       assert.equal((await adapter.getReservation(tenant, owner.reservationId)).menuId, 'color');
+    });
+
+    await t.test('supports default 30m virtual menu, undefined slot fallback, migration compatibility and tenant isolation', async () => {
+      assert.equal(DEFAULT_MENU_ID, '_default_30m');
+      assert.equal(isScheduleDocumentId(DEFAULT_MENU_ID), true);
+      assert.equal(DEFAULT_SLOT_DURATION_MINUTES, 30);
+      assert.equal(DEFAULT_MENU_NAME, '通常予約（30分）');
+      assert.deepEqual(DEFAULT_MENU, { name: '通常予約（30分）', durationMinutes: 30 });
+      assert.equal(effectiveSlotDuration(undefined), undefined);
+      assert.equal(effectiveSlotDuration({}), 30);
+      assert.equal(effectiveSlotDuration({ durationMinutes: 45 }), 45);
+      for (const invalid of [0, -1, 1.5, NaN, Infinity, '30', null]) {
+        assert.equal(effectiveSlotDuration({ durationMinutes: invalid }), undefined);
+      }
+
+      const freshFirestore = mockFirestore();
+      const isolated = storage === 'in-memory'
+        ? createInMemoryFirestoreAdapter(() => registeredAt)
+        : createFirestoreAdapter(freshFirestore, () => registeredAt);
+      const tenantA = 'default-a';
+      const tenantB = 'default-b';
+      const startAt = new Date('2026-01-02T01:00:00Z');
+      const targetDate = '2026-01-02';
+
+      await assert.rejects(
+        isolated.createMenu(tenantA, DEFAULT_MENU_ID, { name: 'Fake', durationMinutes: 30 }),
+        (error) => error instanceof TypeError,
+      );
+      await assert.rejects(
+        isolated.createMenuIfAbsent(tenantA, DEFAULT_MENU_ID, { name: 'Fake', durationMinutes: 30 }),
+        (error) => error instanceof TypeError,
+      );
+      assert.deepEqual(await isolated.getMenu(tenantA, DEFAULT_MENU_ID), DEFAULT_MENU);
+      await assert.rejects(isolated.getMenu('INVALID', DEFAULT_MENU_ID), /Invalid tenantId/);
+
+      for (const [id, durationMinutes] of [
+        ['undef-slot', undefined],
+        ['undef-reschedule', undefined],
+        ['undef-refill', undefined],
+        ['slot-29', 29],
+        ['slot-30', 30],
+        ['slot-60', 60],
+        ['blocked-undef', undefined],
+      ]) {
+        await isolated.createSlot(tenantA, id, { startAt, durationMinutes });
+      }
+      await isolated.setSlotBlocked(tenantA, 'blocked-undef', true);
+      await isolated.createSlot(tenantB, 'b-undef', { startAt });
+
+      assert.deepEqual((await isolated.listOpenSlots(tenantA, {
+        after: registeredAt, targetDate, limit: 10, minDurationMinutes: 30,
+      })).map(({ id }) => id), ['slot-30', 'slot-60', 'undef-refill', 'undef-reschedule', 'undef-slot']);
+      assert.deepEqual((await isolated.listOpenSlots(tenantA, {
+        after: registeredAt, targetDate, limit: 10, minDurationMinutes: 31,
+      })).map(({ id }) => id), ['slot-60']);
+
+      assert.equal((await isolated.bookOpenSlot(tenantA, {
+        reservationId: 'short-default', userId: 'u-short', slotId: 'slot-29', menuId: DEFAULT_MENU_ID,
+      })).status, 'duration_too_short');
+      assert.equal((await isolated.bookOpenSlot(tenantA, {
+        reservationId: 'blocked-default', userId: 'u-blocked', slotId: 'blocked-undef', menuId: DEFAULT_MENU_ID,
+      })).status, 'already_taken');
+      assert.deepEqual(await isolated.bookOpenSlot(tenantA, {
+        reservationId: 'default-booking', userId: 'u-default', slotId: 'undef-slot', menuId: DEFAULT_MENU_ID,
+      }), { status: 'reserved', startAt });
+      assert.deepEqual(await isolated.registerWaitlist(tenantA, {
+        waitlistId: 'default-wait', targetDate, userId: 'u-wait', menuId: DEFAULT_MENU_ID,
+      }), { status: 'registered' });
+
+      // Adding even an inactive formal menu ends default 30m mode for new operations in tenantA only.
+      await isolated.createMenu(tenantA, 'menu-inactive', { name: '休止メニュー', durationMinutes: 30, active: false });
+      assert.equal((await isolated.bookOpenSlot(tenantA, {
+        reservationId: 'after-inactive', userId: 'u-new', slotId: 'slot-30', menuId: DEFAULT_MENU_ID,
+      })).status, 'not_found');
+      assert.equal((await isolated.registerWaitlist(tenantA, {
+        waitlistId: 'wait-after-inactive', targetDate, userId: 'u-new', menuId: DEFAULT_MENU_ID,
+      })).status, 'not_found');
+
+      // Tenant B still has 0 menus and continues working in default 30m mode.
+      assert.deepEqual(await isolated.bookOpenSlot(tenantB, {
+        reservationId: 'b-booking', userId: 'u-b', slotId: 'b-undef', menuId: DEFAULT_MENU_ID,
+      }), { status: 'reserved', startAt });
+      assert.deepEqual(await isolated.registerWaitlist(tenantB, {
+        waitlistId: 'b-wait', targetDate, userId: 'u-b2', menuId: DEFAULT_MENU_ID,
+      }), { status: 'registered' });
+
+      // Add active formal menus to tenantA (30m and 31m) to test 31m+ rejection on undefined slots
+      // and migration compatibility of existing _default_30m records.
+      await isolated.createMenu(tenantA, 'cut-30', { name: 'カット', durationMinutes: 30 });
+      await isolated.createMenu(tenantA, 'color-31', { name: 'カラー31', durationMinutes: 31 });
+      assert.equal((await isolated.bookOpenSlot(tenantA, {
+        reservationId: 'after-active', userId: 'u-new2', slotId: 'slot-30', menuId: DEFAULT_MENU_ID,
+      })).status, 'not_found');
+      assert.equal((await isolated.registerWaitlist(tenantA, {
+        waitlistId: 'wait-after-active', targetDate, userId: 'u-new2', menuId: DEFAULT_MENU_ID,
+      })).status, 'not_found');
+      assert.equal((await isolated.bookOpenSlot(tenantA, {
+        reservationId: 'formal-31-on-undef', userId: 'u-31', slotId: 'undef-reschedule', menuId: 'color-31',
+      })).status, 'duration_too_short');
+      assert.equal((await isolated.claimRefillSlot(tenantA, {
+        slotId: 'undef-refill', reservationId: 'refill-31-on-undef', userId: 'u-31', menuId: 'color-31',
+      })).status, 'duration_too_short');
+
+      // Existing _default_30m reservation resolves DEFAULT_MENU and reschedules onto undefined/30m+ slots.
+      const existingReservation = await isolated.findActiveReservationByUser(tenantA, 'u-default');
+      assert.deepEqual(existingReservation.menu, DEFAULT_MENU);
+      assert.equal((await isolated.rescheduleReservation(tenantA, {
+        reservationId: 'default-booking', userId: 'u-default', newSlotId: 'slot-29',
+      })).status, 'duration_too_short');
+      assert.equal((await isolated.rescheduleReservation(tenantA, {
+        reservationId: 'default-booking', userId: 'u-default', newSlotId: 'blocked-undef',
+      })).status, 'already_taken');
+      assert.equal((await isolated.rescheduleReservation(tenantA, {
+        reservationId: 'default-booking', userId: 'u-default', newSlotId: 'undef-reschedule',
+      })).status, 'rescheduled');
+      const summary = await isolated.getDailyScheduleSummary(tenantA, targetDate);
+      assert.equal(summary.reservations.find(({ id }) => id === 'default-booking').menuName, DEFAULT_MENU_NAME);
+
+      // Existing _default_30m waitlist still matches >=30m and claims an undefined-duration slot.
+      assert.deepEqual((await isolated.listMatchingWaitlists(tenantA, {
+        slotId: 'undef-refill', targetDate, slotDurationMinutes: 29,
+      })).map(({ id }) => id), []);
+      assert.deepEqual((await isolated.listMatchingWaitlists(tenantA, {
+        slotId: 'undef-refill', targetDate, slotDurationMinutes: 30,
+      })).map(({ id }) => id), ['default-wait']);
+      assert.deepEqual(await isolated.claimRefillSlot(tenantA, {
+        slotId: 'undef-refill', reservationId: 'default-refill-claim', userId: 'u-wait', menuId: DEFAULT_MENU_ID,
+      }), { status: 'reserved', startAt });
+      assert.equal((await isolated.getWaitlist(tenantA, 'default-wait')).status, 'converted');
+
+      // Corrupted invalid numeric durationMinutes in stored slot documents are safely excluded.
+      if (storage === 'Firestore SDK mock') {
+        for (const [id, badDuration] of [['bad-zero', 0], ['bad-neg', -15], ['bad-float', 30.5], ['bad-nan', NaN]]) {
+          await freshFirestore.doc(`tenants/${tenantA}/slots/${id}`).create({
+            status: 'open', startAt, durationMinutes: badDuration,
+          });
+          assert.ok(!(await isolated.listOpenSlots(tenantA, {
+            after: registeredAt, targetDate, limit: 20, minDurationMinutes: 30,
+          })).some((slot) => slot.id === id));
+          assert.equal((await isolated.bookOpenSlot(tenantA, {
+            reservationId: 'book-' + id, userId: 'u-bad', slotId: id, menuId: 'cut-30',
+          })).status, 'duration_too_short');
+          assert.equal((await isolated.rescheduleReservation(tenantA, {
+            reservationId: 'default-booking', userId: 'u-default', newSlotId: id,
+          })).status, 'duration_too_short');
+          assert.equal((await isolated.claimRefillSlot(tenantA, {
+            slotId: id, reservationId: 'claim-' + id, userId: 'u-bad', menuId: 'cut-30',
+          })).status, 'duration_too_short');
+        }
+      }
     });
   });
 }

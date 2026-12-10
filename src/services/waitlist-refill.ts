@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { type FirestoreAdapter } from '../data/firestore-adapter.js';
-import { hasRefillLeadTime, refillTargetDate, type RefillRecipient } from '../data/types.js';
+import {
+  effectiveSlotDuration, hasRefillLeadTime, isDuration, refillTargetDate, type RefillRecipient,
+} from '../data/types.js';
 import { refillTaskId, type RefillTask } from '../refill-task.js';
 import { type LineMessage, type pushMessage } from './line-messaging.js';
 
@@ -61,21 +63,22 @@ export function createWaitlistRefill({
     const existing = await store.getRefillDispatch(tenantId, dispatchId);
     if (existing?.dispatchedAt) return;
     const slot = await store.getSlot(tenantId, slotId);
-    if (slot?.status !== 'open' || !hasRefillLeadTime(slot.startAt, now()) || !slot.durationMinutes) return;
+    const slotDuration = effectiveSlotDuration(slot);
+    if (slot?.status !== 'open' || !hasRefillLeadTime(slot.startAt, now()) || slotDuration === undefined) return;
     const cancelled = await store.getReservation(tenantId, reservationId);
     if (cancelled?.status !== 'cancelled' || cancelled.slotId !== slotId || !cancelled.userId) return;
 
     const recipients: RefillRecipient[] = [];
     if (!existing) {
       const matching = await store.listMatchingWaitlists(tenantId, {
-        slotId, targetDate: refillTargetDate(slot.startAt), slotDurationMinutes: slot.durationMinutes,
+        slotId, targetDate: refillTargetDate(slot.startAt), slotDurationMinutes: slotDuration,
         excludeUserId: cancelled.userId,
       });
       const seen = new Set<string>();
       for (const { userId, menuId } of matching) {
         if (!userId || !menuId || seen.has(userId) || claimData(slotId, menuId).length > 300) continue;
         const menu = await store.getMenu(tenantId, menuId);
-        if (!menu?.name?.trim() || menu.durationMinutes > slot.durationMinutes) continue;
+        if (!menu?.name?.trim() || !isDuration(menu.durationMinutes) || menu.durationMinutes > slotDuration) continue;
         recipients.push({ userId, menuId, menuName: menu.name });
         seen.add(userId);
         if (recipients.length === limit) break;

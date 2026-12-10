@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  isBookableMenu, isScheduleDate, isScheduleDocumentId, refillTargetDate,
+  DEFAULT_MENU, DEFAULT_MENU_ID, isBookableMenu, isScheduleDate, isScheduleDocumentId, refillTargetDate,
   type ActiveReservation, type BookingRepository, type Menu, type WebhookEventData,
 } from '../data/types.js';
 import type { LineMessage, replyMessage } from './line-messaging.js';
@@ -93,10 +93,26 @@ export function createBooking({ getSchedule, replyMessage: reply, now = () => ne
     const range = dateRange(currentTime);
     const validDate = (date: unknown): date is string => isScheduleDate(date) && date >= range.min && date <= range.max;
 
+    async function resolveBookableMenu(menuId: string): Promise<Menu | undefined> {
+      if (menuId === DEFAULT_MENU_ID) {
+        return (await schedule.listMenus(tenantId)).length === 0 ? DEFAULT_MENU : undefined;
+      }
+      const menu = await schedule.getMenu(tenantId, menuId);
+      return isBookableMenu(menu) ? menu : undefined;
+    }
+
     if (action === 'start_booking') {
       const existing = await schedule.findUpcomingReservationByUser(tenantId, userId);
       if (existing) return say(reservationNotice(existing));
-      const options = (await schedule.listMenus(tenantId)).flatMap((menu) => {
+      const menus = await schedule.listMenus(tenantId);
+      if (menus.length === 0) {
+        const defaultPickerData = selectDateAction(DEFAULT_MENU_ID);
+        if (!defaultPickerData || !waitlistAction(DEFAULT_MENU_ID, range.min)) return say(unavailable);
+        return send(selection(`${DEFAULT_MENU.name}のご希望の日付をお選びください。`, [
+          datePicker('日付を選ぶ', defaultPickerData, range),
+        ]));
+      }
+      const options = menus.flatMap((menu) => {
         const data = selectMenuAction(menu.id);
         return isBookableMenu(menu) && data && waitlistAction(menu.id, range.min)
           ? [postback(menu.name?.trim() || 'メニュー', data)]
@@ -122,9 +138,10 @@ export function createBooking({ getSchedule, replyMessage: reply, now = () => ne
       const available = actions.length > 0;
       const waitData = waitlistAction(menuId, targetDate);
       if (!waitData || !pickerData) return say(unavailable);
+      const menuPrefix = menuId === DEFAULT_MENU_ID ? `「${DEFAULT_MENU.name}」` : '';
       return send(selection(notice + (available
-        ? `${targetDate} の空き時間をお選びください。`
-        : `${targetDate} は満席です。`), [
+        ? `${targetDate} の${menuPrefix ? `${menuPrefix}の` : ''}空き時間をお選びください。`
+        : `${targetDate} ${menuPrefix ? `の${menuPrefix}` : ''}は満席です。`), [
         ...actions,
         postback(available ? '希望の時間がなければキャンセル待ち' : 'この日のキャンセル待ちに登録する', waitData),
         ...(!available ? [datePicker('別の日付を選ぶ', pickerData, range)] : []),
@@ -141,13 +158,14 @@ export function createBooking({ getSchedule, replyMessage: reply, now = () => ne
       }
       if (result.status === 'duration_too_short') return say('選択した枠は施術に必要な時間が足りません。');
       if (result.status === 'not_found') return say(unavailable);
-      const menu = await schedule.getMenu(tenantId, menuId);
       if (result.status === 'reserved') {
+        const menu = await schedule.getMenu(tenantId, menuId);
         return say(`${formatRefillTime(result.startAt)} に「${menu?.name ?? 'ご希望のメニュー'}」の予約が確定しました。`);
       }
+      const menu = await resolveBookableMenu(menuId);
       const slot = await schedule.getSlot(tenantId, slotId);
       const date = slot?.startAt && refillTargetDate(slot.startAt);
-      return isBookableMenu(menu) && validDate(date) ? offerSlots(menuId, menu, date, taken) : say(taken);
+      return menu && validDate(date) ? offerSlots(menuId, menu, date, taken) : say(taken);
     }
 
     if (action === 'join_waitlist') {
@@ -155,15 +173,22 @@ export function createBooking({ getSchedule, replyMessage: reply, now = () => ne
       if (!validDate(targetDate)) return say('受付期間内の日付をお選びください。');
       const waitlistId = 'waitlist-' + createHash('sha256').update(eventId).digest('hex');
       const { status } = await schedule.registerWaitlist(tenantId, { waitlistId, targetDate, userId, menuId });
-      if (status === 'registered') return say('キャンセル待ちに登録しました。空きが出たらLINEでお知らせします。');
+      if (status === 'registered') {
+        return say(menuId === DEFAULT_MENU_ID
+          ? `「${DEFAULT_MENU.name}」のキャンセル待ちに登録しました。空きが出たらLINEでお知らせします。`
+          : 'キャンセル待ちに登録しました。空きが出たらLINEでお知らせします。');
+      }
       if (status === 'already_waiting') return say('この日のキャンセル待ちにはすでに登録されています。');
       return say(status === 'invalid_date' ? '受付期間内の日付をお選びください。' : unavailable);
     }
 
-    const menu = await schedule.getMenu(tenantId, menuId);
-    if (!isBookableMenu(menu)) return say(unavailable);
+    const menu = await resolveBookableMenu(menuId);
+    if (!menu) return say(unavailable);
     if (action === 'select_menu') {
-      return send(selection('ご希望の日付をお選びください。', [datePicker('日付を選ぶ', pickerData, range)]));
+      const prompt = menuId === DEFAULT_MENU_ID
+        ? `${DEFAULT_MENU.name}のご希望の日付をお選びください。`
+        : 'ご希望の日付をお選びください。';
+      return send(selection(prompt, [datePicker('日付を選ぶ', pickerData, range)]));
     }
     if (action === 'select_date') {
       if (!validDate(event.postbackDate)) return say('受付期間内の日付をお選びください。');

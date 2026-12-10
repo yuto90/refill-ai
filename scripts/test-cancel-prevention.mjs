@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import { DEFAULT_MENU_ID } from '../dist/data/types.js';
 import { createCancelPrevention } from '../dist/services/cancel-prevention.js';
 
 const tenantId = 'shop-a';
@@ -175,4 +176,51 @@ test('skips unsupported events and malformed postbacks without querying the stor
   ]) {
     await service.handleEvent({ eventType: 'postback', userId, replyToken, postbackData: start, ...changes }, { tenantId });
   }
+});
+
+test('reschedules an existing _default_30m reservation onto undefined/30m+ slots even after formal menus are added', async () => {
+  const f = await fixture();
+  await f.store.createSlot(tenantId, 'original', { startAt: new Date('2026-10-01T01:00:00Z') });
+  await f.store.claimOpenSlot(tenantId, 'original', reservationId, userId, DEFAULT_MENU_ID);
+  await f.store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 30 });
+  await f.store.createMenu(tenantId, 'color', { name: 'カラー', durationMinutes: 60 });
+
+  await f.open('short-25', 2, 25);
+  await f.open('undef-30', 3);
+  await f.open('blocked', 4);
+  await f.store.setSlotBlocked(tenantId, 'blocked', true);
+  await f.open('fit-60', 5, 60);
+
+  const move = (slotId) => postback('reschedule', { slotId });
+  const offered = (flex) => buttons(flex).map(({ data }) => data);
+
+  const [initial] = await f.event(start);
+  assert.deepEqual(offered(initial), [move('undef-30'), move('fit-60'), confirm]);
+
+  const [shortNotice, retryFlex] = await f.event(move('short-25'));
+  assert.match(shortNotice.text, /時間が足りません/);
+  assert.deepEqual(offered(retryFlex), [move('undef-30'), move('fit-60'), confirm]);
+
+  const [rescheduled] = await f.event(move('undef-30'));
+  assert.match(rescheduled.text, /予約を変更しました/);
+  const updated = await f.store.getReservation(tenantId, reservationId);
+  assert.equal(updated.slotId, 'undef-30');
+  assert.equal(updated.menuId, DEFAULT_MENU_ID);
+  assert.equal((await f.store.getSlot(tenantId, 'original')).status, 'open');
+  assert.equal((await f.store.getSlot(tenantId, 'undef-30')).status, 'reserved');
+});
+
+test('treats undefined slot duration as 30 minutes and rejects 31m+ menu reschedules', async () => {
+  const f = await fixture();
+  await f.reserve(31);
+  await f.open('undef-30', 2);
+  await f.open('fit-31', 3, 31);
+  const move = (slotId) => postback('reschedule', { slotId });
+
+  const [initial] = await f.event(start);
+  assert.deepEqual(buttons(initial).map(({ data }) => data), [move('fit-31'), confirm]);
+
+  const [shortNotice] = await f.event(move('undef-30'));
+  assert.match(shortNotice.text, /時間が足りません/);
+  assert.equal((await f.store.getSlot(tenantId, 'undef-30')).status, 'open');
 });
