@@ -1,5 +1,9 @@
+export function isTenantId(tenantId: unknown): tenantId is string {
+  return typeof tenantId === 'string' && /^[a-z][a-z0-9-]{0,47}(?![\s\S])/.test(tenantId);
+}
+
 export function assertTenantId(tenantId: unknown): asserts tenantId is string {
-  if (typeof tenantId !== 'string' || !/^[a-z][a-z0-9-]{0,47}(?![\s\S])/.test(tenantId)) {
+  if (!isTenantId(tenantId)) {
     throw new TypeError('Invalid tenantId');
   }
 }
@@ -49,6 +53,52 @@ export interface Reservation {
   menuId?: string;
   status?: 'confirmed' | 'cancelled';
   bookedStartAt?: Date;
+  reminderSentAt?: Date;
+  reminderSentForStartAt?: Date;
+  reminderLeaseUntil?: Date;
+  reminderLeaseToken?: string;
+}
+
+export interface DayBeforeReminderTarget {
+  tenantId: string;
+  reservationId: string;
+  slotId: string;
+  userId?: string;
+  startAt: Date;
+  durationMinutes: number;
+  menuName: string;
+}
+
+export type AcquireDayBeforeReminderResult =
+  | {
+      status: 'acquired';
+      leaseToken: string;
+      userId: string;
+      slotId: string;
+      startAt: Date;
+      durationMinutes: number;
+      menuName: string;
+    }
+  | { status: 'already_sent' | 'in_progress' | 'not_eligible' };
+
+export interface DayBeforeReminderRepository {
+  listTenantIds(): Promise<string[]>;
+  listDayBeforeReminderTargets(tenantId: string, targetDate: string): Promise<DayBeforeReminderTarget[]>;
+  acquireDayBeforeReminder(
+    tenantId: string,
+    reservationId: string,
+    options: { expectedStartAt: Date; leaseMs?: number },
+  ): Promise<AcquireDayBeforeReminderResult>;
+  completeDayBeforeReminder(
+    tenantId: string,
+    reservationId: string,
+    options: { leaseToken: string; sentForStartAt: Date },
+  ): Promise<boolean>;
+  releaseDayBeforeReminder(
+    tenantId: string,
+    reservationId: string,
+    options: { leaseToken: string },
+  ): Promise<void>;
 }
 
 export interface Waitlist {
