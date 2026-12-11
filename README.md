@@ -81,3 +81,18 @@ gcloud services enable firestore.googleapis.com --project='<STAGING_PROJECT_ID>'
 | アプリ実行 | `<STAGING_APP_RUNTIME_SA_EMAIL>` | `roles/datastore.user`（ドキュメントの読み書き。対象の `(default)` DB に絞って付与） |
 
 TTL は店舗配下を含む `webhookEvents` コレクショングループ全体に適用されます。`expiresAt` は Firestore の Timestamp 型で保存します。未設定や null のドキュメントは TTL 削除の対象外です。期限切れから削除までは通常 24 時間以内で、削除までドキュメントは参照できます。TTL はサブコレクションを削除しません。[Firestore の TTL 仕様](https://docs.cloud.google.com/firestore/native/docs/ttl)
+
+## 店舗別リッチメニューの登録
+
+`scripts/setup-richmenu.mjs` は、店舗ごとの公式 LINE リッチメニュー（左「新規予約」・右「予約の変更・キャンセル」の 2 分割）の画像自動生成から登録・既定設定までを 1 コマンドで実行します。アクセストークンはアプリ本体と同じ環境変数（`default` は `LINE_CHANNEL_ACCESS_TOKEN`、その他店舗は `LINE_TENANT_ACCESS_TOKEN_<店舗IDの大文字・ハイフンはアンダースコア>`）から読み込みます。
+
+```sh
+# LINE API を呼ばずに生成画像と登録内容だけ確認する
+node scripts/setup-richmenu.mjs --tenant default --store-name 'テスト店' --dry-run --out /tmp/richmenu.png
+
+# テーマ色や自前の PNG/JPEG 画像を指定して登録・既定設定する
+node scripts/setup-richmenu.mjs --tenant salon-a --store-name 'サロンA' --color '#1E6B52'
+node scripts/setup-richmenu.mjs --tenant salon-a --image ./custom-richmenu.png
+```
+
+再実行時は新しいリッチメニューを既定に設定した後に、このスクリプトが以前作成した対象店舗の旧リッチメニューだけを削除します。スクリプト外で作成したリッチメニューは削除しません。
