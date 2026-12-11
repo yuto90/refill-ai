@@ -1,18 +1,24 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   assertTenantId,
   DEFAULT_MENU,
   DEFAULT_MENU_ID,
+  DEFAULT_MENU_NAME,
+  DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
   hasRefillLeadTime,
   isBookableMenu,
   isDuration,
   isScheduleDate,
+  isTenantId,
+  type AcquireDayBeforeReminderResult,
   type BookingRepository,
   type AdminRepository,
   type DailyReservation,
   type DailyScheduleSummary,
+  type DayBeforeReminderRepository,
+  type DayBeforeReminderTarget,
   refillTargetDate,
   type RefillClaimResult,
   type RefillDispatch,
@@ -53,14 +59,38 @@ interface Reader {
   get(path: string): Promise<unknown>;
 }
 
+type ReservationReminderClearField =
+  | 'reminderSentAt'
+  | 'reminderSentForStartAt'
+  | 'reminderLeaseUntil'
+  | 'reminderLeaseToken';
+
+const REMINDER_ALL_FIELDS: readonly ReservationReminderClearField[] = [
+  'reminderSentAt',
+  'reminderSentForStartAt',
+  'reminderLeaseUntil',
+  'reminderLeaseToken',
+];
+const REMINDER_LEASE_FIELDS: readonly ReservationReminderClearField[] = [
+  'reminderLeaseUntil',
+  'reminderLeaseToken',
+];
+const DEFAULT_REMINDER_LEASE_MS = 30_000;
+
 interface Transaction extends Reader {
   set(path: string, data: Collections['bookingGuards']): void;
   create(path: string, data: RecordData): void;
   update(path: string, data: Partial<Menu> | Partial<Slot> | Partial<Reservation> | Partial<Waitlist> | Partial<RefillDispatch>): void;
+  updateReservation(
+    path: string,
+    data: Partial<Reservation>,
+    clearFields?: readonly ReservationReminderClearField[],
+  ): void;
   completeWebhookEvent(path: string, processedAt: Date): void;
 }
 
 interface Store extends Reader {
+  listTenantIds(): Promise<string[]>;
   create(path: string, data: RecordData): Promise<void>;
   runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T>;
 }
@@ -105,7 +135,33 @@ function readWaitlist(value: unknown): Waitlist | undefined {
   return createdAt === undefined ? data : { ...data, createdAt: asDate(createdAt) };
 }
 
-class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepository {
+function readReservation(value: unknown): Reservation | undefined {
+  const record = value as (
+    Omit<Reservation, 'bookedStartAt' | 'reminderSentAt' | 'reminderSentForStartAt' | 'reminderLeaseUntil'> & {
+      bookedStartAt?: Date | Timestamp;
+      reminderSentAt?: Date | Timestamp;
+      reminderSentForStartAt?: Date | Timestamp;
+      reminderLeaseUntil?: Date | Timestamp;
+    }
+  ) | undefined;
+  if (!record) return undefined;
+  const {
+    bookedStartAt,
+    reminderSentAt,
+    reminderSentForStartAt,
+    reminderLeaseUntil,
+    ...data
+  } = record;
+  return {
+    ...data,
+    ...(bookedStartAt !== undefined && { bookedStartAt: asDate(bookedStartAt) }),
+    ...(reminderSentAt !== undefined && { reminderSentAt: asDate(reminderSentAt) }),
+    ...(reminderSentForStartAt !== undefined && { reminderSentForStartAt: asDate(reminderSentForStartAt) }),
+    ...(reminderLeaseUntil !== undefined && { reminderLeaseUntil: asDate(reminderLeaseUntil) }),
+  };
+}
+
+class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepository, DayBeforeReminderRepository {
   constructor(private readonly store: Store, private readonly now: () => Date) {}
 
   async createWebhookEventOnce(
@@ -542,7 +598,7 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
       if (oldSlot?.status !== 'reserved') return { status: 'not_found' };
       transaction.update(oldPath, { status: 'open' });
       transaction.update(newPath, { status: 'reserved' });
-      transaction.update(reservationPath, { slotId: newSlotId });
+      transaction.updateReservation(reservationPath, { slotId: newSlotId }, REMINDER_ALL_FIELDS);
       return { status: 'rescheduled', slot };
     });
   }
@@ -635,12 +691,167 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
     return readSlot(await this.store.get(documentPath(tenantId, 'slots', slotId)));
   }
 
+  async listTenantIds(): Promise<string[]> {
+    const ids = await this.store.listTenantIds();
+    return [...new Set(ids.filter((id) => isTenantId(id)))].sort((a, b) => a.localeCompare(b));
+  }
+
+  async listDayBeforeReminderTargets(tenantId: string, targetDate: string): Promise<DayBeforeReminderTarget[]> {
+    assertTenantId(tenantId);
+    if (!isScheduleDate(targetDate)) throw new TypeError('Invalid targetDate');
+    const rows = await this.store.query<'reservations'>(
+      collectionPath(tenantId, 'reservations'),
+      'status',
+      'confirmed',
+    );
+    const targets = await Promise.all(rows.map(async ({ id, data }) => {
+      const reservation = readReservation(data);
+      if (reservation?.status !== 'confirmed' || !isScheduleDocumentId(reservation.slotId)) {
+        return undefined;
+      }
+      const slot = readSlot(await this.store.get(documentPath(tenantId, 'slots', reservation.slotId)));
+      if (!slot?.startAt || refillTargetDate(slot.startAt) !== targetDate) return undefined;
+      const menu = reservation.menuId && isScheduleDocumentId(reservation.menuId)
+        ? await this.resolveExistingMenu(this.store, tenantId, reservation.menuId)
+        : undefined;
+      const menuName = menu?.name?.trim() ? menu.name : DEFAULT_MENU_NAME;
+      const durationMinutes =
+        effectiveSlotDuration(slot) ??
+        (isDuration(menu?.durationMinutes) ? menu.durationMinutes : DEFAULT_SLOT_DURATION_MINUTES);
+      return {
+        tenantId,
+        reservationId: id,
+        slotId: reservation.slotId,
+        ...(reservation.userId !== undefined && { userId: reservation.userId }),
+        startAt: slot.startAt,
+        durationMinutes,
+        menuName,
+      } satisfies DayBeforeReminderTarget;
+    }));
+    return targets
+      .filter((item): item is DayBeforeReminderTarget => item !== undefined)
+      .sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.reservationId.localeCompare(b.reservationId));
+  }
+
+  async acquireDayBeforeReminder(
+    tenantId: string,
+    reservationId: string,
+    { expectedStartAt, leaseMs = DEFAULT_REMINDER_LEASE_MS }: { expectedStartAt: Date; leaseMs?: number },
+  ): Promise<AcquireDayBeforeReminderResult> {
+    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
+    if (!(expectedStartAt instanceof Date) || !Number.isFinite(expectedStartAt.getTime())) {
+      throw new TypeError('expectedStartAt must be a valid Date');
+    }
+    if (!Number.isInteger(leaseMs) || leaseMs <= 0) {
+      throw new TypeError('leaseMs must be a positive integer');
+    }
+
+    return this.store.runTransaction(async (transaction) => {
+      const reservation = readReservation(await transaction.get(reservationPath));
+      if (
+        !reservation ||
+        reservation.status !== 'confirmed' ||
+        !reservation.userId ||
+        !isScheduleDocumentId(reservation.slotId)
+      ) {
+        return { status: 'not_eligible' };
+      }
+
+      const slot = readSlot(await transaction.get(documentPath(tenantId, 'slots', reservation.slotId)));
+      if (!slot?.startAt || slot.startAt.getTime() !== expectedStartAt.getTime()) {
+        return { status: 'not_eligible' };
+      }
+
+      if (
+        reservation.reminderSentAt !== undefined &&
+        (reservation.reminderSentForStartAt === undefined ||
+          reservation.reminderSentForStartAt.getTime() === slot.startAt.getTime())
+      ) {
+        return { status: 'already_sent' };
+      }
+
+      const now = this.now();
+      if (reservation.reminderLeaseUntil && reservation.reminderLeaseUntil > now) {
+        return { status: 'in_progress' };
+      }
+
+      const menu = reservation.menuId && isScheduleDocumentId(reservation.menuId)
+        ? await this.resolveExistingMenu(transaction, tenantId, reservation.menuId)
+        : undefined;
+      const menuName = menu?.name?.trim() ? menu.name : DEFAULT_MENU_NAME;
+      const durationMinutes =
+        effectiveSlotDuration(slot) ??
+        (isDuration(menu?.durationMinutes) ? menu.durationMinutes : DEFAULT_SLOT_DURATION_MINUTES);
+
+      const leaseToken = randomUUID();
+      const leaseUntil = new Date(now.getTime() + leaseMs);
+      transaction.updateReservation(reservationPath, {
+        reminderLeaseUntil: leaseUntil,
+        reminderLeaseToken: leaseToken,
+      });
+
+      return {
+        status: 'acquired',
+        leaseToken,
+        userId: reservation.userId,
+        slotId: reservation.slotId,
+        startAt: slot.startAt,
+        durationMinutes,
+        menuName,
+      };
+    });
+  }
+
+  async completeDayBeforeReminder(
+    tenantId: string,
+    reservationId: string,
+    { leaseToken, sentForStartAt }: { leaseToken: string; sentForStartAt: Date },
+  ): Promise<boolean> {
+    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
+    if (typeof leaseToken !== 'string' || !leaseToken) {
+      throw new TypeError('leaseToken must be a non-empty string');
+    }
+    if (!(sentForStartAt instanceof Date) || !Number.isFinite(sentForStartAt.getTime())) {
+      throw new TypeError('sentForStartAt must be a valid Date');
+    }
+
+    return this.store.runTransaction(async (transaction) => {
+      const reservation = readReservation(await transaction.get(reservationPath));
+      if (
+        !reservation ||
+        reservation.status !== 'confirmed' ||
+        reservation.reminderLeaseToken !== leaseToken
+      ) {
+        return false;
+      }
+      transaction.updateReservation(
+        reservationPath,
+        { reminderSentAt: this.now(), reminderSentForStartAt: sentForStartAt },
+        REMINDER_LEASE_FIELDS,
+      );
+      return true;
+    });
+  }
+
+  async releaseDayBeforeReminder(
+    tenantId: string,
+    reservationId: string,
+    { leaseToken }: { leaseToken: string },
+  ): Promise<void> {
+    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
+    if (typeof leaseToken !== 'string' || !leaseToken) {
+      throw new TypeError('leaseToken must be a non-empty string');
+    }
+
+    await this.store.runTransaction(async (transaction) => {
+      const reservation = readReservation(await transaction.get(reservationPath));
+      if (!reservation || reservation.reminderLeaseToken !== leaseToken) return;
+      transaction.updateReservation(reservationPath, {}, REMINDER_LEASE_FIELDS);
+    });
+  }
+
   async getReservation(tenantId: string, reservationId: string): Promise<Reservation | undefined> {
-    const reservation = await this.store.get(documentPath(tenantId, 'reservations', reservationId)) as
-      Reservation | undefined;
-    return reservation?.bookedStartAt
-      ? { ...reservation, bookedStartAt: asDate(reservation.bookedStartAt) }
-      : reservation;
+    return readReservation(await this.store.get(documentPath(tenantId, 'reservations', reservationId)));
   }
 
   async getWaitlist(tenantId: string, waitlistId: string): Promise<Waitlist | undefined> {
@@ -655,6 +866,10 @@ export function createFirestoreAdapter(
   now = () => new Date(),
 ): FirestoreAdapter {
   return new TenantAdapter({
+    async listTenantIds() {
+      const docs = await firestore.collection('tenants').listDocuments();
+      return docs.map((doc) => doc.id);
+    },
     async listMenus(path) {
       const snapshot = await firestore.collection(path).get();
       return snapshot.docs.map((doc) => ({ ...doc.data() as Menu, id: doc.id }));
@@ -691,6 +906,11 @@ export function createFirestoreAdapter(
         },
         update(path, data) {
           transaction.update(firestore.doc(path), data);
+        },
+        updateReservation(path, data, clearFields) {
+          const patch: Record<string, unknown> = { ...data };
+          for (const field of clearFields ?? []) patch[field] = FieldValue.delete();
+          transaction.update(firestore.doc(path), patch);
         },
         completeWebhookEvent(path, processedAt) {
           transaction.update(firestore.doc(path), {
@@ -743,6 +963,12 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
           if (!records.has(path)) throw new Error('Document does not exist');
           pending.set(path, { ...records.get(path), ...structuredClone(data) } as RecordData);
         },
+        updateReservation(path, data, clearFields) {
+          if (!records.has(path)) throw new Error('Document does not exist');
+          const updated = { ...structuredClone(records.get(path)), ...structuredClone(data) } as Record<string, unknown>;
+          for (const field of clearFields ?? []) delete updated[field];
+          pending.set(path, updated as unknown as RecordData);
+        },
         completeWebhookEvent(path, processedAt) {
           const event = { ...records.get(path) as WebhookEvent };
           delete event.replyToken;
@@ -756,7 +982,17 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
     return result;
   }
 
+  async function listTenantIds(): Promise<string[]> {
+    const tenants = new Set<string>();
+    for (const key of records.keys()) {
+      const match = /^tenants\/([^/]+)\//.exec(key);
+      if (match?.[1]) tenants.add(match[1]);
+    }
+    return [...tenants];
+  }
+
   return new TenantAdapter({
+    listTenantIds,
     listMenus,
     query,
     async get(path) {

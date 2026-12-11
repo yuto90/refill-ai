@@ -38,6 +38,16 @@ function mockFirestore() {
         : []);
       return {
         async get() { return { docs: docs() }; },
+        async listDocuments() {
+          const prefix = path + '/';
+          const ids = new Set();
+          for (const key of records.keys()) {
+            if (!key.startsWith(prefix)) continue;
+            const id = key.slice(prefix.length).split('/')[0];
+            if (id) ids.add(id);
+          }
+          return [...ids].map((id) => ({ id, path: `${path}/${id}` }));
+        },
         where(field, operator, value) {
           assert.equal(operator, '==');
           return {
@@ -216,6 +226,10 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         getMenu: ['menu'],
         listMenus: [],
         listMatchingWaitlists: [{ slotId: 'slot', targetDate: '2026-01-02', slotDurationMinutes: 30 }],
+        listDayBeforeReminderTargets: ['2026-01-02'],
+        acquireDayBeforeReminder: ['reservation', { expectedStartAt: new Date('2026-01-02T00:00:00Z') }],
+        completeDayBeforeReminder: ['reservation', { leaseToken: 'tok', sentForStartAt: new Date('2026-01-02T00:00:00Z') }],
+        releaseDayBeforeReminder: ['reservation', { leaseToken: 'tok' }],
       };
       for (const tenant of [
         undefined, null, 42, {}, ['salon-a'], '', 'A', 'a/b', '..', 'a'.repeat(49), 'salon-a\n',
