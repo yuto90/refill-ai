@@ -1,5 +1,10 @@
 # refill-ai
 
+## 店舗導入・実機確認ドキュメント
+
+- [新店舗の導入手順（staging オンボーディング）](docs/onboarding.md)
+- [全機能の実機確認チェックリスト（公式 LINE）](docs/line-e2e-checklist.md)
+
 ## staging の Cloud Run 公開設定
 
 staging サービスには `allUsers` に対する `roles/run.invoker` をサービス単位で設定します。この設定はリビジョンを更新しても引き継がれます。サービス自体を削除して作り直す場合は、初期設定として同じロールを再付与してください。
