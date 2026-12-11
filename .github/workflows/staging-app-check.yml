@@ -23,7 +23,7 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/test-smoke-worker.mjs scripts/test-line-receipts.mjs scripts/test-firestore-adapter.mjs scripts/test-store-admin.mjs scripts/test-store-admin-line.mjs scripts/test-line-messaging.mjs scripts/test-cancel-prevention.mjs scripts/test-waitlist-refill.mjs scripts/test-booking.mjs
+      - run: node --test scripts/test-smoke-worker.mjs scripts/test-line-receipts.mjs scripts/test-firestore-adapter.mjs scripts/test-store-admin.mjs scripts/test-store-admin-line.mjs scripts/test-line-messaging.mjs scripts/test-cancel-prevention.mjs scripts/test-waitlist-refill.mjs scripts/test-booking.mjs scripts/test-staff-notifier.mjs
 
       - name: Check health and LINE webhook signatures over HTTP
         env:

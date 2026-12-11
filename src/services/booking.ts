@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
+import { type FirestoreAdapter } from '../data/firestore-adapter.js';
 import {
-  DEFAULT_MENU, DEFAULT_MENU_ID, isBookableMenu, isScheduleDate, isScheduleDocumentId, refillTargetDate,
+  DEFAULT_MENU, DEFAULT_MENU_ID, effectiveSlotDuration, isBookableMenu, isScheduleDate, isScheduleDocumentId, refillTargetDate,
   type ActiveReservation, type BookingRepository, type Menu, type WebhookEventData,
 } from '../data/types.js';
 import type { LineMessage, replyMessage } from './line-messaging.js';
+import type { StaffNotifier } from './staff-notifier.js';
 import { formatRefillTime } from './waitlist-refill.js';
 
 const bookingActions = new Set(['start_booking', 'select_menu', 'select_date', 'confirm_booking', 'join_waitlist']);
@@ -75,12 +77,13 @@ function reservationNotice(reservation?: ActiveReservation) {
 }
 
 interface Options {
-  getSchedule: () => BookingRepository;
+  getSchedule: () => BookingRepository & Partial<Pick<FirestoreAdapter, 'getReservation'>>;
   replyMessage: typeof replyMessage;
   now?: () => Date;
+  staffNotifier?: StaffNotifier;
 }
 
-export function createBooking({ getSchedule, replyMessage: reply, now = () => new Date() }: Options) {
+export function createBooking({ getSchedule, replyMessage: reply, now = () => new Date(), staffNotifier }: Options) {
   async function handleEvent(event: WebhookEventData, { tenantId, eventId }: { tenantId: string; eventId: string }) {
     const { userId, replyToken } = event;
     if (event.eventType !== 'postback' || !userId || !replyToken) return;
@@ -152,6 +155,14 @@ export function createBooking({ getSchedule, replyMessage: reply, now = () => ne
       const slotId = parameters.get('slotId');
       if (!isScheduleDocumentId(slotId)) return say(unavailable);
       const reservationId = 'booking-' + createHash('sha256').update(eventId).digest('hex');
+      let alreadyCommitted = false;
+      if (staffNotifier && schedule.getReservation) {
+        try {
+          alreadyCommitted = (await schedule.getReservation(tenantId, reservationId)) !== undefined;
+        } catch {
+          console.error(JSON.stringify({ event: 'staff_notify_lookup_failed', tenantId, flow: 'booking' }));
+        }
+      }
       const result = await schedule.bookOpenSlot(tenantId, { reservationId, userId, slotId, menuId });
       if (result.status === 'already_has_reservation') {
         return say(reservationNotice(await schedule.findUpcomingReservationByUser(tenantId, userId)));
@@ -160,6 +171,19 @@ export function createBooking({ getSchedule, replyMessage: reply, now = () => ne
       if (result.status === 'not_found') return say(unavailable);
       if (result.status === 'reserved') {
         const menu = await schedule.getMenu(tenantId, menuId);
+        if (!alreadyCommitted && staffNotifier) {
+          try {
+            const slot = await schedule.getSlot(tenantId, slotId);
+            await staffNotifier.notify(tenantId, {
+              type: 'booking_confirmed',
+              startAt: result.startAt,
+              durationMinutes: effectiveSlotDuration(slot) ?? menu?.durationMinutes,
+              menuName: menu?.name,
+            }, { dedupeKey: `booking:${reservationId}` });
+          } catch {
+            console.error(JSON.stringify({ event: 'staff_notify_failed', tenantId, flow: 'booking' }));
+          }
+        }
         return say(`${formatRefillTime(result.startAt)} に「${menu?.name ?? 'ご希望のメニュー'}」の予約が確定しました。`);
       }
       const menu = await resolveBookableMenu(menuId);
