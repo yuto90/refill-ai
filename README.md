@@ -23,6 +23,24 @@ gcloud run services update "$SERVICE" --project="$PROJECT" --region="$REGION" \
 
 テストチャネルを接続するときは、staging の Secret Manager の `line-channel-secret` に値を直接登録し、GitHub の staging Environment Variable `STAGING_LINE_SECRET_VERSION` にバージョン番号を設定します。次回のデプロイで Cloud Run がこのバージョンを参照します。ローテーション時も同じ手順で新しい番号を指定します。
 
+### 店舗追加・疎通確認スクリプトと「スタッフID」返信
+
+新しい店舗（`default` を除く）の Secret Manager 登録・IAM 付与・Cloud Run への版固定 Secret 参照・LINE Webhook URL 設定は `scripts/onboard-tenant.sh` でまとめて実行できます。チャネルシークレットとアクセストークンは引数では受け取らず、非表示プロンプトまたは標準入力から読み込みます。
+
+```sh
+# 新規店舗の接続設定（スタッフ ID は任意・最大 5 名）
+GCP_PROJECT_ID="<PROJECT>" STAGING_CLOUD_RUN_SERVICE="<SERVICE>" \
+  bash scripts/onboard-tenant.sh demo-salon --staff-ids '<ID1>,<ID2>'
+
+# スタッフ ID だけを後から更新する（公式 LINE に「スタッフID」と送ると本人の ID が返信されます）
+GCP_PROJECT_ID="<PROJECT>" \
+  bash scripts/onboard-tenant.sh demo-salon --staff-ids-only --staff-ids '<ID1>,<ID2>'
+
+# 接続後の疎通確認（/health・Webhook 署名・LINE API・既定リッチメニュー・ワーカーのスタッフ設定）
+GCP_PROJECT_ID="<PROJECT>" STAGING_CLOUD_RUN_SERVICE="<SERVICE>" \
+  node scripts/check-tenant.mjs demo-salon
+```
+
 ## staging の非同期疎通
 
 公開サービスとは別に、同じリリースイメージから内部 ingress・IAM 認証必須の Cloud Run サービス `refill-staging-smoke` を起動します。WIF の staging リリースが Terraform で同名キューを作成し、ワーカーをデプロイします。両者は東京リージョンを使用します。
