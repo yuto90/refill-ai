@@ -4,6 +4,7 @@ import { enqueueRefillNotify } from '../refill-task.js';
 import { createBooking, isBookingEvent } from '../services/booking.js';
 import { createCancelPrevention } from '../services/cancel-prevention.js';
 import { pushMessage, replyMessage } from '../services/line-messaging.js';
+import { createStaffIdLookup, isStaffIdLookupEvent } from '../services/staff-id-lookup.js';
 import { createStaffNotifier, type StaffNotifier } from '../services/staff-notifier.js';
 import { createStoreAdminLine, isStoreAdminEvent } from '../services/store-admin-line.js';
 import { createWaitlistRefill } from '../services/waitlist-refill.js';
@@ -28,6 +29,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   staffNotifier?: StaffNotifier;
 } = {}) {
   const notifier = staffNotifier ?? createStaffNotifier({ pushMessage: push, env });
+  const staffIdLookup = createStaffIdLookup({ replyMessage: reply });
   const storeAdmin = createStoreAdminLine({ getStore, replyMessage: reply, now, env });
   const booking = createBooking({ getSchedule: getStore, replyMessage: reply, now, staffNotifier: notifier });
   const cancelPrevention = createCancelPrevention({
@@ -41,10 +43,12 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   const notify = createWaitlistRefill({ getStore, push, now });
   return new Hono()
     .route('/', createReceiptHandler(queue, getStore, (event, ids) =>
-      isStoreAdminEvent(event)
-        ? storeAdmin.handleEvent(event, ids)
-        : isBookingEvent(event)
-          ? booking.handleEvent(event, ids)
-          : cancelPrevention.handleEvent(event, ids)))
+      isStaffIdLookupEvent(event)
+        ? staffIdLookup.handleEvent(event, ids)
+        : isStoreAdminEvent(event)
+          ? storeAdmin.handleEvent(event, ids)
+          : isBookingEvent(event)
+            ? booking.handleEvent(event, ids)
+            : cancelPrevention.handleEvent(event, ids)))
     .route('/', createRefillNotifyHandler(queue, notify));
 }
