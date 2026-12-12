@@ -3,6 +3,7 @@ import { getRuntimeFirestoreAdapter } from '../data/firestore-adapter.js';
 import { enqueueRefillNotify } from '../refill-task.js';
 import { createBooking, isBookingEvent } from '../services/booking.js';
 import { createCancelPrevention } from '../services/cancel-prevention.js';
+import { createIntentClassifier, type IntentClassifier } from '../services/intent-classifier.js';
 import { pushMessage, replyMessage } from '../services/line-messaging.js';
 import { createStaffIdLookup, isStaffIdLookupEvent } from '../services/staff-id-lookup.js';
 import { createStaffNotifier, type StaffNotifier } from '../services/staff-notifier.js';
@@ -19,6 +20,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   now = () => new Date(),
   env = process.env,
   staffNotifier,
+  intentClassifier,
 }: {
   getStore?: typeof getRuntimeFirestoreAdapter;
   reply?: typeof replyMessage;
@@ -27,8 +29,10 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   staffNotifier?: StaffNotifier;
+  intentClassifier?: IntentClassifier;
 } = {}) {
   const notifier = staffNotifier ?? createStaffNotifier({ pushMessage: push, env });
+  const classifier = intentClassifier ?? createIntentClassifier({ env });
   const staffIdLookup = createStaffIdLookup({ replyMessage: reply });
   const storeAdmin = createStoreAdminLine({ getStore, replyMessage: reply, now, env });
   const booking = createBooking({ getSchedule: getStore, replyMessage: reply, now, staffNotifier: notifier });
@@ -39,6 +43,8 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
     retryCancelledEnqueue: true,
     now,
     staffNotifier: notifier,
+    intentClassifier: classifier,
+    env,
   });
   const notify = createWaitlistRefill({ getStore, push, now });
   return new Hono()
