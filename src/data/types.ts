@@ -21,6 +21,8 @@ export interface WebhookEventData {
   text?: string;
   postbackData?: string;
   postbackDate?: string;
+  postbackDatetime?: string;
+  postbackTime?: string;
 }
 
 export interface WebhookEvent extends WebhookEventData {
@@ -40,11 +42,18 @@ export interface StoredMenu extends Menu {
   id: string;
 }
 
+export type SlotCloseReason = 'staff_cancelled' | 'auto_closed';
+
 export interface Slot {
-  status: 'open' | 'reserved' | 'blocked';
+  status: 'open' | 'reserved' | 'blocked' | 'closed';
   startAt?: Date;
   label?: string;
   durationMinutes?: number;
+  applicationSequence?: number;
+  reviewingApplicationId?: string;
+  approvedApplicationId?: string;
+  closedReason?: SlotCloseReason;
+  closedAt?: Date;
 }
 
 export interface Reservation {
@@ -60,6 +69,7 @@ export interface Waitlist {
   targetDate?: string;
   userId?: string;
   menuId?: string;
+  freeTextMenu?: string;
   status?: 'waiting' | 'converted' | 'cancelled';
   createdAt?: Date;
 }
@@ -71,12 +81,15 @@ export interface StoredWaitlist extends Waitlist {
 export type WaitlistRegistration = Waitlist & ({ slotId: string } | { targetDate: string });
 
 export interface WaitlistMatchOptions {
-  slotId: string;
+  slotId?: string;
   targetDate: string;
   slotDurationMinutes: number;
   excludeUserId?: string;
+  excludeUserIds?: readonly string[];
   limit?: number;
 }
+
+export type CancelWaitlistResult = { status: 'cancelled' | 'already_cancelled' | 'not_found' };
 
 export interface OpenSlotOptions {
   after: Date;
@@ -110,7 +123,7 @@ export interface DailyScheduleSummary {
 
 export type MenuActiveResult = { status: 'updated'; menu: Menu } | { status: 'not_found' };
 export type CreateSlotResult = { status: 'created' | 'exists' };
-export type SetSlotBlockedResult = { status: 'updated' | 'unchanged' | 'reserved' | 'not_found' };
+export type SetSlotBlockedResult = { status: 'updated' | 'unchanged' | 'reserved' | 'closed' | 'not_found' };
 
 export interface AdminRepository {
   createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu): Promise<{ status: 'created' | 'exists' }>;
@@ -214,10 +227,150 @@ export interface RefillRecipient {
 
 export interface RefillDispatch {
   slotId: string;
-  cancelledReservationId: string;
+  cancelledReservationId?: string;
+  batchNumber?: number;
   recipients: RefillRecipient[];
   notifiedUserIds: string[];
   failedUserIds: string[];
   leaseUntil: Date;
   dispatchedAt?: Date;
+}
+
+export interface StoredRefillDispatch extends RefillDispatch {
+  id: string;
+}
+
+export type CustomerVisitType = 'new' | 'returning';
+
+export function isCustomerVisitType(value: unknown): value is CustomerVisitType {
+  return value === 'new' || value === 'returning';
+}
+
+export interface WaitlistProfile {
+  customerName: string;
+  visitType: CustomerVisitType;
+  menuId?: string;
+  freeTextMenu?: string;
+  updatedAt: Date;
+}
+
+export type WaitlistProfileInput = Omit<WaitlistProfile, 'updatedAt'>;
+
+export const DEFAULT_APPLICATION_TIMEOUT_MINUTES = 30;
+export const APPLICATION_TTL_DAYS = 30;
+
+export type ApplicationStatus =
+  | 'reviewing'
+  | 'queued'
+  | 'approved'
+  | 'rejected'
+  | 'timed_out'
+  | 'closed';
+
+export interface Application {
+  slotId: string;
+  userId: string;
+  customerName: string;
+  visitType: CustomerVisitType;
+  menuId?: string;
+  menuName?: string;
+  freeTextMenu?: string;
+  status: ApplicationStatus;
+  queueOrder: number;
+  createdAt: Date;
+  expiresAt: Date;
+  reviewStartedAt?: Date;
+  reviewDeadlineAt?: Date;
+  decidedAt?: Date;
+}
+
+export interface StoredApplication extends Application {
+  id: string;
+}
+
+export interface SubmitApplicationInput {
+  applicationId: string;
+  slotId: string;
+  userId: string;
+  customerName: string;
+  visitType: CustomerVisitType;
+  menuId?: string;
+  menuName?: string;
+  freeTextMenu?: string;
+  reviewTimeoutMinutes?: number;
+  leadMinutes?: number;
+}
+
+export type SubmitApplicationResult =
+  | { status: 'submitted'; application: StoredApplication; promotedToReview: boolean }
+  | { status: 'already_applied'; application: StoredApplication }
+  | { status: 'slot_closed' | 'too_close' | 'not_found' };
+
+export type ApproveApplicationResult =
+  | {
+      status: 'approved';
+      application: StoredApplication;
+      otherApplications: StoredApplication[];
+      slot: Slot;
+    }
+  | { status: 'already_approved'; application: StoredApplication; slot: Slot }
+  | { status: 'already_filled'; approvedApplicationId?: string }
+  | { status: 'not_reviewing'; currentStatus: ApplicationStatus }
+  | { status: 'slot_closed' | 'not_found' };
+
+export type AdvanceApplicationResult =
+  | {
+      status: 'rejected' | 'timed_out';
+      application: StoredApplication;
+      nextApplication?: StoredApplication;
+      exhausted: boolean;
+    }
+  | { status: 'already_decided'; currentStatus: ApplicationStatus }
+  | { status: 'not_due'; reviewDeadlineAt: Date }
+  | { status: 'slot_closed' | 'not_found' };
+
+export type CloseSlotResult =
+  | { status: 'closed'; slot: Slot; applications: StoredApplication[] }
+  | { status: 'already_closed'; closedReason?: SlotCloseReason }
+  | { status: 'already_reserved'; approvedApplicationId?: string }
+  | { status: 'not_found' };
+
+export const CONVERSATION_STATE_TTL_MS = 30 * 60 * 1000;
+
+export type ConversationFlow =
+  | 'waitlist_register'
+  | 'waitlist_profile_edit'
+  | 'staff_slot_register';
+
+export function isConversationFlow(value: unknown): value is ConversationFlow {
+  return value === 'waitlist_register' ||
+    value === 'waitlist_profile_edit' ||
+    value === 'staff_slot_register';
+}
+
+export interface ConversationStateData {
+  customerName?: string;
+  visitType?: CustomerVisitType;
+  menuId?: string;
+  freeTextMenu?: string;
+  targetDate?: string;
+  slotDate?: string;
+  slotTime?: string;
+  slotDatetime?: string;
+  durationMinutes?: number;
+}
+
+export interface ConversationState {
+  flow: ConversationFlow;
+  step: string;
+  data: ConversationStateData;
+  updatedAt: Date;
+  expiresAt: Date;
+}
+
+export interface SetConversationStateInput {
+  flow: ConversationFlow;
+  step: string;
+  data?: ConversationStateData;
+  ttlMs?: number;
 }
