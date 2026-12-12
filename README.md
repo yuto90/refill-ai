@@ -1,5 +1,10 @@
 # refill-ai
 
+## 店舗導入・実機確認ドキュメント
+
+- [新店舗の導入手順（staging オンボーディング）](docs/onboarding.md)
+- [全機能の実機確認チェックリスト（公式 LINE）](docs/line-e2e-checklist.md)
+
 ## staging の Cloud Run 公開設定
 
 staging サービスには `allUsers` に対する `roles/run.invoker` をサービス単位で設定します。この設定はリビジョンを更新しても引き継がれます。サービス自体を削除して作り直す場合は、初期設定として同じロールを再付与してください。
@@ -22,6 +27,24 @@ gcloud run services update "$SERVICE" --project="$PROJECT" --region="$REGION" \
 ビルド済みのアプリを起動し、同じテスト用シークレットを設定したシェルで `node scripts/verify-staging-webhook.mjs http://127.0.0.1:8080` を実行すると、署名の正常系と拒否応答を確認できます。GitHub Actions は実行ごとに生成した鍵でこの検証を行います。
 
 テストチャネルを接続するときは、staging の Secret Manager の `line-channel-secret` に値を直接登録し、GitHub の staging Environment Variable `STAGING_LINE_SECRET_VERSION` にバージョン番号を設定します。次回のデプロイで Cloud Run がこのバージョンを参照します。ローテーション時も同じ手順で新しい番号を指定します。
+
+### 店舗追加・疎通確認スクリプトと「スタッフID」返信
+
+新しい店舗（`default` を除く）の Secret Manager 登録・IAM 付与・Cloud Run への版固定 Secret 参照・LINE Webhook URL 設定は `scripts/onboard-tenant.sh` でまとめて実行できます。チャネルシークレットとアクセストークンは引数では受け取らず、非表示プロンプトまたは標準入力から読み込みます。
+
+```sh
+# 新規店舗の接続設定（スタッフ ID は任意・最大 5 名）
+GCP_PROJECT_ID="<PROJECT>" STAGING_CLOUD_RUN_SERVICE="<SERVICE>" \
+  bash scripts/onboard-tenant.sh demo-salon --staff-ids '<ID1>,<ID2>'
+
+# スタッフ ID だけを後から更新する（公式 LINE に「スタッフID」と送ると本人の ID が返信されます）
+GCP_PROJECT_ID="<PROJECT>" \
+  bash scripts/onboard-tenant.sh demo-salon --staff-ids-only --staff-ids '<ID1>,<ID2>'
+
+# 接続後の疎通確認（/health・Webhook 署名・LINE API・既定リッチメニュー・ワーカーのスタッフ設定）
+GCP_PROJECT_ID="<PROJECT>" STAGING_CLOUD_RUN_SERVICE="<SERVICE>" \
+  node scripts/check-tenant.mjs demo-salon
+```
 
 ## staging の非同期疎通
 
@@ -81,3 +104,18 @@ gcloud services enable firestore.googleapis.com --project='<STAGING_PROJECT_ID>'
 | アプリ実行 | `<STAGING_APP_RUNTIME_SA_EMAIL>` | `roles/datastore.user`（ドキュメントの読み書き。対象の `(default)` DB に絞って付与） |
 
 TTL は店舗配下を含む `webhookEvents` コレクショングループ全体に適用されます。`expiresAt` は Firestore の Timestamp 型で保存します。未設定や null のドキュメントは TTL 削除の対象外です。期限切れから削除までは通常 24 時間以内で、削除までドキュメントは参照できます。TTL はサブコレクションを削除しません。[Firestore の TTL 仕様](https://docs.cloud.google.com/firestore/native/docs/ttl)
+
+## 店舗別リッチメニューの登録
+
+`scripts/setup-richmenu.mjs` は、店舗ごとの公式 LINE リッチメニュー（左「新規予約」・右「予約の変更・キャンセル」の 2 分割）の画像自動生成から登録・既定設定までを 1 コマンドで実行します。アクセストークンはアプリ本体と同じ環境変数（`default` は `LINE_CHANNEL_ACCESS_TOKEN`、その他店舗は `LINE_TENANT_ACCESS_TOKEN_<店舗IDの大文字・ハイフンはアンダースコア>`）から読み込みます。
+
+```sh
+# LINE API を呼ばずに生成画像と登録内容だけ確認する
+node scripts/setup-richmenu.mjs --tenant default --store-name 'テスト店' --dry-run --out /tmp/richmenu.png
+
+# テーマ色や自前の PNG/JPEG 画像を指定して登録・既定設定する
+node scripts/setup-richmenu.mjs --tenant salon-a --store-name 'サロンA' --color '#1E6B52'
+node scripts/setup-richmenu.mjs --tenant salon-a --image ./custom-richmenu.png
+```
+
+再実行時は新しいリッチメニューを既定に設定した後に、このスクリプトが以前作成した対象店舗の旧リッチメニューだけを削除します。スクリプト外で作成したリッチメニューは削除しません。
