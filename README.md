@@ -173,6 +173,40 @@ gcloud scheduler jobs run refill-staging-day-before-reminder \
   --location='asia-northeast1'
 ```
 
+## AI 意図判定（Vertex AI Gemini）の初回セットアップと設定
+
+有効な予約があるお客さまから自由テキスト（例：「熱が出たので明日行けなくなりました」「明日の予約を別の日に変更できますか？」）が届いたとき、受信ワーカーが Vertex AI（Gemini の構造化出力）でキャンセル・日程変更の相談かどうかを判定し、確信度 `0.7` 以上なら既存の予約変更・キャンセル提案カードを返信します。登録スタッフからのテキスト、既存コマンド（`スタッフID`・`管理`・`枠追加`・`メニュー追加` 等）、有効な予約がない送信者のメッセージは AI 判定に回りません。Gemini にはメッセージ本文のみ（最大 500 文字）を渡し、LINE ユーザー ID などの識別子は送信しません。
+
+Firestore や Cloud Scheduler と同じく、Vertex AI API の有効化および IAM 権限付与は Terraform では管理せず、管理者が初回セットアップで設定します。
+
+1. 対象プロジェクトで Vertex AI API を有効にします。
+
+```sh
+gcloud services enable aiplatform.googleapis.com --project='<PROJECT_ID>'
+```
+
+2. 受信ワーカーの実行サービスアカウントに Vertex AI 呼び出し権限（例：`roles/aiplatform.user`）を付与します。staging の受信ワーカー実行 SA は `refill-smoke-worker@<STAGING_PROJECT_ID>.iam.gserviceaccount.com`、本番（`REFILL_SERVICE_ROLE=line-receipt-worker`）は本番受信ワーカーの実行 SA です。
+
+```sh
+gcloud projects add-iam-policy-binding '<PROJECT_ID>' \
+  --member="serviceAccount:<WORKER_SA_EMAIL>" \
+  --role='roles/aiplatform.user'
+```
+
+3. 必要に応じて受信ワーカーの環境変数で全体スイッチやモデル名を変更できます。
+
+| 実行時の環境変数 | 既定値 | 用途 |
+| --- | --- | --- |
+| `INTENT_CLASSIFIER_ENABLED` | 未設定時はオン（`false` でオフ） | 全店舗一括で AI 意図判定をオン／オフするスイッチ。`false` にすると Gemini を呼ばず、自由テキストには何も返信しません。 |
+| `INTENT_CLASSIFIER_MODEL` | `gemini-3.1-flash-lite` | Vertex AI（`global`）で使用する Gemini モデル名。コード変更なしで差し替えられます。 |
+
+```sh
+# 緊急時に全店舗の AI 意図判定を停止する例（staging）
+gcloud run services update refill-staging-smoke \
+  --project='<STAGING_PROJECT_ID>' --region='asia-northeast1' \
+  --update-env-vars='INTENT_CLASSIFIER_ENABLED=false'
+```
+
 ## 店舗別リッチメニューの登録
 
 `scripts/setup-richmenu.mjs` は、店舗ごとの公式 LINE リッチメニュー（左「新規予約」・右「予約の変更・キャンセル」の 2 分割）の画像自動生成から登録・既定設定までを 1 コマンドで実行します。アクセストークンはアプリ本体と同じ環境変数（`default` は `LINE_CHANNEL_ACCESS_TOKEN`、その他店舗は `LINE_TENANT_ACCESS_TOKEN_<店舗IDの大文字・ハイフンはアンダースコア>`）から読み込みます。

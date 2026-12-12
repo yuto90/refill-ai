@@ -12,7 +12,9 @@ import {
   type ScheduledSlot,
   type WebhookEventData,
 } from '../data/types.js';
+import { isActionableCancelIntent, type IntentClassificationResult, type IntentClassifier } from './intent-classifier.js';
 import { replyMessage, type LineMessage } from './line-messaging.js';
+import { isStaffUser } from './staff-auth.js';
 import type { StaffNotifier } from './staff-notifier.js';
 
 interface CancelIntent {
@@ -36,6 +38,8 @@ interface Options {
     slotId: string;
   }) => Promise<void> | void;
   staffNotifier?: StaffNotifier;
+  intentClassifier?: IntentClassifier;
+  env?: NodeJS.ProcessEnv;
 }
 
 const noReservation = '現在変更できる予約が見つかりませんでした';
@@ -90,6 +94,8 @@ export function createCancelPrevention({
   onReservationCancelled,
   retryCancelledEnqueue = false,
   staffNotifier,
+  intentClassifier,
+  env = process.env,
 }: Options) {
   const text = (message: string): LineMessage => ({ type: 'text', text: message });
 
@@ -122,8 +128,27 @@ export function createCancelPrevention({
 
   async function handleEvent(event: WebhookEventData, { tenantId, eventId }: { tenantId: string; eventId?: string }): Promise<void> {
     const { userId, replyToken, postbackData } = event;
-    if (event.eventType !== 'postback' || !userId || !replyToken || !postbackData) return;
+    if (!userId || !replyToken) return;
     const intent = { tenantId, userId, replyToken };
+
+    if (event.eventType === 'message') {
+      if (!intentClassifier || typeof event.text !== 'string' || !event.text.trim()) return;
+      if (isStaffUser(tenantId, userId, env)) return;
+      if (!intentClassifier.isEnabled()) return;
+      const reservation = await getSchedule().findActiveReservationByUser(tenantId, userId);
+      if (!reservation) return;
+      let result: IntentClassificationResult;
+      try {
+        result = await intentClassifier.classify(event.text);
+      } catch {
+        console.error(JSON.stringify({ event: 'intent_classification_failed', reason: 'classifier_error' }));
+        return;
+      }
+      if (!isActionableCancelIntent(result)) return;
+      return handleCancelIntent(intent);
+    }
+
+    if (event.eventType !== 'postback' || !postbackData) return;
     if (postbackData === 'action=start_cancel') return handleCancelIntent(intent);
 
     const parameters = new URLSearchParams(postbackData);
