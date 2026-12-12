@@ -11,6 +11,8 @@ import { createBooking } from '../dist/services/booking.js';
 import { createCancelPrevention } from '../dist/services/cancel-prevention.js';
 import { createLineMessagingClient, LineMessagingError } from '../dist/services/line-messaging.js';
 import {
+  buildApplicationReviewCard,
+  buildStaffNotificationMessages,
   createStaffNotifier,
   formatStaffNotification,
   MAX_STAFF_RECIPIENTS,
@@ -634,4 +636,127 @@ test('prevents duplicate staff notifications on Cloud Tasks retry, cold-start re
     cancelService.handleEvent(concurrentClaimEvent, { tenantId: 'salon-a', eventId: 'evt-conc-claim' }),
   ]);
   assert.equal(directPushes.length, 2, 'concurrent duplicate claim_slot event must notify once');
+});
+
+test('sends Flex Message application review card (menu and free-text) to up to 5 staff and supports slot_auto_closed without leaking PII in logs', async () => {
+  const slotStart = new Date('2026-12-15T05:00:00Z'); // 12/15 14:00 JST
+  const pushed = [];
+  const errors = [];
+  const env = {
+    LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_S1, U_S2, U_S3, U_S4, U_S5, U_S6, U_S7',
+    LINE_TENANT_STAFF_USER_IDS_SALON_B: 'U_B1',
+  };
+
+  const menuEvent = {
+    type: 'application_received',
+    slotId: 'slot-100',
+    applicationId: 'app-100',
+    startAt: slotStart,
+    durationMinutes: 45,
+    customerName: '山田 花子',
+    visitType: 'new',
+    menuName: 'カット＆カラー',
+    reviewTimeoutMinutes: 30,
+  };
+  const menuCard = buildApplicationReviewCard(menuEvent);
+  assert.equal(menuCard.type, 'flex');
+  assert.match(menuCard.altText, /12\/15 14:00〜14:45/);
+  assert.equal(menuCard.altText.includes('山田'), false, 'altText must not expose customer name');
+  const menuBodyTexts = menuCard.contents.body.contents
+    .filter((c) => c.type === 'text')
+    .map((c) => c.text);
+  assert.ok(menuBodyTexts.some((t) => t.includes('12/15 14:00〜14:45')));
+  assert.ok(menuBodyTexts.some((t) => t.includes('枠長：45分')));
+  assert.ok(menuBodyTexts.some((t) => t.includes('お名前：山田 花子')));
+  assert.ok(menuBodyTexts.some((t) => t.includes('メニュー：カット＆カラー')));
+  assert.ok(menuBodyTexts.some((t) => t.includes('ご来店区分：新規')));
+  assert.ok(menuBodyTexts.some((t) => t.includes('30分以内')));
+  const footerButtons = menuCard.contents.footer.contents;
+  assert.equal(footerButtons.length, 2);
+  assert.equal(
+    footerButtons[0].action.data,
+    'action=approve_application&slotId=slot-100&applicationId=app-100',
+  );
+  assert.equal(
+    footerButtons[1].action.data,
+    'action=reject_application&slotId=slot-100&applicationId=app-100',
+  );
+
+  const freeTextEvent = {
+    type: 'application_received',
+    slotId: 'slot-101',
+    applicationId: 'app-101',
+    startAt: slotStart,
+    durationMinutes: 60,
+    customerName: '佐藤 太郎',
+    visitType: 'returning',
+    freeTextMenu: '前髪カットとヘッドスパ相談',
+  };
+  const freeCard = buildStaffNotificationMessages(freeTextEvent)[0];
+  assert.equal(freeCard.type, 'flex');
+  assert.equal(freeCard.altText.includes('佐藤'), false);
+  assert.equal(freeCard.altText.includes('ヘッドスパ'), false);
+  const freeBodyTexts = freeCard.contents.body.contents
+    .filter((c) => c.type === 'text')
+    .map((c) => c.text);
+  assert.ok(freeBodyTexts.some((t) => t.includes('枠長：60分')));
+  assert.ok(freeBodyTexts.some((t) => t.includes('お名前：佐藤 太郎')));
+  assert.ok(freeBodyTexts.some((t) => t.includes('希望施術：前髪カットとヘッドスパ相談')));
+  assert.ok(freeBodyTexts.some((t) => t.includes('ご来店区分：再来')));
+
+  const autoClosedText = formatStaffNotification({
+    type: 'slot_auto_closed',
+    startAt: slotStart,
+    durationMinutes: 45,
+    applicantCount: 2,
+  });
+  assert.match(autoClosedText, /誰も決まらず募集が終わりました/);
+  assert.match(autoClosedText, /12\/15 14:00〜14:45/);
+
+  const notifier = createStaffNotifier({
+    env,
+    pushMessage: async (tenantId, userId, messages, retryKey) => {
+      if (userId === 'U_S2') {
+        throw new Error('push failed for 山田 花子 前髪カット U_SECRET_USER');
+      }
+      pushed.push({ tenantId, userId, messages, retryKey });
+    },
+    logError: (msg) => { errors.push(msg); },
+  });
+
+  await notifier.notify('salon-a', menuEvent, { dedupeKey: 'app-review-100' });
+  // 7 configured -> capped at 5 -> 1 failed (U_S2) -> 4 delivered with Flex Message
+  assert.deepEqual(
+    pushed.map((p) => [p.tenantId, p.userId, p.messages[0].type]),
+    [
+      ['salon-a', 'U_S1', 'flex'],
+      ['salon-a', 'U_S3', 'flex'],
+      ['salon-a', 'U_S4', 'flex'],
+      ['salon-a', 'U_S5', 'flex'],
+    ],
+  );
+  assert.equal(new Set(pushed.map((p) => p.retryKey)).size, 4);
+
+  // Dedupe prevents re-sending the same application review card
+  await notifier.notify('salon-a', menuEvent, { dedupeKey: 'app-review-100' });
+  assert.equal(pushed.length, 4);
+
+  // slot_auto_closed sends text message to up to 5 staff
+  await notifier.notify('salon-a', {
+    type: 'slot_auto_closed',
+    startAt: slotStart,
+    durationMinutes: 45,
+  }, { dedupeKey: 'slot-closed-100' });
+  assert.equal(pushed.length, 8);
+  assert.equal(pushed[4].messages[0].type, 'text');
+  assert.match(pushed[4].messages[0].text, /誰も決まらず募集が終わりました/);
+
+  // Verify error logs contain no customer name, free-text menu, or userId
+  assert.ok(errors.length >= 2);
+  for (const log of errors) {
+    assert.equal(log.includes('山田'), false);
+    assert.equal(log.includes('前髪カット'), false);
+    assert.equal(log.includes('U_SECRET_USER'), false);
+    assert.equal(log.includes('U_S2'), false);
+  }
 });

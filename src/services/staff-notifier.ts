@@ -3,8 +3,9 @@ import {
   DEFAULT_MENU_NAME,
   DEFAULT_SLOT_DURATION_MINUTES,
   isDuration,
+  type CustomerVisitType,
 } from '../data/types.js';
-import { LineMessagingError, pushMessage } from './line-messaging.js';
+import { LineMessagingError, pushMessage, type LineMessage } from './line-messaging.js';
 import { getStaffUserIds } from './staff-auth.js';
 
 export const MAX_STAFF_RECIPIENTS = 5;
@@ -38,11 +39,32 @@ export type StaffNotificationEvent =
       startAt: Date;
       durationMinutes?: number;
       menuName?: string;
+    }
+  | {
+      type: 'application_received';
+      slotId: string;
+      applicationId: string;
+      startAt?: Date;
+      durationMinutes?: number;
+      customerName: string;
+      visitType: CustomerVisitType;
+      menuName?: string;
+      freeTextMenu?: string;
+      reviewTimeoutMinutes?: number;
+    }
+  | {
+      type: 'slot_auto_closed';
+      startAt?: Date;
+      durationMinutes?: number;
+      applicantCount?: number;
     };
+
+export type ApplicationReceivedStaffEvent = Extract<StaffNotificationEvent, { type: 'application_received' }>;
 
 export interface StaffNotificationDelivery {
   tenantId: string;
   text: string;
+  messages?: readonly LineMessage[];
   dedupeKey?: string;
 }
 
@@ -111,15 +133,124 @@ function formatMenuName(menuName?: string): string {
   return normalized && normalized.length > 0 ? normalized : DEFAULT_MENU_NAME;
 }
 
-export function formatStaffNotification(event: StaffNotificationEvent): string {
-  const menu = formatMenuName(event.menuName);
+function sanitizeInlineText(value: string | undefined, fallback: string): string {
+  const normalized = value?.replace(/[\r\n]+/g, ' ').trim();
+  return normalized && normalized.length > 0 ? normalized : fallback;
+}
 
+function truncateText(text: string, maxChars: number): string {
+  let result = text.slice(0, maxChars);
+  if (/[\uD800-\uDBFF]$/.test(result)) result = result.slice(0, -1);
+  return result;
+}
+
+function postbackDataOrThrow(parameters: Record<string, string>): string {
+  const data = new URLSearchParams(parameters).toString();
+  if (Buffer.byteLength(data, 'utf8') > 300) {
+    throw new RangeError('LINE postback data exceeds 300 bytes');
+  }
+  return data;
+}
+
+export function formatVisitTypeLabel(visitType: CustomerVisitType): string {
+  return visitType === 'new' ? '新規' : '再来';
+}
+
+function resolveRequestedServiceLine(event: Pick<ApplicationReceivedStaffEvent, 'menuName' | 'freeTextMenu'>): string {
+  const menuName = event.menuName?.replace(/[\r\n]+/g, ' ').trim();
+  if (menuName) return `メニュー：${menuName}`;
+  const freeText = event.freeTextMenu?.replace(/[\r\n]+/g, ' ').trim();
+  if (freeText) return `希望施術：${freeText}`;
+  return 'メニュー：未指定';
+}
+
+export function buildApplicationReviewCard(event: ApplicationReceivedStaffEvent): LineMessage {
+  const effectiveMinutes = isDuration(event.durationMinutes)
+    ? event.durationMinutes
+    : DEFAULT_SLOT_DURATION_MINUTES;
+  const timeRange = formatStaffTimeRange(event.startAt, effectiveMinutes);
+  const customerName = sanitizeInlineText(event.customerName, 'お名前未設定');
+  const serviceLine = resolveRequestedServiceLine(event);
+  const visitTypeLabel = formatVisitTypeLabel(event.visitType);
+  const approveData = postbackDataOrThrow({
+    action: 'approve_application',
+    slotId: event.slotId,
+    applicationId: event.applicationId,
+  });
+  const rejectData = postbackDataOrThrow({
+    action: 'reject_application',
+    slotId: event.slotId,
+    applicationId: event.applicationId,
+  });
+
+  const bodyContents: Record<string, unknown>[] = [
+    { type: 'text', text: 'キャンセル枠への応募が届きました', weight: 'bold', size: 'md', wrap: true },
+    { type: 'separator' },
+    { type: 'text', text: `日時：${timeRange}`, size: 'sm', wrap: true },
+    { type: 'text', text: `枠長：${effectiveMinutes}分`, size: 'sm', wrap: true },
+    { type: 'text', text: `お名前：${customerName}`, size: 'sm', wrap: true },
+    { type: 'text', text: serviceLine, size: 'sm', wrap: true },
+    { type: 'text', text: `ご来店区分：${visitTypeLabel}`, size: 'sm', wrap: true },
+  ];
+
+  if (isDuration(event.reviewTimeoutMinutes)) {
+    bodyContents.push({
+      type: 'text',
+      text: `※${event.reviewTimeoutMinutes}分以内にご回答がない場合は次の応募者へ自動で繰り上がります。`,
+      size: 'xs',
+      color: '#666666',
+      wrap: true,
+    });
+  }
+
+  return {
+    type: 'flex',
+    // Keep altText PII-free so customer names / free-text notes do not appear on lock-screen previews.
+    altText: truncateText(`キャンセル枠への応募が届きました（${timeRange}）`, 400),
+    contents: {
+      type: 'bubble',
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        contents: bodyContents,
+      },
+      footer: {
+        type: 'box',
+        layout: 'horizontal',
+        spacing: 'sm',
+        contents: [
+          {
+            type: 'button',
+            style: 'primary',
+            action: {
+              type: 'postback',
+              label: 'OK（確定）',
+              data: approveData,
+            },
+          },
+          {
+            type: 'button',
+            style: 'secondary',
+            action: {
+              type: 'postback',
+              label: '見送り',
+              data: rejectData,
+            },
+          },
+        ],
+      },
+    },
+  };
+}
+
+export function formatStaffNotification(event: StaffNotificationEvent): string {
   switch (event.type) {
     case 'booking_confirmed':
       return [
         '【新規予約が確定しました】',
         `日時：${formatStaffTimeRange(event.startAt, event.durationMinutes)}`,
-        `メニュー：${menu}`,
+        `メニュー：${formatMenuName(event.menuName)}`,
       ].join('\n');
 
     case 'reservation_rescheduled': {
@@ -128,7 +259,7 @@ export function formatStaffNotification(event: StaffNotificationEvent): string {
       return [
         '【予約日時が変更されました】',
         `日時：${before} → ${after}`,
-        `メニュー：${menu}`,
+        `メニュー：${formatMenuName(event.menuName)}`,
       ].join('\n');
     }
 
@@ -144,7 +275,7 @@ export function formatStaffNotification(event: StaffNotificationEvent): string {
       return [
         '【予約がキャンセルされました】',
         `日時：${formatStaffTimeRange(event.startAt, event.durationMinutes)}`,
-        `メニュー：${menu}`,
+        `メニュー：${formatMenuName(event.menuName)}`,
         waitlistLine,
       ].join('\n');
     }
@@ -153,10 +284,41 @@ export function formatStaffNotification(event: StaffNotificationEvent): string {
       return [
         '【空き枠が埋まりました】',
         `日時：${formatStaffTimeRange(event.startAt, event.durationMinutes)}`,
-        `メニュー：${menu}`,
+        `メニュー：${formatMenuName(event.menuName)}`,
         'キャンセル待ちからの自動再販で確定しました',
       ].join('\n');
+
+    case 'application_received': {
+      const effectiveMinutes = isDuration(event.durationMinutes)
+        ? event.durationMinutes
+        : DEFAULT_SLOT_DURATION_MINUTES;
+      return [
+        '【キャンセル枠への応募が届きました】',
+        `日時：${formatStaffTimeRange(event.startAt, effectiveMinutes)}（${effectiveMinutes}分）`,
+        `お名前：${sanitizeInlineText(event.customerName, 'お名前未設定')}`,
+        resolveRequestedServiceLine(event),
+        `ご来店区分：${formatVisitTypeLabel(event.visitType)}`,
+      ].join('\n');
+    }
+
+    case 'slot_auto_closed': {
+      const effectiveMinutes = isDuration(event.durationMinutes)
+        ? event.durationMinutes
+        : DEFAULT_SLOT_DURATION_MINUTES;
+      return [
+        '【誰も決まらず募集が終わりました】',
+        `日時：${formatStaffTimeRange(event.startAt, effectiveMinutes)}（${effectiveMinutes}分）`,
+        '開始1時間前の締切時刻になったため、募集を終了しました。',
+      ].join('\n');
+    }
   }
+}
+
+export function buildStaffNotificationMessages(event: StaffNotificationEvent): LineMessage[] {
+  if (event.type === 'application_received') {
+    return [buildApplicationReviewCard(event)];
+  }
+  return [{ type: 'text', text: formatStaffNotification(event) }];
 }
 
 function staffRetryKey(tenantId: string, dedupeKey: string, userId: string): string {
@@ -191,7 +353,7 @@ export function createLineStaffNotificationChannel({
     : MAX_STAFF_RECIPIENTS;
 
   return {
-    async send({ tenantId, text, dedupeKey }) {
+    async send({ tenantId, text, messages, dedupeKey }) {
       let recipients: string[];
       try {
         recipients = [...getStaffUserIds(tenantId, env)].slice(0, recipientCap);
@@ -205,10 +367,14 @@ export function createLineStaffNotificationChannel({
       }
       if (recipients.length === 0) return;
 
+      const payload: readonly LineMessage[] = messages && messages.length > 0
+        ? messages
+        : [{ type: 'text', text }];
+
       await Promise.all(recipients.map(async (staffUserId) => {
         try {
           const retryKey = dedupeKey ? staffRetryKey(tenantId, dedupeKey, staffUserId) : undefined;
-          await push(tenantId, staffUserId, [{ type: 'text', text }], retryKey);
+          await push(tenantId, staffUserId, payload, retryKey);
         } catch (error) {
           logError(JSON.stringify({
             event: 'staff_notify_push_failed',
@@ -250,8 +416,10 @@ export function createStaffNotifier({
       if (!claimDedupeKey(tenantId, dedupeKey)) return;
 
       let text: string;
+      let messages: LineMessage[];
       try {
         text = formatStaffNotification(event);
+        messages = buildStaffNotificationMessages(event);
       } catch (error) {
         logError(JSON.stringify({
           event: 'staff_notify_format_failed',
@@ -264,7 +432,7 @@ export function createStaffNotifier({
 
       await Promise.all(activeChannels.map(async (channel) => {
         try {
-          await channel.send({ tenantId, text, dedupeKey });
+          await channel.send({ tenantId, text, messages, dedupeKey });
         } catch (error) {
           logError(JSON.stringify({
             event: 'staff_notify_channel_failed',
