@@ -13,7 +13,7 @@
 | 役割 | 必要な状態 | 用途 |
 | --- | --- | --- |
 | **スタッフ役** | 公式 LINE を友だち追加済み、`LINE_TENANT_STAFF_USER_IDS_<ID>` に登録済み | 「管理」操作・スタッフ通知 4 種の受信確認 |
-| **お客さま役 A** | 公式 LINE を友だち追加済み、**スタッフ未登録** | 権限外チェック・通常予約・新規予約・1 人 1 件制限・日時変更・キャンセル・前日リマインド受信 |
+| **お客さま役 A** | 公式 LINE を友だち追加済み、**スタッフ未登録** | 権限外チェック・通常予約・新規予約・1 人 1 件制限・日時変更・キャンセル |
 | **お客さま役 B** | 公式 LINE を友だち追加済み、スタッフ未登録 | キャンセル待ち登録・空き枠再販 Push の受信と先着確定 |
 | **お客さま役 C**（任意） | 公式 LINE を友だち追加済み、スタッフ未登録 | 空き枠再販で先着漏れ（「埋まってしまいました」）の応答確認 |
 
@@ -163,81 +163,6 @@
 
 ---
 
-## 9. 予約前日リマインド
-
-### #57（Cloud Scheduler）実装前の手動実行手順
-
-`POST /internal/reminders/day-before` は非公開ワーカー（`refill-staging-smoke`）にのみ実装されており、公開サービスへ送ると HTTP 404 を返します。非公開ワーカーは `--ingress=internal` かつ `--invoker-iam-check` で保護されているため、ローカル端末からの直接 `curl` ではなく、staging の Cloud Tasks キューから OIDC 認証付き HTTP タスクを 1 件投入して実行します（`scripts/verify-staging-tasks.sh` と同じ経路です）。
-
-#### 実行コマンド（`targetDate` 指定）
-
-事前に、手順 7 で確定したお客さま役 B の予約日（`YYYY-MM-DD`）を `TARGET_DATE` に設定してください（ボディを空にした場合は JST の翌日 `YYYY-MM-DD` が自動選択されます）。
-
-```sh
-GCP_PROJECT_ID='<GCP_PROJECT_ID>'
-GCP_REGION='asia-northeast1'
-STAGING_WORKER_SERVICE='refill-staging-smoke'
-LINE_TASK_QUEUE='refill-staging-smoke'
-LINE_TASK_SERVICE_ACCOUNT="refill-smoke-dispatch@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
-TARGET_DATE='<YYYY-MM-DD>'
-
-WORKER_URL=$(gcloud run services describe "$STAGING_WORKER_SERVICE" \
-  --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --format='value(status.url)')
-TASK_ID="manual-reminder-$(date +%Y%m%d%H%M%S)"
-
-gcloud tasks create-http-task "$TASK_ID" \
-  --project="$GCP_PROJECT_ID" \
-  --location="$GCP_REGION" \
-  --queue="$LINE_TASK_QUEUE" \
-  --url="${WORKER_URL}/internal/reminders/day-before" \
-  --method=POST \
-  --header='Content-Type: application/json' \
-  --body-content="{\"targetDate\":\"${TARGET_DATE}\"}" \
-  --oidc-service-account-email="$LINE_TASK_SERVICE_ACCOUNT" \
-  --oidc-token-audience="$WORKER_URL"
-```
-
-実行結果（集計 JSON）は非公開ワーカーの Cloud Run ログで確認します。
-
-```sh
-gcloud logging read \
-  "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${STAGING_WORKER_SERVICE}\" AND jsonPayload.event=\"day_before_reminder_complete\"" \
-  --project="$GCP_PROJECT_ID" \
-  --freshness=15m \
-  --limit=5 \
-  --format='value(timestamp,jsonPayload)'
-```
-
-> 補足（VPC 内など内部 ingress に到達でき、対象ワーカーの `roles/run.invoker` を持つ環境から直接呼ぶ場合）:
-> ```sh
-> curl -sS -X POST "${WORKER_URL}/internal/reminders/day-before" \
->   -H "Authorization: Bearer $(gcloud auth print-identity-token --audiences="${WORKER_URL}")" \
->   -H 'Content-Type: application/json' \
->   -d "{\"targetDate\":\"${TARGET_DATE}\"}"
-> ```
-> 期待レスポンスは HTTP 200 の JSON `{"targetDate":"<YYYY-MM-DD>","targetCount":1,"sentCount":1,"skippedCount":0,"failedCount":0}` です。
-
-#### 確認チェック項目
-
-- [ ] **初回実行での Push 配信**: 上記コマンドで確定予約のある日付 `TARGET_DATE` を指定して実行し、予約中のお客さま（例: お客さま役 B）の LINE を確認する。
-  - **期待結果**:
-    - 以下のテキスト Push メッセージが届くこと。
-      ```text
-      【明日のご予約のお知らせ】
-      日時：<M/D HH:MM〜HH:MM>
-      メニュー：<メニュー名>
-      変更・キャンセルはメニューの「予約キャンセル」からどうぞ
-      ```
-    - Cloud Logging の `day_before_reminder_complete` ログで `targetDate` が一致し、`sentCount >= 1`・`failedCount: 0` であること。
-  - うまくいかないときの確認先: Cloud Tasks のタスク実行状況、実行者の権限（キューへのタスク作成・配信用 SA への `iam.serviceAccounts.actAs`）、および非公開ワーカーの Cloud Run ログ（`day_before_reminder_push_failed` / `day_before_reminder_failed`）を確認する。
-- [ ] **再実行時の重複送信防止**: 同じ `TARGET_DATE` でもう一度新しい `TASK_ID` で手動実行する。
-  - **期待結果**: お客さま LINE に 2 通目が届かず、`day_before_reminder_complete` ログで `sentCount: 0`・`skippedCount >= 1` になること。
-  - うまくいかないときの確認先: 非公開ワーカーの Cloud Run ログ（`day_before_reminder_complete_failed` が出ていないか）と Firestore の予約ドキュメントの `reminderSentAt` を確認する。
-- [ ] **#57（Cloud Scheduler）実装後の確認**: Cloud Scheduler ジョブ導入後は、毎日 **18:00（JST）** に `POST /internal/reminders/day-before`（ボディ省略で JST 翌日対象）が自動実行され、翌日予約のお客さまへ上記メッセージが自動配信されること。
-  - うまくいかないときの確認先: Cloud Scheduler のジョブ実行履歴（HTTP ステータス・OIDC 設定）と非公開ワーカーの Cloud Run ログ（`day_before_reminder_complete`）を確認する。
-
----
-
 ## 付録: ログ確認コマンド早見表
 
 うまくいかないときの原因調査には、以下のコマンドで直近のログを確認できます。
@@ -249,7 +174,7 @@ gcloud logging read \
   --project="$GCP_PROJECT_ID" --freshness=30m --limit=30 \
   --format='value(timestamp,severity,textPayload,jsonPayload)'
 
-# 非公開ワーカー（LINE イベント処理・通知・リマインド）の直近ログ
+# 非公開ワーカー（LINE イベント処理・通知）の直近ログ
 gcloud logging read \
   "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${STAGING_WORKER_SERVICE}\"" \
   --project="$GCP_PROJECT_ID" --freshness=30m --limit=30 \
