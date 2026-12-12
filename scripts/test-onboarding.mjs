@@ -13,6 +13,7 @@ import {
   isValidTenantId,
   parseCliArgs,
   parseStaffUserIds,
+  resolveTargetConfig,
   resolveTenantConfigNames,
   runCli,
 } from './check-tenant.mjs';
@@ -22,6 +23,8 @@ const ONBOARD_SCRIPT = join(REPO_ROOT, 'scripts', 'onboard-tenant.sh');
 const CHECK_SCRIPT = join(REPO_ROOT, 'scripts', 'check-tenant.mjs');
 const DEPLOY_PUBLIC_SCRIPT = join(REPO_ROOT, 'scripts', 'deploy-staging.sh');
 const DEPLOY_WORKER_SCRIPT = join(REPO_ROOT, 'scripts', 'deploy-staging-worker.sh');
+const DEPLOY_PROD_PUBLIC_SCRIPT = join(REPO_ROOT, 'scripts', 'deploy-prod.sh');
+const DEPLOY_PROD_WORKER_SCRIPT = join(REPO_ROOT, 'scripts', 'deploy-prod-worker.sh');
 
 function createTempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'refill-onboarding-test-'));
@@ -872,5 +875,473 @@ test('Deploy staging scripts preserve per-tenant secrets and staff env vars on r
   assert.deepEqual(
     [...getStaffUserIds('demo-salon', finalState.services['refill-staging-smoke'].env)],
     ['U_STAFF_1', 'U_STAFF_2'],
+  );
+});
+
+test('onboard-tenant.sh supports --env prod safely and blocks staging/prod misfires before gcloud', async (t) => {
+  const dir = createTempDir(t);
+  const mock = createStatefulMockGcloud(dir, {
+    services: {
+      'refill-prod-api': {
+        url: 'https://refill-prod-api.run.app',
+        serviceAccount: 'refill-runtime@refill-prod-fixture.iam.gserviceaccount.com',
+        env: { APP_ENV: 'prod' },
+        secrets: { LINE_TENANT_SECRET_EXISTING_SHOP: 'line-tenant-secret-existing-shop:2' },
+      },
+      'refill-prod-line-worker': {
+        url: 'https://refill-prod-line-worker.run.app',
+        serviceAccount: 'refill-line-worker@refill-prod-fixture.iam.gserviceaccount.com',
+        env: {
+          REFILL_SERVICE_ROLE: 'line-receipt-worker',
+          APP_ENV: 'prod',
+          LINE_TENANT_STAFF_USER_IDS_EXISTING_SHOP: 'U_EXISTING_1',
+        },
+        secrets: { LINE_TENANT_ACCESS_TOKEN_EXISTING_SHOP: 'line-tenant-access-token-existing-shop:3' },
+      },
+    },
+    secrets: {},
+  });
+
+  const lineApi = await startMockLineServer(t, (req, res) => {
+    if (req.method === 'PUT' && req.url === '/v2/bot/channel/webhook/endpoint') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+
+  const baseEnv = {
+    PATH: `${mock.binDir}:${process.env.PATH}`,
+    MOCK_GCLOUD_STATE: mock.stateFile,
+    MOCK_GCLOUD_CALLS: mock.callsFile,
+    LINE_API_BASE_URL: lineApi.baseUrl,
+  };
+
+  // Misfire guards: ALL must fail before calling gcloud
+  const misfireCases = [
+    {
+      name: 'invalid --env value',
+      args: ['--env', 'production', 'salon-prod'],
+      env: { ...baseEnv, PROD_GCP_PROJECT_ID: 'refill-prod-fixture', PROD_CLOUD_RUN_SERVICE: 'refill-prod-api', PROD_WORKER_SERVICE: 'refill-prod-line-worker' },
+      match: /staging または prod/,
+    },
+    {
+      name: 'implicit staging rejected when PROD_* env vars are set',
+      args: ['salon-prod'],
+      env: { ...baseEnv, PROD_GCP_PROJECT_ID: 'refill-prod-fixture', PROD_CLOUD_RUN_SERVICE: 'refill-prod-api', PROD_WORKER_SERVICE: 'refill-prod-line-worker' },
+      match: /誤爆防止.*PROD_\*/,
+    },
+    {
+      name: 'staging rejects prod project name',
+      args: ['--env', 'staging', '--project', 'refill-prod-fixture', '--public-service', 'refill-staging-api', 'salon-prod'],
+      env: baseEnv,
+      match: /誤爆防止.*--env staging/,
+    },
+    {
+      name: 'staging rejects prod public service name',
+      args: ['--env', 'staging', '--project', 'refill-staging-fixture', '--public-service', 'refill-prod-api', 'salon-prod'],
+      env: baseEnv,
+      match: /誤爆防止.*--env staging/,
+    },
+    {
+      name: 'prod rejects staging project name',
+      args: ['--env', 'prod', '--project', 'refill-staging-fixture', '--public-service', 'refill-prod-api', '--worker-service', 'refill-prod-line-worker', 'salon-prod'],
+      env: baseEnv,
+      match: /誤爆防止.*--env prod/,
+    },
+    {
+      name: 'prod rejects smoke worker service name',
+      args: ['--env', 'prod', '--project', 'refill-prod-fixture', '--public-service', 'refill-prod-api', '--worker-service', 'refill-staging-smoke', 'salon-prod'],
+      env: baseEnv,
+      match: /誤爆防止.*--env prod/,
+    },
+    {
+      name: 'prod requires explicit worker service (no refill-staging-smoke fallback)',
+      args: ['--env', 'prod', 'salon-prod'],
+      env: { ...baseEnv, PROD_GCP_PROJECT_ID: 'refill-prod-fixture', PROD_CLOUD_RUN_SERVICE: 'refill-prod-api' },
+      match: /PROD_WORKER_SERVICE/,
+    },
+    {
+      name: 'prod requires explicit public service (no STAGING_CLOUD_RUN_SERVICE fallback)',
+      args: ['--env', 'prod', 'salon-prod'],
+      env: { ...baseEnv, PROD_GCP_PROJECT_ID: 'refill-prod-fixture', PROD_WORKER_SERVICE: 'refill-prod-line-worker', STAGING_CLOUD_RUN_SERVICE: 'refill-staging-api' },
+      match: /PROD_CLOUD_RUN_SERVICE/,
+    },
+    {
+      name: 'prod refuses ambiguous GCP_PROJECT_ID when STAGING_* env vars remain',
+      args: ['--env', 'prod', 'salon-prod'],
+      env: { ...baseEnv, GCP_PROJECT_ID: 'my-shared-name', STAGING_CLOUD_RUN_SERVICE: 'refill-staging-api', PROD_CLOUD_RUN_SERVICE: 'refill-prod-api', PROD_WORKER_SERVICE: 'refill-prod-line-worker' },
+      match: /誤爆防止.*staging 用の環境変数/,
+    },
+    {
+      name: 'identical public and worker service names rejected',
+      args: ['--env', 'prod', '--project', 'refill-prod-fixture', '--public-service', 'refill-prod-api', '--worker-service', 'refill-prod-api', 'salon-prod'],
+      env: baseEnv,
+      match: /同じ値は指定できません/,
+    },
+  ];
+
+  for (const scenario of misfireCases) {
+    const res = spawnSync('bash', [ONBOARD_SCRIPT, ...scenario.args], { env: scenario.env, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `expected failure for ${scenario.name}`);
+    assert.match(res.stderr, scenario.match, `stderr mismatch for ${scenario.name}: ${res.stderr}`);
+  }
+  assert.equal(mock.readCalls().length, 0, 'gcloud must not be called on any misfire rejection');
+
+  // Full prod onboarding succeeds cleanly and keeps existing tenants intact
+  const prodSecret = 'prod-secret-value-999';
+  const prodToken = 'prod-token-value-888';
+  const prodStaff = 'U_PROD_STAFF_01';
+  const prodEnv = {
+    ...baseEnv,
+    PROD_GCP_PROJECT_ID: 'refill-prod-fixture',
+    PROD_CLOUD_RUN_SERVICE: 'refill-prod-api',
+    PROD_WORKER_SERVICE: 'refill-prod-line-worker',
+    // Even if leftover staging env vars exist in shell, explicit PROD_GCP_PROJECT_ID + --env prod targets prod only.
+    STAGING_CLOUD_RUN_SERVICE: 'refill-staging-api',
+    STAGING_WORKER_SERVICE: 'refill-staging-smoke',
+  };
+
+  const fullRun = await runCommandAsync(
+    'bash',
+    [ONBOARD_SCRIPT, '--env', 'prod', 'salon-prod', '--staff-ids', prodStaff],
+    { env: prodEnv, input: `${prodSecret}\n${prodToken}\n` },
+  );
+  assert.equal(fullRun.status, 0, fullRun.stderr);
+  assert.match(fullRun.stdout, /対象環境: prod/);
+  assert.match(fullRun.stdout, /GCP プロジェクト: refill-prod-fixture/);
+  assert.match(fullRun.stdout, /https:\/\/refill-prod-api\.run\.app\/webhook\/line\/salon-prod/);
+  assert.match(fullRun.stdout, /check-tenant\.mjs --env prod/);
+  assert.match(fullRun.stdout, /onboard-tenant\.sh --env prod/);
+  for (const sensitive of [prodSecret, prodToken, prodStaff]) {
+    assert.equal(`${fullRun.stdout}\n${fullRun.stderr}`.includes(sensitive), false);
+  }
+
+  const prodState = mock.readState();
+  assert.equal(prodState.services['refill-prod-api'].secrets.LINE_TENANT_SECRET_SALON_PROD, 'line-tenant-secret-salon-prod:1');
+  assert.equal(prodState.services['refill-prod-api'].secrets.LINE_TENANT_SECRET_EXISTING_SHOP, 'line-tenant-secret-existing-shop:2');
+  assert.equal(
+    prodState.services['refill-prod-line-worker'].secrets.LINE_TENANT_ACCESS_TOKEN_SALON_PROD,
+    'line-tenant-access-token-salon-prod:1',
+  );
+  assert.equal(
+    prodState.services['refill-prod-line-worker'].secrets.LINE_TENANT_ACCESS_TOKEN_EXISTING_SHOP,
+    'line-tenant-access-token-existing-shop:3',
+  );
+  assert.deepEqual([...getStaffUserIds('salon-prod', prodState.services['refill-prod-line-worker'].env)], [prodStaff]);
+  assert.equal(prodState.services['refill-prod-line-worker'].env.LINE_TENANT_STAFF_USER_IDS_EXISTING_SHOP, 'U_EXISTING_1');
+
+  // Verify every gcloud call used the prod project
+  for (const call of mock.readCalls()) {
+    assert.equal(call.args.includes('--project=refill-prod-fixture'), true, `expected prod project in ${call.args.join(' ')}`);
+  }
+
+  // --staff-ids-only in prod mode requires only worker service (not public service)
+  const prodStaff2 = 'U_PROD_STAFF_02';
+  const staffOnlyRun = await runCommandAsync(
+    'bash',
+    [
+      ONBOARD_SCRIPT,
+      '--env=prod',
+      '--project=refill-prod-fixture',
+      '--worker-service=refill-prod-line-worker',
+      'salon-prod',
+      '--staff-ids-only',
+      '--staff-ids',
+      `${prodStaff},${prodStaff2}`,
+    ],
+    { env: baseEnv },
+  );
+  assert.equal(staffOnlyRun.status, 0, staffOnlyRun.stderr);
+  assert.match(staffOnlyRun.stdout, /対象環境: prod/);
+  assert.match(staffOnlyRun.stdout, /check-tenant\.mjs --env prod/);
+  assert.equal(staffOnlyRun.stdout.includes(prodStaff2), false);
+  const stateAfterStaff = mock.readState();
+  assert.deepEqual(
+    [...getStaffUserIds('salon-prod', stateAfterStaff.services['refill-prod-line-worker'].env)],
+    [prodStaff, prodStaff2],
+  );
+});
+
+test('check-tenant.mjs supports --env prod, explicit target flags, and misfire guards', async () => {
+  assert.deepEqual(
+    parseCliArgs([
+      '--env',
+      'prod',
+      '--project',
+      'refill-prod-fixture',
+      '--region=asia-northeast1',
+      '--public-service',
+      'refill-prod-api',
+      '--worker-service=refill-prod-line-worker',
+      '--base-url',
+      'https://refill-prod-api.run.app',
+      'salon-prod',
+    ]),
+    {
+      help: false,
+      tenantId: 'salon-prod',
+      env: 'prod',
+      project: 'refill-prod-fixture',
+      region: 'asia-northeast1',
+      publicService: 'refill-prod-api',
+      workerService: 'refill-prod-line-worker',
+      baseUrl: 'https://refill-prod-api.run.app',
+    },
+  );
+  assert.throws(() => parseCliArgs(['--env', 'production', 'salon-prod']), /staging または prod/);
+  assert.throws(() => parseCliArgs(['--env']), /値を指定/);
+
+  // Misfire guards on resolveTargetConfig
+  assert.throws(
+    () => resolveTargetConfig({ env: { PROD_GCP_PROJECT_ID: 'refill-prod-fixture' } }),
+    /誤爆防止.*PROD_\*/,
+  );
+  assert.throws(
+    () => resolveTargetConfig({ targetEnv: 'staging', projectId: 'refill-prod-fixture', env: {} }),
+    /誤爆防止.*--env staging/,
+  );
+  assert.throws(
+    () =>
+      resolveTargetConfig({
+        targetEnv: 'prod',
+        projectId: 'refill-staging-fixture',
+        publicService: 'refill-prod-api',
+        workerService: 'refill-prod-line-worker',
+        env: {},
+      }),
+    /誤爆防止.*--env prod/,
+  );
+  assert.throws(
+    () =>
+      resolveTargetConfig({
+        targetEnv: 'prod',
+        projectId: 'refill-prod-fixture',
+        publicService: 'refill-prod-api',
+        workerService: 'refill-staging-smoke',
+        env: {},
+      }),
+    /誤爆防止.*--env prod/,
+  );
+  assert.throws(
+    () =>
+      resolveTargetConfig({
+        targetEnv: 'prod',
+        projectId: 'refill-prod-fixture',
+        publicService: 'refill-prod-api',
+        env: {},
+      }),
+    /PROD_WORKER_SERVICE/,
+  );
+  assert.throws(
+    () =>
+      resolveTargetConfig({
+        targetEnv: 'prod',
+        projectId: 'refill-prod-fixture',
+        workerService: 'refill-prod-line-worker',
+        env: {},
+      }),
+    /PROD_CLOUD_RUN_SERVICE/,
+  );
+  assert.throws(
+    () =>
+      resolveTargetConfig({
+        targetEnv: 'prod',
+        env: {
+          GCP_PROJECT_ID: 'ambiguous-project',
+          STAGING_CLOUD_RUN_SERVICE: 'refill-staging-api',
+          PROD_CLOUD_RUN_SERVICE: 'refill-prod-api',
+          PROD_WORKER_SERVICE: 'refill-prod-line-worker',
+        },
+      }),
+    /誤爆防止.*staging 用の環境変数/,
+  );
+  assert.throws(
+    () =>
+      resolveTargetConfig({
+        targetEnv: 'prod',
+        projectId: 'refill-prod-fixture',
+        publicService: 'refill-prod-api',
+        workerService: 'refill-prod-api',
+        env: {},
+      }),
+    /同じ値は指定できません/,
+  );
+
+  // Full 7/7 PASS against mocked prod environment
+  const secret = 'prod-check-secret-abc';
+  const token = 'prod-check-token-xyz';
+  const staff = 'U_PROD_CHECK_STAFF_1';
+  const prodBase = 'https://refill-prod-api.example.run.app';
+  const lineBase = 'https://api.line.example';
+  const gcloudCalls = [];
+
+  const fetchMock = async (url, init = {}) => {
+    const target = String(url);
+    if (target === `${prodBase}/health`) {
+      return new Response(JSON.stringify({ status: 'ok' }), { status: 200 });
+    }
+    if (target === `${prodBase}/webhook/line/salon-prod`) {
+      const sig = init.headers?.['x-line-signature'];
+      if (!sig) return new Response('', { status: 401 });
+      const expected = createHmac('sha256', secret).update(init.body).digest('base64');
+      assert.equal(sig, expected);
+      return new Response('', { status: 200 });
+    }
+    if (target === `${lineBase}/v2/bot/info`) {
+      assert.equal(init.headers?.Authorization, `Bearer ${token}`);
+      return new Response(JSON.stringify({ userId: 'U_PROD_BOT' }), { status: 200 });
+    }
+    if (target === `${lineBase}/v2/bot/channel/webhook/endpoint`) {
+      return new Response(JSON.stringify({ endpoint: `${prodBase}/webhook/line/salon-prod`, active: true }), { status: 200 });
+    }
+    if (target === `${lineBase}/v2/bot/user/all/richmenu`) {
+      return new Response(JSON.stringify({ richMenuId: 'richmenu-prod-01' }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${target}`);
+  };
+
+  const execGcloudMock = async (args) => {
+    gcloudCalls.push(args);
+    assert.equal(args.includes('--project=refill-prod-fixture'), true);
+    if (args[0] === 'run' && args[1] === 'services' && args[2] === 'describe' && args[3] === 'refill-prod-api') {
+      return `${prodBase}\n`;
+    }
+    if (args[0] === 'run' && args[1] === 'services' && args[2] === 'describe' && args[3] === 'refill-prod-line-worker') {
+      return JSON.stringify({
+        spec: {
+          template: {
+            spec: {
+              containers: [{ env: [{ name: 'LINE_TENANT_STAFF_USER_IDS_SALON_PROD', value: staff }] }],
+            },
+          },
+        },
+      });
+    }
+    if (args[0] === 'secrets' && args[1] === 'versions' && args[2] === 'access') {
+      if (args.includes('--secret=line-tenant-secret-salon-prod')) return secret;
+      if (args.includes('--secret=line-tenant-access-token-salon-prod')) return token;
+    }
+    throw new Error(`Unexpected gcloud args: ${args.join(' ')}`);
+  };
+
+  const out = [];
+  const err = [];
+  const code = await runCli(['--env', 'prod', 'salon-prod'], {
+    env: {
+      PROD_GCP_PROJECT_ID: 'refill-prod-fixture',
+      PROD_CLOUD_RUN_SERVICE: 'refill-prod-api',
+      PROD_WORKER_SERVICE: 'refill-prod-line-worker',
+      STAGING_CLOUD_RUN_SERVICE: 'refill-staging-api',
+      STAGING_WORKER_SERVICE: 'refill-staging-smoke',
+      LINE_API_BASE_URL: lineBase,
+    },
+    fetch: fetchMock,
+    execGcloud: execGcloudMock,
+    stdout: (line) => out.push(line),
+    stderr: (line) => err.push(line),
+  });
+  assert.equal(code, 0, err.join('\n'));
+  assert.equal(err.length, 0);
+  const text = out.join('\n');
+  assert.match(text, /店舗疎通確認: salon-prod \(環境: prod\)/);
+  assert.match(text, /結果: PASS 7 \/ FAIL 0 \/ SKIP 0/);
+  assert.equal(gcloudCalls.length, 4);
+  for (const sensitive of [secret, token, staff, 'U_PROD_BOT']) {
+    assert.equal(text.includes(sensitive), false, `leaked ${sensitive}`);
+  }
+});
+
+test('Deploy prod scripts preserve per-tenant secrets and staff env vars on redeploy', (t) => {
+  const dir = createTempDir(t);
+  const mock = createStatefulMockGcloud(dir, {
+    services: {
+      'refill-prod-api': {
+        url: 'https://refill-prod-api.run.app',
+        serviceAccount: 'refill-runtime@refill-prod-fixture.iam.gserviceaccount.com',
+        latestRevision: 'refill-prod-api-00001-abc',
+        env: { APP_ENV: 'prod' },
+        secrets: {
+          LINE_CHANNEL_SECRET: 'line-channel-secret:1',
+          LINE_TENANT_SECRET_DEMO_SALON: 'line-tenant-secret-demo-salon:2',
+        },
+      },
+      'refill-prod-line-worker': {
+        url: 'https://refill-prod-line-worker.run.app',
+        serviceAccount: 'refill-line-worker@refill-prod-fixture.iam.gserviceaccount.com',
+        env: {
+          REFILL_SERVICE_ROLE: 'line-receipt-worker',
+          APP_ENV: 'prod',
+          LINE_TENANT_STAFF_USER_IDS_DEMO_SALON: 'U_PROD_1,U_PROD_2',
+        },
+        secrets: {
+          LINE_TENANT_ACCESS_TOKEN_DEMO_SALON: 'line-tenant-access-token-demo-salon:3',
+        },
+      },
+    },
+    secrets: {},
+  });
+
+  const repoDir = join(dir, 'repo');
+  const runnerTemp = join(dir, 'runner-temp');
+  const githubOutput = join(dir, 'github-output');
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(runnerTemp, { recursive: true });
+  writeFileSync(join(repoDir, 'package.json'), '{}\n');
+  execFileSync('git', ['init', '-q'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'fixture'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.invalid'], { cwd: repoDir });
+  execFileSync('git', ['add', 'package.json'], { cwd: repoDir });
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-qm', 'init'], { cwd: repoDir });
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+
+  const deployEnv = {
+    ...process.env,
+    PATH: `${mock.binDir}:${process.env.PATH}`,
+    MOCK_GCLOUD_STATE: mock.stateFile,
+    MOCK_GCLOUD_CALLS: mock.callsFile,
+    RUNNER_TEMP: runnerTemp,
+    GITHUB_SHA: sha,
+    GITHUB_OUTPUT: githubOutput,
+    GCP_PROJECT_ID: 'refill-prod-fixture',
+    GCP_REGION: 'asia-northeast1',
+    PROD_CLOUD_RUN_SERVICE: 'refill-prod-api',
+    PROD_WORKER_SERVICE: 'refill-prod-line-worker',
+    LINE_WORKER_URL: 'https://refill-prod-line-worker.run.app',
+    PROD_LINE_SECRET_VERSION: '5',
+  };
+
+  const publicDeploy = spawnSync('bash', [DEPLOY_PROD_PUBLIC_SCRIPT], {
+    cwd: repoDir,
+    env: deployEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(publicDeploy.status, 0, publicDeploy.stderr);
+
+  const workerDeploy = spawnSync('bash', [DEPLOY_PROD_WORKER_SCRIPT], {
+    cwd: repoDir,
+    env: { ...deployEnv, PUBLIC_REVISION: 'refill-prod-api-00002-xyz' },
+    encoding: 'utf8',
+  });
+  assert.equal(workerDeploy.status, 0, workerDeploy.stderr);
+
+  const finalState = mock.readState();
+  assert.equal(finalState.services['refill-prod-api'].env.APP_ENV, 'prod');
+  assert.equal(finalState.services['refill-prod-api'].secrets.LINE_CHANNEL_SECRET, 'line-channel-secret:5');
+  assert.equal(
+    finalState.services['refill-prod-api'].secrets.LINE_TENANT_SECRET_DEMO_SALON,
+    'line-tenant-secret-demo-salon:2',
+  );
+  assert.equal(finalState.services['refill-prod-line-worker'].env.REFILL_SERVICE_ROLE, 'line-receipt-worker');
+  assert.equal(finalState.services['refill-prod-line-worker'].env.APP_ENV, 'prod');
+  assert.equal(
+    finalState.services['refill-prod-line-worker'].secrets.LINE_TENANT_ACCESS_TOKEN_DEMO_SALON,
+    'line-tenant-access-token-demo-salon:3',
+  );
+  assert.deepEqual(
+    [...getStaffUserIds('demo-salon', finalState.services['refill-prod-line-worker'].env)],
+    ['U_PROD_1', 'U_PROD_2'],
   );
 });
