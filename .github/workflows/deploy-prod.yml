@@ -1,0 +1,148 @@
+name: Deploy prod
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  pull_request:
+    branches: [main, staging]
+    paths:
+      - .github/workflows/deploy-prod.yml
+      - scripts/deploy-prod.sh
+      - scripts/deploy-prod-worker.sh
+      - scripts/test-deploy-prod.sh
+      - scripts/check-health.sh
+
+permissions: {}
+
+# Serialize production releases so concurrent pushes/dispatches cannot reorder deployments.
+# Each PR ref gets its own credential-free verification queue.
+concurrency:
+  group: deploy-prod-${{ github.ref }}
+  queue: max
+
+jobs:
+  verify:
+    name: Verify prod release scripts without cloud credentials
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+      - run: bash scripts/test-deploy-prod.sh
+
+  merge:
+    name: Verify main release target
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      contents: read
+    outputs:
+      merged: ${{ steps.pr.outputs.merged }}
+    steps:
+      - name: Verify release commit on main
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$EVENT_NAME" == 'workflow_dispatch' ]]; then
+            if [[ "$tip" != "$GITHUB_SHA" ]]; then
+              echo "Skipping manual dispatch for a superseded main revision."
+              echo "merged=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if (( GITHUB_RUN_ATTEMPT > 1 )) && [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo "Skipping a rerun superseded by another main revision."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # GitHub may publish the push before the merged PR is visible in the API.
+          for delay in 0 3 10; do
+            sleep "$delay"
+            merged=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+              jq --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" \
+                'any(.[][]; .merged_at != null and .base.repo.full_name == $repo and .base.ref == "main" and .merge_commit_sha == $sha)')
+            [[ "$merged" != true ]] || break
+          done
+          echo "merged=$merged" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Deploy prod Cloud Run public service and private worker
+    needs: merge
+    if: needs.merge.outputs.merged == 'true' && github.ref == 'refs/heads/main'
+    # Uses the GitHub "prod" Environment (main-only branch policy, manual approval gate, WIF credentials).
+    # Production Terraform apply is intentionally excluded and performed via manual approval flow.
+    environment: prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      PROD_CLOUD_RUN_SERVICE: ${{ vars.PROD_CLOUD_RUN_SERVICE }}
+      PROD_WORKER_SERVICE: ${{ vars.PROD_WORKER_SERVICE }}
+      LINE_TASK_QUEUE: ${{ vars.LINE_TASK_QUEUE }}
+      LINE_WORKER_URL: ${{ vars.LINE_WORKER_URL }}
+      LINE_TASK_SERVICE_ACCOUNT: ${{ vars.LINE_TASK_SERVICE_ACCOUNT }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Deploy public prod Cloud Run service
+        id: deploy
+        env:
+          PROD_LINE_SECRET_VERSION: ${{ vars.PROD_LINE_SECRET_VERSION }}
+        run: bash scripts/deploy-prod.sh
+
+      - name: Deploy private prod worker from the released image
+        env:
+          PUBLIC_REVISION: ${{ steps.deploy.outputs.revision }}
+        run: bash scripts/deploy-prod-worker.sh
+
+      - name: Check public prod /health and active revision
+        env:
+          EXPECTED_REVISION: ${{ steps.deploy.outputs.revision }}
+        run: |
+          ready_revision=$(gcloud run services describe "$PROD_CLOUD_RUN_SERVICE" \
+            --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --format='value(status.latestReadyRevisionName)')
+          [[ "$ready_revision" == "${EXPECTED_REVISION:?}" ]] || {
+            echo "Public prod ready revision (${ready_revision}) does not match deployed revision (${EXPECTED_REVISION})" >&2
+            exit 1
+          }
+          url=$(gcloud run services describe "$PROD_CLOUD_RUN_SERVICE" \
+            --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --format='value(status.url)')
+          [[ "$url" == https://*.run.app ]] || { echo "Missing public prod URL" >&2; exit 1; }
+          printf 'Public prod URL: %s\n' "$url"
+          # Prod /health intentionally omits X-Cloud-Run-Revision, so verify status and headers only.
+          bash scripts/check-health.sh "$url"
