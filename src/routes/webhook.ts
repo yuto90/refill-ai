@@ -11,7 +11,7 @@ interface LineEvent {
   source?: { userId?: unknown }
   replyToken?: unknown
   message?: { type?: unknown; text?: unknown }
-  postback?: { data?: unknown; params?: { date?: unknown } }
+  postback?: { data?: unknown; params?: { date?: unknown; datetime?: unknown; time?: unknown } }
 }
 
 function eventData(event: LineEvent): WebhookEventData {
@@ -21,6 +21,8 @@ function eventData(event: LineEvent): WebhookEventData {
   if (event.message?.type === 'text' && typeof event.message.text === 'string') data.text = event.message.text
   if (typeof event.postback?.data === 'string') data.postbackData = event.postback.data
   if (typeof event.postback?.params?.date === 'string') data.postbackDate = event.postback.params.date
+  if (typeof event.postback?.params?.datetime === 'string') data.postbackDatetime = event.postback.params.datetime
+  if (typeof event.postback?.params?.time === 'string') data.postbackTime = event.postback.params.time
   return data
 }
 

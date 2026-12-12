@@ -52,7 +52,7 @@ test('queue signed events; preserve redelivery when enqueue fails', async () => 
   assert.deepEqual(await store.getWebhookEvent('default', retry.webhookEventId), stored)
 })
 
-test('stores only a string calendar date alongside postback data', async (t) => {
+test('stores only string postback date, datetime and time params alongside postback data', async (t) => {
   const secret = 'calendar-test-only'
   const previous = process.env.LINE_CHANNEL_SECRET
   process.env.LINE_CHANNEL_SECRET = secret
@@ -64,9 +64,16 @@ test('stores only a string calendar date alongside postback data', async (t) => 
   const app = createWebhook(async () => {}, () => store)
   const body = JSON.stringify({ events: [
     { webhookEventId: 'calendar', type: 'postback', postback: {
-      data: 'action=select_date&menuId=cut', params: { date: '2026-01-02', time: '08:00' },
+      data: 'action=select_date&menuId=cut',
+      params: { date: '2026-01-02', datetime: '2026-01-02T08:00', time: '08:00', extra: 'ignored' },
     } },
-    { webhookEventId: 'numeric', type: 'postback', postback: { params: { date: 20260102 } } },
+    { webhookEventId: 'numeric', type: 'postback', postback: {
+      params: { date: 20260102, datetime: 202601020800, time: 800 },
+    } },
+    { webhookEventId: 'datetime-only', type: 'postback', postback: {
+      data: 'action=staff_pick_datetime',
+      params: { datetime: '2026-02-10T14:30' },
+    } },
   ] })
   const signature = createHmac('sha256', secret).update(body).digest('base64')
   assert.equal((await app.request('/webhook/line', {
@@ -75,8 +82,18 @@ test('stores only a string calendar date alongside postback data', async (t) => 
   const event = await store.getWebhookEvent('default', 'calendar')
   assert.equal(event.postbackData, 'action=select_date&menuId=cut')
   assert.equal(event.postbackDate, '2026-01-02')
+  assert.equal(event.postbackDatetime, '2026-01-02T08:00')
+  assert.equal(event.postbackTime, '08:00')
   assert.equal(event.time, undefined)
-  assert.equal((await store.getWebhookEvent('default', 'numeric')).postbackDate, undefined)
+  assert.equal(event.extra, undefined)
+  const numeric = await store.getWebhookEvent('default', 'numeric')
+  assert.equal(numeric.postbackDate, undefined)
+  assert.equal(numeric.postbackDatetime, undefined)
+  assert.equal(numeric.postbackTime, undefined)
+  const datetimeOnly = await store.getWebhookEvent('default', 'datetime-only')
+  assert.equal(datetimeOnly.postbackDatetime, '2026-02-10T14:30')
+  assert.equal(datetimeOnly.postbackDate, undefined)
+  assert.equal(datetimeOnly.postbackTime, undefined)
 })
 
 test('a Firestore write failure returns 503 before enqueue', async t => {
@@ -179,6 +196,7 @@ test('the internal receipt handler logs only validated receipt metadata', async 
   const completed = await store.getWebhookEvent(tenantId, eventId)
   assert.equal(completed.status, 'processed')
   assert.equal(Object.hasOwn(completed, 'replyToken'), false)
+  assert.equal(Object.hasOwn(completed, 'text'), false)
   assert.deepEqual(log.mock.calls.map(call => call.arguments.map(value => JSON.parse(value))),
     [[{ event: 'line_receipt_complete', queue, task, tenantId }]])
 
