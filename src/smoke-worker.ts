@@ -1,6 +1,5 @@
 import { GoogleGenAI } from '@google/genai'
 import { serve } from '@hono/node-server'
-import { createDayBeforeReminderHandler } from './routes/day-before-reminder.js'
 import { createLineWorker } from './routes/line-worker.js'
 import { createSmokeHandler } from './routes/smoke.js'
 import { createIntentClassifier } from './services/intent-classifier.js'
@@ -30,6 +29,5 @@ const app = createSmokeHandler(async () => {
 const intentClassifier = createIntentClassifier({ client: vertex, env: process.env })
 
 app.route('/', createLineWorker(process.env.LINE_TASK_QUEUE, { intentClassifier }))
-app.route('/', createDayBeforeReminderHandler())
 
 serve({ fetch: app.fetch, hostname: '0.0.0.0', port: Number(process.env.PORT ?? 8080) })
