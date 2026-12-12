@@ -56,14 +56,6 @@ export interface Slot {
   closedAt?: Date;
 }
 
-export interface Reservation {
-  slotId: string;
-  userId?: string;
-  menuId?: string;
-  status?: 'confirmed' | 'cancelled';
-  bookedStartAt?: Date;
-}
-
 export interface Waitlist {
   slotId?: string;
   targetDate?: string;
@@ -89,35 +81,20 @@ export interface WaitlistMatchOptions {
   limit?: number;
 }
 
+export type RegisterWaitlistResult = {
+  status: 'registered' | 'already_waiting' | 'invalid_date' | 'not_found';
+};
+
 export type CancelWaitlistResult = { status: 'cancelled' | 'already_cancelled' | 'not_found' };
-
-export interface OpenSlotOptions {
-  after: Date;
-  limit: number;
-  minDurationMinutes?: number;
-  targetDate?: string;
-}
-
-export type ClaimOpenSlotResult =
-  | { status: 'reserved'; reservationId: string }
-  | { status: 'already_taken' }
-  | { status: 'not_found' };
 
 export interface ScheduledSlot extends Slot {
   id: string;
   startAt: Date;
 }
 
-export interface DailyReservation extends Reservation {
-  id: string;
-  startAt: Date;
-  menuName: string;
-}
-
 export interface DailyScheduleSummary {
   targetDate: string;
   slots: ScheduledSlot[];
-  reservations: DailyReservation[];
   waitingCount: number;
 }
 
@@ -134,42 +111,6 @@ export interface AdminRepository {
   getDailyScheduleSummary(tenantId: string, targetDate: string): Promise<DailyScheduleSummary>;
 }
 
-export interface ActiveReservation extends Reservation {
-  id: string;
-  slot: Slot;
-  menu?: Menu;
-}
-
-export interface ReservationOwner {
-  reservationId: string;
-  userId: string;
-}
-
-export interface ScheduleRepository {
-  findActiveReservationByUser(tenantId: string, userId: string, reservationId?: string): Promise<ActiveReservation | undefined>;
-  listOpenSlots(tenantId: string, options: OpenSlotOptions): Promise<ScheduledSlot[]>;
-  rescheduleReservation(tenantId: string, options: ReservationOwner & { newSlotId: string }): Promise<
-    { status: 'rescheduled'; slot: ScheduledSlot } | { status: 'already_taken' | 'not_found' | 'duration_too_short' }
-  >;
-  cancelReservation(tenantId: string, options: ReservationOwner): Promise<
-    { status: 'cancelled'; slotId: string } | { status: 'already_cancelled' | 'not_found' }
-  >;
-}
-
-export interface BookingRepository extends Pick<ScheduleRepository, 'listOpenSlots'> {
-  findUpcomingReservationByUser(tenantId: string, userId: string): Promise<ActiveReservation | undefined>;
-  listMenus(tenantId: string): Promise<StoredMenu[]>;
-  getMenu(tenantId: string, menuId: string): Promise<Menu | undefined>;
-  getSlot(tenantId: string, slotId: string): Promise<Slot | undefined>;
-  bookOpenSlot(tenantId: string, options: ReservationOwner & { slotId: string; menuId: string }): Promise<
-    { status: 'reserved'; startAt: Date } |
-    { status: 'already_has_reservation' | 'already_taken' | 'not_found' | 'duration_too_short' }
-  >;
-  registerWaitlist(tenantId: string, options: {
-    waitlistId: string; targetDate: string; userId: string; menuId: string;
-  }): Promise<{ status: 'registered' | 'already_waiting' | 'invalid_date' | 'not_found' }>;
-}
-
 export function isScheduleDate(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}(?![\s\S])/.test(value) &&
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
@@ -180,12 +121,6 @@ export function isDuration(value: unknown): value is number {
 }
 
 export const DEFAULT_SLOT_DURATION_MINUTES = 30;
-export const DEFAULT_MENU_ID = '_default_30m';
-export const DEFAULT_MENU_NAME = '通常予約（30分）';
-export const DEFAULT_MENU: Readonly<Menu> = Object.freeze({
-  name: DEFAULT_MENU_NAME,
-  durationMinutes: DEFAULT_SLOT_DURATION_MINUTES,
-});
 
 export function effectiveSlotDuration(slot: Pick<Slot, 'durationMinutes'> | undefined): number | undefined {
   if (!slot) return undefined;
@@ -215,10 +150,6 @@ export function refillTargetDate(startAt: Date): string {
   return targetDateFormat.format(startAt);
 }
 
-export type RefillClaimResult =
-  | { status: 'reserved'; startAt: Date }
-  | { status: 'already_taken' | 'not_found' | 'too_close' | 'duration_too_short' };
-
 export interface RefillRecipient {
   userId: string;
   menuId: string;
@@ -227,7 +158,6 @@ export interface RefillRecipient {
 
 export interface RefillDispatch {
   slotId: string;
-  cancelledReservationId?: string;
   batchNumber?: number;
   recipients: RefillRecipient[];
   notifiedUserIds: string[];

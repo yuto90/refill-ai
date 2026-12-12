@@ -35,21 +35,13 @@ export function applySlotData(slotId: string): string {
   return new URLSearchParams({ action: 'apply_slot', slotId }).toString();
 }
 
-// Temporary Wave 4 compatibility for legacy test-booking.mjs / cancel-prevention.ts (removed in #83).
-function legacyClaimData(slotId: string, menuId: string): string {
-  return new URLSearchParams({ action: 'claim_slot', slotId, menuId }).toString();
-}
-
 function card(
   startAt: Date,
   slotDuration: number,
   slotId: string,
   recipient: RefillRecipient,
-  legacyMode: boolean,
 ): LineMessage {
-  const action = legacyMode && recipient.menuId
-    ? { type: 'postback', label: 'この枠を予約する', data: legacyClaimData(slotId, recipient.menuId) }
-    : { type: 'postback', label: 'この枠に応募する', data: applySlotData(slotId) };
+  const action = { type: 'postback', label: 'この枠に応募する', data: applySlotData(slotId) };
   return {
     type: 'flex',
     altText: 'キャンセル待ちの空き枠が出ました',
@@ -111,14 +103,13 @@ export function createWaitlistRefill({
 }) {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
   return async (input: RefillTask): Promise<'busy' | void> => {
-    const { tenantId, slotId, batchNumber, reservationId } = input;
-    const legacyMode = reservationId !== undefined;
-    const resolvedBatchNumber = legacyMode ? undefined : (batchNumber ?? 1);
-    if (resolvedBatchNumber !== undefined && (!Number.isSafeInteger(resolvedBatchNumber) || resolvedBatchNumber < 1)) {
+    const { tenantId, slotId, batchNumber } = input;
+    const resolvedBatchNumber = batchNumber ?? 1;
+    if (!Number.isSafeInteger(resolvedBatchNumber) || resolvedBatchNumber < 1) {
       throw new TypeError('batchNumber must be a positive integer');
     }
     const store = getStore();
-    const dispatchId = refillTaskId(input);
+    const dispatchId = refillTaskId({ tenantId, slotId, batchNumber: resolvedBatchNumber });
     const existing = await store.getRefillDispatch(tenantId, dispatchId);
     if (existing?.dispatchedAt) return;
     const slot = await store.getSlot(tenantId, slotId);
@@ -127,11 +118,8 @@ export function createWaitlistRefill({
 
     const recipients: RefillRecipient[] = [];
     if (!existing) {
-      let excludeUserIds: string[] = [];
-      if (!legacyMode) {
-        const { excluded } = await collectExcludedUsersForSlot(store, tenantId, slotId, dispatchId);
-        excludeUserIds = [...excluded];
-      }
+      const { excluded } = await collectExcludedUsersForSlot(store, tenantId, slotId, dispatchId);
+      const excludeUserIds = [...excluded];
       const matching = await store.listMatchingWaitlists(tenantId, {
         slotId,
         targetDate: refillTargetDate(slot.startAt),
@@ -141,18 +129,12 @@ export function createWaitlistRefill({
       const applyDataByteLength = Buffer.byteLength(applySlotData(slotId));
       const seen = new Set<string>();
       for (const { userId, menuId, freeTextMenu } of matching) {
-        if (!userId || seen.has(userId)) continue;
+        if (!userId || seen.has(userId) || applyDataByteLength > 300) continue;
         if (menuId !== undefined) {
-          if (legacyMode) {
-            if (Buffer.byteLength(legacyClaimData(slotId, menuId)) > 300) continue;
-          } else if (applyDataByteLength > 300) {
-            continue;
-          }
           const menu = await store.getMenu(tenantId, menuId);
           if (!menu?.name?.trim() || !isDuration(menu.durationMinutes) || menu.durationMinutes > slotDuration) continue;
           recipients.push({ userId, menuId, menuName: menu.name });
         } else {
-          if (legacyMode || applyDataByteLength > 300) continue;
           const label = freeTextMenu?.trim();
           if (!label) continue;
           recipients.push({ userId, menuId: '', menuName: label });
@@ -165,8 +147,7 @@ export function createWaitlistRefill({
     const dispatch = await store.acquireRefillDispatch(tenantId, dispatchId, {
       slotId,
       recipients,
-      ...(resolvedBatchNumber !== undefined && { batchNumber: resolvedBatchNumber }),
-      ...(reservationId !== undefined && { cancelledReservationId: reservationId }),
+      batchNumber: resolvedBatchNumber,
     });
     if (dispatch === 'complete') return;
     if (dispatch === 'busy') return 'busy';
@@ -182,7 +163,7 @@ export function createWaitlistRefill({
             await push(
               tenantId,
               userId,
-              [card(startAt, currentDuration, slotId, recipient, legacyMode)],
+              [card(startAt, currentDuration, slotId, recipient)],
               retryKey(dispatchId, userId),
             );
             return { userId, failed: false };

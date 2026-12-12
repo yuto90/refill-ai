@@ -6,8 +6,6 @@ export interface RefillTask {
   tenantId: string;
   slotId: string;
   batchNumber?: number;
-  /** @deprecated Temporary Wave 4 compatibility for legacy cancellation callers (removed in #83). */
-  reservationId?: string;
 }
 
 export interface ApplicationTimeoutTask {
@@ -82,10 +80,7 @@ function toProtoTimestamp(date: Date): { seconds: number; nanos: number } {
   return { seconds, nanos };
 }
 
-export function refillTaskId({ tenantId, slotId, batchNumber, reservationId }: RefillTask): string {
-  if (reservationId !== undefined) {
-    return 'refill-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, reservationId])).digest('hex');
-  }
+export function refillTaskId({ tenantId, slotId, batchNumber }: RefillTask): string {
   const batch = normalizeBatchNumber(batchNumber);
   return 'refill-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
 }
@@ -147,12 +142,8 @@ export async function enqueueRefillNotify(input: RefillTask): Promise<void> {
   const headers: Record<string, string> = {
     'X-Refill-Tenant': input.tenantId,
     'X-Refill-Slot-Id': encodeURIComponent(input.slotId),
+    'X-Refill-Batch': String(normalizeBatchNumber(input.batchNumber)),
   };
-  if (input.reservationId !== undefined) {
-    headers['X-Refill-Reservation-Id'] = encodeURIComponent(input.reservationId);
-  } else {
-    headers['X-Refill-Batch'] = String(normalizeBatchNumber(input.batchNumber));
-  }
   await enqueueWorkerTask({
     taskId: refillTaskId(input),
     path: '/internal/refill-notify',
