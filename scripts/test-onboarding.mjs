@@ -396,7 +396,7 @@ test('onboard-tenant.sh provisions secrets, IAM, Cloud Run refs, staff IDs, webh
         url: 'https://refill-staging-smoke.run.app',
         serviceAccount: 'refill-smoke-worker@fixture-project.iam.gserviceaccount.com',
         env: {
-          REFILL_SERVICE_ROLE: 'smoke-worker',
+          REFILL_SERVICE_ROLE: 'line-receipt-worker',
           LINE_TENANT_STAFF_USER_IDS_OTHER_SHOP: 'U_OTHER_1',
         },
         secrets: { LINE_TENANT_ACCESS_TOKEN_OTHER_SHOP: 'line-tenant-access-token-other-shop:2' },
@@ -773,7 +773,6 @@ test('Deploy staging scripts preserve per-tenant secrets and staff env vars on r
         url: 'https://refill-staging-smoke.run.app',
         serviceAccount: 'refill-smoke-worker@fixture-project.iam.gserviceaccount.com',
         env: {
-          REFILL_SERVICE_ROLE: 'smoke-worker',
           LINE_TENANT_STAFF_USER_IDS_DEMO_SALON: 'U_STAFF_1,U_STAFF_2',
         },
         secrets: {
@@ -857,6 +856,10 @@ test('Deploy staging scripts preserve per-tenant secrets and staff env vars on r
   assert.equal(
     finalState.services['fixture-public'].secrets.LINE_TENANT_SECRET_DEMO_SALON,
     'line-tenant-secret-demo-salon:2',
+  );
+  assert.equal(
+    finalState.services['refill-staging-smoke'].env.REFILL_SERVICE_ROLE,
+    'line-receipt-worker',
   );
   assert.equal(
     finalState.services['refill-staging-smoke'].secrets.LINE_TENANT_ACCESS_TOKEN_DEMO_SALON,

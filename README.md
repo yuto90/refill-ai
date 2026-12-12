@@ -50,14 +50,11 @@ GCP_PROJECT_ID="<PROJECT>" STAGING_CLOUD_RUN_SERVICE="<SERVICE>" \
 
 公開サービスとは別に、同じリリースイメージから内部 ingress・IAM 認証必須の Cloud Run サービス `refill-staging-smoke` を起動します。WIF の staging リリースが Terraform で同名キューを作成し、ワーカーをデプロイします。両者は東京リージョンを使用します。
 
-初回セットアップでは Cloud Tasks・Vertex AI API を有効にし、次の権限を staging に用意します。
+初回セットアップでは Cloud Tasks API を有効にし、次の権限を staging に用意します。
 
 - 配信用 SA `refill-smoke-dispatch` に、作成済みのワーカーサービスだけの `roles/run.invoker` を付与します。Cloud Tasks サービスエージェントには通常の `roles/cloudtasks.serviceAgent` と、配信用 SA に対する `iam.serviceAccounts.actAs` が必要です。
-- ワーカー用 SA `refill-smoke-worker` は `aiplatform.endpoints.predict` を使います。デプロイ用 SA にはこのワーカー用 SA の `iam.serviceAccounts.actAs` と、ワーカーをデプロイする権限が必要です。
+- デプロイ用 SA にはワーカー用 SA `refill-smoke-worker` の `iam.serviceAccounts.actAs` と、ワーカーをデプロイする権限が必要です。
 - Terraform の適用にはキューの作成・取得・更新権限、PR plan には対象キューの取得権限が必要です。初回作成後、取得・更新は対象キュー単位で付与できます。
-- 疎通を実行する担当者には、キューへのタスク作成、配信用 SA に対する `iam.serviceAccounts.actAs`、ワーカーサービスの取得、ログ読み取り権限が必要です。
-
-手動で `bash scripts/verify-staging-tasks.sh` を実行すると、OIDC 付きタスクを 1 件投入し、そのタスク ID の完了ログ・リビジョン・トークン数を確認します。ワーカーは ADC と `@google/genai` で `global` の `gemini-3.1-flash-lite` に固定文字列の `countTokens` を送ります。LINE イベントや生成 API は使いません。再配送されても業務データの書き込みはありません。失敗時はキューが最大 3 回まで配信を試みます。
 
 署名済み Webhook の `events` が空なら疎通確認として 200 を返します。イベントがあるときは署名検証済みの店舗 ID と `webhookEventId` で識別するタスクを Cloud Tasks が受理してから 200 を返します。同じ店舗に同じイベント ID が再配信された場合は既存タスクを受理済みと扱い、登録障害は 503 を返します。Step 1 のワーカーは受領を記録するだけで、顧客本文・ユーザー ID・返信トークンをタスクに含めません。
 
@@ -72,7 +69,7 @@ GCP_PROJECT_ID="<PROJECT>" STAGING_CLOUD_RUN_SERVICE="<SERVICE>" \
 | `LINE_WORKER_URL` | 対象 Cloud Run サービスの HTTPS オリジン。ここから配送先の `/internal/line-receipt` と OIDC audience を決めます。 |
 | `LINE_TASK_SERVICE_ACCOUNT` | 対象ワーカーを呼べる配信用 SA のメールアドレス。 |
 
-staging は既存の非公開 smoke ワーカーで受信します。本番では同じイメージを `REFILL_SERVICE_ROLE=line-receipt-worker` で内部 ingress・IAM 認証必須のサービスとして起動できます。このロールは LINE イベントの受領と空き枠通知を処理します。各環境で Webhook の実行 SA に対象キューのタスク作成と配信用 SA の actAs、配信用 SA に対象ワーカーの invoker が必要です。
+staging・本番ともに同じイメージを `REFILL_SERVICE_ROLE=line-receipt-worker` で内部 ingress・IAM 認証必須のサービスとして起動します（staging のサービス名は `refill-staging-smoke`）。このロールは LINE イベントの受領と空き枠通知を処理します。各環境で Webhook の実行 SA に対象キューのタスク作成と配信用 SA の actAs、配信用 SA に対象ワーカーの invoker が必要です。
 
 ### キャンセル待ち通知のワーカー設定
 
@@ -104,40 +101,6 @@ gcloud services enable firestore.googleapis.com --project='<STAGING_PROJECT_ID>'
 | アプリ実行 | `<STAGING_APP_RUNTIME_SA_EMAIL>` | `roles/datastore.user`（ドキュメントの読み書き。対象の `(default)` DB に絞って付与） |
 
 TTL は店舗配下を含む `webhookEvents` コレクショングループ全体に適用されます。`expiresAt` は Firestore の Timestamp 型で保存します。未設定や null のドキュメントは TTL 削除の対象外です。期限切れから削除までは通常 24 時間以内で、削除までドキュメントは参照できます。TTL はサブコレクションを削除しません。[Firestore の TTL 仕様](https://docs.cloud.google.com/firestore/native/docs/ttl)
-
-## AI 意図判定（Vertex AI Gemini）の初回セットアップと設定
-
-有効な予約があるお客さまから自由テキスト（例：「熱が出たので明日行けなくなりました」「明日の予約を別の日に変更できますか？」）が届いたとき、受信ワーカーが Vertex AI（Gemini の構造化出力）でキャンセル・日程変更の相談かどうかを判定し、確信度 `0.7` 以上なら既存の予約変更・キャンセル提案カードを返信します。登録スタッフからのテキスト、既存コマンド（`スタッフID`・`管理`・`枠追加`・`メニュー追加` 等）、有効な予約がない送信者のメッセージは AI 判定に回りません。Gemini にはメッセージ本文のみ（最大 500 文字）を渡し、LINE ユーザー ID などの識別子は送信しません。
-
-Firestore と同じく、Vertex AI API の有効化および IAM 権限付与は Terraform では管理せず、管理者が初回セットアップで設定します。
-
-1. 対象プロジェクトで Vertex AI API を有効にします。
-
-```sh
-gcloud services enable aiplatform.googleapis.com --project='<PROJECT_ID>'
-```
-
-2. 受信ワーカーの実行サービスアカウントに Vertex AI 呼び出し権限（例：`roles/aiplatform.user`）を付与します。staging の受信ワーカー実行 SA は `refill-smoke-worker@<STAGING_PROJECT_ID>.iam.gserviceaccount.com`、本番（`REFILL_SERVICE_ROLE=line-receipt-worker`）は本番受信ワーカーの実行 SA です。
-
-```sh
-gcloud projects add-iam-policy-binding '<PROJECT_ID>' \
-  --member="serviceAccount:<WORKER_SA_EMAIL>" \
-  --role='roles/aiplatform.user'
-```
-
-3. 必要に応じて受信ワーカーの環境変数で全体スイッチやモデル名を変更できます。
-
-| 実行時の環境変数 | 既定値 | 用途 |
-| --- | --- | --- |
-| `INTENT_CLASSIFIER_ENABLED` | 未設定時はオン（`false` でオフ） | 全店舗一括で AI 意図判定をオン／オフするスイッチ。`false` にすると Gemini を呼ばず、自由テキストには何も返信しません。 |
-| `INTENT_CLASSIFIER_MODEL` | `gemini-3.1-flash-lite` | Vertex AI（`global`）で使用する Gemini モデル名。コード変更なしで差し替えられます。 |
-
-```sh
-# 緊急時に全店舗の AI 意図判定を停止する例（staging）
-gcloud run services update refill-staging-smoke \
-  --project='<STAGING_PROJECT_ID>' --region='asia-northeast1' \
-  --update-env-vars='INTENT_CLASSIFIER_ENABLED=false'
-```
 
 ## 店舗別リッチメニューの登録
 
