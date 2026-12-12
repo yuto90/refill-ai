@@ -11,10 +11,35 @@ resource "google_cloud_tasks_queue_iam_member" "webhook_enqueues" {
   member   = "serviceAccount:${data.google_service_account.webhook.email}"
 }
 
+resource "google_cloud_tasks_queue_iam_member" "worker_enqueues" {
+  name     = google_cloud_tasks_queue.receipts.name
+  location = google_cloud_tasks_queue.receipts.location
+  role     = "roles/cloudtasks.enqueuer"
+  member   = "serviceAccount:${google_service_account.worker.email}"
+}
+
 resource "google_service_account_iam_member" "webhook_uses_dispatch_identity" {
   service_account_id = google_service_account.dispatch.name
   role               = "roles/iam.serviceAccountUser"
   member             = "serviceAccount:${data.google_service_account.webhook.email}"
+}
+
+resource "google_service_account_iam_member" "worker_uses_dispatch_identity" {
+  service_account_id = google_service_account.dispatch.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.worker.email}"
+}
+
+resource "google_project_iam_member" "webhook_uses_firestore" {
+  project = var.project_id
+  role    = "roles/datastore.user"
+  member  = "serviceAccount:${data.google_service_account.webhook.email}"
+}
+
+resource "google_project_iam_member" "worker_uses_firestore" {
+  project = var.project_id
+  role    = "roles/datastore.user"
+  member  = "serviceAccount:${google_service_account.worker.email}"
 }
 
 # The Cloud Tasks service agent already holds roles/cloudtasks.serviceAgent at project level.
