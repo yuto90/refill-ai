@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
-import { DEFAULT_MENU_ID, DEFAULT_MENU_NAME } from '../dist/data/types.js';
 import { lineReceiptTaskId } from '../dist/line-receipt.js';
 import { createLineWorker } from '../dist/routes/line-worker.js';
 import { createWebhook } from '../dist/routes/webhook.js';
 import { getStaffUserIds, isStaffUser, staffUserIdsEnvKey } from '../dist/services/staff-auth.js';
-import { createStoreAdminLine } from '../dist/services/store-admin-line.js';
+import { formatSlotAutoClosedStaffMessage } from '../dist/services/store-admin.js';
+import { createStoreAdminLine, isStoreAdminEvent } from '../dist/services/store-admin-line.js';
 
 const now = () => new Date('2026-01-01T15:01:00Z'); // 2026-01-02 00:01 JST
 const queue = 'fixture-admin';
@@ -125,15 +125,62 @@ function createFixture(t, { staffEnv = {}, secrets = {} } = {}) {
     message: { type: 'text', text },
   });
 
-  const sendPostback = (tenantId, eventId, userId, data, date) => dispatch(tenantId, {
-    webhookEventId: eventId,
-    type: 'postback',
-    replyToken: eventId,
-    source: { userId },
-    postback: { data, ...(date !== undefined && { params: { date } }) },
-  });
+  const sendPostback = (tenantId, eventId, userId, data, params) => {
+    const normalizedParams = typeof params === 'string' ? { date: params } : params;
+    return dispatch(tenantId, {
+      webhookEventId: eventId,
+      type: 'postback',
+      replyToken: eventId,
+      source: { userId },
+      postback: { data, ...(normalizedParams !== undefined && { params: normalizedParams }) },
+    });
+  };
 
   return { store, replies, notifications, sendText, sendPostback, deliver };
+}
+
+function createDirectHarness({ currentNow = now, env = { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_A' } } = {}) {
+  const store = createInMemoryFirestoreAdapter(currentNow);
+  const replies = [];
+  const pushes = [];
+  const slotCreatedEvents = [];
+  const slotCancelledEvents = [];
+  const errorLogs = [];
+  let pushImplementation = async (tenantId, toUserId, messages, retryKey) => {
+    pushes.push({ tenantId, toUserId, messages, retryKey });
+  };
+
+  const adminLine = createStoreAdminLine({
+    getStore: () => store,
+    replyMessage: async (tenantId, replyToken, messages) => {
+      replies.push({ tenantId, replyToken, messages });
+    },
+    pushMessage: async (tenantId, toUserId, messages, retryKey) => pushImplementation(tenantId, toUserId, messages, retryKey),
+    onSlotCreated: async (event) => { slotCreatedEvents.push(event); },
+    onSlotCancelled: async (event) => { slotCancelledEvents.push(event); },
+    now: currentNow,
+    env,
+    logError: (message) => { errorLogs.push(message); },
+  });
+
+  let seq = 0;
+  const invoke = async (tenantId, event) => {
+    const eventId = `direct-${++seq}`;
+    const before = replies.length;
+    await adminLine.handleEvent({ replyToken: eventId, ...event }, { tenantId, eventId });
+    return replies.length > before ? replies[replies.length - 1].messages[0] : undefined;
+  };
+
+  return {
+    store,
+    replies,
+    pushes,
+    slotCreatedEvents,
+    slotCancelledEvents,
+    errorLogs,
+    setPushImplementation: (fn) => { pushImplementation = fn; },
+    invoke,
+  };
 }
 
 test('staff-auth enforces per-tenant env vars, trims entries, and defaults to deny', () => {
@@ -177,20 +224,22 @@ test('ignores admin texts and postbacks from unauthorized users and cross-tenant
 
   // Unregistered customer on salon-a
   assert.equal(await f.sendText('salon-a', 'unauth-1', 'U_CUSTOMER', '管理'), undefined);
-  assert.equal(await f.sendText('salon-a', 'unauth-2', 'U_CUSTOMER', '枠追加 2026-01-04 10:00'), undefined);
-  assert.equal(await f.sendText('salon-a', 'unauth-3', 'U_CUSTOMER', 'メニュー追加 カラー 60'), undefined);
-  assert.equal(await f.sendPostback('salon-a', 'unauth-4', 'U_CUSTOMER', 'action=admin_daily_summary', '2026-01-03'), undefined);
-  assert.equal(await f.sendPostback('salon-a', 'unauth-5', 'U_CUSTOMER', 'action=admin_list_slots', '2026-01-03'), undefined);
-  assert.equal(await f.sendPostback('salon-a', 'unauth-6', 'U_CUSTOMER', 'action=admin_toggle_slot&slotId=slot-20260103-1000&blocked=1&date=2026-01-03'), undefined);
-  assert.equal(await f.sendPostback('salon-a', 'unauth-7', 'U_CUSTOMER', 'action=admin_list_menus'), undefined);
-  assert.equal(await f.sendPostback('salon-a', 'unauth-8', 'U_CUSTOMER', 'action=admin_toggle_menu&menuId=menu-cut&active=0'), undefined);
-  assert.equal(await f.sendPostback('salon-a', 'unauth-9', 'U_CUSTOMER', 'action=admin_slot_help'), undefined);
+  assert.equal(await f.sendText('salon-a', 'unauth-2', 'U_CUSTOMER', 'メニュー追加 カラー 60'), undefined);
+  assert.equal(await f.sendPostback('salon-a', 'unauth-3', 'U_CUSTOMER', 'action=admin_slot_pick_datetime', { datetime: '2026-01-04T10:00' }), undefined);
+  assert.equal(await f.sendPostback('salon-a', 'unauth-4', 'U_CUSTOMER', 'action=admin_slot_confirm_register&datetime=2026-01-04T10%3A00&duration=60'), undefined);
+  assert.equal(await f.sendPostback('salon-a', 'unauth-5', 'U_CUSTOMER', 'action=admin_daily_summary', '2026-01-03'), undefined);
+  assert.equal(await f.sendPostback('salon-a', 'unauth-6', 'U_CUSTOMER', 'action=admin_list_slots', '2026-01-03'), undefined);
+  assert.equal(await f.sendPostback('salon-a', 'unauth-7', 'U_CUSTOMER', 'action=admin_toggle_slot&slotId=slot-20260103-1000&blocked=1&date=2026-01-03'), undefined);
+  assert.equal(await f.sendPostback('salon-a', 'unauth-8', 'U_CUSTOMER', 'action=admin_cancel_slot&slotId=slot-20260103-1000&date=2026-01-03'), undefined);
+  assert.equal(await f.sendPostback('salon-a', 'unauth-9', 'U_CUSTOMER', 'action=admin_list_menus'), undefined);
+  assert.equal(await f.sendPostback('salon-a', 'unauth-10', 'U_CUSTOMER', 'action=admin_toggle_menu&menuId=menu-cut&active=0'), undefined);
 
   // Staff of salon-a trying to operate on salon-b (unset staff env) and default
   assert.equal(await f.sendText('salon-b', 'cross-1', 'U_STAFF_A', '管理'), undefined);
-  assert.equal(await f.sendText('salon-b', 'cross-2', 'U_STAFF_A', '枠追加 2026-01-04 10:00'), undefined);
+  assert.equal(await f.sendPostback('salon-b', 'cross-2', 'U_STAFF_A', 'action=admin_slot_confirm_register&datetime=2026-01-04T10%3A00&duration=30'), undefined);
   assert.equal(await f.sendPostback('salon-b', 'cross-3', 'U_STAFF_A', 'action=admin_toggle_slot&slotId=slot-20260103-1000&blocked=1&date=2026-01-03'), undefined);
-  assert.equal(await f.sendText('default', 'cross-4', 'U_STAFF_A', '管理'), undefined);
+  assert.equal(await f.sendPostback('salon-b', 'cross-4', 'U_STAFF_A', 'action=admin_cancel_slot&slotId=slot-20260103-1000&date=2026-01-03'), undefined);
+  assert.equal(await f.sendText('default', 'cross-5', 'U_STAFF_A', '管理'), undefined);
 
   assert.equal(f.replies.size, 0);
   assert.equal((await f.store.listSlotsByDate('salon-a', '2026-01-04')).length, 0);
@@ -201,7 +250,7 @@ test('ignores admin texts and postbacks from unauthorized users and cross-tenant
   assert.equal((await f.store.getSlot('salon-b', 'slot-20260103-1000')).status, 'open');
 });
 
-test('renders top admin menu and slot help for registered staff including default tenant', async (t) => {
+test('renders button+calendar top admin menu, redirects legacy slot help, and no longer handles hand-typed 枠追加', async (t) => {
   const f = createFixture(t, {
     staffEnv: {
       LINE_STAFF_USER_IDS: 'U_DEFAULT_STAFF',
@@ -209,136 +258,447 @@ test('renders top admin menu and slot help for registered staff including defaul
     },
   });
 
+  assert.equal(isStoreAdminEvent({ eventType: 'message', text: '枠追加 2026-01-03 10:00' }), false);
+  assert.equal(isStoreAdminEvent({ eventType: 'message', text: '管理' }), true);
+  assert.equal(isStoreAdminEvent({ eventType: 'message', text: 'メニュー追加 カット 45' }), true);
+
   const card = await f.sendText('salon-a', 'top-1', 'U_STAFF_A', '  管理　');
   const { buttons } = validateFlex(card);
   assert.equal(buttons.length, 4);
   assert.equal(buttons[0].type, 'datetimepicker');
-  assert.equal(buttons[0].data, 'action=admin_daily_summary');
-  assert.equal(buttons[0].mode, 'date');
+  assert.equal(buttons[0].mode, 'datetime');
+  assert.equal(buttons[0].data, 'action=admin_slot_pick_datetime');
+  assert.equal(buttons[0].min, '2026-01-02T00:01');
+  assert.equal(buttons[0].initial, '2026-01-02T01:01');
   assert.equal(buttons[1].type, 'datetimepicker');
-  assert.equal(buttons[1].data, 'action=admin_list_slots');
   assert.equal(buttons[1].mode, 'date');
-  assert.equal(buttons[2].type, 'postback');
-  assert.equal(buttons[2].data, 'action=admin_slot_help');
+  assert.equal(buttons[1].data, 'action=admin_daily_summary');
+  assert.equal(buttons[2].type, 'datetimepicker');
+  assert.equal(buttons[2].mode, 'date');
+  assert.equal(buttons[2].data, 'action=admin_list_slots');
   assert.equal(buttons[3].type, 'postback');
   assert.equal(buttons[3].data, 'action=admin_list_menus');
 
+  // Legacy help postback redirects to calendar datetimepicker (no hand-typed syntax)
   const help = await f.sendPostback('salon-a', 'help-1', 'U_STAFF_A', 'action=admin_slot_help');
-  assert.equal(help.type, 'text');
-  assert.match(help.text, /枠追加 YYYY-MM-DD HH:MM-HH:MM/);
-  assert.match(help.text, /枠追加 YYYY-MM-DD HH:MM/);
+  const { buttons: helpButtons, texts: helpTexts } = validateFlex(help);
+  assert.equal(helpButtons[0].type, 'datetimepicker');
+  assert.equal(helpButtons[0].mode, 'datetime');
+  assert.equal(helpButtons[0].data, 'action=admin_slot_pick_datetime');
+  assert.equal(helpTexts.join('\n').includes('枠追加'), false);
+
+  // Hand-typed 枠追加 does not register any slot
+  await f.sendText('salon-a', 'legacy-text', 'U_STAFF_A', '枠追加 2026-01-03 10:00');
+  assert.equal((await f.store.listSlotsByDate('salon-a', '2026-01-03')).length, 0);
 
   const defaultCard = await f.sendText('default', 'top-default', 'U_DEFAULT_STAFF', '管理');
   assert.equal(validateFlex(defaultCard).buttons.length, 4);
 });
 
-test('registers single and batch slots with half/full-width spaces, default 30m, and validates errors', async (t) => {
-  const f = createFixture(t, {
-    staffEnv: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_A' },
+test('registers cancellation slot via calendar picker -> duration -> confirm and triggers onSlotCreated with autoCloseAt', async () => {
+  const h = createDirectHarness();
+
+  // Step 0: Reject datetime within 1 hour of now (now is 2026-01-02 00:01 JST)
+  const tooClose = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_pick_datetime',
+    postbackDatetime: '2026-01-02T00:30',
   });
+  const { buttons: retryBtns, texts: retryTexts } = validateFlex(tooClose);
+  assert.match(retryTexts.join('\n'), /1時間前/);
+  assert.equal(retryBtns[0].type, 'datetimepicker');
+  assert.equal(h.slotCreatedEvents.length, 0);
 
-  // Batch with default 30m
-  const batch1 = await f.sendText('salon-a', 'slot-1', 'U_STAFF_A', '枠追加 2026-01-03 10:00-12:00');
-  assert.equal(batch1.type, 'text');
-  assert.match(batch1.text, /追加：4件/);
-  assert.match(batch1.text, /スキップ：0件/);
+  // Step 1: Pick valid datetime (2026-01-03 14:30 JST)
+  const durationMsg = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_pick_datetime',
+    postbackDatetime: '2026-01-03T14:30',
+  });
+  const { buttons: durBtns, texts: durTexts } = validateFlex(durationMsg);
+  assert.match(durTexts.join('\n'), /2026-01-03 14:30/);
+  const dur60Btn = durBtns.find((b) => b.label === '60分');
+  assert.ok(dur60Btn);
 
-  // Overlapping batch with full-width spaces
-  const batch2 = await f.sendText('salon-a', 'slot-2', 'U_STAFF_A', '枠追加　2026-01-03　11:00-13:00');
-  assert.match(batch2.text, /追加：2件/);
-  assert.match(batch2.text, /スキップ：2件/);
+  const stateAfterDatetime = await h.store.getConversationState('salon-a', 'U_STAFF_A');
+  assert.equal(stateAfterDatetime.flow, 'staff_slot_register');
+  assert.equal(stateAfterDatetime.step, 'select_duration');
+  assert.equal(stateAfterDatetime.data.slotDatetime, '2026-01-03T14:30');
 
-  // Single slot with explicit duration & full-width spaces
-  const single1 = await f.sendText('salon-a', 'slot-3', 'U_STAFF_A', '枠追加　2026-01-03　14:30　45');
-  assert.match(single1.text, /45分枠/);
-  assert.match(single1.text, /追加：1件/);
-  assert.match(single1.text, /スキップ：0件/);
+  // Step 2: Pick duration 60m -> confirmation card with auto-close time (13:30)
+  const confirmMsg = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: dur60Btn.data,
+  });
+  const { buttons: confBtns, texts: confTexts } = validateFlex(confirmMsg);
+  assert.match(confTexts.join('\n'), /1\/3 14:30〜15:30（60分）/);
+  assert.match(confTexts.join('\n'), /2026-01-03 13:30（開始1時間前）/);
+  const confirmBtn = confBtns.find((b) => b.label === '登録を確定する');
+  assert.ok(confirmBtn);
 
-  // Single slot with default 30m
-  const single2 = await f.sendText('salon-a', 'slot-4', 'U_STAFF_A', '枠追加 2026-01-03 16:00');
-  assert.match(single2.text, /30分枠/);
-  assert.match(single2.text, /追加：1件/);
+  const stateAfterDuration = await h.store.getConversationState('salon-a', 'U_STAFF_A');
+  assert.equal(stateAfterDuration.step, 'confirm');
+  assert.equal(stateAfterDuration.data.durationMinutes, 60);
 
-  const slots = await f.store.listSlotsByDate('salon-a', '2026-01-03');
-  assert.equal(slots.length, 8);
-  assert.equal(slots.find((s) => s.id === 'slot-20260103-1430').durationMinutes, 45);
-  assert.equal(slots.find((s) => s.id === 'slot-20260103-1600').durationMinutes, 30);
+  // Step 3: Confirm registration -> creates slot, clears conversation state, triggers onSlotCreated
+  const doneMsg = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: confirmBtn.data,
+  });
+  const { buttons: doneBtns, texts: doneTexts } = validateFlex(doneMsg);
+  assert.match(doneTexts.join('\n'), /キャンセル枠を登録しました/);
+  assert.match(doneTexts.join('\n'), /1\/3 14:30〜15:30（60分）/);
+  assert.match(doneTexts.join('\n'), /2026-01-03 13:30（開始1時間前）/);
+  assert.ok(doneBtns.some((b) => b.label === '募集の取り消し' && b.data.includes('slot-20260103-1430')));
 
-  // Invalid inputs return format guide examples
-  const invalidInputs = [
-    '枠追加',
-    '枠追加 2026-01-03',
-    '枠追加 2026-02-30 10:00',
-    '枠追加 2026-01-03 25:00',
-    '枠追加 2026-01-03 12:00-10:00',
-    '枠追加 2026-01-03 10:00 abc',
-    '枠追加 2026-01-03 10:00 10',
-    '枠追加 2026-01-03 10:00-10:20 30',
-    '枠追加 2026-01-03 00:00-13:00 15',
-    '枠追加 2026-01-03 10:00 30 extra',
-  ];
-  for (const [index, text] of invalidInputs.entries()) {
-    const reply = await f.sendText('salon-a', `bad-slot-${index}`, 'U_STAFF_A', text);
-    assert.equal(reply.type, 'text');
-    assert.match(reply.text, /入力例/, `expected usage example for: ${text}`);
-  }
-  assert.equal((await f.store.listSlotsByDate('salon-a', '2026-01-03')).length, 8);
+  assert.equal(await h.store.getConversationState('salon-a', 'U_STAFF_A'), undefined);
+  const stored = await h.store.getSlot('salon-a', 'slot-20260103-1430');
+  assert.equal(stored.status, 'open');
+  assert.equal(stored.durationMinutes, 60);
+  assert.equal(stored.startAt.toISOString(), '2026-01-03T05:30:00.000Z');
+
+  assert.equal(h.slotCreatedEvents.length, 1);
+  assert.equal(h.slotCreatedEvents[0].tenantId, 'salon-a');
+  assert.equal(h.slotCreatedEvents[0].slotId, 'slot-20260103-1430');
+  assert.equal(h.slotCreatedEvents[0].startAt.toISOString(), '2026-01-03T05:30:00.000Z');
+  assert.equal(h.slotCreatedEvents[0].durationMinutes, 60);
+  assert.equal(h.slotCreatedEvents[0].autoCloseAt.toISOString(), '2026-01-03T04:30:00.000Z');
+
+  // Re-submitting same slot confirmation returns already-registered notice without firing onSlotCreated again
+  const dupMsg = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: confirmBtn.data,
+  });
+  assert.match(validateFlex(dupMsg).texts.join('\n'), /すでに登録されています/);
+  assert.equal(h.slotCreatedEvents.length, 1);
+
+  // ConversationState fallback on confirm (when postback omits datetime/duration params)
+  await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_pick_datetime',
+    postbackDatetime: '2026-01-04T15:00',
+  });
+  await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_pick_duration&duration=45',
+  });
+  const fallbackDone = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_confirm_register',
+  });
+  assert.match(validateFlex(fallbackDone).texts.join('\n'), /キャンセル枠を登録しました/);
+  assert.equal((await h.store.getSlot('salon-a', 'slot-20260104-1500')).durationMinutes, 45);
+  assert.equal(h.slotCreatedEvents.length, 2);
+
+  // Cancel registration flow clears ConversationState and creates no slot
+  await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_pick_datetime',
+    postbackDatetime: '2026-01-05T11:00',
+  });
+  const cancelledText = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_cancel_register',
+  });
+  assert.equal(cancelledText.type, 'text');
+  assert.match(cancelledText.text, /中止しました/);
+  assert.equal(await h.store.getConversationState('salon-a', 'U_STAFF_A'), undefined);
+  assert.equal((await h.store.listSlotsByDate('salon-a', '2026-01-05')).length, 0);
+
+  // Rejects confirm when clock advances within 1 hour of startAt
+  let clock = new Date('2026-01-03T00:00:00Z'); // 09:00 JST
+  const timedHarness = createDirectHarness({ currentNow: () => clock });
+  await timedHarness.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_pick_datetime',
+    postbackDatetime: '2026-01-03T10:30',
+  });
+  const timedConf = await timedHarness.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_slot_pick_duration&datetime=2026-01-03T10%3A30&duration=30',
+  });
+  const timedConfirmBtn = validateFlex(timedConf).buttons.find((b) => b.label === '登録を確定する');
+  clock = new Date('2026-01-03T00:31:00Z'); // 09:31 JST -> 59m before 10:30 JST
+  const expiredConfirm = await timedHarness.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: timedConfirmBtn.data,
+  });
+  assert.match(validateFlex(expiredConfirm).texts.join('\n'), /1時間前/);
+  assert.equal(timedHarness.slotCreatedEvents.length, 0);
+  assert.equal(await timedHarness.store.getSlot('salon-a', 'slot-20260103-1030'), undefined);
 });
 
-test('shows daily schedule summary with confirmed reservations, waitlists, and open/blocked counts', async (t) => {
+test('cancels slot recruitment via button, closes slot, notifies all applicants without PII in error logs, and is idempotent', async () => {
+  const h = createDirectHarness();
+  await h.store.createSlot('salon-a', 'slot-20260103-1000', {
+    startAt: new Date('2026-01-03T01:00:00Z'), durationMinutes: 60,
+  });
+  await h.store.createSlot('salon-a', 'slot-20260103-1200', {
+    startAt: new Date('2026-01-03T03:00:00Z'), durationMinutes: 30,
+  });
+
+  // 3 applicants: app-1 rejected, app-2 reviewing, app-3 queued
+  await h.store.submitApplication('salon-a', {
+    applicationId: 'app-1',
+    slotId: 'slot-20260103-1000',
+    userId: 'U_SECRET_USER_1',
+    customerName: '機密太郎',
+    visitType: 'returning',
+    freeTextMenu: '秘密の施術メモ',
+  });
+  await h.store.submitApplication('salon-a', {
+    applicationId: 'app-2',
+    slotId: 'slot-20260103-1000',
+    userId: 'U_SECRET_USER_2',
+    customerName: '機密花子',
+    visitType: 'new',
+    freeTextMenu: 'カット',
+  });
+  await h.store.submitApplication('salon-a', {
+    applicationId: 'app-3',
+    slotId: 'slot-20260103-1000',
+    userId: 'U_SECRET_USER_3',
+    customerName: '機密次郎',
+    visitType: 'returning',
+    freeTextMenu: 'カラー',
+  });
+  await h.store.rejectApplication('salon-a', { slotId: 'slot-20260103-1000', applicationId: 'app-1' });
+
+  // Slot list renders 「募集の取り消し」 button
+  const listMsg = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_list_slots',
+    postbackDate: '2026-01-03',
+  });
+  const { buttons: listBtns } = validateFlex(listMsg);
+  const cancelFlowBtn = listBtns.find((b) => b.label === '募集の取り消し' && b.data.includes('slot-20260103-1000'));
+  assert.ok(cancelFlowBtn);
+
+  // Confirm card shows applicant count
+  const confirmMsg = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: cancelFlowBtn.data,
+  });
+  const { buttons: confirmBtns, texts: confirmTexts } = validateFlex(confirmMsg);
+  assert.match(confirmTexts.join('\n'), /現在 3 名の応募/);
+  const execCancelBtn = confirmBtns.find((b) => b.label === '募集を取り消す');
+  assert.ok(execCancelBtn);
+
+  // Simulate push failure for 1 applicant while other 2 succeed; verify no PII in error logs
+  h.setPushImplementation(async (tenantId, toUserId, messages, retryKey) => {
+    if (toUserId === 'U_SECRET_USER_2') {
+      throw new Error('push failed for U_SECRET_USER_2 機密花子');
+    }
+    h.pushes.push({ tenantId, toUserId, messages, retryKey });
+  });
+
+  const doneMsg = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: execCancelBtn.data,
+  });
+  const { texts: doneTexts } = validateFlex(doneMsg);
+  assert.match(doneTexts.join('\n'), /募集を取り消しました/);
+  assert.match(doneTexts.join('\n'), /3名中2名/);
+
+  // Slot and applications updated in store
+  const closedSlot = await h.store.getSlot('salon-a', 'slot-20260103-1000');
+  assert.equal(closedSlot.status, 'closed');
+  assert.equal(closedSlot.closedReason, 'staff_cancelled');
+  const appsAfter = await h.store.listApplicationsBySlot('salon-a', 'slot-20260103-1000');
+  assert.deepEqual(appsAfter.map((a) => a.status), ['rejected', 'closed', 'closed']);
+
+  // Pushes sent to non-failing applicants with recruitment-closed / 埋まりました wording & UUID retry keys
+  assert.equal(h.pushes.length, 2);
+  assert.deepEqual(h.pushes.map((p) => p.toUserId).sort(), ['U_SECRET_USER_1', 'U_SECRET_USER_3']);
+  for (const push of h.pushes) {
+    assert.match(push.messages[0].text, /埋まりました/);
+    assert.match(push.messages[0].text, /募集を終了/);
+    assert.match(push.retryKey, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  }
+  assert.equal(h.slotCancelledEvents.length, 1);
+  assert.equal(h.slotCancelledEvents[0].reason, 'staff_cancelled');
+
+  // Error log must NOT contain userId, customerName, or freeTextMenu
+  assert.equal(h.errorLogs.length, 1);
+  assert.equal(h.errorLogs[0].includes('U_SECRET_USER'), false);
+  assert.equal(h.errorLogs[0].includes('機密'), false);
+  assert.equal(h.errorLogs[0].includes('秘密'), false);
+
+  // Re-clicking cancel is idempotent and sends no duplicate pushes
+  const dupCancelMsg = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: execCancelBtn.data,
+  });
+  assert.match(validateFlex(dupCancelMsg).texts.join('\n'), /すでに募集終了/);
+  assert.equal(h.pushes.length, 2);
+  assert.equal(h.slotCancelledEvents.length, 1);
+
+  // Toggling closed slot is rejected clearly
+  const toggleClosed = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_toggle_slot&slotId=slot-20260103-1000&blocked=0&date=2026-01-03',
+  });
+  assert.match(validateFlex(toggleClosed).texts.join('\n'), /募集終了しているため/);
+
+  // Approved/reserved slot cannot be cancelled
+  await h.store.submitApplication('salon-a', {
+    applicationId: 'app-approved',
+    slotId: 'slot-20260103-1200',
+    userId: 'U_APPROVED',
+    customerName: '確定花子',
+    visitType: 'returning',
+    freeTextMenu: 'カット',
+  });
+  await h.store.approveApplication('salon-a', { slotId: 'slot-20260103-1200', applicationId: 'app-approved' });
+  const reservedCancel = await h.invoke('salon-a', {
+    eventType: 'postback',
+    userId: 'U_STAFF_A',
+    postbackData: 'action=admin_cancel_slot&slotId=slot-20260103-1200&date=2026-01-03',
+  });
+  assert.match(validateFlex(reservedCancel).texts.join('\n'), /確定済みのため、募集を取り消せません/);
+});
+
+test('shows daily slot, application, auto-closed, and waitlist summary without reservations', async (t) => {
   const f = createFixture(t, {
     staffEnv: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_A' },
   });
-  await f.store.createMenu('salon-a', 'menu-cut', { name: 'カット', durationMinutes: 45, active: true });
-  await f.sendText('salon-a', 's-reg', 'U_STAFF_A', '枠追加 2026-01-03 09:00-11:00 60'); // 09:00, 10:00
-  await f.sendText('salon-a', 's-reg-2', 'U_STAFF_A', '枠追加 2026-01-03 13:00 30');
-  await f.sendText('salon-a', 's-reg-3', 'U_STAFF_A', '枠追加 2026-01-03 14:00 30');
-  await f.store.claimOpenSlot('salon-a', 'slot-20260103-0900', 'res-1', 'U_CUST_1', 'menu-cut');
-  await f.store.claimOpenSlot('salon-a', 'slot-20260103-1300', 'res-2', 'U_CUST_2', DEFAULT_MENU_ID);
-  await f.store.setSlotBlocked('salon-a', 'slot-20260103-1000', true);
-  await f.store.createWaitlist('salon-a', 'w-1', { targetDate: '2026-01-03', userId: 'U_W1', menuId: 'menu-cut' });
-  await f.store.createWaitlist('salon-a', 'w-2', { targetDate: '2026-01-03', userId: 'U_W2', menuId: 'menu-cut' });
+  await f.store.createSlot('salon-a', 'slot-20260103-0900', {
+    startAt: new Date('2026-01-03T00:00:00Z'), durationMinutes: 60,
+  });
+  await f.store.createSlot('salon-a', 'slot-20260103-1000', {
+    startAt: new Date('2026-01-03T01:00:00Z'), durationMinutes: 60,
+  });
+  await f.store.createSlot('salon-a', 'slot-20260103-1100', {
+    startAt: new Date('2026-01-03T02:00:00Z'), durationMinutes: 45,
+  });
+  await f.store.createSlot('salon-a', 'slot-20260103-1300', {
+    startAt: new Date('2026-01-03T04:00:00Z'), durationMinutes: 30,
+  });
+
+  // 09:00 -> approved (reserved)
+  await f.store.submitApplication('salon-a', {
+    applicationId: 'app-r1',
+    slotId: 'slot-20260103-0900',
+    userId: 'U_CUST_1',
+    customerName: '山田太郎',
+    visitType: 'returning',
+    freeTextMenu: 'カット',
+  });
+  await f.store.approveApplication('salon-a', { slotId: 'slot-20260103-0900', applicationId: 'app-r1' });
+
+  // 10:00 -> open with 2 active applications (1 reviewing, 1 queued)
+  await f.store.submitApplication('salon-a', {
+    applicationId: 'app-o1',
+    slotId: 'slot-20260103-1000',
+    userId: 'U_CUST_2',
+    customerName: '佐藤花子',
+    visitType: 'new',
+    freeTextMenu: 'カラー',
+  });
+  await f.store.submitApplication('salon-a', {
+    applicationId: 'app-o2',
+    slotId: 'slot-20260103-1000',
+    userId: 'U_CUST_3',
+    customerName: '高橋次郎',
+    visitType: 'returning',
+    freeTextMenu: 'パーマ',
+  });
+
+  // 11:00 -> blocked
+  await f.store.setSlotBlocked('salon-a', 'slot-20260103-1100', true);
+
+  // 13:00 -> auto_closed (1 hour before start with no winner)
+  await f.store.closeSlot('salon-a', { slotId: 'slot-20260103-1300', reason: 'auto_closed' });
+
+  // 2 waiting waitlists (including free-text)
+  await f.store.createWaitlist('salon-a', 'w-1', { targetDate: '2026-01-03', userId: 'U_W1', freeTextMenu: 'カット' });
+  await f.store.createWaitlist('salon-a', 'w-2', { targetDate: '2026-01-03', userId: 'U_W2', freeTextMenu: 'カラー' });
 
   const summaryMsg = await f.sendPostback('salon-a', 'sum-1', 'U_STAFF_A', 'action=admin_daily_summary', '2026-01-03');
   const { buttons, texts } = validateFlex(summaryMsg);
   const fullText = texts.join('\n');
-  assert.match(fullText, /2026-01-03/);
-  assert.match(fullText, /確定予約：2件/);
+  assert.match(fullText, /2026-01-03 の枠・応募・待機状況/);
+  assert.match(fullText, /募集中：1件 \/ 確定済：1件/);
+  assert.match(fullText, /停止中：1件 \/ 募集終了：1件/);
+  assert.match(fullText, /応募（確認中\/待機）：1件 \/ 1件/);
   assert.match(fullText, /キャンセル待ち：2件/);
-  assert.match(fullText, /空き枠：1件 \/ 停止枠：1件/);
-  assert.match(fullText, /09:00 カット/);
-  assert.match(fullText, /13:00 通常予約（30分）/);
+  assert.match(fullText, /09:00 \(60分\) 確定済/);
+  assert.match(fullText, /10:00 \(60分\) 募集中（応募2件）/);
+  assert.match(fullText, /11:00 \(45分\) 停止中/);
+  assert.match(fullText, /13:00 \(30分\) 自動締切/);
   assert.ok(buttons.some((b) => b.data === 'action=admin_list_slots&date=2026-01-03'));
+  assert.ok(buttons.some((b) => b.type === 'datetimepicker' && b.data === 'action=admin_slot_pick_datetime'));
+
+  // Auto-closed staff notification wording alignment
+  assert.match(
+    formatSlotAutoClosedStaffMessage({ startAt: new Date('2026-01-03T04:00:00Z'), durationMinutes: 30 }),
+    /誰も決まらず募集が終わりました/,
+  );
 
   // Empty day summary
   const emptySummary = await f.sendPostback('salon-a', 'sum-2', 'U_STAFF_A', 'action=admin_daily_summary', '2026-01-09');
-  assert.match(validateFlex(emptySummary).texts.join('\n'), /確定予約はありません/);
+  assert.match(validateFlex(emptySummary).texts.join('\n'), /登録されているキャンセル枠はありません/);
 });
 
-test('lists slots with carousel pagination, toggles open/blocked slots, and protects reserved slots', async (t) => {
+test('lists slots with carousel pagination, toggles open/blocked slots, and protects reserved and closed slots', async (t) => {
   const f = createFixture(t, {
     staffEnv: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_A' },
   });
 
-  // Empty day
+  // Empty day -> Flex prompt with calendar registration button (no hand-typed syntax)
   const emptyMsg = await f.sendPostback('salon-a', 'ls-empty', 'U_STAFF_A', 'action=admin_list_slots', '2026-01-05');
-  assert.equal(emptyMsg.type, 'text');
-  assert.match(emptyMsg.text, /枠はありません/);
+  const { buttons: emptyBtns, texts: emptyTexts } = validateFlex(emptyMsg);
+  assert.match(emptyTexts.join('\n'), /キャンセル枠はありません/);
+  assert.equal(emptyTexts.join('\n').includes('枠追加'), false);
+  assert.equal(emptyBtns[0].type, 'datetimepicker');
+  assert.equal(emptyBtns[0].mode, 'datetime');
 
-  // 3 slots: open, blocked, reserved
-  await f.sendText('salon-a', 'ls-reg', 'U_STAFF_A', '枠追加 2026-01-03 10:00-11:30 30');
-  await f.store.claimOpenSlot('salon-a', 'slot-20260103-1100', 'res-1', 'U_CUST_1', DEFAULT_MENU_ID);
+  // 4 slots: open, open, reserved, auto_closed
+  await f.store.createSlot('salon-a', 'slot-20260103-1000', { startAt: new Date('2026-01-03T01:00:00Z'), durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-20260103-1030', { startAt: new Date('2026-01-03T01:30:00Z'), durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-20260103-1100', { startAt: new Date('2026-01-03T02:00:00Z'), durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-20260103-1130', { startAt: new Date('2026-01-03T02:30:00Z'), durationMinutes: 30 });
+  await f.store.submitApplication('salon-a', {
+    applicationId: 'app-lock',
+    slotId: 'slot-20260103-1100',
+    userId: 'U_CUST_1',
+    customerName: '確定テスト',
+    visitType: 'new',
+    freeTextMenu: 'カット',
+  });
+  await f.store.approveApplication('salon-a', { slotId: 'slot-20260103-1100', applicationId: 'app-lock' });
+  await f.store.closeSlot('salon-a', { slotId: 'slot-20260103-1130', reason: 'auto_closed' });
 
   const list1 = await f.sendPostback('salon-a', 'ls-1', 'U_STAFF_A', 'action=admin_list_slots', '2026-01-03');
   const { buttons: btns1, texts: texts1 } = validateFlex(list1);
   assert.equal(list1.contents.type, 'bubble');
-  assert.equal(btns1.length, 2, 'reserved slot must not render a toggle button');
-  assert.ok(texts1.some((line) => line.includes('11:00') && line.includes('予約済')));
-  assert.equal(btns1[0].label, '停止する');
-  assert.equal(btns1[0].data, 'action=admin_toggle_slot&slotId=slot-20260103-1000&blocked=1&date=2026-01-03');
+  // 2 open slots * 2 buttons (停止する + 募集の取り消し) = 4 buttons; reserved and closed have 0 buttons
+  assert.equal(btns1.length, 4);
+  assert.ok(texts1.some((line) => line.includes('11:00') && line.includes('確定済')));
+  assert.ok(texts1.some((line) => line.includes('11:30') && line.includes('自動締切')));
+  const stopBtn = btns1.find((b) => b.label === '停止する' && b.data.includes('slot-20260103-1000'));
+  assert.ok(stopBtn);
 
   // Block open slot
-  const blockedRes = await f.sendPostback('salon-a', 'tg-1', 'U_STAFF_A', btns1[0].data);
+  const blockedRes = await f.sendPostback('salon-a', 'tg-1', 'U_STAFF_A', stopBtn.data);
   const { buttons: blockedBtns, texts: blockedTexts } = validateFlex(blockedRes);
   assert.match(blockedTexts.join('\n'), /停止しました/);
   assert.equal(blockedBtns[0].data, 'action=admin_list_slots&date=2026-01-03');
@@ -347,42 +707,56 @@ test('lists slots with carousel pagination, toggles open/blocked slots, and prot
   // Re-list and resume blocked slot
   const list2 = await f.sendPostback('salon-a', 'ls-2', 'U_STAFF_A', blockedBtns[0].data);
   const { buttons: btns2 } = validateFlex(list2);
-  assert.equal(btns2[0].label, '再開する');
-  assert.equal(btns2[0].data, 'action=admin_toggle_slot&slotId=slot-20260103-1000&blocked=0&date=2026-01-03');
+  const resumeBtn = btns2.find((b) => b.label === '再開する' && b.data.includes('slot-20260103-1000'));
+  assert.ok(resumeBtn);
 
-  const resumedRes = await f.sendPostback('salon-a', 'tg-2', 'U_STAFF_A', btns2[0].data);
+  const resumedRes = await f.sendPostback('salon-a', 'tg-2', 'U_STAFF_A', resumeBtn.data);
   assert.match(validateFlex(resumedRes).texts.join('\n'), /再開しました/);
   assert.equal((await f.store.getSlot('salon-a', 'slot-20260103-1000')).status, 'open');
 
-  // Direct toggle against reserved slot is rejected and keeps slot reserved
+  // Direct toggle against reserved and closed slots are rejected
   const reservedToggle = await f.sendPostback(
     'salon-a', 'tg-res', 'U_STAFF_A',
     'action=admin_toggle_slot&slotId=slot-20260103-1100&blocked=1&date=2026-01-03',
   );
-  const { buttons: resBtns, texts: resTexts } = validateFlex(reservedToggle);
-  assert.match(resTexts.join('\n'), /予約済みのため/);
-  assert.equal(resBtns[0].data, 'action=admin_list_slots&date=2026-01-03');
+  assert.match(validateFlex(reservedToggle).texts.join('\n'), /確定済みのため/);
   assert.equal((await f.store.getSlot('salon-a', 'slot-20260103-1100')).status, 'reserved');
 
-  // Carousel pagination for >12 slots and cap at 24 slots
-  await f.sendText('salon-a', 'many-slots', 'U_STAFF_A', '枠追加 2026-01-06 09:00-22:00 30'); // 26 slots
+  const closedToggle = await f.sendPostback(
+    'salon-a', 'tg-closed', 'U_STAFF_A',
+    'action=admin_toggle_slot&slotId=slot-20260103-1130&blocked=0&date=2026-01-03',
+  );
+  assert.match(validateFlex(closedToggle).texts.join('\n'), /募集終了しているため/);
+  assert.equal((await f.store.getSlot('salon-a', 'slot-20260103-1130')).status, 'closed');
+
+  // Carousel pagination for >12 slots and cap at 24 slots (still < 30KB)
+  for (let i = 0; i < 26; i++) {
+    const minutes = 9 * 60 + i * 30;
+    const hh = String(Math.floor(minutes / 60)).padStart(2, '0');
+    const mm = String(minutes % 60).padStart(2, '0');
+    await f.store.createSlot('salon-a', `slot-20260106-${hh}${mm}`, {
+      startAt: new Date(Date.UTC(2026, 0, 6, Math.floor(minutes / 60) - 9, minutes % 60)),
+      durationMinutes: 30,
+    });
+  }
   const manyMsg = await f.sendPostback('salon-a', 'ls-many', 'U_STAFF_A', 'action=admin_list_slots', '2026-01-06');
   const { buttons: manyBtns, texts: manyTexts } = validateFlex(manyMsg);
   assert.equal(manyMsg.contents.type, 'carousel');
   assert.equal(manyMsg.contents.contents.length, 2);
-  assert.equal(manyBtns.length, 24);
+  assert.equal(manyBtns.length, 48); // 24 slots * 2 buttons each
   assert.ok(manyTexts.some((text) => text.includes('全26件中 先頭24件を表示')));
 });
 
-test('manages menus with default-30m empty guidance, idempotent retry on same eventId, toggle, and 20-item cap', async (t) => {
+test('manages menus with free-text empty guidance, idempotent retry on same eventId, toggle, and 20-item cap', async (t) => {
   const f = createFixture(t, {
     staffEnv: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_A' },
   });
 
-  // 0 menus -> explains default 30m operation and add syntax
+  // 0 menus -> explains free-text specification (no DEFAULT_MENU_NAME) and add syntax
   const emptyMenus = await f.sendPostback('salon-a', 'm-empty', 'U_STAFF_A', 'action=admin_list_menus');
   assert.equal(emptyMenus.type, 'text');
-  assert.ok(emptyMenus.text.includes(DEFAULT_MENU_NAME));
+  assert.match(emptyMenus.text, /自由記述/);
+  assert.equal(emptyMenus.text.includes('通常予約（30分）'), false);
   assert.match(emptyMenus.text, /メニュー追加 <メニュー名> <所要分>/);
 
   // Add menu with half-width spaces and full-width spaces + space in name
@@ -391,7 +765,7 @@ test('manages menus with default-30m empty guidance, idempotent retry on same ev
   const add2 = await f.sendText('salon-a', 'm-add-2', 'U_STAFF_A', 'メニュー追加　カラー トリートメント　90');
   assert.match(add2.text, /カラー トリートメント.*90分.*追加しました/);
 
-  // Idempotency test: invoke storeAdminLine handler directly twice with same eventId (simulating retry after reply failure)
+  // Idempotency test: invoke storeAdminLine handler directly twice with same eventId
   const retryReplies = [];
   const adminLine = createStoreAdminLine({
     getStore: () => f.store,
@@ -458,7 +832,7 @@ test('manages menus with default-30m empty guidance, idempotent retry on same ev
   assert.ok(capTexts.some((line) => line.includes('全22件中 先頭20件を表示')));
 });
 
-test('does not interfere with customer booking or cancel-prevention flows and enforces tenant isolation', async (t) => {
+test('supports end-to-end webhook datetimepicker registration and enforces tenant isolation', async (t) => {
   const f = createFixture(t, {
     staffEnv: {
       LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_A',
@@ -466,42 +840,26 @@ test('does not interfere with customer booking or cancel-prevention flows and en
     },
   });
 
-  // Staff A adds slots and two menus, then pauses one menu and blocks one slot
-  await f.sendText('salon-a', 'setup-slots', 'U_STAFF_A', '枠追加 2026-01-03 10:00-11:00 30');
+  // Staff A registers a cancellation slot end-to-end through webhook -> line-worker
+  const durCard = await f.sendPostback('salon-a', 'e2e-1', 'U_STAFF_A', 'action=admin_slot_pick_datetime', {
+    datetime: '2026-01-03T10:00',
+  });
+  const dur30Btn = validateFlex(durCard).buttons.find((b) => b.label === '30分');
+  const confCard = await f.sendPostback('salon-a', 'e2e-2', 'U_STAFF_A', dur30Btn.data);
+  const confirmBtn = validateFlex(confCard).buttons.find((b) => b.label === '登録を確定する');
+  const doneCard = await f.sendPostback('salon-a', 'e2e-3', 'U_STAFF_A', confirmBtn.data);
+  assert.match(validateFlex(doneCard).texts.join('\n'), /キャンセル枠を登録しました/);
+
+  // Staff A adds menus and pauses one
   await f.sendText('salon-a', 'setup-menu-1', 'U_STAFF_A', 'メニュー追加 カット 30');
   await f.sendText('salon-a', 'setup-menu-2', 'U_STAFF_A', 'メニュー追加 休止メニュー 30');
   const menus = await f.store.listMenus('salon-a');
   const paused = menus.find((m) => m.name === '休止メニュー');
-  const active = menus.find((m) => m.name === 'カット');
   await f.sendPostback('salon-a', 'pause-m', 'U_STAFF_A', `action=admin_toggle_menu&menuId=${paused.id}&active=0`);
-  await f.sendPostback('salon-a', 'block-s', 'U_STAFF_A', 'action=admin_toggle_slot&slotId=slot-20260103-1030&blocked=1&date=2026-01-03');
-
-  // Customer on salon-a books through normal booking flow: only active menu and open slot appear
-  const startMsg = await f.sendPostback('salon-a', 'cust-1', 'U_CUST', 'action=start_booking');
-  const menuBtns = validateFlex(startMsg).buttons;
-  assert.deepEqual(menuBtns.map((b) => b.data), [`action=select_menu&menuId=${active.id}`]);
-
-  const datePickerMsg = await f.sendPostback('salon-a', 'cust-2', 'U_CUST', menuBtns[0].data);
-  const picker = validateFlex(datePickerMsg).buttons[0];
-  const slotsMsg = await f.sendPostback('salon-a', 'cust-3', 'U_CUST', picker.data, '2026-01-03');
-  const slotBtns = validateFlex(slotsMsg).buttons.filter((b) => b.data.startsWith('action=confirm_booking'));
-  assert.deepEqual(slotBtns.map((b) => b.data), [
-    `action=confirm_booking&slotId=slot-20260103-1000&menuId=${active.id}`,
-  ]);
-
-  const booked = await f.sendPostback('salon-a', 'cust-4', 'U_CUST', slotBtns[0].data);
-  assert.match(booked.text, /予約が確定しました/);
-
-  // Customer initiates cancel-prevention flow and confirms cancel
-  const cancelOffer = await f.sendPostback('salon-a', 'cust-5', 'U_CUST', 'action=start_cancel');
-  const confirmCancelBtn = validateFlex(cancelOffer).buttons.find((b) => b.data.startsWith('action=confirm_cancel'));
-  const cancelled = await f.sendPostback('salon-a', 'cust-6', 'U_CUST', confirmCancelBtn.data);
-  assert.match(cancelled.text, /キャンセルしました/);
-  assert.equal(f.notifications.length, 1);
 
   // Tenant B has completely separate slots and menus
   const summaryB = await f.sendPostback('salon-b', 'b-sum', 'U_STAFF_B', 'action=admin_daily_summary', '2026-01-03');
-  assert.match(validateFlex(summaryB).texts.join('\n'), /空き枠：0件 \/ 停止枠：0件/);
+  assert.match(validateFlex(summaryB).texts.join('\n'), /募集中：0件 \/ 確定済：0件/);
   const menusB = await f.sendPostback('salon-b', 'b-menus', 'U_STAFF_B', 'action=admin_list_menus');
-  assert.match(menusB.text, /通常予約（30分）/);
+  assert.match(menusB.text, /自由記述/);
 });
