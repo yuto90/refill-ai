@@ -1,118 +1,135 @@
 # refill-ai
 
-## 店舗導入・実機確認ドキュメント
+refill-ai は、店舗の予約台帳と密結合しない **“隙間家具”型のキャンセル枠再販ツール** です。お店の予約スケジュール全体は保持せず、キャンセルが発生したときにスタッフが公式 LINE から登録したキャンセル枠だけを管理し、**キャンセル待ち登録者への少人数 Push お知らせ → お客さまの応募 → スタッフの OK／見送り → 確定（または自動繰り上げ・次バッチ自動 Push・開始 1 時間前自動締切）** までを LINE 上で完結させます。
 
-- [新店舗の導入手順（staging オンボーディング）](docs/onboarding.md)
+## ドキュメント
+
+- [新店舗の導入手順（staging / prod オンボーディング・本番運用）](docs/onboarding.md)
 - [全機能の実機確認チェックリスト（公式 LINE）](docs/line-e2e-checklist.md)
+- [本番 Terraform 基盤（infra/envs/prod）](infra/envs/prod/README.md)
 
-## staging の Cloud Run 公開設定
+---
 
-staging サービスには `allUsers` に対する `roles/run.invoker` をサービス単位で設定します。この設定はリビジョンを更新しても引き継がれます。サービス自体を削除して作り直す場合は、初期設定として同じロールを再付与してください。
+## プロダクト概要と主要フロー
 
-通常のデプロイではサービスの IAM ポリシーを更新しません。GitHub Actions はデプロイ後にサービス URL を取得し、認証なしの `GET /health` が HTTP 200 と `{"status":"ok"}` を返すことを確認します。
+1. **お客さまのキャンセル待ち登録（リッチメニュー 2 分割）**
+   - 左 **「キャンセル待ち登録」**（`action=start_waitlist_register`）: 初回のみプロフィール（お名前・店舗メニュー選択または希望施術の自由入力・新規／再来）を保存し、希望日（本日〜30 日以内）を登録します。2 回目以降はプロフィール入力を省略して希望日を選べます。
+   - 右 **「登録内容の確認・解除」**（`action=manage_waitlist`）: 登録中のキャンセル待ち一覧の確認・個別解除やプロフィール変更を行います。
+2. **スタッフのキャンセル枠登録・管理（公式 LINE で `管理`）**
+   - 登録済みスタッフ（店舗あたり最大 5 名）が `管理` と送信すると、**「キャンセル枠を登録」**（ボタン＆カレンダーで開始日時・枠長 30/45/60/90/120 分を選択）・**「枠・応募・待機を確認」**・**「空き枠の管理・取消」**・**「メニュー管理」** の各操作を行えます。
+   - 店舗メニュー未登録（0 件）でも自由記述モードでそのまま運用でき、`メニュー追加 <メニュー名> <所要分>` を送信すると選択式メニューへ切り替えられます。
+3. **少人数 Push → 応募 → スタッフ OK／見送り → 確定**
+   - 開始 1 時間以上先のキャンセル枠を登録すると、同じ希望日・条件一致のキャンセル待ち登録者（登録順の上位 `REFILL_NOTIFY_LIMIT` 名、既定 3 名）へ空き枠案内を Push 配信します。
+   - お客さまが **「この枠に応募する」** → **「この内容で応募する」** をタップすると、先頭の応募者について登録スタッフ全員（最大 5 名）へ応募確認カード（**「OK（確定）」** / **「見送り」**）が届きます。
+   - スタッフが **「OK（確定）」** を押すと対象のお客さまへ確定通知、他の応募者へ「埋まりました」通知を一括送信します。
+   - スタッフが **「見送り」** を押した場合、または無回答のままタイムアウト（既定 30 分、`APPLICATION_REVIEW_TIMEOUT_MINUTES` で調整可）した場合は次の待機応募者へ自動繰り上げし、応募者が尽きた場合は未通知のキャンセル待ち登録者へ次バッチを自動 Push します。
+   - 開始時刻の **1 時間前** までに決まらなかった枠は自動で募集終了（`自動締切`）し、応募者とスタッフへ終了通知を送ります。
 
-## LINE Webhook
+---
 
-各店舗の LINE Developers に `POST /webhook/line/<tenant-id>` を登録します。店舗 ID は小文字英字で始まる48文字以内の英小文字・数字・ハイフンです。店舗ごとに独立したチャネルシークレットを Secret Manager に登録し、対象の公開 Webhook サービスの実行 SA にそのシークレットの読み取り権限を付けます。Cloud Run の環境変数名は `LINE_TENANT_SECRET_` に店舗 ID の大文字表記（ハイフンはアンダースコア）を続けます。たとえば `salon-a` の設定は以下のとおりです。変数には配備先と Secret Manager の参照情報を指定します。
+## アーキテクチャ
 
-```sh
-gcloud run services update "$SERVICE" --project="$PROJECT" --region="$REGION" \
-  --update-secrets="LINE_TENANT_SECRET_SALON_A=$SECRET_NAME:$VERSION"
-```
+同じビルド済みコンテナイメージ（Node.js 22 / TypeScript / Hono）を環境変数 `REFILL_SERVICE_ROLE` で切り替え、**公開 Webhook サービス** と **非公開ワーカー** の 2 サービス構成で運用します。
 
-版番号は数値に固定し、ローテーション時は新しい版に更新します。staging のリリースでは追加済みの店舗別参照を引き継ぎます。店舗の利用終了時には `--remove-secrets=LINE_TENANT_SECRET_SALON_A` で対応する参照を解除します。Webhook は URL に対応する1店舗の鍵で生の本文を検証します。登録のない店舗、別店舗の署名、署名の欠落はいずれも HTTP 401 です。
-
-既存のテストチャネルは `POST /webhook/line` と `LINE_CHANNEL_SECRET` を使い続けます。`default` はこのチャネル専用の予約 ID で、`/webhook/line/default` も同じチャネルと扱います。この鍵が未設定の場合、この2つの URL は HTTP 503 を返します。
-
-ビルド済みのアプリを起動し、同じテスト用シークレットを設定したシェルで `node scripts/verify-staging-webhook.mjs http://127.0.0.1:8080` を実行すると、署名の正常系と拒否応答を確認できます。GitHub Actions は実行ごとに生成した鍵でこの検証を行います。
-
-テストチャネルを接続するときは、staging の Secret Manager の `line-channel-secret` に値を直接登録し、GitHub の staging Environment Variable `STAGING_LINE_SECRET_VERSION` にバージョン番号を設定します。次回のデプロイで Cloud Run がこのバージョンを参照します。ローテーション時も同じ手順で新しい番号を指定します。
-
-### 店舗追加・疎通確認スクリプトと「スタッフID」返信
-
-新しい店舗（`default` を除く）の Secret Manager 登録・IAM 付与・Cloud Run への版固定 Secret 参照・LINE Webhook URL 設定は `scripts/onboard-tenant.sh` でまとめて実行できます。チャネルシークレットとアクセストークンは引数では受け取らず、非表示プロンプトまたは標準入力から読み込みます。
-
-```sh
-# 新規店舗の接続設定（スタッフ ID は任意・最大 5 名）
-GCP_PROJECT_ID="<PROJECT>" STAGING_CLOUD_RUN_SERVICE="<SERVICE>" \
-  bash scripts/onboard-tenant.sh demo-salon --staff-ids '<ID1>,<ID2>'
-
-# スタッフ ID だけを後から更新する（公式 LINE に「スタッフID」と送ると本人の ID が返信されます）
-GCP_PROJECT_ID="<PROJECT>" \
-  bash scripts/onboard-tenant.sh demo-salon --staff-ids-only --staff-ids '<ID1>,<ID2>'
-
-# 接続後の疎通確認（/health・Webhook 署名・LINE API・既定リッチメニュー・ワーカーのスタッフ設定）
-GCP_PROJECT_ID="<PROJECT>" STAGING_CLOUD_RUN_SERVICE="<SERVICE>" \
-  node scripts/check-tenant.mjs demo-salon
-```
-
-## staging の非同期疎通
-
-公開サービスとは別に、同じリリースイメージから内部 ingress・IAM 認証必須の Cloud Run サービス `refill-staging-smoke` を起動します。WIF の staging リリースが Terraform で同名キューを作成し、ワーカーをデプロイします。両者は東京リージョンを使用します。
-
-初回セットアップでは Cloud Tasks API を有効にし、次の権限を staging に用意します。
-
-- 配信用 SA `refill-smoke-dispatch` に、作成済みのワーカーサービスだけの `roles/run.invoker` を付与します。Cloud Tasks サービスエージェントには通常の `roles/cloudtasks.serviceAgent` と、配信用 SA に対する `iam.serviceAccounts.actAs` が必要です。
-- デプロイ用 SA にはワーカー用 SA `refill-smoke-worker` の `iam.serviceAccounts.actAs` と、ワーカーをデプロイする権限が必要です。
-- Terraform の適用にはキューの作成・取得・更新権限、PR plan には対象キューの取得権限が必要です。初回作成後、取得・更新は対象キュー単位で付与できます。
-
-署名済み Webhook の `events` が空なら疎通確認として 200 を返します。イベントがあるときは署名検証済みの店舗 ID と `webhookEventId` で識別するタスクを Cloud Tasks が受理してから 200 を返します。同じ店舗に同じイベント ID が再配信された場合は既存タスクを受理済みと扱い、登録障害は 503 を返します。Step 1 のワーカーは受領を記録するだけで、顧客本文・ユーザー ID・返信トークンをタスクに含めません。
-
-### LINE イベントの配送設定
-
-公開 Webhook には環境ごとに次の値を設定します。staging のリリースは GitHub の `staging` Environment Variables から配送設定を読みます。本番のリリース時は本番プロジェクトのキュー・内部ワーカー・配信用 SA を指定してください。
-
-| 実行時の環境変数 | 用途 |
+| コンポーネント | 役割・主なエンドポイント |
 | --- | --- |
-| `GOOGLE_CLOUD_PROJECT`、`TASKS_REGION` | キューのプロジェクトとリージョン。staging の Actions は `GCP_PROJECT_ID`、`GCP_REGION` から設定します。 |
-| `LINE_TASK_QUEUE` | キューの短い名前。同じ値を受信ワーカーにも設定し、別キューからの配送を拒否します。 |
-| `LINE_WORKER_URL` | 対象 Cloud Run サービスの HTTPS オリジン。ここから配送先の `/internal/line-receipt` と OIDC audience を決めます。 |
-| `LINE_TASK_SERVICE_ACCOUNT` | 対象ワーカーを呼べる配信用 SA のメールアドレス。 |
+| **Cloud Run 公開サービス**（既定ロール） | `GET /health`（稼働確認）および `POST /webhook/line/:tenantId?`（店舗別チャネルシークレットで署名検証し、Firestore `webhookEvents` へ保存して Cloud Tasks へ投入）。`/internal/*` はすべて HTTP 404。 |
+| **Cloud Run 非公開ワーカー**（`REFILL_SERVICE_ROLE=line-receipt-worker`） | 内部 ingress・IAM 認証必須（`--ingress=internal --invoker-iam-check`）。Cloud Tasks からの OIDC 認証リクエストのみを受理し、以下の 4 エンドポイントを処理。<br>・`POST /internal/line-receipt`: LINE イベント処理（スタッフ ID 照会・スタッフ管理・応募フロー・お客さまキャンセル待ち）<br>・`POST /internal/refill-notify`: キャンセル待ちへの少人数 Push（初回・次バッチ）<br>・`POST /internal/application-timeout`: 応募確認の無回答タイムアウト繰り上げ<br>・`POST /internal/slot-auto-close`: 開始 1 時間前の自動締切 |
+| **Cloud Tasks** | 公開サービス→非公開ワーカーの受領配送、および非公開ワーカーからの再通知・タイムアウト・自動締切スケジュールタスクを単一キューで管理（staging: `refill-staging-smoke`、prod: `refill-prod-line-receipts`）。 |
+| **Firestore（Native モード）＋ TTL** | 店舗単位（`tenants/<店舗ID>/...`）で `slots`・`menus`・`waitlists`・`waitlistProfiles`・`applications`・`refillDispatches`・`waitlistGuards`・`conversationStates`・`webhookEvents` を管理。`webhookEvents`・`applications`・`conversationStates` の 3 コレクショングループに `expiresAt` TTL ポリシーを設定。 |
 
-staging・本番ともに同じイメージを `REFILL_SERVICE_ROLE=line-receipt-worker` で内部 ingress・IAM 認証必須のサービスとして起動します（staging のサービス名は `refill-staging-smoke`）。このロールは LINE イベントの受領と空き枠通知を処理します。各環境で Webhook の実行 SA に対象キューのタスク作成と配信用 SA の actAs、配信用 SA に対象ワーカーの invoker が必要です。
+---
 
-### キャンセル待ち通知のワーカー設定
+## LINE Webhook と店舗管理
 
-非公開ワーカーにも `TASKS_REGION`、`LINE_WORKER_URL`、`LINE_TASK_SERVICE_ACCOUNT` を設定します。キャンセル確定後にワーカーが同じキューへ `POST /internal/refill-notify` を投入します。送信先は登録順の上位 3 名です。ワーカーの `REFILL_NOTIFY_LIMIT` に正の整数を設定して変更できます。既存の店舗別 LINE アクセストークン設定を使います。
+各店舗の LINE Developers に `POST /webhook/line/<tenant-id>` を登録します。店舗 ID は小文字英字で始まる 48 文字以内の英小文字・数字・ハイフン（`^[a-z][a-z0-9-]{0,47}$`）です。
 
-初回に管理者が、ワーカー実行 SA に対象キュー単位の `roles/cloudtasks.enqueuer`、配信用 SA 単位の `roles/iam.serviceAccountUser`（`iam.serviceAccounts.actAs`）を付与します。staging ではワーカー実行 SA は `refill-smoke-worker` です。以下の変数には staging の値を指定します。
-
-```sh
-gcloud tasks queues add-iam-policy-binding "$LINE_TASK_QUEUE" --location="$REGION" --project="$PROJECT" \
-  --member="serviceAccount:$WORKER_SA" --role=roles/cloudtasks.enqueuer
-gcloud iam service-accounts add-iam-policy-binding "$LINE_TASK_SERVICE_ACCOUNT" --project="$PROJECT" \
-  --member="serviceAccount:$WORKER_SA" --role=roles/iam.serviceAccountUser
-```
-
-## staging の Firestore 初回セットアップ
-
-管理者が staging プロジェクトで Firestore API を有効にします。
+- 公開サービスは店舗ごとのチャネルシークレットを Secret Manager から数値版固定で参照します（環境変数名 `LINE_TENANT_SECRET_<店舗ID大文字・_>`）。未登録店舗・署名欠落・署名不一致はいずれも HTTP 401 です。
+- 非公開ワーカーは店舗ごとの長期アクセストークン（`LINE_TENANT_ACCESS_TOKEN_<店舗ID大文字・_>`）を Secret Manager から数値版固定で参照し、スタッフ LINE ユーザー ID（`LINE_TENANT_STAFF_USER_IDS_<店舗ID大文字・_>`、最大 5 名）でスタッフ認証・通知先を決定します。
+- 既存のテストチャネルは `POST /webhook/line`（および予約 ID `default` の `/webhook/line/default`）と `LINE_CHANNEL_SECRET` を使用します（未設定時は HTTP 503）。
+- 店舗の新規接続・スタッフ ID 更新・疎通確認・リッチメニュー登録はスクリプトで実行できます（詳細は [docs/onboarding.md](docs/onboarding.md)）。
 
 ```sh
-gcloud services enable firestore.googleapis.com --project='<STAGING_PROJECT_ID>'
+# 新規店舗の接続設定（staging 例。prod は --env prod と --project / --public-service / --worker-service を明示）
+bash scripts/onboard-tenant.sh --env staging demo-salon --staff-ids '<ID1>,<ID2>'
+
+# スタッフ ID のみ後から更新（公式 LINE に「スタッフID」と送ると本人の ID が返信されます）
+bash scripts/onboard-tenant.sh --env staging demo-salon --staff-ids-only --staff-ids '<ID1>,<ID2>'
+
+# キャンセル待ち 2 分割リッチメニューの登録（左「キャンセル待ち登録」・右「登録内容の確認・解除」）
+node scripts/setup-richmenu.mjs --tenant demo-salon --store-name '<店舗名>' --color '#1E6B52'
+
+# 接続後の疎通確認（/health・Webhook 署名・LINE API・既定リッチメニュー・ワーカーのスタッフ設定の 7 項目）
+node scripts/check-tenant.mjs --env staging demo-salon
 ```
 
-既定の staging デプロイを実行する前に、用途別のサービスアカウントに Firestore の権限を付与します。プロジェクト IAM は管理者が設定し、Terraform では DB と TTL ポリシーを管理します。
+---
 
-| 用途 | サービスアカウント | Firestore のロール |
+## 環境変数（配送・ワーカー動作）
+
+公開サービス・非公開ワーカー間で共通の Cloud Tasks 配送設定を使用します。
+
+| 環境変数 | 対象 | 用途 |
 | --- | --- | --- |
-| Terraform apply | `<STAGING_TERRAFORM_APPLY_SA_EMAIL>` | `roles/datastore.owner`（DB の作成、TTL の設定と反映状況の確認） |
-| Terraform plan | `<STAGING_TERRAFORM_PLAN_SA_EMAIL>` | `roles/datastore.viewer`（DB メタデータと TTL 設定の参照） |
-| アプリ実行 | `<STAGING_APP_RUNTIME_SA_EMAIL>` | `roles/datastore.user`（ドキュメントの読み書き。対象の `(default)` DB に絞って付与） |
+| `APP_ENV` | 公開 / ワーカー | `staging` または `prod`（`staging` のみ `/health` に `X-Cloud-Run-Revision` を付与） |
+| `REFILL_SERVICE_ROLE` | ワーカー | `line-receipt-worker` を指定すると非公開ワーカーモードで起動 |
+| `GOOGLE_CLOUD_PROJECT` / `TASKS_REGION` | 公開 / ワーカー | Cloud Tasks キューのプロジェクト ID とリージョン（既定 `asia-northeast1`） |
+| `LINE_TASK_QUEUE` | 公開 / ワーカー | キュー名。ワーカーは `X-CloudTasks-QueueName` の一致を検証して別キューからの配送を拒否 |
+| `LINE_WORKER_URL` | 公開 / ワーカー | 非公開ワーカーの HTTPS オリジン（配送先 URL と OIDC audience の決定に使用） |
+| `LINE_TASK_SERVICE_ACCOUNT` | 公開 / ワーカー | 非公開ワーカーを呼び出す OIDC 配信用 SA のメールアドレス |
+| `REFILL_NOTIFY_LIMIT` | ワーカー（任意） | 1 バッチあたりのキャンセル待ち Push 送信人数（正の整数、既定 `3`） |
+| `APPLICATION_REVIEW_TIMEOUT_MINUTES` | ワーカー（任意） | 応募確認の無回答自動繰り上げまでの分数（正の整数、既定 `30`。未設定時は `APPLICATION_TIMEOUT_MINUTES` も参照） |
 
-TTL は店舗配下を含む `webhookEvents` コレクショングループ全体に適用されます。`expiresAt` は Firestore の Timestamp 型で保存します。未設定や null のドキュメントは TTL 削除の対象外です。期限切れから削除までは通常 24 時間以内で、削除までドキュメントは参照できます。TTL はサブコレクションを削除しません。[Firestore の TTL 仕様](https://docs.cloud.google.com/firestore/native/docs/ttl)
+---
 
-## 店舗別リッチメニューの登録
+## デプロイ（staging / prod）とインフラ
 
-`scripts/setup-richmenu.mjs` は、店舗ごとの公式 LINE リッチメニュー（左「新規予約」・右「予約の変更・キャンセル」の 2 分割）の画像自動生成から登録・既定設定までを 1 コマンドで実行します。アクセストークンはアプリ本体と同じ環境変数（`default` は `LINE_CHANNEL_ACCESS_TOKEN`、その他店舗は `LINE_TENANT_ACCESS_TOKEN_<店舗IDの大文字・ハイフンはアンダースコア>`）から読み込みます。
+### staging 環境
+
+- **インフラ**: `infra/envs/staging/`（Firestore `(default)` DB、3 コレクションの TTL ポリシー、Cloud Tasks キュー `refill-staging-smoke`、テスト用シークレット `line-channel-secret`）
+- **自動デプロイ**: `staging` ブランチへの PR マージ時に [`.github/workflows/deploy-staging.yml`](.github/workflows/deploy-staging.yml) が実行され、[`scripts/deploy-staging.sh`](scripts/deploy-staging.sh)（Terraform apply + 公開サービスデプロイ）→ [`scripts/deploy-staging-worker.sh`](scripts/deploy-staging-worker.sh)（同一 digest で非公開ワーカー `refill-staging-smoke` デプロイ）→ `scripts/check-health.sh` 検証まで自動で行います。
+- **初回セットアップの IAM 要件**: 公開サービスには `allUsers` へ `roles/run.invoker`、公開サービス実行 SA（`refill-runtime`）およびワーカー実行 SA（`scripts/deploy-staging-worker.sh` で指定する SA）へ Firestore の `roles/datastore.user`・対象キューの `roles/cloudtasks.enqueuer`・配信用 SA への `roles/iam.serviceAccountUser`、配信用 SA へワーカーサービスの `roles/run.invoker` を付与します。
+
+### prod 環境
+
+- **インフラ**: [`infra/envs/prod/`](infra/envs/prod/README.md)（Firestore `(default)` DB、`webhookEvents` / `applications` / `conversationStates` の TTL ポリシー、Cloud Tasks キュー `refill-prod-line-receipts`、SA `refill-line-worker` / `refill-line-dispatch`、最小権限 IAM）。本番の `terraform apply` は手動承認フローで実施し、PR レビュー時は `./scripts/plan-prod.sh` で差分を確認します。
+- **アプリデプロイ**: `main` ブランチへの PR マージまたは `workflow_dispatch` 時に [`.github/workflows/deploy-prod.yml`](.github/workflows/deploy-prod.yml) が GitHub **`prod` Environment**（手動承認ゲート・WIF 認証）を経て [`scripts/deploy-prod.sh`](scripts/deploy-prod.sh) → [`scripts/deploy-prod-worker.sh`](scripts/deploy-prod-worker.sh) → `scripts/check-health.sh` を実行します。既存の店舗別シークレット・スタッフ ID 環境変数は保持されます。
+
+### Firestore TTL について
+
+TTL は店舗配下を含む `webhookEvents`・`applications`・`conversationStates` の 3 コレクショングループ全体に適用されます。`expiresAt` は Firestore の Timestamp 型で保存され、期限切れから削除までは通常 24 時間以内です（TTL はサブコレクションを削除しません）。詳細は [Firestore の TTL 仕様](https://docs.cloud.google.com/firestore/native/docs/ttl) を参照してください。
+
+---
+
+## ローカルビルド・テスト
+
+Node.js 22.x 環境で CI（[`.github/workflows/staging-app-check.yml`](.github/workflows/staging-app-check.yml)）と同等のビルド・単体テスト・HTTP 署名検証を実行できます。
 
 ```sh
-# LINE API を呼ばずに生成画像と登録内容だけ確認する
-node scripts/setup-richmenu.mjs --tenant default --store-name 'テスト店' --dry-run --out /tmp/richmenu.png
+# 依存インストールと TypeScript ビルド
+npm ci
+npm run build
 
-# テーマ色や自前の PNG/JPEG 画像を指定して登録・既定設定する
-node scripts/setup-richmenu.mjs --tenant salon-a --store-name 'サロンA' --color '#1E6B52'
-node scripts/setup-richmenu.mjs --tenant salon-a --image ./custom-richmenu.png
+# 全単体・結合テストの実行
+node --test \
+  scripts/test-line-receipts.mjs \
+  scripts/test-firestore-adapter.mjs \
+  scripts/test-store-admin.mjs \
+  scripts/test-store-admin-line.mjs \
+  scripts/test-line-messaging.mjs \
+  scripts/test-waitlist-refill.mjs \
+  scripts/test-waitlist-customer.mjs \
+  scripts/test-application-flow.mjs \
+  scripts/test-staff-notifier.mjs \
+  scripts/test-richmenu.mjs \
+  scripts/test-staff-id-lookup.mjs \
+  scripts/test-line-worker.mjs \
+  scripts/test-onboarding.mjs
+
+# デプロイスクリプトの認証なし検証（staging / prod）
+bash scripts/test-deploy-staging.sh
+bash scripts/test-deploy-prod.sh
+
+# ローカル起動時の Webhook 署名検証（公開サービス起動後に別シェルで実行）
+LINE_CHANNEL_SECRET='<TEST_SECRET>' node scripts/verify-staging-webhook.mjs http://127.0.0.1:8080
 ```
-
-再実行時は新しいリッチメニューを既定に設定した後に、このスクリプトが以前作成した対象店舗の旧リッチメニューだけを削除します。スクリプト外で作成したリッチメニューは削除しません。
