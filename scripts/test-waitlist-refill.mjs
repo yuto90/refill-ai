@@ -178,7 +178,6 @@ test('dispatches slot-origin refill push to menu and free-text waitlists with ap
 
   const dispatch = await f.store.getRefillDispatch(tenantId, refillTaskId(task));
   assert.equal(dispatch.batchNumber, 1);
-  assert.equal(dispatch.cancelledReservationId, undefined);
   assert.deepEqual(dispatch.notifiedUserIds, ['u1', 'u3']);
   assert.deepEqual(dispatch.failedUserIds, ['u2']);
   assert.deepEqual(dispatch.dispatchedAt, f.now());
@@ -320,7 +319,7 @@ test('enqueues refill-notify, application-timeout (configurable default 30m), an
   withTaskEnv(t, { APPLICATION_TIMEOUT_MINUTES: undefined });
   const send = t.mock.method(CloudTasksClient.prototype, 'createTask', async () => [{}]);
 
-  // 1. enqueueRefillNotify without reservationId
+  // 1. enqueueRefillNotify for slot batch 1
   const slotTask = { tenantId, slotId };
   await enqueueRefillNotify(slotTask);
   assert.equal(refillTaskId(slotTask), refillTaskId({ tenantId, slotId, batchNumber: 1 }));
@@ -439,11 +438,6 @@ test('internal routes verify every required header and reject malformed or misma
   for (const badBatch of ['0', '-1', '1.5', '01', 'abc']) {
     assert.equal((await reqRefill({ ...validRefill, 'X-Refill-Batch': badBatch })).status, 400);
   }
-  // Rejects ambiguous headers containing both X-Refill-Batch and X-Refill-Reservation-Id.
-  assert.equal(
-    (await reqRefill({ ...validRefill, 'X-Refill-Reservation-Id': 'old' })).status,
-    400,
-  );
   assert.deepEqual(refillCalls, []);
   assert.equal((await reqRefill(validRefill)).status, 204);
   // Also accepts slot-origin batch 1 without X-Refill-Batch header.

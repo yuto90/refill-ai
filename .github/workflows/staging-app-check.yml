@@ -23,7 +23,7 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/test-line-receipts.mjs scripts/test-firestore-adapter.mjs scripts/test-store-admin.mjs scripts/test-store-admin-line.mjs scripts/test-line-messaging.mjs scripts/test-cancel-prevention.mjs scripts/test-waitlist-refill.mjs scripts/test-booking.mjs scripts/test-staff-notifier.mjs scripts/test-richmenu.mjs scripts/test-staff-id-lookup.mjs scripts/test-onboarding.mjs
+      - run: node --test scripts/test-line-receipts.mjs scripts/test-firestore-adapter.mjs scripts/test-store-admin.mjs scripts/test-store-admin-line.mjs scripts/test-line-messaging.mjs scripts/test-waitlist-refill.mjs scripts/test-waitlist-customer.mjs scripts/test-application-flow.mjs scripts/test-staff-notifier.mjs scripts/test-richmenu.mjs scripts/test-staff-id-lookup.mjs scripts/test-line-worker.mjs scripts/test-onboarding.mjs
 
       - name: Check health and LINE webhook signatures over HTTP
         env:
@@ -44,4 +44,6 @@ jobs:
           fi
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/line-receipt")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/refill-notify")" == 404 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/application-timeout")" == 404 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/slot-auto-close")" == 404 ]]
           node scripts/verify-staging-webhook.mjs "http://127.0.0.1:$PORT"

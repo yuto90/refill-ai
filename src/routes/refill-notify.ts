@@ -43,18 +43,9 @@ export function createRefillNotifyHandler(
       assertTenantId(tenantId);
       const slotId = readId(c.req.header('X-Refill-Slot-Id'));
       if (!slotId) return c.body(null, 400);
-      const batchHeader = c.req.header('X-Refill-Batch');
-      const reservationHeader = c.req.header('X-Refill-Reservation-Id');
-      if (batchHeader !== undefined && reservationHeader !== undefined) return c.body(null, 400);
-      if (reservationHeader !== undefined) {
-        const reservationId = readId(reservationHeader);
-        if (!reservationId) return c.body(null, 400);
-        input = { tenantId, slotId, reservationId };
-      } else {
-        const batchNumber = readBatchNumber(batchHeader);
-        if (batchNumber === undefined) return c.body(null, 400);
-        input = { tenantId, slotId, batchNumber };
-      }
+      const batchNumber = readBatchNumber(c.req.header('X-Refill-Batch'));
+      if (batchNumber === undefined) return c.body(null, 400);
+      input = { tenantId, slotId, batchNumber };
     } catch {
       return c.body(null, 400);
     }

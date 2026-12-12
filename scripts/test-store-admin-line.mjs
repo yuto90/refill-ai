@@ -90,6 +90,8 @@ function createFixture(t, { staffEnv = {}, secrets = {} } = {}) {
     },
     push: async () => {},
     enqueue: async (event) => { notifications.push(event); },
+    enqueueTimeout: async () => {},
+    enqueueAutoClose: async () => {},
   });
   const webhook = createWebhook(async () => {}, () => store);
 

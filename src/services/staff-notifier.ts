@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import {
-  DEFAULT_MENU_NAME,
   DEFAULT_SLOT_DURATION_MINUTES,
   isDuration,
   type CustomerVisitType,
@@ -12,34 +11,6 @@ export const MAX_STAFF_RECIPIENTS = 5;
 const MAX_SEEN_DEDUPE_KEYS = 10_000;
 
 export type StaffNotificationEvent =
-  | {
-      type: 'booking_confirmed';
-      startAt: Date;
-      durationMinutes?: number;
-      menuName?: string;
-    }
-  | {
-      type: 'reservation_rescheduled';
-      previousStartAt?: Date;
-      previousDurationMinutes?: number;
-      startAt: Date;
-      durationMinutes?: number;
-      menuName?: string;
-    }
-  | {
-      type: 'reservation_cancelled';
-      startAt?: Date;
-      durationMinutes?: number;
-      menuName?: string;
-      waitlistCount: number;
-      refillStarted: boolean;
-    }
-  | {
-      type: 'refill_claimed';
-      startAt: Date;
-      durationMinutes?: number;
-      menuName?: string;
-    }
   | {
       type: 'application_received';
       slotId: string;
@@ -126,11 +97,6 @@ export function formatStaffTimeRange(startAt: Date | undefined, durationMinutes?
   const start = extractJstParts(startAt);
   const end = extractJstParts(endAt);
   return `${start.month}/${start.day} ${start.hour}:${start.minute}〜${end.hour}:${end.minute}`;
-}
-
-function formatMenuName(menuName?: string): string {
-  const normalized = menuName?.replace(/[\r\n]+/g, ' ').trim();
-  return normalized && normalized.length > 0 ? normalized : DEFAULT_MENU_NAME;
 }
 
 function sanitizeInlineText(value: string | undefined, fallback: string): string {
@@ -246,48 +212,6 @@ export function buildApplicationReviewCard(event: ApplicationReceivedStaffEvent)
 
 export function formatStaffNotification(event: StaffNotificationEvent): string {
   switch (event.type) {
-    case 'booking_confirmed':
-      return [
-        '【新規予約が確定しました】',
-        `日時：${formatStaffTimeRange(event.startAt, event.durationMinutes)}`,
-        `メニュー：${formatMenuName(event.menuName)}`,
-      ].join('\n');
-
-    case 'reservation_rescheduled': {
-      const before = formatStaffTimeRange(event.previousStartAt, event.previousDurationMinutes);
-      const after = formatStaffTimeRange(event.startAt, event.durationMinutes);
-      return [
-        '【予約日時が変更されました】',
-        `日時：${before} → ${after}`,
-        `メニュー：${formatMenuName(event.menuName)}`,
-      ].join('\n');
-    }
-
-    case 'reservation_cancelled': {
-      const count = Number.isInteger(event.waitlistCount) && event.waitlistCount > 0
-        ? event.waitlistCount
-        : 0;
-      const waitlistLine = count === 0
-        ? 'キャンセル待ちなし（空き枠再販の案内なし）'
-        : event.refillStarted
-          ? `キャンセル待ち：${count}名（空き枠再販の案内を開始しました）`
-          : `キャンセル待ち：${count}名（空き枠再販の案内は行っていません）`;
-      return [
-        '【予約がキャンセルされました】',
-        `日時：${formatStaffTimeRange(event.startAt, event.durationMinutes)}`,
-        `メニュー：${formatMenuName(event.menuName)}`,
-        waitlistLine,
-      ].join('\n');
-    }
-
-    case 'refill_claimed':
-      return [
-        '【空き枠が埋まりました】',
-        `日時：${formatStaffTimeRange(event.startAt, event.durationMinutes)}`,
-        `メニュー：${formatMenuName(event.menuName)}`,
-        'キャンセル待ちからの自動再販で確定しました',
-      ].join('\n');
-
     case 'application_received': {
       const effectiveMinutes = isDuration(event.durationMinutes)
         ? event.durationMinutes

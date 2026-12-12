@@ -58,6 +58,8 @@ function createWorkerFixture(t, { staffEnv = {}, tokenEnv = {}, fetchImpl } = {}
     },
     push: async () => {},
     enqueue: async () => {},
+    enqueueTimeout: async () => {},
+    enqueueAutoClose: async () => {},
   });
   const webhook = createWebhook(async () => {}, () => store);
 
@@ -139,7 +141,7 @@ test('matches スタッフID with whitespace and full/half-width ID variants, an
     );
   }
 
-  assert.equal(isStaffIdLookupEvent({ eventType: 'postback', postbackData: 'action=start_booking', text: 'スタッフID' }), false);
+  assert.equal(isStaffIdLookupEvent({ eventType: 'postback', postbackData: 'action=start_waitlist_register', text: 'スタッフID' }), false);
   assert.equal(isStaffIdLookupEvent({ eventType: 'message' }), false);
   assert.equal(isStaffIdLookupText(null), false);
   assert.equal(isStaffIdLookupText(123), false);
@@ -284,8 +286,8 @@ test('never logs user ID and does not write extra data to Firestore', async (t) 
   assert.equal(logs.join('\n').includes(secretUserId), false);
 });
 
-test('does not affect unrelated text, store admin, booking, or cancel flows', async (t) => {
-  const { store, dispatch } = createWorkerFixture(t, {
+test('does not affect unrelated text, store admin, waitlist register, or manage flows', async (t) => {
+  const { dispatch } = createWorkerFixture(t, {
     staffEnv: {
       LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_A',
     },
@@ -313,30 +315,25 @@ test('does not affect unrelated text, store admin, booking, or cancel flows', as
   assert.equal(adminRes[0].messages[0].type, 'flex');
   assert.equal(adminRes[0].messages[0].altText, '店舗管理メニュー');
 
-  // 3. Existing booking postback still works.
-  await store.createSlotIfAbsent('salon-a', 'slot-1', {
-    startAt: new Date('2026-01-02T01:00:00Z'),
-    durationMinutes: 30,
-  });
-  const bookingRes = await dispatch('salon-a', {
-    webhookEventId: 'evt-booking',
+  // 3. Waitlist registration postback routes to waitlistCustomer.
+  const registerRes = await dispatch('salon-a', {
+    webhookEventId: 'evt-waitlist-reg',
     type: 'postback',
     source: { userId: 'U_CUSTOMER_1' },
-    replyToken: 'reply-booking',
-    postback: { data: 'action=start_booking' },
+    replyToken: 'reply-waitlist-reg',
+    postback: { data: 'action=start_waitlist_register' },
   });
-  assert.equal(bookingRes.length, 1);
-  assert.equal(bookingRes[0].messages[0].type, 'flex');
+  assert.equal(registerRes.length, 1);
+  assert.equal(registerRes[0].messages[0].type, 'flex');
 
-  // 4. Existing cancel flow still works.
-  const cancelRes = await dispatch('salon-a', {
-    webhookEventId: 'evt-cancel',
+  // 4. Waitlist manage postback routes to waitlistCustomer.
+  const manageRes = await dispatch('salon-a', {
+    webhookEventId: 'evt-waitlist-manage',
     type: 'postback',
-    source: { userId: 'U_CUSTOMER_1' },
-    replyToken: 'reply-cancel',
-    postback: { data: 'action=start_cancel' },
+    source: { userId: 'U_CUSTOMER_2' },
+    replyToken: 'reply-waitlist-manage',
+    postback: { data: 'action=manage_waitlist' },
   });
-  assert.equal(cancelRes.length, 1);
-  assert.equal(cancelRes[0].messages[0].type, 'text');
-  assert.match(cancelRes[0].messages[0].text, /見つかりませんでした/);
+  assert.equal(manageRes.length, 1);
+  assert.equal(manageRes[0].messages[0].type, 'flex');
 });

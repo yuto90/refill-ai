@@ -5,9 +5,6 @@ import {
   assertTenantId,
   CONVERSATION_STATE_TTL_MS,
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
-  DEFAULT_MENU,
-  DEFAULT_MENU_ID,
-  effectiveSlotDuration,
   hasRefillLeadTime,
   isBookableMenu,
   isConversationFlow,
@@ -21,21 +18,14 @@ import {
   type AdvanceApplicationResult,
   type Application,
   type ApproveApplicationResult,
-  type BookingRepository,
   type CancelWaitlistResult,
-  type ClaimOpenSlotResult,
   type CloseSlotResult,
   type ConversationState,
   type ConversationStateData,
-  type DailyReservation,
   type DailyScheduleSummary,
   type Menu,
-  type OpenSlotOptions,
-  type RefillClaimResult,
   type RefillDispatch,
-  type Reservation,
-  type ReservationOwner,
-  type ScheduleRepository,
+  type RegisterWaitlistResult,
   type SetConversationStateInput,
   type Slot,
   type SlotCloseReason,
@@ -56,12 +46,11 @@ import {
 
 interface Collections {
   webhookEvents: WebhookEvent;
-  reservations: Reservation;
   slots: Slot;
   waitlists: Waitlist;
   menus: Menu;
   refillDispatches: RefillDispatch;
-  bookingGuards: { operationId: string };
+  waitlistGuards: { operationId: string };
   waitlistProfiles: WaitlistProfile;
   applications: Application;
   conversationStates: ConversationState;
@@ -225,13 +214,9 @@ function sortApplications(a: StoredApplication, b: StoredApplication): number {
     || a.id.localeCompare(b.id);
 }
 
-function guardPath(tenantId: string, key: string[]) {
+function waitlistGuardPath(tenantId: string, key: string[]) {
   const id = createHash('sha256').update(JSON.stringify(key)).digest('hex');
-  return documentPath(tenantId, 'bookingGuards', id);
-}
-
-function isUpcoming(slot: Slot, now: Date) {
-  return slot.startAt === undefined || slot.startAt > now;
+  return documentPath(tenantId, 'waitlistGuards', id);
 }
 
 function readWaitlist(value: unknown): Waitlist | undefined {
@@ -241,7 +226,7 @@ function readWaitlist(value: unknown): Waitlist | undefined {
   return createdAt === undefined ? data : { ...data, createdAt: asDate(createdAt) };
 }
 
-class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepository {
+class TenantAdapter implements AdminRepository {
   constructor(private readonly store: Store, private readonly now: () => Date) {}
 
   async createWebhookEventOnce(
@@ -269,72 +254,6 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
     });
   }
 
-  async claimOpenSlot(
-    tenantId: string,
-    slotId: string,
-    reservationId: string,
-    userId?: string,
-    menuId?: string,
-  ): Promise<ClaimOpenSlotResult> {
-    const slotPath = documentPath(tenantId, 'slots', slotId);
-    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
-    if (menuId !== undefined) documentPath(tenantId, 'menus', menuId);
-
-    return this.store.runTransaction(async (transaction) => {
-      const slot = await transaction.get(slotPath) as Slot | undefined;
-      if (!slot) return { status: 'not_found' };
-      if (slot.status !== 'open') return { status: 'already_taken' };
-
-      transaction.create(reservationPath, {
-        slotId, ...(userId && { userId, status: 'confirmed' }), ...(menuId !== undefined && { menuId }),
-      });
-      transaction.update(slotPath, { status: 'reserved' });
-      return { status: 'reserved', reservationId };
-    });
-  }
-
-  async claimRefillSlot(
-    tenantId: string,
-    { slotId, reservationId, userId, menuId, leadMinutes }: {
-      slotId: string; reservationId: string; userId: string; menuId: string; leadMinutes?: number;
-    },
-  ): Promise<RefillClaimResult> {
-    const slotPath = documentPath(tenantId, 'slots', slotId);
-    documentPath(tenantId, 'menus', menuId);
-    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
-    const waitlistsPath = collectionPath(tenantId, 'waitlists');
-
-    return this.store.runTransaction(async (transaction) => {
-      const slot = readSlot(await transaction.get(slotPath));
-      if (!slot) return { status: 'not_found' };
-      const previous = await transaction.get(reservationPath) as Reservation | undefined;
-      if (previous?.status === 'confirmed' && previous.userId === userId &&
-        previous.slotId === slotId && previous.menuId === menuId && slot.startAt) {
-        return { status: 'reserved', startAt: slot.startAt };
-      }
-      if (slot.status !== 'open' || previous) return { status: 'already_taken' };
-      if (!hasRefillLeadTime(slot.startAt, this.now(), leadMinutes)) return { status: 'too_close' };
-
-      const menu = await this.resolveExistingMenu(transaction, tenantId, menuId);
-      const slotDuration = effectiveSlotDuration(slot);
-      if (!isDuration(menu?.durationMinutes) || slotDuration === undefined ||
-        menu.durationMinutes > slotDuration) return { status: 'duration_too_short' };
-
-      const waitlists = await transaction.query<'waitlists'>(waitlistsPath, 'userId', userId);
-      if (!hasRefillLeadTime(slot.startAt, this.now(), leadMinutes)) return { status: 'too_close' };
-      const targetDate = refillTargetDate(slot.startAt);
-      transaction.create(reservationPath, { slotId, userId, menuId, status: 'confirmed' });
-      transaction.update(slotPath, { status: 'reserved' });
-      for (const { id, data } of waitlists) {
-        if (data.userId === userId && data.status === 'waiting' && data.menuId === menuId &&
-          (data.slotId === slotId || data.targetDate === targetDate)) {
-          transaction.update(documentPath(tenantId, 'waitlists', id), { status: 'converted' });
-        }
-      }
-      return { status: 'reserved', startAt: slot.startAt };
-    });
-  }
-
   async getRefillDispatch(tenantId: string, dispatchId: string): Promise<RefillDispatch | undefined> {
     return this.readRefillDispatch(await this.store.get(documentPath(tenantId, 'refillDispatches', dispatchId)));
   }
@@ -351,7 +270,7 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
   async acquireRefillDispatch(
     tenantId: string,
     dispatchId: string,
-    initial: Pick<RefillDispatch, 'slotId' | 'recipients'> & Partial<Pick<RefillDispatch, 'cancelledReservationId' | 'batchNumber'>>,
+    initial: Pick<RefillDispatch, 'slotId' | 'recipients'> & Partial<Pick<RefillDispatch, 'batchNumber'>>,
   ): Promise<RefillDispatch | 'busy' | 'complete'> {
     const path = documentPath(tenantId, 'refillDispatches', dispatchId);
     return this.store.runTransaction(async (transaction) => {
@@ -363,7 +282,6 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
       const initialRecord: Omit<RefillDispatch, 'leaseUntil'> = {
         slotId: initial.slotId,
         recipients: initial.recipients,
-        ...(initial.cancelledReservationId !== undefined && { cancelledReservationId: initial.cancelledReservationId }),
         ...(initial.batchNumber !== undefined && { batchNumber: initial.batchNumber }),
         notifiedUserIds: [],
         failedUserIds: [],
@@ -412,7 +330,6 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
 
   async createMenu(tenantId: string, menuId: string, { name, durationMinutes, active }: Menu): Promise<void> {
     const path = documentPath(tenantId, 'menus', menuId);
-    if (menuId === DEFAULT_MENU_ID) throw new TypeError('menuId is reserved');
     if (typeof name !== 'string' || !name.trim()) throw new TypeError('Menu name must not be empty');
     if (!isDuration(durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
     await this.store.create(path, { name, durationMinutes, ...(active !== undefined && { active }) });
@@ -431,7 +348,6 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
 
   async createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu) {
     const path = documentPath(tenantId, 'menus', menuId);
-    if (menuId === DEFAULT_MENU_ID) throw new TypeError('menuId is reserved');
     if (typeof menu.name !== 'string' || !menu.name.trim()) throw new TypeError('Menu name must not be empty');
     if (!isDuration(menu.durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
     return this.store.runTransaction(async (transaction) => {
@@ -487,44 +403,14 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
     if (!isScheduleDate(targetDate)) throw new TypeError('Invalid targetDate');
     const slots = await this.listSlotsByDate(tenantId, targetDate);
     const slotById = new Map(slots.map((slot) => [slot.id, slot]));
-    const [reservations, waitlists] = await Promise.all([
-      this.store.query<'reservations'>(collectionPath(tenantId, 'reservations'), 'status', 'confirmed'),
-      this.store.query<'waitlists'>(collectionPath(tenantId, 'waitlists'), 'status', 'waiting'),
-    ]);
-    const dailyReservations = (await Promise.all(reservations.map(async ({ id, data }) => {
-      if (data.status !== 'confirmed' || !isScheduleDocumentId(data.slotId)) return undefined;
-      const slot = slotById.get(data.slotId);
-      if (!slot) return undefined;
-      let menuName = DEFAULT_MENU.name;
-      if (data.menuId && data.menuId !== DEFAULT_MENU_ID && isScheduleDocumentId(data.menuId)) {
-        const menu = await this.getMenu(tenantId, data.menuId);
-        menuName = menu?.name ?? 'メニュー不明';
-      }
-      return { ...data, id, startAt: slot.startAt, menuName } satisfies DailyReservation;
-    }))).filter((item): item is DailyReservation => item !== undefined)
-      .sort((a, b) => (a.startAt?.getTime() ?? Infinity) - (b.startAt?.getTime() ?? Infinity) || a.id.localeCompare(b.id));
+    const waitlists = await this.store.query<'waitlists'>(collectionPath(tenantId, 'waitlists'), 'status', 'waiting');
     const waitingCount = waitlists.filter(({ data }) => data.status === 'waiting' &&
       (data.targetDate === targetDate || (data.slotId !== undefined && slotById.has(data.slotId)))).length;
-    return { targetDate, slots, reservations: dailyReservations, waitingCount };
-  }
-
-  private async resolveExistingMenu(reader: Reader, tenantId: string, menuId: string): Promise<Menu | undefined> {
-    const path = documentPath(tenantId, 'menus', menuId);
-    if (menuId === DEFAULT_MENU_ID) return { ...DEFAULT_MENU };
-    return await reader.get(path) as Menu | undefined;
-  }
-
-  private async resolveNewBookingMenu(reader: Reader, tenantId: string, menuId: string): Promise<Menu | undefined> {
-    const path = documentPath(tenantId, 'menus', menuId);
-    if (menuId === DEFAULT_MENU_ID) {
-      const menus = await reader.listMenus(collectionPath(tenantId, 'menus'));
-      return menus.length === 0 ? { ...DEFAULT_MENU } : undefined;
-    }
-    return await reader.get(path) as Menu | undefined;
+    return { targetDate, slots, waitingCount };
   }
 
   async getMenu(tenantId: string, menuId: string): Promise<Menu | undefined> {
-    return this.resolveExistingMenu(this.store, tenantId, menuId);
+    return await this.store.get(documentPath(tenantId, 'menus', menuId)) as Menu | undefined;
   }
 
   async listMenus(tenantId: string): Promise<StoredMenu[]> {
@@ -545,112 +431,24 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
     });
   }
 
-  async findActiveReservationByUser(tenantId: string, userId: string, reservationId?: string) {
-    return this.findReservation(tenantId, userId, reservationId, false);
-  }
-
-  async findUpcomingReservationByUser(tenantId: string, userId: string) {
-    return this.findReservation(tenantId, userId, undefined, true);
-  }
-
-  private async confirmedReservations(reader: Reader, tenantId: string, userId: string, reservationId?: string) {
-    const rows = await reader.query<'reservations'>(collectionPath(tenantId, 'reservations'), 'userId', userId);
-    const confirmed = await Promise.all(rows.filter(({ id, data }) =>
-      data.userId === userId && data.status === 'confirmed' && isScheduleDocumentId(data.slotId) &&
-      (reservationId === undefined || id === reservationId))
-      .map(async ({ id, data }) => {
-        const slot = readSlot(await reader.get(documentPath(tenantId, 'slots', data.slotId)));
-        return slot?.status === 'reserved' ? { ...data, id, slot } : undefined;
-      }));
-    return confirmed.filter((row) => row !== undefined);
-  }
-
-  private async findReservation(tenantId: string, userId: string, reservationId: string | undefined, upcomingOnly: boolean) {
-    const confirmed = await this.confirmedReservations(this.store, tenantId, userId, reservationId);
-    const currentTime = this.now();
-    const now = currentTime.getTime();
-    const reservation = confirmed.filter(({ slot }) => !upcomingOnly || isUpcoming(slot, currentTime)).sort((a, b) => {
-      const first = a.slot.startAt?.getTime() ?? Number.POSITIVE_INFINITY;
-      const second = b.slot.startAt?.getTime() ?? Number.POSITIVE_INFINITY;
-      return Number(first < now) - Number(second < now)
-        || (first < now && second < now ? second - first : first - second)
-        || a.id.localeCompare(b.id);
-    })[0];
-    if (!reservation || !isScheduleDocumentId(reservation.menuId)) return reservation;
-    const menu = await this.getMenu(tenantId, reservation.menuId);
-    return menu && isDuration(menu.durationMinutes) ? { ...reservation, menu } : reservation;
-  }
-
-  async listOpenSlots(tenantId: string, { after, limit, minDurationMinutes, targetDate }: OpenSlotOptions) {
-    const rows = await this.store.query<'slots'>(collectionPath(tenantId, 'slots'), 'status', 'open');
-    return rows.flatMap(({ id, data }) => {
-      const slot = readSlot(data);
-      const duration = effectiveSlotDuration(slot);
-      if (slot?.status !== 'open' || duration === undefined) return [];
-      if (minDurationMinutes !== undefined && duration < minDurationMinutes) return [];
-      return slot.startAt && slot.startAt > after &&
-        (targetDate === undefined || refillTargetDate(slot.startAt) === targetDate) ? [{ ...slot, id, startAt: slot.startAt }] : [];
-    }).sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.id.localeCompare(b.id))
-      .slice(0, Math.max(0, limit));
-  }
-
-  async bookOpenSlot(
-    tenantId: string, { reservationId, userId, slotId, menuId }: ReservationOwner & { slotId: string; menuId: string },
-  ): ReturnType<BookingRepository['bookOpenSlot']> {
-    const slotPath = documentPath(tenantId, 'slots', slotId);
-    documentPath(tenantId, 'menus', menuId);
-    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
-    const guard = guardPath(tenantId, ['reservation', userId]);
-
-    return this.store.runTransaction(async (transaction) => {
-      // A point read and write also serialize concurrent attempts when the user query starts empty.
-      await transaction.get(guard);
-      const previous = await transaction.get(reservationPath) as Reservation | undefined;
-      if (!userId || (previous && (previous.userId !== userId || previous.menuId !== menuId))) {
-        return { status: 'not_found' };
-      }
-      if (previous?.bookedStartAt) return { status: 'reserved', startAt: asDate(previous.bookedStartAt) };
-
-      const slot = readSlot(await transaction.get(slotPath));
-      if (!slot?.startAt) return { status: 'not_found' };
-      if (previous?.status === 'confirmed' && previous.slotId === slotId) {
-        return { status: 'reserved', startAt: slot.startAt };
-      }
-      const confirmed = await this.confirmedReservations(transaction, tenantId, userId);
-      const menu = await this.resolveNewBookingMenu(transaction, tenantId, menuId);
-      const now = this.now();
-      if (confirmed.some(({ slot }) => isUpcoming(slot, now))) return { status: 'already_has_reservation' };
-      if (!isBookableMenu(menu)) return { status: 'not_found' };
-      if (previous || slot.status !== 'open' || !(slot.startAt > now)) return { status: 'already_taken' };
-      const slotDuration = effectiveSlotDuration(slot);
-      if (slotDuration === undefined || slotDuration < menu.durationMinutes) {
-        return { status: 'duration_too_short' };
-      }
-      transaction.set(guard, { operationId: reservationId });
-      transaction.create(reservationPath, { slotId, userId, menuId, status: 'confirmed', bookedStartAt: slot.startAt });
-      transaction.update(slotPath, { status: 'reserved' });
-      return { status: 'reserved', startAt: slot.startAt };
-    });
-  }
-
   async registerWaitlist(
     tenantId: string, { waitlistId, targetDate, userId, menuId, freeTextMenu }: {
       waitlistId: string; targetDate: string; userId: string; menuId?: string; freeTextMenu?: string;
     },
-  ): ReturnType<BookingRepository['registerWaitlist']> {
+  ): Promise<RegisterWaitlistResult> {
     const path = documentPath(tenantId, 'waitlists', waitlistId);
-    if (menuId !== undefined) documentPath(tenantId, 'menus', menuId);
+    const menuPath = menuId !== undefined ? documentPath(tenantId, 'menus', menuId) : undefined;
     const waitlists = collectionPath(tenantId, 'waitlists');
     const guard = menuId !== undefined
-      ? guardPath(tenantId, ['waitlist', userId, menuId, targetDate])
-      : guardPath(tenantId, ['waitlist-free', userId, targetDate]);
+      ? waitlistGuardPath(tenantId, ['waitlist', userId, menuId, targetDate])
+      : waitlistGuardPath(tenantId, ['waitlist-free', userId, targetDate]);
 
     return this.store.runTransaction(async (transaction) => {
       if (!isScheduleDate(targetDate)) return { status: 'invalid_date' };
       await transaction.get(guard);
       const previous = await transaction.get(path) as Waitlist | undefined;
       const rows = await transaction.query<'waitlists'>(waitlists, 'userId', userId);
-      const menu = menuId !== undefined ? await this.resolveNewBookingMenu(transaction, tenantId, menuId) : undefined;
+      const menu = menuPath !== undefined ? await transaction.get(menuPath) as Menu | undefined : undefined;
       const createdAt = this.now();
       if (targetDate < refillTargetDate(createdAt)) return { status: 'invalid_date' };
       if (!userId) return { status: 'not_found' };
@@ -674,67 +472,6 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
         ...(menuId !== undefined ? { menuId } : { freeTextMenu: normalizedFreeText }),
       });
       return { status: 'registered' };
-    });
-  }
-
-  async rescheduleReservation(
-    tenantId: string,
-    { reservationId, userId, newSlotId }: ReservationOwner & { newSlotId: string },
-  ): ReturnType<ScheduleRepository['rescheduleReservation']> {
-    const reservationPath = documentPath(tenantId, 'reservations', reservationId);
-    const newPath = documentPath(tenantId, 'slots', newSlotId);
-    return this.store.runTransaction(async (transaction) => {
-      const reservation = await transaction.get(reservationPath) as Reservation | undefined;
-      if (!userId || reservation?.userId !== userId || reservation.status !== 'confirmed') {
-        return { status: 'not_found' };
-      }
-
-      const newSlot = readSlot(await transaction.get(newPath));
-      if (!newSlot?.startAt) return { status: 'not_found' };
-      const slot = { ...newSlot, id: newSlotId, startAt: newSlot.startAt, status: 'reserved' as const };
-      if (reservation.slotId === newSlotId && newSlot.status === 'reserved') {
-        return { status: 'rescheduled', slot };
-      }
-      if (newSlot.status !== 'open' || newSlot.startAt <= this.now()) return { status: 'already_taken' };
-
-      const slotDuration = effectiveSlotDuration(newSlot);
-      if (slotDuration === undefined) return { status: 'duration_too_short' };
-      if (reservation.menuId !== undefined) {
-        const menu = isScheduleDocumentId(reservation.menuId)
-          ? await this.resolveExistingMenu(transaction, tenantId, reservation.menuId)
-          : undefined;
-        if (!isDuration(menu?.durationMinutes) || slotDuration < menu.durationMinutes) {
-          return { status: 'duration_too_short' };
-        }
-      }
-
-      const oldPath = documentPath(tenantId, 'slots', reservation.slotId);
-      const oldSlot = readSlot(await transaction.get(oldPath));
-      if (oldSlot?.status !== 'reserved') return { status: 'not_found' };
-      transaction.update(oldPath, { status: 'open' });
-      transaction.update(newPath, { status: 'reserved' });
-      transaction.update(reservationPath, { slotId: newSlotId });
-      return { status: 'rescheduled', slot };
-    });
-  }
-
-  async cancelReservation(
-    tenantId: string,
-    { reservationId, userId }: ReservationOwner,
-  ): ReturnType<ScheduleRepository['cancelReservation']> {
-    const path = documentPath(tenantId, 'reservations', reservationId);
-    return this.store.runTransaction(async (transaction) => {
-      const reservation = await transaction.get(path) as Reservation | undefined;
-      if (!userId || reservation?.userId !== userId) return { status: 'not_found' };
-      if (reservation.status === 'cancelled') return { status: 'already_cancelled' };
-      if (reservation.status !== 'confirmed') return { status: 'not_found' };
-
-      const slotPath = documentPath(tenantId, 'slots', reservation.slotId);
-      const slot = readSlot(await transaction.get(slotPath));
-      if (slot?.status !== 'reserved') return { status: 'not_found' };
-      transaction.update(path, { status: 'cancelled' });
-      transaction.update(slotPath, { status: 'open' });
-      return { status: 'cancelled', slotId: reservation.slotId };
     });
   }
 
@@ -1224,14 +961,6 @@ class TenantAdapter implements ScheduleRepository, BookingRepository, AdminRepos
 
   async getSlot(tenantId: string, slotId: string): Promise<Slot | undefined> {
     return readSlot(await this.store.get(documentPath(tenantId, 'slots', slotId)));
-  }
-
-  async getReservation(tenantId: string, reservationId: string): Promise<Reservation | undefined> {
-    const reservation = await this.store.get(documentPath(tenantId, 'reservations', reservationId)) as
-      Reservation | undefined;
-    return reservation?.bookedStartAt
-      ? { ...reservation, bookedStartAt: asDate(reservation.bookedStartAt) }
-      : reservation;
   }
 
   async getWaitlist(tenantId: string, waitlistId: string): Promise<Waitlist | undefined> {
