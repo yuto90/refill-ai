@@ -17,6 +17,7 @@ resource "google_service_account" "dispatch" {
   display_name = "Cloud Tasks OIDC identity for LINE receipts"
 }
 
+# Shared Cloud Tasks queue for LINE webhook receipts and internal refill/timeout/slot-close tasks.
 resource "google_cloud_tasks_queue" "receipts" {
   name     = "refill-prod-line-receipts"
   location = var.region
