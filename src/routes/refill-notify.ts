@@ -1,11 +1,34 @@
 import { Hono } from 'hono';
 import { assertTenantId, isScheduleDocumentId } from '../data/types.js';
-import { refillTaskId, type RefillTask } from '../refill-task.js';
+import {
+  applicationTimeoutTaskId,
+  refillTaskId,
+  slotAutoCloseTaskId,
+  type ApplicationTimeoutTask,
+  type RefillTask,
+  type SlotAutoCloseTask,
+} from '../refill-task.js';
 
 function readId(header: string | undefined) {
   if (!header) return undefined;
   const id = decodeURIComponent(header);
   return isScheduleDocumentId(id) ? id : undefined;
+}
+
+function readBatchNumber(header: string | undefined): number | undefined {
+  if (header === undefined) return 1;
+  if (!/^[1-9]\d*$/.test(header)) return undefined;
+  const parsed = Number(header);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function shouldRetry(result: unknown): boolean {
+  if (result === 'busy' || result === 'retry' || result === 'not_due') return true;
+  if (typeof result === 'object' && result !== null && 'status' in result) {
+    const status = (result as { status?: unknown }).status;
+    return status === 'busy' || status === 'retry' || status === 'not_due';
+  }
+  return false;
 }
 
 export function createRefillNotifyHandler(
@@ -19,18 +42,87 @@ export function createRefillNotifyHandler(
       const tenantId = c.req.header('X-Refill-Tenant');
       assertTenantId(tenantId);
       const slotId = readId(c.req.header('X-Refill-Slot-Id'));
-      const reservationId = readId(c.req.header('X-Refill-Reservation-Id'));
-      if (!slotId || !reservationId) return c.body(null, 400);
-      input = { tenantId, slotId, reservationId };
+      if (!slotId) return c.body(null, 400);
+      const batchHeader = c.req.header('X-Refill-Batch');
+      const reservationHeader = c.req.header('X-Refill-Reservation-Id');
+      if (batchHeader !== undefined && reservationHeader !== undefined) return c.body(null, 400);
+      if (reservationHeader !== undefined) {
+        const reservationId = readId(reservationHeader);
+        if (!reservationId) return c.body(null, 400);
+        input = { tenantId, slotId, reservationId };
+      } else {
+        const batchNumber = readBatchNumber(batchHeader);
+        if (batchNumber === undefined) return c.body(null, 400);
+        input = { tenantId, slotId, batchNumber };
+      }
     } catch {
       return c.body(null, 400);
     }
     if (c.req.header('X-CloudTasks-QueueName') !== queue ||
       c.req.header('X-CloudTasks-TaskName') !== refillTaskId(input)) return c.body(null, 400);
     try {
-      return c.body(null, await notify(input) === 'busy' ? 503 : 204);
+      return c.body(null, shouldRetry(await notify(input)) ? 503 : 204);
     } catch {
       console.error('Refill notification task could not be processed');
+      return c.body(null, 503);
+    }
+  });
+  return app;
+}
+
+export function createApplicationTimeoutHandler(
+  queue: string | undefined,
+  handleTimeout: (task: ApplicationTimeoutTask) => Promise<unknown>,
+) {
+  if (!queue) throw new Error('LINE_TASK_QUEUE is required on the refill worker');
+  const app = new Hono();
+  app.post('/internal/application-timeout', async (c) => {
+    let input: ApplicationTimeoutTask;
+    try {
+      const tenantId = c.req.header('X-Refill-Tenant');
+      assertTenantId(tenantId);
+      const slotId = readId(c.req.header('X-Refill-Slot-Id'));
+      const applicationId = readId(c.req.header('X-Refill-Application-Id'));
+      if (!slotId || !applicationId) return c.body(null, 400);
+      input = { tenantId, slotId, applicationId };
+    } catch {
+      return c.body(null, 400);
+    }
+    if (c.req.header('X-CloudTasks-QueueName') !== queue ||
+      c.req.header('X-CloudTasks-TaskName') !== applicationTimeoutTaskId(input)) return c.body(null, 400);
+    try {
+      return c.body(null, shouldRetry(await handleTimeout(input)) ? 503 : 204);
+    } catch {
+      console.error('Application timeout task could not be processed');
+      return c.body(null, 503);
+    }
+  });
+  return app;
+}
+
+export function createSlotAutoCloseHandler(
+  queue: string | undefined,
+  handleAutoClose: (task: SlotAutoCloseTask) => Promise<unknown>,
+) {
+  if (!queue) throw new Error('LINE_TASK_QUEUE is required on the refill worker');
+  const app = new Hono();
+  app.post('/internal/slot-auto-close', async (c) => {
+    let input: SlotAutoCloseTask;
+    try {
+      const tenantId = c.req.header('X-Refill-Tenant');
+      assertTenantId(tenantId);
+      const slotId = readId(c.req.header('X-Refill-Slot-Id'));
+      if (!slotId) return c.body(null, 400);
+      input = { tenantId, slotId };
+    } catch {
+      return c.body(null, 400);
+    }
+    if (c.req.header('X-CloudTasks-QueueName') !== queue ||
+      c.req.header('X-CloudTasks-TaskName') !== slotAutoCloseTaskId(input)) return c.body(null, 400);
+    try {
+      return c.body(null, shouldRetry(await handleAutoClose(input)) ? 503 : 204);
+    } catch {
+      console.error('Slot auto-close task could not be processed');
       return c.body(null, 503);
     }
   });
