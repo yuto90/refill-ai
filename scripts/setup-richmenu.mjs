@@ -6,14 +6,14 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { renderRichMenuPng, validateRichMenuImage } from './richmenu/image.mjs';
 import {
-  BOOKING_LABEL,
-  BOOKING_POSTBACK_DATA,
-  CANCEL_LABEL,
-  CANCEL_POSTBACK_DATA,
   CHAT_BAR_TEXT,
   DEFAULT_HEIGHT,
   DEFAULT_THEME_COLOR,
   DEFAULT_WIDTH,
+  WAITLIST_MANAGE_LABEL,
+  WAITLIST_MANAGE_POSTBACK_DATA,
+  WAITLIST_REGISTER_LABEL,
+  WAITLIST_REGISTER_POSTBACK_DATA,
 } from './richmenu/template.mjs';
 
 export const TENANT_ID_PATTERN = /^[a-z][a-z0-9-]{0,47}(?![\s\S])/;
@@ -80,18 +80,18 @@ export function buildRichMenuDefinition({
         bounds: { x: 0, y: 0, width: leftWidth, height },
         action: {
           type: 'postback',
-          label: BOOKING_LABEL,
-          data: BOOKING_POSTBACK_DATA,
-          displayText: BOOKING_LABEL,
+          label: WAITLIST_REGISTER_LABEL,
+          data: WAITLIST_REGISTER_POSTBACK_DATA,
+          displayText: WAITLIST_REGISTER_LABEL,
         },
       },
       {
         bounds: { x: leftWidth, y: 0, width: rightWidth, height },
         action: {
           type: 'postback',
-          label: CANCEL_LABEL,
-          data: CANCEL_POSTBACK_DATA,
-          displayText: CANCEL_LABEL,
+          label: WAITLIST_MANAGE_LABEL,
+          data: WAITLIST_MANAGE_POSTBACK_DATA,
+          displayText: WAITLIST_MANAGE_LABEL,
         },
       },
     ],

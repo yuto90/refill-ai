@@ -6,12 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { inspect, promisify } from 'node:util';
-import { isBookingEvent } from '../dist/services/booking.js';
 import {
   MAX_IMAGE_BYTES,
   renderRichMenuPng,
   validateRichMenuImage,
 } from './richmenu/image.mjs';
+import {
+  WAITLIST_MANAGE_LABEL,
+  WAITLIST_MANAGE_POSTBACK_DATA,
+  WAITLIST_REGISTER_LABEL,
+  WAITLIST_REGISTER_POSTBACK_DATA,
+} from './richmenu/template.mjs';
 import {
   buildRichMenuDefinition,
   managedRichMenuName,
@@ -160,7 +165,7 @@ test('Token environment variable resolution matches app conventions without fall
   );
 });
 
-test('Rich menu definition has 2-split layout and postback actions matching app handlers', () => {
+test('Rich menu definition has 2-split layout and postback actions matching waitlist customer handlers', () => {
   const def = buildRichMenuDefinition({ tenantId: 'salon-a' });
   assert.deepEqual(def, {
     size: { width: 2500, height: 843 },
@@ -172,33 +177,30 @@ test('Rich menu definition has 2-split layout and postback actions matching app 
         bounds: { x: 0, y: 0, width: 1250, height: 843 },
         action: {
           type: 'postback',
-          label: '新規予約',
-          data: 'action=start_booking',
-          displayText: '新規予約',
+          label: 'キャンセル待ち登録',
+          data: 'action=start_waitlist_register',
+          displayText: 'キャンセル待ち登録',
         },
       },
       {
         bounds: { x: 1250, y: 0, width: 1250, height: 843 },
         action: {
           type: 'postback',
-          label: '予約の変更・キャンセル',
-          data: 'action=start_cancel',
-          displayText: '予約の変更・キャンセル',
+          label: '登録内容の確認・解除',
+          data: 'action=manage_waitlist',
+          displayText: '登録内容の確認・解除',
         },
       },
     ],
   });
 
-  // Verify exact integration with app-side booking handler
-  assert.equal(
-    isBookingEvent({ eventType: 'postback', postbackData: def.areas[0].action.data }),
-    true,
-  );
-  assert.equal(
-    isBookingEvent({ eventType: 'postback', postbackData: def.areas[1].action.data }),
-    false,
-  );
-  assert.equal(def.areas[1].action.data, 'action=start_cancel');
+  // Verify postback payload contract aligned with waitlist-customer.ts (#78)
+  assert.equal(def.areas[0].action.label, WAITLIST_REGISTER_LABEL);
+  assert.equal(def.areas[0].action.data, WAITLIST_REGISTER_POSTBACK_DATA);
+  assert.equal(new URLSearchParams(def.areas[0].action.data).get('action'), 'start_waitlist_register');
+  assert.equal(def.areas[1].action.label, WAITLIST_MANAGE_LABEL);
+  assert.equal(def.areas[1].action.data, WAITLIST_MANAGE_POSTBACK_DATA);
+  assert.equal(new URLSearchParams(def.areas[1].action.data).get('action'), 'manage_waitlist');
 
   // Custom valid dimensions split cleanly with full coverage
   const oddWidthDef = buildRichMenuDefinition({ tenantId: 'default', width: 1201, height: 405 });
@@ -217,8 +219,10 @@ test('Image generator produces valid Japanese PNGs and image validator enforces 
   assert.equal(withStore.meta.height, 843);
   assert.ok(withStore.meta.byteLength > 10_000 && withStore.meta.byteLength <= MAX_IMAGE_BYTES);
   assert.ok(withStore.svg.includes('テスト店'));
-  assert.ok(withStore.svg.includes('新規予約'));
-  assert.ok(withStore.svg.includes('予約の変更・キャンセル'));
+  assert.ok(withStore.svg.includes('キャンセル待ち登録'));
+  assert.ok(withStore.svg.includes('登録内容の確認・解除'));
+  assert.equal(withStore.svg.includes('新規予約'), false);
+  assert.equal(withStore.svg.includes('予約の変更・キャンセル'), false);
 
   const withoutStore = renderRichMenuPng({ color: '#FDE68A' });
   assert.equal(withoutStore.meta.width, 2500);
@@ -286,8 +290,10 @@ test('--dry-run does not call LINE API, does not require token, and writes --out
   const output = stdoutLines.join('\n');
   assert.match(output, /dry-run/);
   assert.match(output, /LINE_CHANNEL_ACCESS_TOKEN/);
-  assert.match(output, /action=start_booking/);
-  assert.match(output, /action=start_cancel/);
+  assert.match(output, /action=start_waitlist_register/);
+  assert.match(output, /action=manage_waitlist/);
+  assert.equal(output.includes('action=start_booking'), false);
+  assert.equal(output.includes('action=start_cancel'), false);
 
   const written = await readFile(outPath);
   const meta = validateRichMenuImage(written);
