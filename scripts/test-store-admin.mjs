@@ -1,11 +1,65 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
-import { createStoreAdmin, StoreAdminError } from '../dist/services/store-admin.js';
+import {
+  AUTO_CLOSE_BEFORE_START_MINUTES,
+  computeSlotAutoCloseAt,
+  createStoreAdmin,
+  formatSlotAutoClosedStaffMessage,
+  formatSlotClosedApplicantMessage,
+  StoreAdminError,
+} from '../dist/services/store-admin.js';
+
+test('registers single cancellation slot with lead-time validation and onSlotCreated callback', async () => {
+  const now = () => new Date('2026-01-03T00:00:00Z'); // 2026-01-03 09:00 JST
+  const repository = createInMemoryFirestoreAdapter(now);
+  const createdEvents = [];
+  const admin = createStoreAdmin({
+    getAdmin: () => repository,
+    now,
+    onSlotCreated: async (event) => { createdEvents.push(event); },
+  });
+
+  // 59 minutes ahead -> rejected as slot_too_close
+  await assert.rejects(
+    admin.registerSlot('salon-a', { date: '2026-01-03', time: '09:59', durationMinutes: 60 }),
+    (error) => error instanceof StoreAdminError && error.code === 'slot_too_close',
+  );
+  assert.equal(createdEvents.length, 0);
+
+  // Exact 60-minute boundary -> accepted
+  const exact = await admin.registerSlot('salon-a', { date: '2026-01-03', time: '10:00', durationMinutes: 60 });
+  assert.equal(exact.status, 'created');
+  assert.equal(exact.slotId, 'slot-20260103-1000');
+  assert.equal(exact.startAt.toISOString(), '2026-01-03T01:00:00.000Z');
+  assert.equal(exact.durationMinutes, 60);
+  assert.equal(exact.autoCloseAt.toISOString(), '2026-01-03T00:00:00.000Z');
+  assert.equal(
+    exact.startAt.getTime() - exact.autoCloseAt.getTime(),
+    AUTO_CLOSE_BEFORE_START_MINUTES * 60_000,
+  );
+  assert.equal(createdEvents.length, 1);
+  assert.deepEqual(createdEvents[0], {
+    tenantId: 'salon-a',
+    slotId: 'slot-20260103-1000',
+    startAt: exact.startAt,
+    durationMinutes: 60,
+    autoCloseAt: exact.autoCloseAt,
+  });
+
+  // Duplicate registration returns exists and does not re-trigger onSlotCreated
+  const dup = await admin.registerSlot('salon-a', { date: '2026-01-03', time: '10:00', durationMinutes: 60 });
+  assert.equal(dup.status, 'exists');
+  assert.equal(createdEvents.length, 1);
+});
 
 test('registers deterministic JST slots and skips duplicate IDs safely', async () => {
   const repository = createInMemoryFirestoreAdapter(() => new Date('2026-01-01T00:00:00Z'));
-  const admin = createStoreAdmin({ getAdmin: () => repository });
+  const createdIds = [];
+  const admin = createStoreAdmin({
+    getAdmin: () => repository,
+    onSlotCreated: async (event) => { createdIds.push(event.slotId); },
+  });
   assert.deepEqual(await admin.registerSlots('salon-a', { date: '2026-01-03', time: '09:00-11:00' }), {
     createdCount: 4, skippedCount: 0,
   });
@@ -14,6 +68,9 @@ test('registers deterministic JST slots and skips duplicate IDs safely', async (
   }), { createdCount: 0, skippedCount: 4 });
   const slots = await repository.listSlotsByDate('salon-a', '2026-01-03');
   assert.deepEqual(slots.map(({ id }) => id), [
+    'slot-20260103-0900', 'slot-20260103-0930', 'slot-20260103-1000', 'slot-20260103-1030',
+  ]);
+  assert.deepEqual(createdIds, [
     'slot-20260103-0900', 'slot-20260103-0930', 'slot-20260103-1000', 'slot-20260103-1030',
   ]);
   assert.equal(slots[0].startAt.toISOString(), '2026-01-03T00:00:00.000Z');
@@ -40,9 +97,88 @@ test('validates slot dates, times, ranges, durations and batch limits', async ()
   }
 });
 
-test('adds retry-safe menus and exposes management operations without LINE dependencies', async () => {
-  const repository = createInMemoryFirestoreAdapter(() => new Date('2026-01-01T00:00:00Z'));
-  const admin = createStoreAdmin({ getAdmin: () => repository });
+test('cancels and auto-closes slots, reports applicants, and aligns with auto-close notification wording', async () => {
+  const now = () => new Date('2026-01-01T00:00:00Z');
+  const repository = createInMemoryFirestoreAdapter(now);
+  const cancelledEvents = [];
+  const admin = createStoreAdmin({
+    getAdmin: () => repository,
+    now,
+    onSlotCancelled: async (event) => { cancelledEvents.push(event); },
+  });
+
+  await admin.registerSlot('salon-a', { date: '2026-01-03', time: '10:00', durationMinutes: 60 });
+  await admin.registerSlot('salon-a', { date: '2026-01-03', time: '12:00', durationMinutes: 45 });
+  await admin.registerSlot('salon-a', { date: '2026-01-03', time: '14:00', durationMinutes: 30 });
+
+  await repository.submitApplication('salon-a', {
+    applicationId: 'app-1',
+    slotId: 'slot-20260103-1000',
+    userId: 'U_APP_1',
+    customerName: '山田花子',
+    visitType: 'returning',
+    freeTextMenu: 'カット',
+  });
+  await repository.submitApplication('salon-a', {
+    applicationId: 'app-2',
+    slotId: 'slot-20260103-1000',
+    userId: 'U_APP_2',
+    customerName: '鈴木一郎',
+    visitType: 'new',
+    freeTextMenu: 'カラー',
+  });
+
+  // Staff cancels slot recruitment
+  const cancelRes = await admin.cancelSlot('salon-a', 'slot-20260103-1000');
+  assert.equal(cancelRes.status, 'closed');
+  assert.equal(cancelRes.slot.closedReason, 'staff_cancelled');
+  assert.deepEqual(cancelRes.applications.map((a) => a.userId), ['U_APP_1', 'U_APP_2']);
+  assert.equal(cancelledEvents.length, 1);
+  assert.equal(cancelledEvents[0].reason, 'staff_cancelled');
+
+  // Idempotent second cancel does not re-trigger callback
+  const cancelDup = await admin.cancelSlot('salon-a', 'slot-20260103-1000');
+  assert.equal(cancelDup.status, 'already_closed');
+  assert.equal(cancelledEvents.length, 1);
+
+  // Closed slot cannot be blocked/resumed
+  assert.deepEqual(await admin.setSlotBlocked('salon-a', 'slot-20260103-1000', true), { status: 'closed' });
+
+  // Auto-close slot 1h before start
+  const autoCloseRes = await admin.autoCloseSlot('salon-a', 'slot-20260103-1200');
+  assert.equal(autoCloseRes.status, 'closed');
+  assert.equal(autoCloseRes.slot.closedReason, 'auto_closed');
+  assert.equal(cancelledEvents.length, 2);
+  assert.equal(cancelledEvents[1].reason, 'auto_closed');
+
+  // Approved/reserved slot cannot be cancelled
+  await repository.submitApplication('salon-a', {
+    applicationId: 'app-3',
+    slotId: 'slot-20260103-1400',
+    userId: 'U_APP_3',
+    customerName: '佐藤次郎',
+    visitType: 'returning',
+    freeTextMenu: 'トリートメント',
+  });
+  await repository.approveApplication('salon-a', { slotId: 'slot-20260103-1400', applicationId: 'app-3' });
+  assert.equal((await admin.cancelSlot('salon-a', 'slot-20260103-1400')).status, 'already_reserved');
+
+  // Message wording checks
+  const sampleSlot = { startAt: new Date('2026-01-03T01:00:00Z'), durationMinutes: 60 };
+  assert.equal(computeSlotAutoCloseAt(sampleSlot.startAt).toISOString(), '2026-01-03T00:00:00.000Z');
+  const applicantMsg = formatSlotClosedApplicantMessage(sampleSlot);
+  assert.match(applicantMsg, /1\/3 10:00〜11:00/);
+  assert.match(applicantMsg, /埋まりました/);
+  assert.match(applicantMsg, /募集を終了/);
+  const staffAutoClosedMsg = formatSlotAutoClosedStaffMessage(sampleSlot);
+  assert.match(staffAutoClosedMsg, /1\/3 10:00〜11:00/);
+  assert.match(staffAutoClosedMsg, /誰も決まらず募集が終わりました/);
+});
+
+test('adds retry-safe menus and builds daily slot/application/waitlist summary without reservations', async () => {
+  const now = () => new Date('2026-01-01T00:00:00Z');
+  const repository = createInMemoryFirestoreAdapter(now);
+  const admin = createStoreAdmin({ getAdmin: () => repository, now });
   const menu = await admin.addMenu('salon-a', {
     name: '  Cut  ', durationMinutes: 45, menuId: 'request-123',
   });
@@ -59,13 +195,44 @@ test('adds retry-safe menus and exposes management operations without LINE depen
     name: 'Cut', durationMinutes: 30, menuId: '../unsafe',
   }), (error) => error instanceof StoreAdminError && error.code === 'invalid_menu_id');
 
-  await admin.registerSlots('salon-a', { date: '2026-01-03', time: '09:00' });
+  await admin.registerSlot('salon-a', { date: '2026-01-03', time: '09:00', durationMinutes: 60 });
+  await admin.registerSlot('salon-a', { date: '2026-01-03', time: '11:00', durationMinutes: 30 });
+  await repository.submitApplication('salon-a', {
+    applicationId: 'app-open-1',
+    slotId: 'slot-20260103-0900',
+    userId: 'U_C1',
+    customerName: 'テスト太郎',
+    visitType: 'new',
+    freeTextMenu: 'カット希望',
+  });
+  await repository.submitApplication('salon-a', {
+    applicationId: 'app-open-2',
+    slotId: 'slot-20260103-0900',
+    userId: 'U_C2',
+    customerName: 'テスト花子',
+    visitType: 'returning',
+    freeTextMenu: 'カラー希望',
+  });
+  await repository.createWaitlist('salon-a', 'w-free-1', {
+    targetDate: '2026-01-03',
+    userId: 'U_W1',
+    freeTextMenu: 'カット',
+  });
+
   assert.deepEqual(await admin.setMenuActive('salon-a', menu.menuId, false), {
     status: 'updated', menu: { name: 'Cut', durationMinutes: 45, active: false },
   });
-  assert.deepEqual(await admin.setSlotBlocked('salon-a', 'slot-20260103-0900', true), { status: 'updated' });
+  assert.deepEqual(await admin.setSlotBlocked('salon-a', 'slot-20260103-1100', true), { status: 'updated' });
+
   const summary = await admin.getDailyScheduleSummary('salon-a', '2026-01-03');
-  assert.equal(summary.slots[0].status, 'blocked');
-  assert.equal(summary.reservations.length, 0);
-  assert.equal(summary.waitingCount, 0);
+  assert.equal('reservations' in summary, false);
+  assert.equal(summary.openCount, 1);
+  assert.equal(summary.blockedCount, 1);
+  assert.equal(summary.reservedCount, 0);
+  assert.equal(summary.closedCount, 0);
+  assert.equal(summary.reviewingApplicationCount, 1);
+  assert.equal(summary.queuedApplicationCount, 1);
+  assert.equal(summary.totalApplicationCount, 2);
+  assert.equal(summary.waitingCount, 1);
+  assert.equal(summary.slotStatuses[0].activeApplicationCount, 2);
 });
