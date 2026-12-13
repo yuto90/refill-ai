@@ -29,7 +29,7 @@
   - prod 例: `node scripts/check-tenant.mjs --env prod --project '<PROD_GCP_PROJECT_ID>' --region 'asia-northeast1' --public-service '<PROD_CLOUD_RUN_SERVICE>' --worker-service '<PROD_WORKER_SERVICE>' <店舗ID>`
   - うまくいかないときの確認先: [docs/onboarding.md#6-scriptscheck-tenantmjs-で疎通確認7-項目](./onboarding.md#6-scriptscheck-tenantmjs-で疎通確認7-項目) の表を確認する。
 - [ ] 公開サービスで `POST /webhook/line`・`POST /webhook/line/<店舗ID>`・`/internal/*` がすべて **`HTTP 404`** を返すこと（確認コマンドは [セクション 11](#11-セキュリティログ確認) を参照）。
-- [ ] お客さま用 LIFF URL（`https://liff.line.me/<LIFF_ID>?tab=register`・`?tab=manage`、または任意導入の 2 分割リッチメニュー）とスタッフ管理 LIFF URL（`https://liff.line.me/<LIFF_ID>?view=admin`）が開ける状態になっていること。
+- [ ] お客さま用 LIFF URL（`https://liff.line.me/<LIFF_ID>?tab=register`、または任意導入の 1 ボタンリッチメニュー「キャンセル待ち」→ `?tab=register`）と、公式 LINE 管理者だけが見られるエリア（LINE Official Account Manager の管理側・管理者向けメモ等）へ記載・共有したスタッフ管理 LIFF URL（`https://liff.line.me/<LIFF_ID>?view=admin`）が開ける状態になっていること。
 
 ---
 
@@ -45,7 +45,7 @@
   2. 登録したスタッフ役の LINE から再度 `https://liff.line.me/<LIFF_ID>?view=admin` を開く。
   - **期待結果**:
     - **「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理` の 3 タブ、右上に **「お客さま画面」** リンク）が表示されること。
-    - 登録済みスタッフ役がお客さま画面（`?tab=register`）を開くと右上に **「スタッフ管理」** リンクが表示され、非スタッフのお客さま役 A では表示されないこと。
+    - 登録済みスタッフ役がお客さま画面（`?tab=register` / `?tab=manage`）を開いた場合でも、ヘッダ右上に **「スタッフ管理」** リンク等の管理画面への遷移導線が一切表示されないこと（管理画面へは公式 LINE 管理者限定エリアに共有した `?view=admin` URL の直接アクセス、または応募確認 Push カードから入る運用）。
   - うまくいかないときの確認先: `check-tenant.mjs` の項目 6・7、および公開サービスと非公開ワーカー双方の `LINE_TENANT_STAFF_USER_IDS_<ID>` が一致しているか確認する。
 
 ---
@@ -58,7 +58,7 @@
 
 - [ ] **メニュー 0 件の確認（スタッフ役）**: 管理画面（`?view=admin`）→ **「メニュー管理」** タブを開く。
   - **期待結果**: `登録済みメニュー（0件）` と、`登録されているメニューはありません。メニュー未登録時は、お客さまが希望施術を自由入力する形式になります。` が表示されること。
-- [ ] **初回プロフィール入力〜希望日登録（お客さま役 A）**: `https://liff.line.me/<LIFF_ID>?tab=register`（または任意リッチメニュー左の **「キャンセル待ち登録」**）を開く。
+- [ ] **初回プロフィール入力〜希望日登録（お客さま役 A）**: `https://liff.line.me/<LIFF_ID>?tab=register`（または任意リッチメニューの **「キャンセル待ち」** ボタン）を開く。
   1. **「初回登録（プロフィール＆ご希望日）」** フォームでお名前（例: `<テスト用のお名前>`、1〜100 文字）を入力する。
   2. ご来店区分で **「新規（はじめて）」** または **「再来（2回目以降）」** を選択する。
   3. **「ご希望の施術内容（必須・200文字以内）」** に自由入力（例: `カットとカラー`）を入力する。
@@ -89,7 +89,7 @@
 
 - [ ] **登録一覧の確認と 1 件解除（お客さま役 A）**:
   1. お客さま役 A が `<日付1>` とは別の日付（例: `<日付2>`）も追加でキャンセル待ち登録しておく。
-  2. タブ **「確認・解除」**（または `https://liff.line.me/<LIFF_ID>?tab=manage` ／ 任意リッチメニュー右の **「登録内容の確認・解除」**）を開く。
+  2. LIFF 画面内の **「確認・解除」** タブ（または `https://liff.line.me/<LIFF_ID>?tab=manage`）を開く。
   3. **「登録中のキャンセル待ち（N件）」** に表示された `<日付2>` の **「解除する」** → インライン確認 **「解除を確定」** をタップする。
   - **期待結果**:
     - `キャンセル待ちを解除しました。` バナーが表示され、一覧から `<日付2>` が消えて `<日付1>` のみ残ること。

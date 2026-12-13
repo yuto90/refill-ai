@@ -23,9 +23,9 @@ refill-ai は **Webhook を使わない純粋な「LIFF 駆動（LIFF Web 画面
 | 項目 | 命名規則 | `demo-salon` の例 |
 | --- | --- | --- |
 | LIFF Endpoint URL | `https://<PUBLIC_URL>/liff/<店舗ID>` | `https://<PUBLIC_URL>/liff/demo-salon` |
-| お客さま用 LIFF URL（登録） | `https://liff.line.me/<LIFF_ID>?tab=register` | `https://liff.line.me/<LIFF_ID>?tab=register` |
-| お客さま用 LIFF URL（確認・解除） | `https://liff.line.me/<LIFF_ID>?tab=manage` | `https://liff.line.me/<LIFF_ID>?tab=manage` |
-| スタッフ管理 LIFF URL | `https://liff.line.me/<LIFF_ID>?view=admin` | `https://liff.line.me/<LIFF_ID>?view=admin` |
+| お客さま用 LIFF URL（登録／画面内タブで確認・解除可） | `https://liff.line.me/<LIFF_ID>?tab=register` | `https://liff.line.me/<LIFF_ID>?tab=register` |
+| お客さま用 LIFF URL（確認・解除タブ直接表示） | `https://liff.line.me/<LIFF_ID>?tab=manage` | `https://liff.line.me/<LIFF_ID>?tab=manage` |
+| スタッフ管理 LIFF URL（管理者限定エリアで共有） | `https://liff.line.me/<LIFF_ID>?view=admin` | `https://liff.line.me/<LIFF_ID>?view=admin` |
 | Secret Manager（Push 用長期アクセストークン） | `line-tenant-access-token-<店舗ID>` | `line-tenant-access-token-demo-salon` |
 | 公開＆ワーカー共通 Secret 参照（トークン） | `LINE_TENANT_ACCESS_TOKEN_<ID大文字・_>` | `LINE_TENANT_ACCESS_TOKEN_DEMO_SALON` |
 | 公開＆ワーカー共通環境変数（LIFF ID） | `LINE_TENANT_LIFF_ID_<ID大文字・_>` | `LINE_TENANT_LIFF_ID_DEMO_SALON` |
@@ -100,6 +100,20 @@ gcloud run services describe "$PROD_CLOUD_RUN_SERVICE" \
 ```
 
 > ヒント: GitHub リポジトリの `staging` / `prod` Environment へ参照権限がある場合は、`gh variable list --repo yuto90/refill-ai --env staging`（または `--env prod`）でプロジェクト ID・リージョン・サービス名の設定を確認できます。
+
+### 1-3. 初回環境構築時の Firestore / Cloud Tasks IAM 権限確認（補足）
+
+staging や新規環境を初めて構築した直後に Firestore 読み書きや Cloud Tasks 投入で `PERMISSION_DENIED` が発生しないよう、以下の実行サービスアカウント権限が対象プロジェクト・リソースに付与されていることを確認してください（`prod` は `infra/envs/prod/iam.tf` の Terraform で管理されますが、`staging` は Terraform 外で初回ブートストラップするため手動確認が必要です）。
+
+| 対象リソース | ロール | 付与先サービスアカウント（staging 例 / prod 例） | 用途 |
+| --- | --- | --- | --- |
+| GCP プロジェクト（Firestore） | `roles/datastore.user` | 公開 SA（`refill-runtime`）およびワーカー SA（`refill-smoke-worker` / `refill-line-worker`） | `tenants/<店舗ID>` 配下の読み書き |
+| Cloud Tasks キュー（`refill-staging-smoke` / `refill-prod-line-receipts`） | `roles/cloudtasks.enqueuer` | 公開 SA（`refill-runtime`）およびワーカー SA（`refill-smoke-worker` / `refill-line-worker`） | 少人数 Push・タイムアウト・自動締切タスクの投入 |
+| OIDC 配信用 SA（`refill-smoke-dispatch` / `refill-line-dispatch`） | `roles/iam.serviceAccountUser` | 公開 SA・ワーカー SA、および Cloud Tasks サービスエージェント（`service-<PROJECT_NUMBER>@gcp-sa-cloudtasks.iam.gserviceaccount.com`） | タスク実行時の OIDC トークン発行・委任 |
+| 非公開ワーカー Cloud Run サービス | `roles/run.invoker` | OIDC 配信用 SA（`refill-smoke-dispatch` / `refill-line-dispatch`） | 内部ワーカーの `/internal/*` 呼び出し |
+| 公開 Cloud Run サービス | `roles/run.invoker` | `allUsers` | LIFF HTML・LIFF API・`/health` の公開 |
+
+> 補足: 店舗登録時に `scripts/onboard-tenant.sh` が追加作成する店舗別 Secret（`line-tenant-access-token-<店舗ID>`）への `roles/secretmanager.secretAccessor` は、公開 SA・ワーカー SA 双方へスクリプトが自動付与します。
 
 ---
 
@@ -218,8 +232,9 @@ bash scripts/onboard-tenant.sh --env prod \
   --staff-ids '<STAFF_USER_ID_1>,<STAFF_USER_ID_2>'
 ```
 
-3. **登録確認**
+3. **登録確認とスタッフ管理 URL の共有・保管（標準運用）**
    - 反映後、登録したスタッフが再度 `https://liff.line.me/<LIFF_ID>?view=admin` を開くと **「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理`）が表示されます。
+   - **標準運用**: お客さま画面（`?tab=register` / `?tab=manage` / `?view=apply`）には誤操作防止・本番運用統一のため、スタッフ管理画面へのリンクを一切表示しません。スタッフ管理 URL（`https://liff.line.me/<LIFF_ID>?view=admin`）は、**公式 LINE 管理者だけが見られるエリア（LINE Official Account Manager の管理側・管理者向けメモ・社内ブックマーク等）** に記載・共有し、スタッフはそこから管理画面へアクセスします（お客さま応募時の確認 Push カードからはそのまま応募確認画面 `?view=admin-review&...` を開けます）。
 
 > スタッフを追加・削除・入れ替えしたい場合は、有効にしたい全員分の ID をカンマ区切り（1〜5 名）で指定して同じコマンドを再実行してください。
 
@@ -229,18 +244,17 @@ bash scripts/onboard-tenant.sh --env prod \
 
 ### 5-1. 既存のリッチメニュー・Lステップ等を使っている店舗（推奨・上書き不要）
 
-既存のリッチメニューや Lステップを運用している店舗では、**リッチメニューを上書きする必要はありません**。既存リッチメニューの空きボタン、あいさつメッセージ、Lステップのリンク、店舗サイト等に以下の LIFF URL を貼るだけで導入できます。
+既存のリッチメニューや Lステップを運用している店舗では、**リッチメニューを上書きする必要はありません**。既存リッチメニューの空きボタン、あいさつメッセージ、Lステップのリンク、店舗サイト等に以下の LIFF URL を 1 つ貼るだけで導入できます（LIFF 画面内のタブで「キャンセル待ち登録」と「確認・解除」を切り替えられます）。
 
-- **お客さま：キャンセル待ち登録**: `https://liff.line.me/<LIFF_ID>?tab=register`
-- **お客さま：登録内容の確認・解除**: `https://liff.line.me/<LIFF_ID>?tab=manage`
-- **スタッフ：店舗管理メニュー**（スタッフ間でのみ共有・ブックマーク）: `https://liff.line.me/<LIFF_ID>?view=admin`
+- **お客さま用（標準・画面内タブで登録／確認・解除を切替）**: `https://liff.line.me/<LIFF_ID>?tab=register`
+- **お客さま用（確認・解除タブを直接開きたい場合）**: `https://liff.line.me/<LIFF_ID>?tab=manage`
+- **スタッフ：店舗管理メニュー**（※お客さま画面にはリンクを出しません。**公式 LINE 管理者だけが見られるエリア（LINE Official Account Manager の管理側・管理者向けメモ等）** に記載・共有してアクセスします）: `https://liff.line.me/<LIFF_ID>?view=admin`
 
-### 5-2. 任意導入：`scripts/setup-richmenu.mjs` による店舗別リッチメニュー登録
+### 5-2. 任意導入：`scripts/setup-richmenu.mjs` による店舗別リッチメニュー登録（1 ボタン構成）
 
-専用のリッチメニューを用意したい店舗向けに、LIFF URI 型の 2 分割リッチメニューを登録して全ユーザーの既定に設定するスクリプトを用意しています。
+専用のリッチメニューを用意したい店舗向けに、LIFF URI 型の **1 ボタン構成（全面 1 エリア）** リッチメニューを登録して全ユーザーの既定に設定するスクリプトを用意しています。LIFF 画面内で「キャンセル待ち登録」と「確認・解除」をタブ切り替えできるため、リッチメニューはシンプルな 1 ボタンです。
 
-- 左ボタン: **「キャンセル待ち登録」**（`type: uri`、`https://liff.line.me/<LIFF_ID>?tab=register`）
-- 右ボタン: **「登録内容の確認・解除」**（`type: uri`、`https://liff.line.me/<LIFF_ID>?tab=manage`）
+- 全面 1 ボタン（`bounds: { x: 0, y: 0, width: 2500, height: 843 }`）: **「キャンセル待ち」**（`type: uri`、`https://liff.line.me/<LIFF_ID>?tab=register`）
 - チャットバー表示: **「メニュー」**
 
 LIFF ID は `--liff-id <LIFF_ID>` または環境変数 `LINE_TENANT_LIFF_ID_<ID大文字・_>`（`default` の場合は `LINE_LIFF_ID`）から指定します。アクセストークンはコマンド引数では渡せず、環境変数 `LINE_TENANT_ACCESS_TOKEN_<ID大文字・_>` から読み込みます。以下は `TENANT_ID='demo-salon'` の例です。
@@ -257,7 +271,7 @@ node scripts/setup-richmenu.mjs \
   --out /tmp/richmenu.png
 ```
 
-生成された `/tmp/richmenu.png` を確認し、問題なければ次のいずれかで登録します。
+生成された `/tmp/richmenu.png`（2500x843・1MB 以下・1 ボタンデザイン）と標準出力の 1 エリア URI 定義 JSON を確認し、問題なければ次のいずれかで登録します。
 
 #### 店舗名・テーマ色を指定して自動生成＆登録
 
@@ -278,7 +292,7 @@ LINE_TENANT_ACCESS_TOKEN_DEMO_SALON=$(
 
 #### 自前の PNG / JPEG 画像を指定して登録する場合
 
-自前画像の条件: **PNG または JPEG**、**1MB 以下**、**幅 800〜2500px**、**高さ 250px 以上**、**アスペクト比（幅 / 高さ）1.45 以上**。左半分が「キャンセル待ち登録」、右半分が「登録内容の確認・解除」の LIFF URI として割り当てられます。
+自前画像の条件: **PNG または JPEG**、**1MB 以下**、**幅 800〜2500px**、**高さ 250px 以上**、**アスペクト比（幅 / 高さ）1.45 以上**。画像全面（1 エリア）が **「キャンセル待ち」**（`https://liff.line.me/<LIFF_ID>?tab=register`）の LIFF URI として割り当てられます。
 
 ```sh
 LINE_TENANT_ACCESS_TOKEN_DEMO_SALON=$(
@@ -337,7 +351,7 @@ node scripts/check-tenant.mjs --env prod \
 
 ## 7. スタッフによる初期確認・メニュー登録（任意）とキャンセル枠登録
 
-登録済みスタッフの LINE から管理 LIFF URL（`https://liff.line.me/<LIFF_ID>?view=admin`）を開くと、**「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理`）が表示されます（お客さま画面右上の **「スタッフ管理」** リンクからも移動できます）。
+登録済みスタッフの LINE から、**公式 LINE 管理者だけが見られるエリア（LINE Official Account Manager の管理側・管理者向けメモ等）** に記載・共有した管理 LIFF URL（`https://liff.line.me/<LIFF_ID>?view=admin`）を開くと、**「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理`）が表示されます（お客さま画面からは管理画面へのリンクを出さない運用です）。
 
 ### 7-1. メニュー設定の方針を選ぶ（登録なし／登録あり両対応）
 

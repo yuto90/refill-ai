@@ -16,10 +16,11 @@ Webhook を使わない純粋な **LIFF 駆動（LIFF Web 画面 ＋ 公式 LINE
 
 1. **お客さまのキャンセル待ち登録・確認・解除（LIFF 画面）**
    - **登録タブ**（`https://liff.line.me/<LIFF_ID>?tab=register`）: 初回のみプロフィール（お名前・店舗メニュー選択または希望施術の自由入力・新規／再来）を保存し、希望日（本日〜30 日以内）を登録します。2 回目以降はプロフィール入力を省略して希望日を選べます。
-   - **確認・解除タブ**（`https://liff.line.me/<LIFF_ID>?tab=manage`）: 登録中のキャンセル待ち一覧の確認・解除やプロフィール変更を行います。
-   - 既存のリッチメニュー・Lステップ・案内導線に LIFF URL を貼るだけで導入できます（任意で URI 型の 2 分割専用リッチメニューを登録するスクリプトも同梱）。
+   - **確認・解除タブ**（画面内タブ切替、または `https://liff.line.me/<LIFF_ID>?tab=manage`）: 登録中のキャンセル待ち一覧の確認・解除やプロフィール変更を行います。
+   - 既存のリッチメニュー・Lステップ・案内導線に LIFF URL を 1 つ貼るだけで導入できます（任意で URI 型の **1 ボタン構成** 専用リッチメニュー「キャンセル待ち」→ `?tab=register` を登録するスクリプトも同梱）。
 2. **スタッフのキャンセル枠登録・状況確認・メニュー管理（LIFF 管理画面）**
    - **管理画面**（`https://liff.line.me/<LIFF_ID>?view=admin`）: 登録済みスタッフ（店舗あたり最大 5 名）が、**「枠登録」**（カレンダー＆時刻＆枠長ボタン 30/45/60/90/120 分または 15〜480 分の整数）・**「日別状況」**（枠・応募・待機状況の確認、枠の一時停止／再開、募集取り消し）・**「メニュー管理」**（メニュー追加、受付中／休止中の切替）を行います。
+   - **管理 URL の標準運用**: お客さま画面からは管理画面へのリンクを出さず、スタッフ管理 URL（`?view=admin`）は **公式 LINE 管理者だけが見られるエリア（LINE Official Account Manager の管理側・管理者向けメモ等）** に記載・共有してアクセスします（応募確認 Push カードからはそのまま `?view=admin-review&...` を開けます）。
    - 未登録のスタッフが `?view=admin` を開くと管理操作はブロックされ、画面上に **「自分のスタッフ ID」** とコピーボタンが表示されるため、管理者へ共有して安全にスタッフ登録できます。
    - 店舗メニュー未登録（0 件）でも自由記述モードでそのまま運用できます。
 3. **少人数 Push → 1 タップ応募 → スタッフ OK／見送り → 確定**
@@ -59,7 +60,7 @@ bash scripts/onboard-tenant.sh --env staging --liff-id '<LIFF_ID>' demo-salon --
 # スタッフ ID のみ後から更新（未登録スタッフが ?view=admin を開くと自分のスタッフ ID をコピーできます）
 bash scripts/onboard-tenant.sh --env staging demo-salon --staff-ids-only --staff-ids '<ID1>,<ID2>'
 
-# 任意：キャンセル待ち 2 分割リッチメニューの登録（URI 型: ?tab=register / ?tab=manage）
+# 任意：キャンセル待ち 1 ボタンリッチメニューの登録（URI 型・全面 1 エリア: ?tab=register）
 node scripts/setup-richmenu.mjs --tenant demo-salon --liff-id '<LIFF_ID>' --store-name '<店舗名>' --color '#1E6B52'
 
 # 接続後の疎通確認（/health・LIFF HTML・無認証 401・LINE API・任意リッチメニュー・両サービスの LIFF ID / スタッフ ID 一致の 7 項目）
@@ -92,7 +93,7 @@ node scripts/check-tenant.mjs --env staging demo-salon
 
 - **インフラ**: `infra/envs/staging/`（Firestore `(default)` DB、`applications` の TTL ポリシー、Cloud Tasks キュー `refill-staging-smoke`）
 - **自動デプロイ**: `staging` ブランチへの PR マージ時に [`.github/workflows/deploy-staging.yml`](.github/workflows/deploy-staging.yml) が実行され、[`scripts/deploy-staging.sh`](scripts/deploy-staging.sh)（Terraform apply + 公開サービスデプロイ）→ [`scripts/deploy-staging-worker.sh`](scripts/deploy-staging-worker.sh)（同一 digest で非公開ワーカー `refill-staging-smoke` デプロイ）→ `scripts/check-health.sh` 検証まで自動で行います。
-- **初回セットアップの IAM 要件**: 公開サービスには `allUsers` へ `roles/run.invoker`、公開サービス実行 SA（`refill-runtime`）およびワーカー実行 SA（`scripts/deploy-staging-worker.sh` で指定する SA）へ Firestore の `roles/datastore.user`・対象キューの `roles/cloudtasks.enqueuer`・配信用 SA への `roles/iam.serviceAccountUser`、配信用 SA へワーカーサービスの `roles/run.invoker` を付与します。
+- **初回セットアップの IAM 要件**: staging の IAM は Terraform 外で管理するため、初回構築時に公開サービスへ `allUsers` の `roles/run.invoker`、公開サービス実行 SA（`refill-runtime`）およびワーカー実行 SA（`refill-smoke-worker`）へ Firestore の `roles/datastore.user`・対象キューの `roles/cloudtasks.enqueuer`・配信用 SA（`refill-smoke-dispatch`）への `roles/iam.serviceAccountUser`、Cloud Tasks サービスエージェント（`service-<PROJECT_NUMBER>@gcp-sa-cloudtasks.iam.gserviceaccount.com`）へ配信用 SA の `roles/iam.serviceAccountUser`、配信用 SA へワーカーサービスの `roles/run.invoker` が付与されていることを確認してください（詳細は [docs/onboarding.md](docs/onboarding.md#1-3-初回環境構築時の-firestore--cloud-tasks-iam-権限確認補足)）。
 
 ### prod 環境
 

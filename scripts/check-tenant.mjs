@@ -103,7 +103,7 @@ export function formatUsage() {
     '  2. 公開 GET /liff/<店舗ID> (HTTP 200・HTML・LIFF ID 埋込確認)',
     '  3. 公開 GET /api/liff/<店舗ID>/me 無認証 (HTTP 401)',
     '  4. アクセストークン有効性 (GET /v2/bot/info)',
-    '  5. 既定リッチメニュー設定確認（設定時は type: uri かつ LIFF URL 確認、未設定は SKIP）',
+    '  5. 既定リッチメニュー設定確認（設定時は 1 件以上の URI 型 LIFF URL を確認、未設定は SKIP）',
     '  6. 公開＆ワーカー双方の LINE_TENANT_LIFF_ID_<ID> 設定・一致確認',
     '  7. 公開＆ワーカー双方の LINE_TENANT_STAFF_USER_IDS_<ID> 設定・一致確認',
   ].join('\n');
@@ -1089,7 +1089,7 @@ export async function checkTenant(
                     id: 'default_richmenu',
                     label: richMenuLabel,
                     status: 'PASS',
-                    reason: `設定済み・URI 型 LIFF URL 確認済み (${richMenuId})`,
+                    reason: `設定済み・URI 型 LIFF URL 確認済み (${richMenuId}, ${areas.length} エリア)`,
                   });
                 }
               } else if (uriLiffIds.length === 0) {
@@ -1113,7 +1113,7 @@ export async function checkTenant(
                   id: 'default_richmenu',
                   label: richMenuLabel,
                   status: 'PASS',
-                  reason: `設定済み・URI 型 LIFF URL 確認済み (${richMenuId})`,
+                  reason: `設定済み・URI 型 LIFF URL 確認済み (${richMenuId}, ${areas.length} エリア)`,
                 });
               }
             }
