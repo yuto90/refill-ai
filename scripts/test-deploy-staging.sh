@@ -1,13 +1,27 @@
 #!/usr/bin/env bash
-# Exercise the release script in a temporary Git repo with fake Terraform and gcloud executables.
+# Exercise the staging release script and workflow invariants with fake Terraform and gcloud executables.
 set -euo pipefail
-release=$(cd "$(dirname "$0")" && pwd)/deploy-staging.sh
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+release="$repo_root/scripts/deploy-staging.sh"
+workflow_file="$repo_root/.github/workflows/deploy-staging.yml"
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 export RUNNER_TEMP="$fixture/tmp" CALLS="$fixture/calls" PATH="$fixture/bin:$PATH"
+export MOCK_STATE_ENV="$fixture/state.env" MOCK_STATE_SECRETS="$fixture/state.secrets"
 export GCP_PROJECT_ID=fixture-project GCP_REGION=asia-northeast1 STAGING_CLOUD_RUN_SERVICE=fixture-service
 export LINE_TASK_QUEUE=fixture-events LINE_WORKER_URL=https://fixture.run.app LINE_TASK_SERVICE_ACCOUNT=dispatcher@fixture.invalid
 mkdir -p "$fixture/bin" "$fixture/repo" "$RUNNER_TEMP"
+
+cat > "$MOCK_STATE_ENV" <<'STATE'
+APP_ENV=staging
+LINE_TENANT_LIFF_ID_SALON_A=2000000000-SalonALiff
+LINE_TENANT_LOGIN_CHANNEL_ID_SALON_A=2000000000
+LINE_TENANT_STAFF_USER_IDS_SALON_A=U_STAFF_A1,U_STAFF_A2
+STATE
+cat > "$MOCK_STATE_SECRETS" <<'STATE'
+LINE_TENANT_ACCESS_TOKEN_SALON_A=line-tenant-access-token-salon-a:3
+LINE_TENANT_ACCESS_TOKEN_SHOP_01=line-tenant-access-token-shop-01:5
+STATE
 
 cat > "$fixture/bin/terraform" <<'MOCK'
 #!/usr/bin/env bash
@@ -26,22 +40,36 @@ cat > "$fixture/bin/gcloud" <<'MOCK'
 set -eu
 [[ "$1 $2 $3" == 'run deploy fixture-service' ]]
 echo deploy >> "$CALLS"
+src=''
+update_env=''
 for arg in "$@"; do
   case "$arg" in
     --source=*) src=${arg#--source=} ;;
-    *allow-unauthenticated*|*invoker-iam-check*) exit 1 ;;
+    --update-env-vars=*) update_env=${arg#--update-env-vars=} ;;
+    --set-env-vars*|--clear-env-vars*|--remove-env-vars*|--set-secrets*|--update-secrets*|--clear-secrets*|--remove-secrets*)
+      echo "Forbidden flag: $arg" >&2
+      exit 1
+      ;;
+    *allow-unauthenticated*|*invoker-iam-check*|*LINE_CHANNEL_SECRET*)
+      echo "Forbidden arg: $arg" >&2
+      exit 1
+      ;;
   esac
 done
-[[ -f "$src/package.json" && ! -e "$src/gha-creds-test.json" && ! -e "$src/.git" ]]
+[[ -n "$src" && -f "$src/package.json" && ! -e "$src/gha-creds-test.json" && ! -e "$src/.git" ]]
 [[ "$*" == *"--region=asia-northeast1"* && "$*" == *"--project=fixture-project"* ]]
 [[ "$*" == *"--service-account=refill-runtime@fixture-project.iam.gserviceaccount.com"* ]]
 [[ "$*" == *"--build-service-account=projects/fixture-project/serviceAccounts/refill-build@fixture-project.iam.gserviceaccount.com"* ]]
-[[ "$*" == *"LINE_TASK_QUEUE=fixture-events,LINE_WORKER_URL=https://fixture.run.app,LINE_TASK_SERVICE_ACCOUNT=dispatcher@fixture.invalid"* ]]
-if [[ -n "${STAGING_LINE_SECRET_VERSION:-}" ]]; then
-  [[ "$*" == *"--update-secrets=LINE_CHANNEL_SECRET=line-channel-secret:$STAGING_LINE_SECRET_VERSION"* ]]
-else
-  [[ "$*" != *"--update-secrets"* ]]
-fi
+expected_env='APP_ENV=staging,GOOGLE_CLOUD_PROJECT=fixture-project,TASKS_REGION=asia-northeast1,LINE_TASK_QUEUE=fixture-events,LINE_WORKER_URL=https://fixture.run.app,LINE_TASK_SERVICE_ACCOUNT=dispatcher@fixture.invalid'
+[[ "$update_env" == "$expected_env" ]]
+# Apply non-destructive --update-env-vars merge to the mock Cloud Run service state.
+IFS=',' read -r -a pairs <<< "$update_env"
+for pair in "${pairs[@]}"; do
+  key=${pair%%=*}
+  grep -v "^${key}=" "$MOCK_STATE_ENV" > "$MOCK_STATE_ENV.tmp" || true
+  printf '%s\n' "$pair" >> "$MOCK_STATE_ENV.tmp"
+  mv "$MOCK_STATE_ENV.tmp" "$MOCK_STATE_ENV"
+done
 [[ "${FAIL_AT:-}" != deploy ]]
 echo fixture-service-00001-abc
 MOCK
@@ -81,7 +109,51 @@ for failure in init apply deploy none; do
   echo "$failure: $expected"
 done
 
-: > "$CALLS"
-if STAGING_LINE_SECRET_VERSION=latest bash "$release"; then exit 1; fi
-[[ ! -s "$CALLS" ]]
-STAGING_LINE_SECRET_VERSION=3 bash "$release"
+# Legacy STAGING_LINE_SECRET_VERSION env var must be ignored (no --update-secrets, no failure on non-numeric value).
+for legacy_ver in latest 3; do
+  : > "$CALLS"
+  STAGING_LINE_SECRET_VERSION="$legacy_ver" bash "$release"
+  [[ "$(paste -sd ' ' "$CALLS")" == 'init apply deploy' ]]
+done
+
+# Verify per-tenant secrets, LIFF IDs, and staff IDs survived all redeployments untouched.
+grep -qx 'LINE_TENANT_LIFF_ID_SALON_A=2000000000-SalonALiff' "$MOCK_STATE_ENV"
+grep -qx 'LINE_TENANT_LOGIN_CHANNEL_ID_SALON_A=2000000000' "$MOCK_STATE_ENV"
+grep -qx 'LINE_TENANT_STAFF_USER_IDS_SALON_A=U_STAFF_A1,U_STAFF_A2' "$MOCK_STATE_ENV"
+grep -qx 'LINE_TENANT_ACCESS_TOKEN_SALON_A=line-tenant-access-token-salon-a:3' "$MOCK_STATE_SECRETS"
+grep -qx 'LINE_TENANT_ACCESS_TOKEN_SHOP_01=line-tenant-access-token-shop-01:5' "$MOCK_STATE_SECRETS"
+
+# Verify deploy-staging.sh and deploy-staging.yml contain no LINE_CHANNEL_SECRET or destructive flags.
+for target in "$release" "$workflow_file"; do
+  if grep -Eq 'STAGING_LINE_SECRET_VERSION|PROD_LINE_SECRET_VERSION|LINE_CHANNEL_SECRET' "$target"; then
+    echo "Unexpected legacy channel secret reference in $target" >&2
+    exit 1
+  fi
+  if grep -Eq -- '--(set|clear|remove)-env-vars|--(set|update|clear|remove)-secrets' "$target"; then
+    echo "Unexpected destructive or secret-mutating gcloud flag in $target" >&2
+    exit 1
+  fi
+  if grep -Eq '/webhook' "$target"; then
+    echo "Unexpected legacy /webhook reference in $target" >&2
+    exit 1
+  fi
+done
+grep -q -- '--update-env-vars=' "$release"
+grep -q 'bash scripts/deploy-staging.sh' "$workflow_file"
+grep -q 'bash scripts/deploy-staging-worker.sh' "$workflow_file"
+grep -q 'bash scripts/check-health.sh' "$workflow_file"
+
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+  python3 - "$workflow_file" <<'PY'
+import sys, yaml
+with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    doc = yaml.safe_load(f)
+triggers = doc.get('on', doc.get(True))
+assert isinstance(triggers, dict), 'workflow triggers must be a mapping'
+assert triggers.get('push', {}).get('branches') == ['staging'], 'push trigger must only target [staging]'
+release_job = doc['jobs']['release']
+assert release_job.get('environment') == 'staging', 'release job must use environment: staging'
+PY
+fi
+
+echo "ALL STAGING DEPLOY TESTS PASSED"

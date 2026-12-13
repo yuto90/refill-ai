@@ -121,8 +121,6 @@ jobs:
 
       - name: Deploy public prod Cloud Run service
         id: deploy
-        env:
-          PROD_LINE_SECRET_VERSION: ${{ vars.PROD_LINE_SECRET_VERSION }}
         run: bash scripts/deploy-prod.sh
 
       - name: Deploy private prod worker from the released image

@@ -29,16 +29,6 @@ done
 app_env="APP_ENV=prod,GOOGLE_CLOUD_PROJECT=$GCP_PROJECT_ID,TASKS_REGION=$GCP_REGION"
 app_env+=",LINE_TASK_QUEUE=$LINE_TASK_QUEUE,LINE_WORKER_URL=$LINE_WORKER_URL,LINE_TASK_SERVICE_ACCOUNT=$LINE_TASK_SERVICE_ACCOUNT"
 
-# A numeric version optionally pins the default channel secret without disturbing per-tenant LINE_TENANT_* secrets.
-set --
-if [[ -n "${PROD_LINE_SECRET_VERSION:-}" ]]; then
-  if [[ ! "$PROD_LINE_SECRET_VERSION" =~ ^[1-9][0-9]*$ ]]; then
-    echo 'PROD_LINE_SECRET_VERSION must be a positive version number.' >&2
-    exit 1
-  fi
-  set -- "--update-secrets=LINE_CHANNEL_SECRET=line-channel-secret:$PROD_LINE_SECRET_VERSION"
-fi
-
 # Stage only committed source. Runner credentials and workspace files never enter the build context.
 source_dir=$(mktemp -d "${RUNNER_TEMP:?}/cloud-run-source.XXXXXXXX")
 trap 'rm -rf "$source_dir"' EXIT
@@ -50,12 +40,12 @@ fi
 
 # Production Terraform apply is managed separately via manual approval flow (see infra/envs/prod/README.md).
 # Public invocation IAM is configured once on the service and survives revision updates.
-# Always use --update-env-vars / --update-secrets to preserve per-tenant secrets and staff env vars.
+# Always use --update-env-vars without touching secrets to preserve per-tenant secrets, LIFF IDs, and staff env vars.
 revision=$(gcloud run deploy "$PROD_CLOUD_RUN_SERVICE" \
   --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --source="$source_dir" \
   --service-account="refill-runtime@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
   --build-service-account="projects/${GCP_PROJECT_ID}/serviceAccounts/refill-build@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
-  --update-env-vars="$app_env" "$@" --quiet --format='value(status.latestCreatedRevisionName)')
+  --update-env-vars="$app_env" --quiet --format='value(status.latestCreatedRevisionName)')
 [[ "$revision" == "$PROD_CLOUD_RUN_SERVICE"-* && "$revision" =~ ^[a-z0-9-]+$ ]] || {
   echo "Cloud Run returned an invalid public prod revision name" >&2
   exit 1
