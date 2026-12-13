@@ -3,6 +3,7 @@ set -euo pipefail
 set +x
 
 readonly TENANT_ID_REGEX='^[a-z][a-z0-9-]{0,47}$'
+readonly LIFF_ID_REGEX='^[0-9]{1,32}-[A-Za-z0-9]{1,64}$'
 readonly STAFF_ID_REGEX='^[A-Za-z0-9_-]{1,128}$'
 readonly MAX_STAFF_IDS=5
 
@@ -10,42 +11,43 @@ usage() {
   cat <<'EOF'
 使い方:
   scripts/onboard-tenant.sh [--env staging|prod] [--project <ID>] [--region <REGION>] \
-    [--public-service <NAME>] [--worker-service <NAME>] <店舗ID> [--staff-ids '<ID1>,<ID2>']
+    [--public-service <NAME>] [--worker-service <NAME>] --liff-id <LIFF_ID> <店舗ID> [--staff-ids '<ID1>,<ID2>']
   scripts/onboard-tenant.sh [--env staging|prod] [--project <ID>] [--region <REGION>] \
-    [--worker-service <NAME>] <店舗ID> --staff-ids-only --staff-ids '<ID1>,<ID2>'
+    [--public-service <NAME>] [--worker-service <NAME>] <店舗ID> --staff-ids-only --staff-ids '<ID1>,<ID2>'
   scripts/onboard-tenant.sh -h | --help
 
 引数・オプション:
   <店舗ID>                必須。小文字英字で始まる 48 文字以内の英小文字・数字・ハイフン（default は不可）
+  --liff-id <LIFF_ID>     フル実行時は必須。LINE LIFF ID（例: 2000000000-AbCdEfGh）
   --env <staging|prod>    任意。対象環境（既定: staging。本番は --env prod を明示指定）
   --project <ID>          任意。対象の GCP プロジェクト ID（環境変数より優先）
   --region <REGION>       任意。Cloud Run のリージョン（既定: asia-northeast1）
-  --public-service <NAME> 任意。公開 Webhook の Cloud Run サービス名（環境変数より優先）
+  --public-service <NAME> 任意。公開 LIFF / API の Cloud Run サービス名（環境変数より優先）
   --worker-service <NAME> 任意。非公開ワーカーの Cloud Run サービス名（環境変数より優先）
-  --staff-ids '<ID,...>'  任意。非公開ワーカーに登録するスタッフの LINE ユーザー ID（カンマ区切り、最大 5 名）
-  --staff-ids-only        任意。スタッフ ID の環境変数のみ更新する（Secret Manager / 公開サービス / LINE API は更新しない）
+  --staff-ids '<ID,...>'  任意。公開サービス・非公開ワーカー双方に登録するスタッフの LINE ユーザー ID（カンマ区切り、最大 5 名）
+  --staff-ids-only        任意。スタッフ ID の環境変数のみを公開サービス・非公開ワーカー双方で更新する（Secret Manager / LIFF ID は更新しない）
   -h, --help              ヘルプを表示
 
 環境変数（--env staging / 既定）:
   STAGING_GCP_PROJECT_ID / GCP_PROJECT_ID  必須。対象の GCP プロジェクト ID
-  STAGING_CLOUD_RUN_SERVICE                フル実行時は必須。公開 Webhook の Cloud Run サービス名
+  STAGING_CLOUD_RUN_SERVICE                必須。公開 LIFF / API の Cloud Run サービス名
   STAGING_WORKER_SERVICE                   任意。非公開ワーカーの Cloud Run サービス名（既定: refill-staging-smoke）
   STAGING_BASE_URL / PUBLIC_SERVICE_URL    任意。公開サービス URL（未設定時は gcloud から取得）
 
 環境変数（--env prod）:
   PROD_GCP_PROJECT_ID / GCP_PROJECT_ID     必須。本番 GCP プロジェクト ID（staging 環境変数が併用されている場合は PROD_GCP_PROJECT_ID または --project 必須）
-  PROD_CLOUD_RUN_SERVICE                   フル実行時は必須。本番公開 Webhook の Cloud Run サービス名（staging 変数へフォールバックしません）
+  PROD_CLOUD_RUN_SERVICE                   必須。本番公開 LIFF / API の Cloud Run サービス名（staging 変数へフォールバックしません）
   PROD_WORKER_SERVICE                      必須。本番非公開ワーカーの Cloud Run サービス名（既定値なし）
   PROD_BASE_URL                            任意。本番公開サービス URL（未設定時は gcloud から取得）
 
 共通環境変数:
   GCP_REGION                  任意。Cloud Run のリージョン（既定: asia-northeast1）
   GCP_SECRET_LOCATION         任意。Secret Manager のレプリカリージョン（既定: asia-northeast1）
-  LINE_API_BASE_URL           任意。LINE API ベース URL（既定: https://api.line.me）
 
 機密情報の入力:
-  チャネルシークレットとチャネルアクセストークン（長期）は引数では受け取りません。
-  対話端末では非表示プロンプトから、非対話実行では標準入力の 1 行目・2 行目から読み込みます。
+  Push 通知用のチャネルアクセストークン（長期）は引数では受け取りません。
+  対話端末では非表示プロンプトから、非対話実行では標準入力の 1 行目から読み込みます。
+  LIFF 駆動構成ではチャネルシークレットの登録および LINE Webhook URL の設定は不要です。
 EOF
 }
 
@@ -67,7 +69,7 @@ validate_secret_input() {
   if [[ -z "$value" ]]; then
     die "${label}が空です。"
   fi
-  # Disallow whitespace, control characters, quotes, and backslashes to keep curl config and Secret Manager clean.
+  # Disallow whitespace, control characters, quotes, and backslashes to keep Secret Manager payloads clean.
   if [[ "$value" =~ [[:space:][:cntrl:]\"\\] ]]; then
     die "${label}に使用できない文字（空白・制御文字・引用符・バックスラッシュ）が含まれています。"
   fi
@@ -92,6 +94,8 @@ assert_no_cross_env_name() {
 }
 
 TENANT_ID=''
+LIFF_ID_RAW=''
+HAS_LIFF_ID=0
 STAFF_IDS_RAW=''
 HAS_STAFF_IDS=0
 STAFF_IDS_ONLY=0
@@ -109,7 +113,7 @@ while (( $# > 0 )); do
       exit 0
       ;;
     --secret|--secret=*|--channel-secret|--channel-secret=*|--token|--token=*|--access-token|--access-token=*|-s|-t)
-      die 'チャネルシークレットおよびアクセストークンはコマンド引数で指定できません。非表示の対話入力または標準入力から渡してください。'
+      die 'アクセストークンやシークレットはコマンド引数で指定できません。Push 用アクセストークンは非表示の対話入力または標準入力から渡してください（チャネルシークレットは LIFF 構成では不要です）。'
       ;;
     --env)
       (( $# >= 2 )) || die '--env には staging または prod を指定してください。'
@@ -158,6 +162,17 @@ while (( $# > 0 )); do
       CLI_WORKER_SERVICE=${1#--worker-service=}
       shift
       ;;
+    --liff-id)
+      (( $# >= 2 )) || die '--liff-id には LIFF ID を指定してください。'
+      LIFF_ID_RAW=$2
+      HAS_LIFF_ID=1
+      shift 2
+      ;;
+    --liff-id=*)
+      LIFF_ID_RAW=${1#--liff-id=}
+      HAS_LIFF_ID=1
+      shift
+      ;;
     --staff-ids-only)
       STAFF_IDS_ONLY=1
       shift
@@ -191,7 +206,7 @@ if [[ "$TARGET_ENV" != 'staging' && "$TARGET_ENV" != 'prod' ]]; then
 fi
 
 if [[ -z "$TENANT_ID" ]]; then
-  die '店舗 ID を指定してください（例: scripts/onboard-tenant.sh demo-salon）。'
+  die '店舗 ID を指定してください（例: scripts/onboard-tenant.sh --liff-id 2000000000-AbCdEfGh demo-salon）。'
 fi
 
 if [[ "$TENANT_ID" == 'default' ]]; then
@@ -202,8 +217,25 @@ if [[ ! "$TENANT_ID" =~ $TENANT_ID_REGEX ]]; then
   die '店舗 ID が不正です。小文字英字で始まる 48 文字以内の英小文字・数字・ハイフンを指定してください。'
 fi
 
-if (( STAFF_IDS_ONLY == 1 && HAS_STAFF_IDS == 0 )); then
-  die '--staff-ids-only を使用する場合は --staff-ids を指定してください。'
+if (( STAFF_IDS_ONLY == 1 )); then
+  if (( HAS_STAFF_IDS == 0 )); then
+    die '--staff-ids-only を使用する場合は --staff-ids を指定してください。'
+  fi
+  if (( HAS_LIFF_ID == 1 )); then
+    die '--staff-ids-only と --liff-id は併用できません。'
+  fi
+else
+  if (( HAS_LIFF_ID == 0 )); then
+    die '--liff-id <LIFF_ID> を指定してください（例: --liff-id 2000000000-AbCdEfGh）。'
+  fi
+fi
+
+LIFF_ID=''
+if (( HAS_LIFF_ID == 1 )); then
+  LIFF_ID=$(trim "$LIFF_ID_RAW")
+  if [[ ! "$LIFF_ID" =~ $LIFF_ID_REGEX ]]; then
+    die '--liff-id の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。'
+  fi
 fi
 
 NORMALIZED_STAFF_IDS=''
@@ -251,16 +283,14 @@ if (( HAS_STAFF_IDS == 1 )); then
   unset trimmed_raw raw_staff_entries unique_staff_ids entry trimmed duplicate existing old_ifs
 fi
 
-channel_secret=''
 access_token=''
 cleanup() {
-  unset channel_secret access_token NORMALIZED_STAFF_IDS STAFF_IDS_RAW
+  unset access_token NORMALIZED_STAFF_IDS STAFF_IDS_RAW
 }
 trap cleanup EXIT
 
 GCP_REGION="${CLI_REGION:-${GCP_REGION:-asia-northeast1}}"
 GCP_SECRET_LOCATION="${GCP_SECRET_LOCATION:-asia-northeast1}"
-LINE_API_BASE_URL="${LINE_API_BASE_URL:-https://api.line.me}"
 
 has_prod_env_vars=0
 if [[ -n "${PROD_GCP_PROJECT_ID:-}" || -n "${PROD_CLOUD_RUN_SERVICE:-}" || -n "${PROD_WORKER_SERVICE:-}" || -n "${PROD_BASE_URL:-}" ]]; then
@@ -291,19 +321,19 @@ fi
 
 if [[ "$TARGET_ENV" == 'prod' ]]; then
   [[ -n "$GCP_PROJECT_ID" ]] || die '本番環境 (--env prod) では --project または環境変数 PROD_GCP_PROJECT_ID / GCP_PROJECT_ID を設定してください。'
+  [[ -n "$PUBLIC_SERVICE" ]] || die '本番環境 (--env prod) では --public-service または環境変数 PROD_CLOUD_RUN_SERVICE を明示指定してください。'
   [[ -n "$WORKER_SERVICE" ]] || die '本番環境 (--env prod) では --worker-service または環境変数 PROD_WORKER_SERVICE を明示指定してください。'
 else
   [[ -n "$GCP_PROJECT_ID" ]] || die '環境変数 GCP_PROJECT_ID（または --project）を設定してください。'
+  [[ -n "$PUBLIC_SERVICE" ]] || die '環境変数 STAGING_CLOUD_RUN_SERVICE（または --public-service）を設定してください。'
   [[ -n "$WORKER_SERVICE" ]] || die '環境変数 STAGING_WORKER_SERVICE（または --worker-service）を設定してください。'
 fi
 [[ -n "$GCP_REGION" ]] || die '環境変数 GCP_REGION（または --region）を設定してください。'
 
 assert_no_cross_env_name "$TARGET_ENV" 'GCP プロジェクト ID' "$GCP_PROJECT_ID"
+assert_no_cross_env_name "$TARGET_ENV" '公開サービス名' "$PUBLIC_SERVICE"
 assert_no_cross_env_name "$TARGET_ENV" '非公開ワーカーサービス名' "$WORKER_SERVICE"
-if [[ -n "$PUBLIC_SERVICE" ]]; then
-  assert_no_cross_env_name "$TARGET_ENV" '公開サービス名' "$PUBLIC_SERVICE"
-fi
-if [[ -n "$PUBLIC_SERVICE" && "$PUBLIC_SERVICE" == "$WORKER_SERVICE" ]]; then
+if [[ "$PUBLIC_SERVICE" == "$WORKER_SERVICE" ]]; then
   die '誤爆防止: 公開サービス名と非公開ワーカーサービス名に同じ値は指定できません。'
 fi
 if [[ -n "$PUBLIC_URL" ]]; then
@@ -311,13 +341,18 @@ if [[ -n "$PUBLIC_URL" ]]; then
 fi
 
 TENANT_UPPER=$(printf '%s' "$TENANT_ID" | tr '[:lower:]-' '[:upper:]_')
-SECRET_ENV_VAR="LINE_TENANT_SECRET_${TENANT_UPPER}"
 TOKEN_ENV_VAR="LINE_TENANT_ACCESS_TOKEN_${TENANT_UPPER}"
+LIFF_ID_ENV_VAR="LINE_TENANT_LIFF_ID_${TENANT_UPPER}"
 STAFF_ENV_VAR="LINE_TENANT_STAFF_USER_IDS_${TENANT_UPPER}"
-SECRET_NAME="line-tenant-secret-${TENANT_ID}"
 TOKEN_SECRET_NAME="line-tenant-access-token-${TENANT_ID}"
 
 if (( STAFF_IDS_ONLY == 1 )); then
+  gcloud run services update "$PUBLIC_SERVICE" \
+    --project="$GCP_PROJECT_ID" \
+    --region="$GCP_REGION" \
+    --update-env-vars="^|^${STAFF_ENV_VAR}=${NORMALIZED_STAFF_IDS}" \
+    --quiet </dev/null >/dev/null
+
   gcloud run services update "$WORKER_SERVICE" \
     --project="$GCP_PROJECT_ID" \
     --region="$GCP_REGION" \
@@ -325,7 +360,7 @@ if (( STAFF_IDS_ONLY == 1 )); then
     --quiet </dev/null >/dev/null
 
   if [[ "$TARGET_ENV" == 'prod' ]]; then
-    next_check_cmd="node scripts/check-tenant.mjs --env prod --project ${GCP_PROJECT_ID} --worker-service ${WORKER_SERVICE} ${TENANT_ID}"
+    next_check_cmd="node scripts/check-tenant.mjs --env prod --project ${GCP_PROJECT_ID} --public-service ${PUBLIC_SERVICE} --worker-service ${WORKER_SERVICE} ${TENANT_ID}"
   else
     next_check_cmd="node scripts/check-tenant.mjs ${TENANT_ID}"
   fi
@@ -335,7 +370,8 @@ if (( STAFF_IDS_ONLY == 1 )); then
   対象環境: ${TARGET_ENV}
   GCP プロジェクト: ${GCP_PROJECT_ID}
   店舗 ID: ${TENANT_ID}
-  対象ワーカー: ${WORKER_SERVICE} (${GCP_REGION})
+  公開サービス: ${PUBLIC_SERVICE} (${GCP_REGION})
+  非公開ワーカー: ${WORKER_SERVICE} (${GCP_REGION})
   更新した環境変数: ${STAFF_ENV_VAR}（登録件数: ${STAFF_COUNT} 名）
 
 次の手順:
@@ -343,12 +379,6 @@ if (( STAFF_IDS_ONLY == 1 )); then
     ${next_check_cmd}
 EOF
   exit 0
-fi
-
-if [[ "$TARGET_ENV" == 'prod' ]]; then
-  [[ -n "$PUBLIC_SERVICE" ]] || die '本番環境 (--env prod) では --public-service または環境変数 PROD_CLOUD_RUN_SERVICE を明示指定してください。'
-else
-  [[ -n "$PUBLIC_SERVICE" ]] || die '環境変数 STAGING_CLOUD_RUN_SERVICE（または --public-service）を設定してください。'
 fi
 
 if [[ -z "$PUBLIC_URL" ]]; then
@@ -382,21 +412,14 @@ fi
 [[ -n "$WORKER_SA" ]] || die "非公開ワーカー (${WORKER_SERVICE}) の実行サービスアカウントを取得できませんでした。"
 
 if [[ -t 0 ]]; then
-  printf 'チャネルシークレットを入力してください（非表示）: ' >&2
-  IFS= read -r -s channel_secret || true
-  printf '\n' >&2
-  printf 'チャネルアクセストークン（長期）を入力してください（非表示）: ' >&2
+  printf 'チャネルアクセストークン（長期・Push 通知用）を入力してください（非表示）: ' >&2
   IFS= read -r -s access_token || true
   printf '\n' >&2
 else
-  IFS= read -r channel_secret || true
   IFS= read -r access_token || true
 fi
 
-channel_secret="${channel_secret%$'\r'}"
 access_token="${access_token%$'\r'}"
-
-validate_secret_input 'チャネルシークレット' "$channel_secret"
 validate_secret_input 'チャネルアクセストークン' "$access_token"
 
 ensure_secret() {
@@ -425,59 +448,48 @@ add_secret_version() {
   printf '%s' "$version"
 }
 
-ensure_secret "$SECRET_NAME"
-secret_version=$(add_secret_version "$SECRET_NAME" "$channel_secret")
-
 ensure_secret "$TOKEN_SECRET_NAME"
 token_version=$(add_secret_version "$TOKEN_SECRET_NAME" "$access_token")
 
-gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
+gcloud secrets add-iam-policy-binding "$TOKEN_SECRET_NAME" \
   --project="$GCP_PROJECT_ID" \
   --member="serviceAccount:${PUBLIC_SA}" \
   --role='roles/secretmanager.secretAccessor' \
   --quiet </dev/null >/dev/null
 
-gcloud secrets add-iam-policy-binding "$TOKEN_SECRET_NAME" \
-  --project="$GCP_PROJECT_ID" \
-  --member="serviceAccount:${WORKER_SA}" \
-  --role='roles/secretmanager.secretAccessor' \
-  --quiet </dev/null >/dev/null
+if [[ "$WORKER_SA" != "$PUBLIC_SA" ]]; then
+  gcloud secrets add-iam-policy-binding "$TOKEN_SECRET_NAME" \
+    --project="$GCP_PROJECT_ID" \
+    --member="serviceAccount:${WORKER_SA}" \
+    --role='roles/secretmanager.secretAccessor' \
+    --quiet </dev/null >/dev/null
+fi
+
+env_vars_arg="^|^${LIFF_ID_ENV_VAR}=${LIFF_ID}"
+if (( HAS_STAFF_IDS == 1 )); then
+  env_vars_arg+="|${STAFF_ENV_VAR}=${NORMALIZED_STAFF_IDS}"
+fi
 
 gcloud run services update "$PUBLIC_SERVICE" \
   --project="$GCP_PROJECT_ID" \
   --region="$GCP_REGION" \
-  --update-secrets="${SECRET_ENV_VAR}=${SECRET_NAME}:${secret_version}" \
+  --update-secrets="${TOKEN_ENV_VAR}=${TOKEN_SECRET_NAME}:${token_version}" \
+  --update-env-vars="$env_vars_arg" \
   --quiet </dev/null >/dev/null
 
-worker_update_args=(
-  --project="$GCP_PROJECT_ID"
-  --region="$GCP_REGION"
-  --update-secrets="${TOKEN_ENV_VAR}=${TOKEN_SECRET_NAME}:${token_version}"
-  --quiet
-)
-if (( HAS_STAFF_IDS == 1 )); then
-  worker_update_args+=(--update-env-vars="^|^${STAFF_ENV_VAR}=${NORMALIZED_STAFF_IDS}")
-fi
-gcloud run services update "$WORKER_SERVICE" "${worker_update_args[@]}" </dev/null >/dev/null
+gcloud run services update "$WORKER_SERVICE" \
+  --project="$GCP_PROJECT_ID" \
+  --region="$GCP_REGION" \
+  --update-secrets="${TOKEN_ENV_VAR}=${TOKEN_SECRET_NAME}:${token_version}" \
+  --update-env-vars="$env_vars_arg" \
+  --quiet </dev/null >/dev/null
 
-WEBHOOK_URL="${PUBLIC_URL}/webhook/line/${TENANT_ID}"
-webhook_payload="{\"endpoint\":\"${WEBHOOK_URL}\"}"
-http_status=$(printf 'header = "Authorization: Bearer %s"\n' "$access_token" | \
-  curl --silent --show-error --connect-timeout 10 --max-time 20 \
-    --output /dev/null --write-out '%{http_code}' \
-    --request PUT \
-    --header 'Content-Type: application/json' \
-    --data "$webhook_payload" \
-    --config - \
-    "${LINE_API_BASE_URL%/}/v2/bot/channel/webhook/endpoint")
-
-if [[ "$http_status" != '200' ]]; then
-  die "LINE Webhook URL の設定に失敗しました (HTTP ${http_status})。"
-fi
+LIFF_ENDPOINT_URL="${PUBLIC_URL}/liff/${TENANT_ID}"
+LIFF_URL="https://liff.line.me/${LIFF_ID}"
 
 if [[ "$TARGET_ENV" == 'prod' ]]; then
   next_check_cmd="node scripts/check-tenant.mjs --env prod --project ${GCP_PROJECT_ID} --public-service ${PUBLIC_SERVICE} --worker-service ${WORKER_SERVICE} ${TENANT_ID}"
-  next_staff_cmd="bash scripts/onboard-tenant.sh --env prod --project ${GCP_PROJECT_ID} --worker-service ${WORKER_SERVICE} ${TENANT_ID} --staff-ids-only --staff-ids '<ID1>,<ID2>'"
+  next_staff_cmd="bash scripts/onboard-tenant.sh --env prod --project ${GCP_PROJECT_ID} --public-service ${PUBLIC_SERVICE} --worker-service ${WORKER_SERVICE} ${TENANT_ID} --staff-ids-only --staff-ids '<ID1>,<ID2>'"
 else
   next_check_cmd="node scripts/check-tenant.mjs ${TENANT_ID}"
   next_staff_cmd="bash scripts/onboard-tenant.sh ${TENANT_ID} --staff-ids-only --staff-ids '<ID1>,<ID2>'"
@@ -488,28 +500,29 @@ cat <<EOF
   対象環境: ${TARGET_ENV}
   GCP プロジェクト: ${GCP_PROJECT_ID}
   店舗 ID: ${TENANT_ID}
-  公開サービス: ${PUBLIC_SERVICE} (${SECRET_ENV_VAR} -> ${SECRET_NAME}:${secret_version})
-  非公開ワーカー: ${WORKER_SERVICE} (${TOKEN_ENV_VAR} -> ${TOKEN_SECRET_NAME}:${token_version})
+  LIFF ID: ${LIFF_ID} (${LIFF_ID_ENV_VAR})
+  LIFF エンドポイント URL: ${LIFF_ENDPOINT_URL}
+  LIFF URL: ${LIFF_URL}
+  公開サービス: ${PUBLIC_SERVICE} (${TOKEN_ENV_VAR} -> ${TOKEN_SECRET_NAME}:${token_version}, ${LIFF_ID_ENV_VAR})
+  非公開ワーカー: ${WORKER_SERVICE} (${TOKEN_ENV_VAR} -> ${TOKEN_SECRET_NAME}:${token_version}, ${LIFF_ID_ENV_VAR})
 EOF
 if (( HAS_STAFF_IDS == 1 )); then
-  printf '  スタッフ ID: %s（登録件数: %d 名）\n' "$STAFF_ENV_VAR" "$STAFF_COUNT"
+  printf '  スタッフ ID: %s（公開・ワーカー双方に登録、件数: %d 名）\n' "$STAFF_ENV_VAR" "$STAFF_COUNT"
 else
-  printf '  スタッフ ID: 未設定（後から --staff-ids-only で登録できます）\n'
+  printf '  スタッフ ID: 未設定（後から --staff-ids-only で公開・ワーカー双方へ登録できます）\n'
 fi
 
 cat <<EOF
-  Webhook URL: ${WEBHOOK_URL}
 
 次の手順:
-  1. LINE Developers コンソールで以下を手動確認してください:
-     - Messaging API 設定の「Webhook の利用 (Use webhook)」がオンになっていること
-     - 「応答メッセージ」がオフになっていること（推奨）
-  2. リッチメニューを登録してください:
+  1. LINE Developers コンソールの LIFF アプリ設定を確認してください:
+     - Endpoint URL が ${LIFF_ENDPOINT_URL} になっていること
+     - Scope に openid / profile が含まれていること（既存の Webhook や Lステップ等の設定は変更不要です）
+  2. リッチメニューを登録する場合（任意。既存リッチメニューや URL 導線を使う場合は不要です）:
      ${TOKEN_ENV_VAR}=\$(gcloud secrets versions access ${token_version} --secret=${TOKEN_SECRET_NAME} --project=${GCP_PROJECT_ID}) \\
-       node scripts/setup-richmenu.mjs --tenant ${TENANT_ID} --store-name '<店舗名>'
+       node scripts/setup-richmenu.mjs --tenant ${TENANT_ID} --liff-id ${LIFF_ID} --store-name '<店舗名>'
   3. 疎通確認を実行してください:
      ${next_check_cmd}
   4. スタッフ ID を後から登録・更新する場合:
-     公式 LINE に「スタッフID」と送信して ID を取得し、次を実行してください:
      ${next_staff_cmd}
 EOF
