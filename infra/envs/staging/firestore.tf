@@ -8,25 +8,9 @@ resource "google_firestore_database" "default" {
   }
 }
 
-resource "google_firestore_field" "webhook_events_ttl" {
-  database   = google_firestore_database.default.name
-  collection = "webhookEvents"
-  field      = "expiresAt"
-
-  ttl_config {}
-}
-
 resource "google_firestore_field" "applications_ttl" {
   database   = google_firestore_database.default.name
   collection = "applications"
-  field      = "expiresAt"
-
-  ttl_config {}
-}
-
-resource "google_firestore_field" "conversation_states_ttl" {
-  database   = google_firestore_database.default.name
-  collection = "conversationStates"
   field      = "expiresAt"
 
   ttl_config {}
