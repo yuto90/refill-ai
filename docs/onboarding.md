@@ -1,6 +1,8 @@
-# 新店舗の導入手順（staging / prod オンボーディング・本番運用）
+# 新店舗の導入手順（LIFF 駆動・staging / prod オンボーディング・本番運用）
 
-新しい店舗の公式 LINE アカウントを refill-ai（staging または prod）へ接続し、キャンセル待ち受付・スタッフ管理・疎通確認まで完了させる手順です。
+新しい店舗の公式 LINE アカウントを refill-ai（staging または prod）へ接続し、LIFF 画面の開通・スタッフ登録・疎通確認まで完了させる手順です。
+
+refill-ai は **Webhook を使わない純粋な「LIFF 駆動（LIFF Web 画面 ＋ 公式 LINE の Push 送信のみ）」** 構成です。お店の予約台帳にも、既存公式 LINE の Webhook・Lステップ等の外部ツール・手動チャット・自動応答にも一切干渉せず、**既存公式 LINE のリッチメニューや案内導線に LIFF URL を 1 つ置くだけ**で後付け導入できます（専用リッチメニューの登録は任意です）。
 
 > 本手順書では機密値・実在のユーザー ID・個人情報を記載せず、すべて `<...>` 形式のプレースホルダで表記しています。実際の値は実行する端末上で入力・設定してください。
 
@@ -8,34 +10,38 @@
 
 ## 1. 事前準備
 
-### 1-1. 店舗 ID の決め方
+### 1-1. 店舗 ID の決め方と命名規則
 
 店舗 ID は以下の規則に従います（`src/data/types.ts`・`scripts/onboard-tenant.sh`・`scripts/check-tenant.mjs` 共通）。
 
 - **形式**: 小文字英字で始まる **48 文字以内** の英小文字・数字・ハイフン（`^[a-z][a-z0-9-]{0,47}$`）
-- **使用不可**: `default`（既存テストチャネル専用の予約 ID のため、`scripts/onboard-tenant.sh` では拒否されます）
+- **使用不可**: `default`（予約 ID のため、`scripts/onboard-tenant.sh` では拒否されます）
 - **命名例**: `demo-salon`、`salon-a`、`shop-01-tokyo`
 
-店舗 ID を `<店舗ID>` とすると、各リソース名・環境変数名は次のように自動決定されます（例: `demo-salon` の場合、大文字＋アンダースコア変換後は `DEMO_SALON`）。
+店舗 ID を `<店舗ID>` とすると、各 URL・リソース名・環境変数名は次のように決まります（例: `demo-salon` の場合、大文字＋アンダースコア変換後は `DEMO_SALON`）。
 
 | 項目 | 命名規則 | `demo-salon` の例 |
 | --- | --- | --- |
-| Webhook パス | `/webhook/line/<店舗ID>` | `/webhook/line/demo-salon` |
-| Secret Manager（チャネルシークレット） | `line-tenant-secret-<店舗ID>` | `line-tenant-secret-demo-salon` |
-| Secret Manager（アクセストークン） | `line-tenant-access-token-<店舗ID>` | `line-tenant-access-token-demo-salon` |
-| 公開サービス環境変数（Secret 参照） | `LINE_TENANT_SECRET_<ID大文字・_>` | `LINE_TENANT_SECRET_DEMO_SALON` |
-| 非公開ワーカー環境変数（Secret 参照） | `LINE_TENANT_ACCESS_TOKEN_<ID大文字・_>` | `LINE_TENANT_ACCESS_TOKEN_DEMO_SALON` |
-| 非公開ワーカー環境変数（スタッフ ID） | `LINE_TENANT_STAFF_USER_IDS_<ID大文字・_>` | `LINE_TENANT_STAFF_USER_IDS_DEMO_SALON` |
+| LIFF Endpoint URL | `https://<PUBLIC_URL>/liff/<店舗ID>` | `https://<PUBLIC_URL>/liff/demo-salon` |
+| お客さま用 LIFF URL（登録） | `https://liff.line.me/<LIFF_ID>?tab=register` | `https://liff.line.me/<LIFF_ID>?tab=register` |
+| お客さま用 LIFF URL（確認・解除） | `https://liff.line.me/<LIFF_ID>?tab=manage` | `https://liff.line.me/<LIFF_ID>?tab=manage` |
+| スタッフ管理 LIFF URL | `https://liff.line.me/<LIFF_ID>?view=admin` | `https://liff.line.me/<LIFF_ID>?view=admin` |
+| Secret Manager（Push 用長期アクセストークン） | `line-tenant-access-token-<店舗ID>` | `line-tenant-access-token-demo-salon` |
+| 公開＆ワーカー共通 Secret 参照（トークン） | `LINE_TENANT_ACCESS_TOKEN_<ID大文字・_>` | `LINE_TENANT_ACCESS_TOKEN_DEMO_SALON` |
+| 公開＆ワーカー共通環境変数（LIFF ID） | `LINE_TENANT_LIFF_ID_<ID大文字・_>` | `LINE_TENANT_LIFF_ID_DEMO_SALON` |
+| 公開＆ワーカー共通環境変数（スタッフ ID） | `LINE_TENANT_STAFF_USER_IDS_<ID大文字・_>` | `LINE_TENANT_STAFF_USER_IDS_DEMO_SALON` |
+
+> 補足: LINE ログインチャネル ID は通常 `LINE_TENANT_LIFF_ID_<ID>` のハイフン前数値部分から自動で解決されます。例外的に別指定が必要な場合のみ `LINE_TENANT_LOGIN_CHANNEL_ID_<ID大文字・_>` を設定できます。
 
 ### 1-2. 必要なツール・権限と環境変数
 
 作業端末に以下を用意してください。
 
 - **Node.js 22.x**、`bash`、`curl`、`gcloud` CLI
-- リポジトリの依存パッケージ（`scripts/setup-richmenu.mjs` が画像生成パッケージを使用します）
+- リポジトリの依存パッケージ（任意の `scripts/setup-richmenu.mjs` が画像生成パッケージを使用します）
 - **GCP 権限**（対象環境のプロジェクト上）:
   - Secret Manager: シークレットの作成・バージョン追加・IAM ポリシー設定・バージョン読み取り
-  - Cloud Run: 公開 Webhook サービスおよび非公開ワーカーの参照（`describe`）・更新（`update`）
+  - Cloud Run: 公開サービスおよび非公開ワーカーの参照（`describe`）・更新（`update`）
 
 最初に依存インストールおよび `gcloud` ログインを行い、対象環境（staging または prod）のシェル変数を設定します。
 
@@ -59,6 +65,12 @@ export GCP_SECRET_LOCATION='asia-northeast1'
 export STAGING_CLOUD_RUN_SERVICE='<STAGING_CLOUD_RUN_SERVICE>'
 export STAGING_WORKER_SERVICE='refill-staging-smoke'
 export TENANT_ID='demo-salon'
+
+# 4. 手順 2 の LIFF Endpoint URL に使う公開サービス URL を確認
+gcloud run services describe "$STAGING_CLOUD_RUN_SERVICE" \
+  --project="$STAGING_GCP_PROJECT_ID" \
+  --region="$GCP_REGION" \
+  --format='value(status.url)'
 ```
 
 #### prod 環境の変数設定例
@@ -79,47 +91,75 @@ export GCP_SECRET_LOCATION='asia-northeast1'
 export PROD_CLOUD_RUN_SERVICE='<PROD_CLOUD_RUN_SERVICE>'
 export PROD_WORKER_SERVICE='<PROD_WORKER_SERVICE>'
 export TENANT_ID='<店舗ID>'
+
+# 4. 手順 2 の LIFF Endpoint URL に使う公開サービス URL を確認
+gcloud run services describe "$PROD_CLOUD_RUN_SERVICE" \
+  --project="$PROD_GCP_PROJECT_ID" \
+  --region="$GCP_REGION" \
+  --format='value(status.url)'
 ```
 
 > ヒント: GitHub リポジトリの `staging` / `prod` Environment へ参照権限がある場合は、`gh variable list --repo yuto90/refill-ai --env staging`（または `--env prod`）でプロジェクト ID・リージョン・サービス名の設定を確認できます。
 
 ---
 
-## 2. LINE 側のアカウント作成と鍵の発行
+## 2. LINE Developers のセットアップ
 
-1. **LINE 公式アカウントの作成**
-   - [LINE Official Account Manager](https://manager.line.biz/) にログインし、対象店舗の LINE 公式アカウントを作成します。
-2. **Messaging API の有効化**
-   - LINE Official Account Manager の対象アカウント画面で **「設定」→「Messaging API」** を開き、**「Messaging API を利用する」** をクリックしてプロバイダーを選択（または新規作成）します。
-3. **チャネルシークレットの確認**
-   - [LINE Developers コンソール](https://developers.line.biz/console/) を開き、対象プロバイダー配下の Messaging API チャネルを選択します。
-   - **「チャネル基本設定（Basic settings）」** タブの **「チャネルシークレット（Channel secret）」** を控えます。
-4. **チャネルアクセストークン（長期）の発行**
-   - 同じチャネルの **「Messaging API 設定（Messaging API）」** タブを開き、画面下部の **「チャネルアクセストークン（長期）」** で **「発行（Issue）」** をクリックしてトークンを控えます。
+以下の 3 ステップで、Push 送信用の長期アクセストークンと LIFF アプリを用意します。
 
-> **staging で既存のテスト公式 LINE アカウントを `<店舗ID>`（例: `demo-salon`）で登録し直す場合の注意**
->
-> - 既存のテスト公式 LINE アカウントを、本番と同じ `/webhook/line/<店舗ID>` 形式で staging に登録し直しても問題ありません。
-> - 手順 3 で `scripts/onboard-tenant.sh` を実行すると、LINE 側の Webhook URL が `https://<PUBLIC_URL>/webhook/line/<店舗ID>` へ切り替わります。
-> - 既存テストチャネル用の `default` 側設定（`LINE_CHANNEL_SECRET`・`line-channel-secret`・`/webhook/line`・`/webhook/line/default`、および GitHub の `STAGING_LINE_SECRET_VERSION`）は別管理のため競合しません。`default` 側の設定は削除せずそのままでかまいません。
+### 2-1. 公式アカウント（Messaging API チャネル）の長期アクセストークン発行
+
+1. [LINE Official Account Manager](https://manager.line.biz/) にログインし、対象店舗の LINE 公式アカウントを作成（または既存アカウントを選択）します。
+2. 対象アカウントの **「設定」→「Messaging API」** で Messaging API を有効化し、紐づく **プロバイダー名** を控えます（Lステップ等で既に有効化済みの場合は、そのままのプロバイダーを使います）。
+3. [LINE Developers コンソール](https://developers.line.biz/console/) を開き、対象プロバイダー配下の Messaging API チャネルを選択します。
+4. **「Messaging API 設定（Messaging API）」** タブ下部の **「チャネルアクセストークン（長期）」** で **「発行（Issue）」** をクリックし、発行されたトークンを控えます。
+
+> **重要（既存公式 LINE に干渉しません）**
+> - **Webhook URL の設定・オン/オフ変更・応答設定の変更・チャネルシークレットの登録はすべて不要です。**
+> - 既存の公式 LINE で運用している外部ツールの Webhook、Lステップ、自動応答、手動チャットはそのまま維持してください。
+
+### 2-2. 同一プロバイダー配下での LINE ログインチャネル作成と公式アカウントリンク
+
+1. LINE Developers コンソールで、手順 2-1 の Messaging API チャネルと **必ず同じプロバイダー** を選択します。
+2. **「新規チャネル作成」→「LINE ログイン（LINE Login）」** を選択し、アプリタイプに **「ウェブアプリ」** をチェックしてチャネルを作成します。
+3. 作成した LINE ログインチャネルの **「チャネル基本設定（Basic settings）」** タブを開き、**「リンクされた LINE 公式アカウント（Linked LINE Official Account）」** に手順 2-1 の公式アカウントを設定します。
+4. 同じチャネルのステータスを **「公開（Published）」** に切り替えます（開発中のままだとチャネル管理者以外のユーザーは LIFF を開けません）。
+
+> **なぜ同一プロバイダーが必須か**
+> LINE の仕様上、ユーザー ID はプロバイダー単位で発行されます。Messaging API チャネルと LINE ログインチャネルを **同一プロバイダー配下** に揃えることで、LIFF ID トークンに含まれる `sub` と Messaging API の Push 送信先 `userId` が一致します（別プロバイダーで作成すると、お客さま・スタッフへの Push 通知が届きません）。
+
+### 2-3. LIFF アプリの作成
+
+1. 手順 2-2 で作成した LINE ログインチャネルの **「LIFF」** タブを開き、**「追加（Add）」** をクリックします。
+2. 以下のように設定して保存します。
+   - **LIFF アプリ名**: 店舗で分かりやすい名前（例: `キャンセル待ち`）
+   - **サイズ（Size）**: `Full`（推奨）または `Tall`
+   - **エンドポイント URL（Endpoint URL）**: `https://<PUBLIC_URL>/liff/<店舗ID>`（例: `https://<PUBLIC_URL>/liff/demo-salon`）
+   - **Scope**: **`openid`** に必ずチェックを入れる（`profile` は不要）
+   - **ボットリンク機能（Add friend option）**: `On (Aggressive)` または `On (Normal)`（未友だちのお客さまにも公式アカウントの友だち追加を案内できます）
+3. 作成後に発行される **LIFF ID**（形式: `<数字>-<英数字>`、例: `2000000000-AbCdEfGh`）を控えます。
 
 ---
 
-## 3. `scripts/onboard-tenant.sh` の実行
+## 3. `scripts/onboard-tenant.sh` による店舗登録
 
-`scripts/onboard-tenant.sh` は、以下の設定をまとめて実行します。
+`scripts/onboard-tenant.sh` は、以下の設定を公開サービス・非公開ワーカー双方へまとめて反映します。
 
-- Secret Manager へのチャネルシークレット・長期アクセストークン登録（レプリカリージョン: `GCP_SECRET_LOCATION`、既定 `asia-northeast1`）
-- 公開サービス実行 SA・非公開ワーカー実行 SA への `roles/secretmanager.secretAccessor` 付与
-- 公開サービスへの `LINE_TENANT_SECRET_<ID>`、非公開ワーカーへの `LINE_TENANT_ACCESS_TOKEN_<ID>` の**数値版固定**参照設定（他店舗の参照は維持）
-- LINE API（`PUT /v2/bot/channel/webhook/endpoint`）による Webhook URL（`https://<PUBLIC_URL>/webhook/line/<店舗ID>`）の設定
+- Secret Manager への Push 用長期チャネルアクセストークン（`line-tenant-access-token-<店舗ID>`）登録（レプリカリージョン: `GCP_SECRET_LOCATION`、既定 `asia-northeast1`）
+- 公開サービス実行 SA・非公開ワーカー実行 SA の **双方** への `roles/secretmanager.secretAccessor` 付与
+- 公開サービス・非公開ワーカーの **双方** への以下設定（`--update-secrets` / `--update-env-vars` のみ使用し、他店舗の設定は維持）:
+  - `LINE_TENANT_ACCESS_TOKEN_<ID>`（数値版固定の Secret 参照）
+  - `LINE_TENANT_LIFF_ID_<ID>`（`--liff-id` で指定した LIFF ID）
+  - `LINE_TENANT_STAFF_USER_IDS_<ID>`（`--staff-ids` 指定時、最大 5 名）
 
 ### 実行コマンド
 
 #### staging の場合（既定は `--env staging`）
 
 ```sh
-bash scripts/onboard-tenant.sh --env staging "$TENANT_ID"
+bash scripts/onboard-tenant.sh --env staging \
+  --liff-id '<LIFF_ID>' \
+  "$TENANT_ID"
 ```
 
 #### prod の場合（`--env prod` の明示指定が必須）
@@ -130,108 +170,32 @@ bash scripts/onboard-tenant.sh --env prod \
   --region "$GCP_REGION" \
   --public-service "$PROD_CLOUD_RUN_SERVICE" \
   --worker-service "$PROD_WORKER_SERVICE" \
+  --liff-id '<LIFF_ID>' \
   "$TENANT_ID"
 ```
 
-実行すると非表示プロンプトが 2 回表示されます。手順 2 で控えた値を貼り付けて Enter を押してください（画面には表示されません）。
+実行すると非表示プロンプトが表示されます。手順 2-1 で発行した **Push 用の長期チャネルアクセストークン** を貼り付けて Enter を押してください（画面には表示されません）。
 
-1. `チャネルシークレットを入力してください（非表示）:`
-2. `チャネルアクセストークン（長期）を入力してください（非表示）:`
-
-> - セキュリティ上、シークレットおよびアクセストークンはコマンド引数（`--secret`・`--token` 等）では指定できません。
-> - 非対話で実行する場合は、標準入力の 1 行目にチャネルシークレット、2 行目にチャネルアクセストークン（長期）を渡します。
+> - セキュリティ上、アクセストークンはコマンド引数（`--token` 等）では指定できません。非対話実行時は標準入力（1 行）から渡します。
 > - スタッフの LINE ユーザー ID が最初から分かっている場合は、`--staff-ids '<STAFF_USER_ID_1>,<STAFF_USER_ID_2>'` を付けて同時登録もできます（最大 5 名）。
-> - シークレットやトークンをローテーションしたい場合は、同じコマンドを再実行すれば新しい数値版番号で安全に上書きされます（`--staff-ids` を省略した場合、既存のスタッフ ID 設定はそのまま保持されます）。
+> - アクセストークンをローテーションしたい場合や LIFF ID を変更したい場合は、同じコマンドを再実行すれば新しい数値版・環境変数で安全に上書きされます（`--staff-ids` を省略した場合、既存のスタッフ ID 設定はそのまま保持されます）。
 > - prod 実行時に `staging` / `stg` / `smoke` を含むプロジェクト名・サービス名・URL を渡した場合（および staging 実行時に `prod` / `production` を含む名称を渡した場合）は誤爆防止エラーで停止します。
 
-完了すると、対象環境・Webhook URL・更新された Secret 版番号・次のコマンド案内が表示されます。
-
 ---
 
-## 4. LINE Developers / LINE Official Account Manager での手動確認
+## 4. スタッフ ID の取得と登録（最大 5 名）
 
-`scripts/onboard-tenant.sh` は Webhook URL の設定のみ行い、オン／オフの切り替えは行いません。以下を管理画面で確認してください。
+スタッフ管理画面の操作とスタッフ向け Push 通知（お客さまからの応募確認カード・開始 1 時間前の自動締切通知）を有効にするため、スタッフの LINE ユーザー ID を公開サービス・非公開ワーカー双方へ登録します。
 
-1. **LINE Developers コンソール** → 対象チャネル → **「Messaging API 設定」**
-   - **Webhook URL** が `https://<PUBLIC_URL>/webhook/line/<店舗ID>` になっていること。
-   - **「Webhook の利用（Use webhook）」がオン** になっていること（オフだと Webhook が届きません）。
-2. **LINE Official Account Manager** → 対象アカウント → **「応答設定」**
-   - **「応答メッセージ」がオフ** になっていること（オンのままだと LINE の自動応答が重複して返信されます）。
-   - **「Webhook」がオン** になっていること。
-   - **「あいさつメッセージ」** は任意です（店舗の方針に合わせてオン／オフどちらでも問題ありません）。
-
----
-
-## 5. `scripts/setup-richmenu.mjs` によるリッチメニュー登録
-
-キャンセル待ち用の 2 分割リッチメニューを登録し、全ユーザーの既定に設定します。
-
-- 左ボタン: **「キャンセル待ち登録」**（`action=start_waitlist_register`）
-- 右ボタン: **「登録内容の確認・解除」**（`action=manage_waitlist`）
-- チャットバー表示: **「メニュー」**
-
-アクセストークンはコマンド引数では渡せず、対象店舗の環境変数（`LINE_TENANT_ACCESS_TOKEN_<ID大文字・_>`、`default` の場合は `LINE_CHANNEL_ACCESS_TOKEN`）から読み込みます。以下は `TENANT_ID='demo-salon'`（環境変数名 `LINE_TENANT_ACCESS_TOKEN_DEMO_SALON`）の例です。`<GCP_PROJECT_ID>` には対象環境（staging または prod）のプロジェクト ID を指定してください。
-
-### 5-1. 画像の事前プレビュー（任意・LINE API 呼び出しなし）
-
-```sh
-node scripts/setup-richmenu.mjs \
-  --tenant "$TENANT_ID" \
-  --store-name '<店舗名>' \
-  --color '#1E6B52' \
-  --dry-run \
-  --out /tmp/richmenu.png
-```
-
-生成された `/tmp/richmenu.png` を確認し、問題なければ次のいずれかで登録します。
-
-### 5-2. 店舗名・テーマ色を指定して自動生成＆登録
-
-`--store-name` は 60 文字以内、`--color` は `#RRGGBB` 形式（省略時の既定値は `#1E6B52`）です。
-
-```sh
-# demo-salon の例（他店舗では LINE_TENANT_ACCESS_TOKEN_<ID大文字・_> に置き換えてください）
-LINE_TENANT_ACCESS_TOKEN_DEMO_SALON=$(
-  gcloud secrets versions access latest \
-    --secret="line-tenant-access-token-${TENANT_ID}" \
-    --project='<GCP_PROJECT_ID>'
-) node scripts/setup-richmenu.mjs \
-  --tenant "$TENANT_ID" \
-  --store-name '<店舗名>' \
-  --color '#1E6B52'
-```
-
-### 5-3. 自前の PNG / JPEG 画像を指定して登録する場合
-
-自前画像の条件: **PNG または JPEG**、**1MB 以下**、**幅 800〜2500px**、**高さ 250px 以上**、**アスペクト比（幅 / 高さ）1.45 以上**。左半分が「キャンセル待ち登録」、右半分が「登録内容の確認・解除」として割り当てられます。
-
-```sh
-LINE_TENANT_ACCESS_TOKEN_DEMO_SALON=$(
-  gcloud secrets versions access latest \
-    --secret="line-tenant-access-token-${TENANT_ID}" \
-    --project='<GCP_PROJECT_ID>'
-) node scripts/setup-richmenu.mjs \
-  --tenant "$TENANT_ID" \
-  --image ./custom-richmenu.png
-```
-
-> 再実行時は、新しいリッチメニューを既定に設定した後に、このスクリプトが以前作成した対象店舗の旧リッチメニュー（内部名 `refill-ai:<店舗ID>`）のみ自動削除します。スクリプト外で作成したリッチメニューは削除しません。
-
----
-
-## 6. スタッフ ID の取得と登録（最大 5 名）
-
-店舗管理メニュー（`管理`）の操作とスタッフ通知（お客さまからの応募確認カード・開始 1 時間前の自動締切通知）を受け取るため、スタッフの LINE ユーザー ID を非公開ワーカーへ登録します。
-
-1. **スタッフ本人に ID を取得してもらう**
-   - スタッフの個人 LINE から対象店舗の公式 LINE を友だち追加し、トーク画面で **`スタッフID`** と送信します（`スタッフ ID` や `スタッフid` のように空白・大小文字・全角が混ざっても認識されます）。
-   - 公式 LINE から以下が返信されます。
+1. **スタッフ本人に管理 LIFF URL を開いてもらう**
+   - スタッフの個人 LINE から対象店舗の公式 LINE を友だち追加したうえで、次の管理 LIFF URL を開きます。
      ```text
-     あなたの LINE ユーザー ID：<STAFF_USER_ID>
-     スタッフとして登録する場合は、この ID を店舗の管理者に伝えてください。
+     https://liff.line.me/<LIFF_ID>?view=admin
      ```
-2. **`--staff-ids-only` モードで非公開ワーカーに登録する**
-   - 集めた ID をカンマ区切り（1〜5 名）で指定して実行します。このモードでは Secret Manager・公開サービス・LINE API は変更せず、非公開ワーカーの `LINE_TENANT_STAFF_USER_IDS_<ID大文字・_>` のみ更新します。
+   - スタッフ未登録の状態では管理操作はブロックされ、画面に **「スタッフ権限が未登録です」** と **「自分のスタッフ ID」** および **「スタッフ ID をコピー」** ボタンが表示されます。
+   - スタッフに **「スタッフ ID をコピー」** を押してもらい、表示された ID を店舗管理者へ共有してもらいます（最大 5 名まで登録可）。
+2. **`--staff-ids-only` モードで公開サービス・非公開ワーカー双方へ登録する**
+   - 集めた ID をカンマ区切り（1〜5 名）で指定して実行します。このモードでは Secret Manager やアクセストークン参照・LIFF ID は変更せず、公開サービス・非公開ワーカー双方の `LINE_TENANT_STAFF_USER_IDS_<ID大文字・_>` のみ更新します。
 
 #### staging の場合
 
@@ -247,19 +211,93 @@ bash scripts/onboard-tenant.sh --env staging "$TENANT_ID" \
 bash scripts/onboard-tenant.sh --env prod \
   --project "$PROD_GCP_PROJECT_ID" \
   --region "$GCP_REGION" \
+  --public-service "$PROD_CLOUD_RUN_SERVICE" \
   --worker-service "$PROD_WORKER_SERVICE" \
   "$TENANT_ID" \
   --staff-ids-only \
   --staff-ids '<STAFF_USER_ID_1>,<STAFF_USER_ID_2>'
 ```
 
-> スタッフを追加・削除・入れ替えしたい場合は、有効にしたい全員分の ID をカンマ区切り（最大 5 名）で指定して同じコマンドを再実行してください。
+3. **登録確認**
+   - 反映後、登録したスタッフが再度 `https://liff.line.me/<LIFF_ID>?view=admin` を開くと **「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理`）が表示されます。
+
+> スタッフを追加・削除・入れ替えしたい場合は、有効にしたい全員分の ID をカンマ区切り（1〜5 名）で指定して同じコマンドを再実行してください。
 
 ---
 
-## 7. `scripts/check-tenant.mjs` で疎通確認（全項目 PASS）
+## 5. 導線の設置（URL 設置 ／ 任意で専用リッチメニュー登録）
 
-すべての設定が正しく反映されているか一括チェックします。
+### 5-1. 既存のリッチメニュー・Lステップ等を使っている店舗（推奨・上書き不要）
+
+既存のリッチメニューや Lステップを運用している店舗では、**リッチメニューを上書きする必要はありません**。既存リッチメニューの空きボタン、あいさつメッセージ、Lステップのリンク、店舗サイト等に以下の LIFF URL を貼るだけで導入できます。
+
+- **お客さま：キャンセル待ち登録**: `https://liff.line.me/<LIFF_ID>?tab=register`
+- **お客さま：登録内容の確認・解除**: `https://liff.line.me/<LIFF_ID>?tab=manage`
+- **スタッフ：店舗管理メニュー**（スタッフ間でのみ共有・ブックマーク）: `https://liff.line.me/<LIFF_ID>?view=admin`
+
+### 5-2. 任意導入：`scripts/setup-richmenu.mjs` による店舗別リッチメニュー登録
+
+専用のリッチメニューを用意したい店舗向けに、LIFF URI 型の 2 分割リッチメニューを登録して全ユーザーの既定に設定するスクリプトを用意しています。
+
+- 左ボタン: **「キャンセル待ち登録」**（`type: uri`、`https://liff.line.me/<LIFF_ID>?tab=register`）
+- 右ボタン: **「登録内容の確認・解除」**（`type: uri`、`https://liff.line.me/<LIFF_ID>?tab=manage`）
+- チャットバー表示: **「メニュー」**
+
+LIFF ID は `--liff-id <LIFF_ID>` または環境変数 `LINE_TENANT_LIFF_ID_<ID大文字・_>`（`default` の場合は `LINE_LIFF_ID`）から指定します。アクセストークンはコマンド引数では渡せず、環境変数 `LINE_TENANT_ACCESS_TOKEN_<ID大文字・_>` から読み込みます。以下は `TENANT_ID='demo-salon'` の例です。
+
+#### 画像の事前プレビュー（任意・LINE API 呼び出しなし）
+
+```sh
+node scripts/setup-richmenu.mjs \
+  --tenant "$TENANT_ID" \
+  --liff-id '<LIFF_ID>' \
+  --store-name '<店舗名>' \
+  --color '#1E6B52' \
+  --dry-run \
+  --out /tmp/richmenu.png
+```
+
+生成された `/tmp/richmenu.png` を確認し、問題なければ次のいずれかで登録します。
+
+#### 店舗名・テーマ色を指定して自動生成＆登録
+
+`--store-name` は 60 文字以内、`--color` は `#RRGGBB` 形式（省略時の既定値は `#1E6B52`）です。
+
+```sh
+# demo-salon の例（他店舗では LINE_TENANT_ACCESS_TOKEN_<ID大文字・_> に置き換えてください）
+LINE_TENANT_ACCESS_TOKEN_DEMO_SALON=$(
+  gcloud secrets versions access latest \
+    --secret="line-tenant-access-token-${TENANT_ID}" \
+    --project='<GCP_PROJECT_ID>'
+) node scripts/setup-richmenu.mjs \
+  --tenant "$TENANT_ID" \
+  --liff-id '<LIFF_ID>' \
+  --store-name '<店舗名>' \
+  --color '#1E6B52'
+```
+
+#### 自前の PNG / JPEG 画像を指定して登録する場合
+
+自前画像の条件: **PNG または JPEG**、**1MB 以下**、**幅 800〜2500px**、**高さ 250px 以上**、**アスペクト比（幅 / 高さ）1.45 以上**。左半分が「キャンセル待ち登録」、右半分が「登録内容の確認・解除」の LIFF URI として割り当てられます。
+
+```sh
+LINE_TENANT_ACCESS_TOKEN_DEMO_SALON=$(
+  gcloud secrets versions access latest \
+    --secret="line-tenant-access-token-${TENANT_ID}" \
+    --project='<GCP_PROJECT_ID>'
+) node scripts/setup-richmenu.mjs \
+  --tenant "$TENANT_ID" \
+  --liff-id '<LIFF_ID>' \
+  --image ./custom-richmenu.png
+```
+
+> 再実行時は、新しいリッチメニューを既定に設定した後に、このスクリプトが以前作成した対象店舗の旧リッチメニュー（内部名 `refill-ai:<店舗ID>`）のみ自動削除します。スクリプト外で作成したリッチメニューは削除しません。
+
+---
+
+## 6. `scripts/check-tenant.mjs` で疎通確認（7 項目）
+
+公開サービス・非公開ワーカー・LINE API の設定が一通り正しく反映されているか、7 項目を一括チェックします。
 
 #### staging の場合
 
@@ -278,58 +316,57 @@ node scripts/check-tenant.mjs --env prod \
   "$TENANT_ID"
 ```
 
-次の 7 項目がすべて `[PASS]` になり、末尾が **`結果: PASS 7 / FAIL 0 / SKIP 0`**（終了コード `0`）になれば接続完了です。
+### チェック項目と判定の見方
 
 | # | チェック項目 | FAIL / SKIP 時の主な確認先 |
 | --- | --- | --- |
 | 1 | 公開 `/health` (HTTP 200) | 公開サービス名・プロジェクト ID・公開サービスの稼働状況 |
-| 2 | 無署名 `POST /webhook/line/<店舗ID>` (HTTP 401) | 公開サービスのルーティング・`--base-url` / `STAGING_BASE_URL` / `PROD_BASE_URL` |
-| 3 | 署名付き空イベント `POST /webhook/line/<店舗ID>` (HTTP 200) | 手順 3 の公開サービス Secret 反映・チャネルシークレットの入力ミス |
-| 4 | アクセストークン有効性 (`GET /v2/bot/info`) | 長期チャネルアクセストークンの再発行漏れ・入力ミス |
-| 5 | LINE Webhook URL 一致・有効 (`GET /v2/bot/channel/webhook/endpoint`) | 手順 3 の実行と手順 4 の「Webhook の利用」オン設定 |
-| 6 | 既定リッチメニュー設定済み (`GET /v2/bot/user/all/richmenu`) | 手順 5 の `scripts/setup-richmenu.mjs` 実行結果 |
-| 7 | 非公開ワーカー `LINE_TENANT_STAFF_USER_IDS_<ID>` | 手順 6 の `--staff-ids-only` 実行（未設定時は `[SKIP]` 警告） |
+| 2 | 公開 `GET /liff/<店舗ID>` (HTTP 200・HTML／LIFF ID 埋込) | 手順 3 の公開サービス `LINE_TENANT_LIFF_ID_<ID>` 反映状況 |
+| 3 | 公開 `GET /api/liff/<店舗ID>/me` 無認証 (HTTP 401) | 公開サービスのルーティング・`--base-url` / `STAGING_BASE_URL` / `PROD_BASE_URL` |
+| 4 | アクセストークン有効性 (`GET /v2/bot/info`) | 長期チャネルアクセストークンの発行漏れ・入力ミス・Secret Manager 権限 |
+| 5 | 既定リッチメニュー設定確認 (`GET /v2/bot/user/all/richmenu`・URI 型) | 手順 5-2 の実行結果。専用リッチメニューを使わない店舗では未設定 `[SKIP]` 警告で問題なし |
+| 6 | 公開＆ワーカー双方の `LINE_TENANT_LIFF_ID_<ID>` 一致 | 手順 3 の `onboard-tenant.sh --liff-id` 再実行（公開・ワーカー双方のズレ解消） |
+| 7 | 公開＆ワーカー双方の `LINE_TENANT_STAFF_USER_IDS_<ID>` 設定・一致 | 手順 4 の `--staff-ids-only` 実行（未設定時は `[SKIP]` 警告、不一致時は `[FAIL]`） |
 
-> 補足: プロジェクト ID と公開サービス名が指定されていれば、公開サービス URL や各 Secret 値は `gcloud` 経由で自動取得されます。シークレット・アクセストークン・スタッフユーザー ID は出力時に自動で `[REDACTED]` マスクされます。
+- **完了の目安**:
+  - 専用リッチメニュー＋スタッフ ID まで登録済みの場合: **`結果: PASS 7 / FAIL 0 / SKIP 0`**（終了コード `0`）
+  - 既存リッチメニュー運用（項目 5 が未設定で `[SKIP]`）の場合: **`FAIL 0`**（終了コード `0`）であれば接続完了です。
+- **補足**: プロジェクト ID とサービス名が指定されていれば、公開サービス URL・Secret 値・両サービスの環境変数は `gcloud` 経由で自動取得されます。アクセストークンやスタッフユーザー ID などの機密値は出力時に自動で `[REDACTED]` マスクされます。
 
 ---
 
-## 8. スタッフによる初期確認・メニュー登録（任意）
+## 7. スタッフによる初期確認・メニュー登録（任意）とキャンセル枠登録
 
-登録済みスタッフの個人 LINE から対象店舗の公式 LINE へ **`管理`** と送信すると、Flex カード **「店舗管理メニュー」**（`キャンセル枠を登録` / `枠・応募・待機を確認` / `空き枠の管理・取消` / `メニュー管理`）が表示されます。
+登録済みスタッフの LINE から管理 LIFF URL（`https://liff.line.me/<LIFF_ID>?view=admin`）を開くと、**「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理`）が表示されます（お客さま画面右上の **「スタッフ管理」** リンクからも移動できます）。
 
-### 8-1. メニュー設定の方針を選ぶ（登録なし／登録あり両対応）
+### 7-1. メニュー設定の方針を選ぶ（登録なし／登録あり両対応）
 
-- **メニュー未登録（0 件）のまま運用する場合**: メニューを 1 件も登録しなくてもそのまま運用できます。お客さまはキャンセル待ち登録時に「ご希望の施術内容」を自由記述（1〜200 文字）で入力します。
-- **店舗独自のメニューを選択式で使う場合**: 「管理」→ **「メニュー管理」** を確認のうえ、トークへ以下の形式で送信します（メニュー名は 1〜40 文字、所要分は 15〜480 の整数）。
+- **メニュー未登録（0 件）のまま運用する場合**: メニューを 1 件も登録しなくてもそのまま運用できます。お客さまはキャンセル待ち登録画面で「ご希望の施術内容」を自由記述（1〜200 文字）で入力します。
+- **店舗独自のメニューを選択式で使う場合**: 管理画面の **「メニュー管理」** タブを開き、メニュー名（1〜40 文字）と所要時間（15〜480 分の整数、ボタン `30分` / `45分` / `60分` / `90分` / `120分` または直接入力）を指定して **「メニューを追加」** をタップします。
 
-```text
-メニュー追加 カット 45
-```
+> 店舗メニューを登録している場合、キャンセル枠登録時に指定した枠長に収まるメニュー（所要時間 ≦ 枠長）のキャンセル待ち登録者へ Push お知らせが届きます。休止にしたいメニューは各行の **「休止にする」** / **「受付中にする」** で切り替えられます。
 
-> 店舗メニューを登録している場合、キャンセル枠登録時に指定した枠長（30 / 45 / 60 / 90 / 120 分）に収まるメニュー（所要分 ≦ 枠長）のキャンセル待ち登録者へ Push お知らせが届きます。休止にしたいメニューは「管理」→「メニュー管理」から **「休止にする」** で切り替えられます。
+### 7-2. キャンセル枠の登録方法
 
-### 8-2. キャンセル枠の登録方法
+キャンセルが発生したら、管理画面の **「枠登録」** タブから以下を選択して登録します。
 
-キャンセルが発生したら、スタッフが **`管理`** → **「キャンセル枠を登録」** をタップし、以下の 3 ステップで登録します（すべてボタンとカレンダーで完結します）。
+1. **日付（カレンダー選択）**・**開始時刻**: 現在時刻より **1 時間（60 分）以上先** の開始日時を選択します。
+2. **枠長（分）**: **`30分` / `45分` / `60分` / `90分` / `120分`** のボタン、または 15〜480 分の整数で指定します。
+3. **「キャンセル枠を登録して募集開始」** をタップします。
 
-1. **開始日時の選択**: カレンダー＆時刻ピッカーから、現在時刻より **1 時間（60 分）以上先** の開始日時を選択します。
-2. **枠長の選択**: **`30分` / `45分` / `60分` / `90分` / `120分`** から選択します。
-3. **登録の確定**: 確認カードで日時・枠長・自動締切時刻（開始 1 時間前）を確認し、**「登録を確定する」** をタップします。
-
-登録が確定すると、同じ希望日のキャンセル待ち登録者（登録順の上位 3 名、既定 `REFILL_NOTIFY_LIMIT=3`）へ自動で Push 案内が送信され、開始 1 時間前の自動締切タスクも自動で予約されます。
+登録が確定すると、同じ希望日の条件に合うキャンセル待ち登録者（登録順の上位 3 名、既定 `REFILL_NOTIFY_LIMIT=3`）へ自動で空き枠案内（LIFF 応募 URL 付き Flex カード）が Push 送信され、開始 1 時間前の自動締切タスクも自動で予約されます。
 
 接続・初期設定が終わったら、[実機確認チェックリスト](./line-e2e-checklist.md) に沿って実機 LINE で一気通貫の動作確認を行ってください。
 
 ---
 
-## 9. 本番環境（prod）の基盤構築・デプロイ運用
+## 8. 本番環境（prod）の基盤構築・デプロイ運用
 
 本番環境（`main` ブランチ対象）は、基盤（Terraform）とアプリ（Cloud Run）を分離して安全に運用します。
 
-### 9-1. 本番 Terraform（手動承認フロー）
+### 8-1. 本番 Terraform（手動承認フロー）
 
-本番インフラ定義は [`infra/envs/prod/`](../infra/envs/prod/README.md) で管理しています。対象は Firestore `(default)` データベース（`prevent_destroy = true`）・3 コレクション（`webhookEvents` / `applications` / `conversationStates`）の `expiresAt` TTL ポリシー・Cloud Tasks キュー `refill-prod-line-receipts`・シークレットの入れ物 `line-channel-secret`・ワーカー用 SA `refill-line-worker`・OIDC 配信用 SA `refill-line-dispatch`・最小権限 IAM です。
+本番インフラ定義は [`infra/envs/prod/`](../infra/envs/prod/README.md) で管理しています。対象は Firestore `(default)` データベース（`prevent_destroy = true`）・`applications` コレクショングループの `expiresAt` TTL ポリシー・Cloud Tasks キュー `refill-prod-line-receipts`・ワーカー用 SA `refill-line-worker`・OIDC 配信用 SA `refill-line-dispatch`・最小権限 IAM です。
 
 - 本番への `terraform apply` は GitHub Actions の自動実行には含めず、**手動承認フロー**で実施します。
 - PR レビュー時の plan 確認コマンド（prod 読み取り資格と Terraform 1.9.8・`gh`・`jq` を使用）:
@@ -341,58 +378,51 @@ terraform -chdir=infra/envs/prod fmt -check
 
 - 初回構築時の手順（`receipt_worker_service_name` の 2 段階設定を含む）は [infra/envs/prod/README.md](../infra/envs/prod/README.md) を参照してください。
 
-### 9-2. 本番アプリデプロイ（`.github/workflows/deploy-prod.yml`）
+### 8-2. 本番アプリデプロイ（`.github/workflows/deploy-prod.yml`）
 
 本番の公開サービスおよび非公開ワーカーのデプロイは [`.github/workflows/deploy-prod.yml`](../.github/workflows/deploy-prod.yml) で実行します。
 
 - **トリガー**: `main` ブランチへの PR マージ（`push`）または `main` 先頭リビジョンに対する `workflow_dispatch`。
 - **承認ゲート**: GitHub の **`prod` Environment**（`main` ブランチ限定ポリシー・手動承認必須・WIF 認証）を通過してから `release` ジョブが実行されます。
 - **GitHub `prod` Environment に設定する変数・シークレット**:
-  - Variables: `GCP_PROJECT_ID`、`GCP_REGION`、`PROD_CLOUD_RUN_SERVICE`、`PROD_WORKER_SERVICE`、`LINE_WORKER_URL`、任意で `LINE_TASK_QUEUE`（既定 `refill-prod-line-receipts`）・`LINE_TASK_SERVICE_ACCOUNT`（既定 `refill-line-dispatch@<GCP_PROJECT_ID>.iam.gserviceaccount.com`）・`PROD_LINE_SECRET_VERSION`（`default` チャネルの版固定用）
+  - Variables: `GCP_PROJECT_ID`、`GCP_REGION`、`PROD_CLOUD_RUN_SERVICE`、`PROD_WORKER_SERVICE`、`LINE_WORKER_URL`、任意で `LINE_TASK_QUEUE`（既定 `refill-prod-line-receipts`）・`LINE_TASK_SERVICE_ACCOUNT`（既定 `refill-line-dispatch@<GCP_PROJECT_ID>.iam.gserviceaccount.com`）
   - Secrets: `GCP_WORKLOAD_IDENTITY_PROVIDER`、`GCP_SERVICE_ACCOUNT`
 - **実行シーケンス**:
-  1. [`scripts/deploy-prod.sh`](../scripts/deploy-prod.sh): コミット済みの `GITHUB_SHA` ソースから公開サービス（`PROD_CLOUD_RUN_SERVICE`、SA `refill-runtime`、ビルド SA `refill-build`、`APP_ENV=prod`）をデプロイ。`--update-env-vars` / `--update-secrets` のみを使うため、店舗別の `LINE_TENANT_SECRET_*` 参照は破壊しません。
-  2. [`scripts/deploy-prod-worker.sh`](../scripts/deploy-prod-worker.sh): 公開サービスと**同一の immutable image digest（`@sha256:...`）**を使って非公開ワーカー（`PROD_WORKER_SERVICE`、SA `refill-line-worker`、`--ingress=internal --invoker-iam-check`、`REFILL_SERVICE_ROLE=line-receipt-worker`、`APP_ENV=prod`）をデプロイ。店舗別の `LINE_TENANT_ACCESS_TOKEN_*` や `LINE_TENANT_STAFF_USER_IDS_*` はそのまま保持されます。
+  1. [`scripts/deploy-prod.sh`](../scripts/deploy-prod.sh): コミット済みの `GITHUB_SHA` ソースから公開サービス（`PROD_CLOUD_RUN_SERVICE`、SA `refill-runtime`、ビルド SA `refill-build`、`APP_ENV=prod`）をデプロイ。`--update-env-vars` のみを使うため、店舗別の `LINE_TENANT_ACCESS_TOKEN_*`・`LINE_TENANT_LIFF_ID_*`・`LINE_TENANT_STAFF_USER_IDS_*` 設定は破壊しません。
+  2. [`scripts/deploy-prod-worker.sh`](../scripts/deploy-prod-worker.sh): 公開サービスと **同一の immutable image digest（`@sha256:...`）** を使って非公開ワーカー（`PROD_WORKER_SERVICE`、SA `refill-line-worker`、`--ingress=internal --invoker-iam-check`、`REFILL_SERVICE_ROLE=line-receipt-worker`、`APP_ENV=prod`）をデプロイ。`--update-env-vars` のみを使うため、店舗別の Secret 参照や環境変数はそのまま保持されます。
   3. 公開サービスの `latestReadyRevisionName` 一致確認および `scripts/check-health.sh` による `/health`（HTTP 200・`{"status":"ok"}`）確認。
 
-### 9-3. 非公開ワーカーの運用パラメータ（任意調整）
+### 8-3. 運用パラメータ（任意調整）
 
-非公開ワーカーでは以下の環境変数を調整できます（既定値のままで運用可能です）。
+以下の環境変数を調整できます（既定値のままで運用可能です）。
 
-| 環境変数 | 既定値 | 役割 |
-| --- | --- | --- |
-| `REFILL_NOTIFY_LIMIT` | `3` | キャンセル枠登録時および次バッチ自動 Push で 1 回に案内を送る人数（正の整数） |
-| `APPLICATION_REVIEW_TIMEOUT_MINUTES` | `30` | スタッフが応募確認カードに無回答の場合、次の応募者へ自動繰り上げするまでの分数（正の整数。未設定時は `APPLICATION_TIMEOUT_MINUTES` も参照） |
+| 環境変数 | 既定値 | 対象 | 役割 |
+| --- | --- | --- | --- |
+| `REFILL_NOTIFY_LIMIT` | `3` | 非公開ワーカー | キャンセル枠登録時および次バッチ自動 Push で 1 回に案内を送る人数（正の整数） |
+| `APPLICATION_REVIEW_TIMEOUT_MINUTES` | `30` | 公開サービス / 非公開ワーカー | スタッフが応募確認に無回答の場合、次の応募者へ自動繰り上げするまでの分数（正の整数。未設定時は `APPLICATION_TIMEOUT_MINUTES` も参照。変更時は両サービスの値を揃えてください） |
 
 ---
 
-## 10. 利用終了時の後片付け
+## 9. 利用終了時の後片付け
 
 テスト終了や店舗の解約などで接続を解除する際は、以下の順で参照と設定を外します（`<GCP_PROJECT_ID>`・`<PUBLIC_SERVICE>`・`<WORKER_SERVICE>` は対象環境に合わせて置き換えてください）。
 
-1. **公開サービスから店舗の Secret 参照を解除する**
+1. **公開サービス・非公開ワーカー双方から店舗の Secret 参照と環境変数を解除する**
 
 ```sh
-# demo-salon の例（LINE_TENANT_SECRET_<ID大文字・_> に置き換えてください）
-gcloud run services update '<PUBLIC_SERVICE>' \
-  --project='<GCP_PROJECT_ID>' \
-  --region="$GCP_REGION" \
-  --remove-secrets='LINE_TENANT_SECRET_DEMO_SALON'
+# demo-salon の例（<ID大文字・_> は対象店舗に合わせて置き換えてください）
+for service in '<PUBLIC_SERVICE>' '<WORKER_SERVICE>'; do
+  gcloud run services update "$service" \
+    --project='<GCP_PROJECT_ID>' \
+    --region="$GCP_REGION" \
+    --remove-secrets='LINE_TENANT_ACCESS_TOKEN_DEMO_SALON' \
+    --remove-env-vars='LINE_TENANT_LIFF_ID_DEMO_SALON,LINE_TENANT_STAFF_USER_IDS_DEMO_SALON'
+done
 ```
 
-2. **非公開ワーカーからアクセストークン参照とスタッフ ID 環境変数を解除する**
-
-```sh
-gcloud run services update '<WORKER_SERVICE>' \
-  --project='<GCP_PROJECT_ID>' \
-  --region="$GCP_REGION" \
-  --remove-secrets='LINE_TENANT_ACCESS_TOKEN_DEMO_SALON' \
-  --remove-env-vars='LINE_TENANT_STAFF_USER_IDS_DEMO_SALON'
-```
-
-3. **LINE 側の設定を停止する**
-   - LINE Developers コンソールの対象チャネルで **「Webhook の利用（Use webhook）」をオフ** にします。
-   - 必要に応じて既定リッチメニューの解除・削除、およびチャネルアクセストークンの失効を行います。
-4. **不要になった Secret Manager シークレットと Firestore データを整理する（任意）**
-   - 対象店舗を再利用しない場合は、`line-tenant-secret-<店舗ID>` と `line-tenant-access-token-<店舗ID>` のバージョン無効化またはシークレット削除を GCP コンソール／`gcloud secrets` で実施してください。
-   - Firestore の `tenants/<店舗ID>` 配下の業務データ（`slots`・`menus`・`waitlists`・`waitlistProfiles`・`refillDispatches`・`waitlistGuards`）は自動削除されません。必要に応じて保管方針に従って整理してください（`webhookEvents`・`applications`・`conversationStates` は TTL ポリシーにより `expiresAt` 経過後 24 時間以内に自動削除されます）。
+2. **LINE 側の導線・アプリを停止する**
+   - 既存リッチメニューや案内ページから LIFF URL を取り外します（専用リッチメニューを使っていた場合は解除・削除）。
+   - LINE Developers コンソールで対象 LIFF アプリを削除し、必要に応じて Messaging API チャネルの長期アクセストークンを失効させます（既存公式 LINE の Webhook・Lステップ等の設定は変更不要です）。
+3. **不要になった Secret Manager シークレットと Firestore データを整理する（任意）**
+   - 対象店舗を再利用しない場合は、`line-tenant-access-token-<店舗ID>` のバージョン無効化またはシークレット削除を GCP コンソール／`gcloud secrets` で実施してください。
+   - Firestore の `tenants/<店舗ID>` 配下の業務データ（`slots`・`menus`・`waitlists`・`waitlistProfiles`・`refillDispatches`・`waitlistGuards`）は自動削除されません。必要に応じて保管方針に従って整理してください（`applications` は TTL ポリシーにより `expiresAt` 経過後 24 時間以内に自動削除されます）。
