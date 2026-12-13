@@ -13,7 +13,7 @@ terraform -chdir=infra/envs/prod fmt -check
 
 ### 初回配備時の順序
 
-1. 初回は `receipt_worker_service_name` を未指定にする。実際の LINE シークレット値とそのバージョンは Terraform の対象外。基盤の作成後、Secret Manager に値を登録し、公開 Webhook で版番号を固定する。
+1. ワーカーがまだ存在しない新規環境に限り、一時的な `.auto.tfvars` に `receipt_worker_service_name = null` を設定して初回 plan を実行する。実際の LINE シークレット値とそのバージョンは Terraform の対象外。基盤の作成後、Secret Manager に値を登録し、公開 Webhook で版番号を固定する。
 2. ワーカー実行 SA（`refill-line-worker`）を使い、内部 ingress・IAM 認証必須の Cloud Run サービスを `REFILL_SERVICE_ROLE=line-receipt-worker`、およびタスク再投入に必要な `LINE_TASK_QUEUE`・`LINE_WORKER_URL`・`LINE_TASK_SERVICE_ACCOUNT` 等を設定して配備する。
-3. そのサービス名を持続する prod の Terraform 入力 `receipt_worker_service_name` に設定する。次の plan で OIDC 配送 SA にそのサービスだけの `roles/run.invoker` が追加される。以降も同じ入力を保持する。ローカルでの指定には `TF_VAR_receipt_worker_service_name` を使える。
+3. ワーカー配備後、一時的な null の指定を外す。prod の通常の plan は既定値 `refill-line-worker` を使い、OIDC 配送 SA の `roles/run.invoker` をこのサービスに限定して管理する。
 4. サービス単位の IAM と公開 Webhook の配送設定が反映されてから LINE 側で Webhook を有効にする。

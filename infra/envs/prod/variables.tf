@@ -12,8 +12,8 @@ variable "region" {
 
 variable "receipt_worker_service_name" {
   type        = string
-  description = "Name of the existing private Cloud Run receipt worker. Set after the first deployment to bind its invoker."
-  default     = null
+  description = "Name of the private Cloud Run receipt worker. Use null only when bootstrapping an environment without the service."
+  default     = "refill-line-worker"
 
   validation {
     condition     = var.receipt_worker_service_name == null ? true : can(regex("^[a-z]([a-z0-9-]{0,47}[a-z0-9])?$", var.receipt_worker_service_name))
