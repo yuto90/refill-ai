@@ -7,7 +7,6 @@ import {
 } from '../dist/data/firestore-adapter.js';
 import {
   APPLICATION_TTL_DAYS,
-  CONVERSATION_STATE_TTL_MS,
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
   DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
@@ -156,11 +155,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
     await t.test('rejects invalid tenant IDs before accessing storage in every operation', async () => {
       const operations = {
-        createWebhookEventOnce: ['event'],
         createSlot: ['slot'],
         createWaitlist: ['wait', 'slot'],
-        getWebhookEvent: ['event'],
-        completeWebhookEvent: ['event'],
         getSlot: ['slot'],
         getWaitlist: ['wait'],
         createMenu: ['menu', { name: 'Cut', durationMinutes: 30 }],
@@ -191,9 +187,6 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         listApplicationsBySlot: ['slot'],
         listApplicationsByUser: ['user'],
         closeSlot: [{ slotId: 'slot', reason: 'staff_cancelled' }],
-        getConversationState: ['user'],
-        setConversationState: ['user', { flow: 'waitlist_register', step: 'ask_name' }],
-        clearConversationState: ['user'],
       };
       for (const tenant of [
         undefined, null, 42, {}, ['salon-a'], '', 'A', 'a/b', '..', 'a'.repeat(49), 'salon-a\n',
@@ -204,44 +197,6 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       }
       await assert.rejects(adapter.getSlot('salon-a', 'slot/tenants/salon-b'), /Invalid document ID/);
       assert.equal(firestore.paths.size, 0);
-    });
-
-    await t.test('creates each event once and preserves the original status and TTL', async () => {
-      const data = {
-        eventType: 'postback', userId: 'fixture-user', replyToken: 'fixture-token',
-        text: 'fixture-text', postbackData: 'fixture-postback',
-      };
-      const registrations = await Promise.all([
-        adapter.createWebhookEventOnce('salon-a', 'event', data),
-        adapter.createWebhookEventOnce('salon-a', 'event', data),
-      ]);
-      assert.equal(registrations.filter(({ created }) => created).length, 1);
-      currentTime = new Date('2026-01-01T08:00:00Z');
-      assert.deepEqual(await adapter.createWebhookEventOnce('salon-a', 'event'), { created: false });
-      assert.deepEqual(await adapter.getWebhookEvent('salon-a', 'event'), {
-        ...data,
-        status: 'queued',
-        createdAt: registeredAt,
-        expiresAt: new Date('2026-01-02T06:00:00Z'),
-      });
-      assert.equal(await adapter.getWebhookEvent('salon-b', 'event'), undefined);
-      assert.deepEqual(await adapter.createWebhookEventOnce('salon-b', 'event'), { created: true });
-      assert.deepEqual((await adapter.getWebhookEvent('salon-b', 'event')).createdAt, currentTime);
-
-      const piiData = {
-        eventType: 'message', userId: 'fixture-user', replyToken: 'fixture-token',
-        text: 'Customer PII', postbackData: 'action=slot', postbackDate: '2026-01-02',
-        postbackDatetime: '2026-01-02T10:30', postbackTime: '10:30',
-      };
-      await adapter.createWebhookEventOnce('salon-a', 'pii-event', piiData);
-      await adapter.completeWebhookEvent('salon-a', 'pii-event');
-      const completed = await adapter.getWebhookEvent('salon-a', 'pii-event');
-      assert.equal(completed.status, 'processed');
-      assert.equal(Object.hasOwn(completed, 'replyToken'), false);
-      assert.equal(Object.hasOwn(completed, 'text'), false);
-      assert.equal(completed.postbackDatetime, '2026-01-02T10:30');
-      assert.equal(completed.postbackTime, '10:30');
-      assert.deepEqual(completed.processedAt, currentTime);
     });
 
     await t.test('implements tenant scoped admin mutations, JST summaries and blocked slot isolation', async () => {
@@ -302,9 +257,9 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         for (const path of firestore.paths) {
-          assert.match(path, /^tenants\/(?:salon-[ab]|other-store|admin-store)\/(webhookEvents|slots|waitlists|menus|applications|waitlistGuards)\/[^/]+$/);
+          assert.match(path, /^tenants\/(?:salon-[ab]|other-store|admin-store)\/(slots|waitlists|menus|applications|waitlistGuards)\/[^/]+$/);
         }
-        for (const collection of ['webhookEvents', 'slots', 'waitlists']) {
+        for (const collection of ['slots', 'waitlists']) {
           assert.ok([...firestore.paths].some((path) => path.startsWith(`tenants/salon-a/${collection}/`)));
         }
       }
@@ -333,6 +288,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
     });
 
     await t.test('matches dated and slot waitlists by tenant, status, menu, user and registration time', async () => {
+      currentTime = new Date('2026-01-01T08:00:00Z');
       const tenant = 'salon-a';
       const date = '2026-01-02';
       const earlier = { slotId: 'free', userId: 'short-user', menuId: 'cut', createdAt: registeredAt };
@@ -680,70 +636,6 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         assert.ok(freshFirestore.paths.has('tenants/salon-a/applications/app-1'));
-      }
-    });
-
-    await t.test('stores, expires, overwrites, clears and isolates conversationStates with TTL', async () => {
-      const freshFirestore = mockFirestore();
-      let clock = new Date('2026-02-01T01:00:00Z');
-      const isolated = storage === 'in-memory'
-        ? createInMemoryFirestoreAdapter(() => clock)
-        : createFirestoreAdapter(freshFirestore, () => clock);
-
-      assert.equal(await isolated.getConversationState('salon-a', 'user-1'), undefined);
-      const state = await isolated.setConversationState('salon-a', 'user-1', {
-        flow: 'waitlist_register',
-        step: 'ask_name',
-        data: { customerName: 'Taro', visitType: 'new' },
-      });
-      assert.deepEqual(state, {
-        flow: 'waitlist_register',
-        step: 'ask_name',
-        data: { customerName: 'Taro', visitType: 'new' },
-        updatedAt: clock,
-        expiresAt: new Date(clock.getTime() + CONVERSATION_STATE_TTL_MS),
-      });
-      assert.deepEqual(await isolated.getConversationState('salon-a', 'user-1'), state);
-      assert.equal(await isolated.getConversationState('salon-b', 'user-1'), undefined);
-
-      // Overwriting replaces flow and data cleanly without retaining stale fields.
-      const nextState = await isolated.setConversationState('salon-a', 'user-1', {
-        flow: 'staff_slot_register',
-        step: 'select_duration',
-        data: { slotDatetime: '2026-02-02T14:00', durationMinutes: 60 },
-        ttlMs: 10_000,
-      });
-      assert.deepEqual(await isolated.getConversationState('salon-a', 'user-1'), nextState);
-      assert.equal(Object.hasOwn((await isolated.getConversationState('salon-a', 'user-1')).data, 'customerName'), false);
-
-      // Expired conversation state is treated as absent even before Firestore TTL sweeper runs.
-      clock = new Date(nextState.expiresAt.getTime() - 1);
-      assert.ok(await isolated.getConversationState('salon-a', 'user-1'));
-      clock = new Date(nextState.expiresAt.getTime());
-      assert.equal(await isolated.getConversationState('salon-a', 'user-1'), undefined);
-
-      // Clearing state is idempotent and tenant-isolated.
-      await isolated.setConversationState('salon-a', 'user-1', {
-        flow: 'waitlist_profile_edit', step: 'edit_menu',
-      });
-      await isolated.setConversationState('salon-b', 'user-1', {
-        flow: 'waitlist_register', step: 'ask_date',
-      });
-      await isolated.clearConversationState('salon-a', 'user-1');
-      await isolated.clearConversationState('salon-a', 'user-1');
-      assert.equal(await isolated.getConversationState('salon-a', 'user-1'), undefined);
-      assert.equal((await isolated.getConversationState('salon-b', 'user-1')).step, 'ask_date');
-
-      // Rejects invalid flow, step, ttlMs, and data fields.
-      await assert.rejects(isolated.setConversationState('salon-a', 'user-1', { flow: 'unknown', step: 's' }), TypeError);
-      await assert.rejects(isolated.setConversationState('salon-a', 'user-1', { flow: 'waitlist_register', step: '  ' }), TypeError);
-      await assert.rejects(isolated.setConversationState('salon-a', 'user-1', { flow: 'waitlist_register', step: 's', ttlMs: 0 }), TypeError);
-      await assert.rejects(isolated.setConversationState('salon-a', 'user-1', {
-        flow: 'waitlist_register', step: 's', data: { targetDate: '2026-02-30' },
-      }), TypeError);
-
-      if (storage === 'Firestore SDK mock') {
-        assert.ok(freshFirestore.paths.has('tenants/salon-a/conversationStates/user-1'));
       }
     });
   });

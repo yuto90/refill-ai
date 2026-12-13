@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
-import { lineReceiptTaskId } from '../dist/line-receipt.js';
+import { createPublicApp } from '../dist/index.js';
 import { slotAutoCloseTaskId } from '../dist/refill-task.js';
 import { createLineWorker } from '../dist/routes/line-worker.js';
-import { createWebhook } from '../dist/routes/webhook.js';
 import { LiffConfigError } from '../dist/services/liff-config.js';
 import { createLineMessagingClient, LineMessagingError } from '../dist/services/line-messaging.js';
 import {
@@ -20,41 +18,15 @@ import {
 const queue = 'fixture-staff-notify';
 const salonALiffId = '2000000001-SalonALiff';
 const salonBLiffId = '2000000002-SalonBLiff';
+const salonEmptyLiffId = '2000000003-SalonEmpty';
 const defaultLiffId = '2000000000-DefaultLiff';
 
-function createWorkerFixture(t, { initialNow = '2026-12-15T01:00:00Z', staffEnv = {}, secrets = {}, pushImpl, replyImpl } = {}) {
-  const tenantSecrets = {
-    default: 'secret-default',
-    'salon-a': 'secret-salon-a',
-    'salon-b': 'secret-salon-b',
-    'salon-empty': 'secret-salon-empty',
-    ...secrets,
-  };
-  const saved = new Map();
-  const setEnv = (key, value) => {
-    if (!saved.has(key)) saved.set(key, process.env[key]);
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  };
-  setEnv('LINE_CHANNEL_SECRET', tenantSecrets.default);
-  for (const [tenant, secret] of Object.entries(tenantSecrets)) {
-    if (tenant === 'default') continue;
-    setEnv('LINE_TENANT_SECRET_' + tenant.toUpperCase().replaceAll('-', '_'), secret);
-  }
-  const env = { ...staffEnv };
-  t.after(() => {
-    for (const [key, value] of saved.entries()) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
-
+function createPublicAndWorkerFixture({ initialNow = '2026-12-15T01:00:00Z', staffEnv = {}, pushImpl } = {}) {
   let clock = new Date(initialNow);
   const now = () => clock;
   const setNow = (iso) => { clock = new Date(iso); };
 
   const store = createInMemoryFirestoreAdapter(now);
-  const replies = new Map();
   const pushed = [];
   const refillTasks = [];
   const timeoutTasks = [];
@@ -64,57 +36,44 @@ function createWorkerFixture(t, { initialNow = '2026-12-15T01:00:00Z', staffEnv 
     pushed.push({ tenantId, userId, messages, retryKey });
     if (pushImpl) await pushImpl(tenantId, userId, messages, retryKey);
   };
-  const reply = async (tenantId, replyToken, messages) => {
-    if (replyImpl) await replyImpl(tenantId, replyToken, messages);
-    replies.set(replyToken, { tenantId, messages });
+
+  const env = { ...staffEnv };
+  const verifyToken = async ({ idToken }) => {
+    if (!idToken.startsWith('tok:')) return { ok: false, kind: 'invalid_token' };
+    return { ok: true, userId: idToken.slice(4) };
   };
 
-  const makeWorker = (customReply = reply, customPush = push) => createLineWorker(queue, {
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    pushMessage: push,
+    enqueueRefill: async (task) => { refillTasks.push(task); },
+    enqueueTimeout: async (task) => { timeoutTasks.push(task); },
+    enqueueAutoClose: async (task) => { autoCloseTasks.push(task); },
+    verifyToken,
+    now,
+    env,
+  });
+
+  const worker = createLineWorker(queue, {
     getStore: () => store,
     now,
     env,
-    reply: customReply,
-    push: customPush,
+    push,
     enqueue: async (task) => { refillTasks.push(task); },
     enqueueTimeout: async (task) => { timeoutTasks.push(task); },
-    enqueueAutoClose: async (task) => { autoCloseTasks.push(task); },
   });
 
-  const worker = makeWorker();
-  const webhook = createWebhook(async () => {}, () => store);
-
-  const deliver = (tenantId, eventId, targetWorker = worker) => targetWorker.request('/internal/line-receipt', {
-    method: 'POST',
-    headers: {
-      'X-CloudTasks-QueueName': queue,
-      'X-CloudTasks-TaskName': lineReceiptTaskId(eventId, tenantId),
-      'X-Refill-Tenant': tenantId,
-      'X-Refill-Event-Id': eventId,
-    },
-  });
-
-  const sendPostback = async (tenantId, eventId, userId, data, date) => {
-    const body = JSON.stringify({
-      events: [{
-        webhookEventId: eventId,
-        type: 'postback',
-        replyToken: eventId,
-        source: { userId },
-        postback: { data, ...(date !== undefined && { params: { date } }) },
-      }],
-    });
-    const secret = tenantSecrets[tenantId];
-    const path = tenantId === 'default' ? '/webhook/line' : `/webhook/line/${tenantId}`;
-    const res = await webhook.request(path, {
+  const applyViaLiff = (tenantId, userId, slotId) => publicApp.request(
+    `/api/liff/${tenantId}/slots/${slotId}/apply`,
+    {
       method: 'POST',
-      body,
-      headers: { 'x-line-signature': createHmac('sha256', secret).update(body).digest('base64') },
-    });
-    assert.equal(res.status, 200);
-    const receiptRes = await deliver(tenantId, eventId);
-    assert.equal(receiptRes.status, 204);
-    return replies.get(eventId)?.messages?.[0];
-  };
+      headers: {
+        Authorization: `Bearer tok:${userId}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    },
+  );
 
   const triggerAutoClose = (tenantId, slotId) => worker.request('/internal/slot-auto-close', {
     method: 'POST',
@@ -128,15 +87,13 @@ function createWorkerFixture(t, { initialNow = '2026-12-15T01:00:00Z', staffEnv 
 
   return {
     store,
-    replies,
     pushed,
     refillTasks,
     timeoutTasks,
     autoCloseTasks,
+    publicApp,
     worker,
-    makeWorker,
-    deliver,
-    sendPostback,
+    applyViaLiff,
     triggerAutoClose,
     setNow,
   };
@@ -431,11 +388,15 @@ test('uses tenant-scoped LINE Messaging API tokens and supports multi-channel ex
   assert.match(externalDeliveries[0].text, /誰も決まらず募集が終わりました/);
 });
 
-test('isolates staff push failures from customer application acceptance and auto-close through createLineWorker', async (t) => {
-  const f = createWorkerFixture(t, {
+test('isolates staff push failures from customer application acceptance and auto-close across public app and worker', async () => {
+  const f = createPublicAndWorkerFixture({
     staffEnv: {
       LINE_TENANT_LIFF_ID_SALON_A: salonALiffId,
+      LINE_TENANT_LIFF_CHANNEL_ID_SALON_A: '2000000001',
       LINE_TENANT_LIFF_ID_SALON_B: salonBLiffId,
+      LINE_TENANT_LIFF_CHANNEL_ID_SALON_B: '2000000002',
+      LINE_TENANT_LIFF_ID_SALON_EMPTY: salonEmptyLiffId,
+      LINE_TENANT_LIFF_CHANNEL_ID_SALON_EMPTY: '2000000003',
       LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1, U_STAFF_2',
       LINE_TENANT_STAFF_USER_IDS_SALON_B: 'U_STAFF_B',
       LINE_TENANT_STAFF_USER_IDS_SALON_EMPTY: '',
@@ -456,10 +417,11 @@ test('isolates staff push failures from customer application acceptance and auto
     customerName: 'テスト太郎', visitType: 'returning', freeTextMenu: 'カット',
   });
 
-  // Staff U_STAFF_1 fails, U_STAFF_2 still gets review Flex card, and customer still receives confirmation.
-  const applyReply = await f.sendPostback('salon-a', 'evt-apply-1', 'U_CUST_A', 'action=confirm_apply&slotId=slot-1');
-  assert.equal(applyReply.type, 'text');
-  assert.match(applyReply.text, /応募を受け付けました/);
+  // Staff U_STAFF_1 fails, U_STAFF_2 still gets review Flex card, and customer application still succeeds.
+  const applyRes = await f.applyViaLiff('salon-a', 'U_CUST_A', 'slot-1');
+  assert.equal(applyRes.status, 201);
+  const applyBody = await applyRes.json();
+  assert.equal(applyBody.status, 'submitted');
   assert.deepEqual(
     f.pushed.map((p) => [p.tenantId, p.userId, p.messages[0].type]),
     [
@@ -478,8 +440,8 @@ test('isolates staff push failures from customer application acceptance and auto
   assert.equal(f.pushed.some((p) => p.tenantId === 'salon-b'), false);
 
   // Unconfigured tenant succeeds without sending staff push.
-  const emptyReply = await f.sendPostback('salon-empty', 'evt-apply-e', 'U_CUST_E', 'action=confirm_apply&slotId=slot-e');
-  assert.match(emptyReply.text, /応募を受け付けました/);
+  const emptyRes = await f.applyViaLiff('salon-empty', 'U_CUST_E', 'slot-e');
+  assert.equal(emptyRes.status, 201);
   assert.equal(f.pushed.some((p) => p.tenantId === 'salon-empty'), false);
 
   // Auto-close at 1h before startAt notifies salon-a staff (and customer) even if U_STAFF_1 push fails.

@@ -6,7 +6,6 @@ import { createLineMessagingClient, LineMessagingError } from '../dist/services/
 
 const defaultToken = randomUUID();
 const shopToken = randomUUID();
-const replyToken = randomUUID();
 const userId = randomUUID();
 const text = randomUUID();
 const messages = [{ type: 'text', text }];
@@ -21,14 +20,14 @@ function expectError(kind, status = null) {
     assert.equal(error.kind, kind);
     assert.equal(error.status, status);
     const details = inspect(error, { showHidden: true });
-    for (const value of [defaultToken, shopToken, replyToken, userId, text]) {
+    for (const value of [defaultToken, shopToken, userId, text]) {
       assert.equal(details.includes(value), false, 'Error contains sensitive request data');
     }
     return true;
   };
 }
 
-test('Reply uses the default channel and Push uses the named shop channel', async () => {
+test('Push uses the default channel or named shop channel, supports retry key, and exposes no reply API', async () => {
   const calls = [];
   const client = createLineMessagingClient({
     env,
@@ -37,21 +36,28 @@ test('Reply uses the default channel and Push uses the named shop channel', asyn
       return new Response(null, { status: 200 });
     },
   });
+  assert.equal('replyMessage' in client, false);
+
   const flex = { type: 'flex', altText: text, contents: { type: 'bubble' } };
   const five = [...Array(4).fill(messages[0]), flex];
-  await client.replyMessage('default', replyToken, messages);
-  await client.pushMessage('shop-a', userId, five);
+  const retryKey = randomUUID();
+  await client.pushMessage('default', userId, messages);
+  await client.pushMessage('shop-a', userId, five, retryKey);
   assert.deepEqual(calls, [
     [
-      'https://api.line.me/v2/bot/message/reply',
+      'https://api.line.me/v2/bot/message/push',
       'POST',
       { Authorization: `Bearer ${defaultToken}`, 'Content-Type': 'application/json' },
-      { replyToken, messages },
+      { to: userId, messages },
     ],
     [
       'https://api.line.me/v2/bot/message/push',
       'POST',
-      { Authorization: `Bearer ${shopToken}`, 'Content-Type': 'application/json' },
+      {
+        Authorization: `Bearer ${shopToken}`,
+        'Content-Type': 'application/json',
+        'X-Line-Retry-Key': retryKey,
+      },
       { to: userId, messages: five },
     ],
   ]);
@@ -69,7 +75,7 @@ test('Invalid tenants and missing tokens never trigger a request or fallback', a
   });
 
   for (const tenant of ['', 'Shop-a', 'shop_a', 'shop-a\n', 'a'.repeat(49)]) {
-    await assert.rejects(client.replyMessage(tenant, replyToken, messages), expectError('invalid_tenant'));
+    await assert.rejects(client.pushMessage(tenant, userId, messages), expectError('invalid_tenant'));
   }
   for (const tenant of ['shop-b', 'blank']) {
     await assert.rejects(client.pushMessage(tenant, userId, messages), expectError('missing_token'));
@@ -79,11 +85,11 @@ test('Invalid tenants and missing tokens never trigger a request or fallback', a
     env: { LINE_TENANT_ACCESS_TOKEN_SHOP_A: shopToken },
     fetch,
   });
-  await assert.rejects(shopOnly.replyMessage('default', replyToken, messages), expectError('missing_token'));
+  await assert.rejects(shopOnly.pushMessage('default', userId, messages), expectError('missing_token'));
   assert.equal(attempts, 0);
 });
 
-test('Reply and Push reject zero, six, and seven messages before fetching', async () => {
+test('Push rejects zero, six, and seven messages before fetching', async () => {
   let attempts = 0;
   const client = createLineMessagingClient({
     env,
@@ -94,7 +100,6 @@ test('Reply and Push reject zero, six, and seven messages before fetching', asyn
   });
   for (const count of [0, 6, 7]) {
     const batch = Array(count).fill(messages[0]);
-    await assert.rejects(client.replyMessage('default', replyToken, batch), expectError('invalid_message_count'));
     await assert.rejects(client.pushMessage('shop-a', userId, batch), expectError('invalid_message_count'));
   }
   assert.equal(attempts, 0);
@@ -115,16 +120,16 @@ test('The configured timeout aborts a request even when the injected fetch never
 });
 
 test('HTTP and network errors expose only a safe category and HTTP status, when available', async () => {
-  const privateResponse = [defaultToken, shopToken, replyToken, userId, text].join(' ');
+  const privateResponse = [defaultToken, shopToken, userId, text].join(' ');
   const httpClient = createLineMessagingClient({
     env,
     baseUrl: 'https://example.invalid',
     fetch: async (url) => {
-      assert.equal(url.href, 'https://example.invalid/v2/bot/message/reply');
+      assert.equal(url.href, 'https://example.invalid/v2/bot/message/push');
       return new Response(privateResponse, { status: 400, statusText: privateResponse });
     },
   });
-  await assert.rejects(httpClient.replyMessage('default', replyToken, messages), expectError('http', 400));
+  await assert.rejects(httpClient.pushMessage('default', userId, messages), expectError('http', 400));
 
   const networkClient = createLineMessagingClient({
     env,

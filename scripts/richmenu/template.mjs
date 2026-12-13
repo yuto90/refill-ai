@@ -10,11 +10,6 @@ export const WAITLIST_MANAGE_LABEL = '登録内容の確認・解除';
 export const WAITLIST_MANAGE_TAB = 'manage';
 export const FONT_FAMILY = 'BIZ UDPGothic';
 
-// Legacy postback constants retained temporarily for scripts/test-waitlist-customer.mjs
-// until the webhook waitlist customer flow is retired in a later wave.
-export const WAITLIST_REGISTER_POSTBACK_DATA = 'action=start_waitlist_register';
-export const WAITLIST_MANAGE_POSTBACK_DATA = 'action=manage_waitlist';
-
 export function isValidLiffId(liffId) {
   return typeof liffId === 'string' && LIFF_ID_PATTERN.test(liffId);
 }

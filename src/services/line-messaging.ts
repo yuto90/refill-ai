@@ -41,12 +41,11 @@ export function createLineMessagingClient({
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
     throw new RangeError('Invalid LINE Messaging API timeout');
   }
-  const messageUrl = new URL('/v2/bot/message/', baseUrl);
+  const pushUrl = new URL('/v2/bot/message/push', baseUrl);
 
-  async function send(
-    operation: 'reply' | 'push',
+  async function pushMessage(
     tenantId: string,
-    recipient: { replyToken: string } | { to: string },
+    toUserId: string,
     messages: readonly LineMessage[],
     retryKey?: string,
   ): Promise<void> {
@@ -69,7 +68,7 @@ export function createLineMessagingClient({
 
     let body: string;
     try {
-      body = JSON.stringify({ ...recipient, messages });
+      body = JSON.stringify({ to: toUserId, messages });
     } catch {
       throw new LineMessagingError('invalid_payload');
     }
@@ -87,7 +86,7 @@ export function createLineMessagingClient({
     try {
       response = await Promise.race([
         timeout,
-        fetchRequest(new URL(operation, messageUrl), {
+        fetchRequest(pushUrl, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
@@ -113,13 +112,8 @@ export function createLineMessagingClient({
   }
 
   return {
-    replyMessage(tenantId: string, replyToken: string, messages: readonly LineMessage[]) {
-      return send('reply', tenantId, { replyToken }, messages);
-    },
-    pushMessage(tenantId: string, toUserId: string, messages: readonly LineMessage[], retryKey?: string) {
-      return send('push', tenantId, { to: toUserId }, messages, retryKey);
-    },
+    pushMessage,
   };
 }
 
-export const { replyMessage, pushMessage } = createLineMessagingClient();
+export const { pushMessage } = createLineMessagingClient();
