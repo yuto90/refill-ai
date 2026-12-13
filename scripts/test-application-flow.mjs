@@ -602,3 +602,694 @@ test('handles cancel_apply, closed/too-close slots, stale staff buttons, same-ev
     assert.equal(f.customerPushes('U_E1').length, 0);
   }
 });
+
+test('direct getApplyContext returns eligibility, slot, profile, menuName, and unavailable reasons', async () => {
+  const f = createFixture({
+    initialTime: '2026-12-15T01:00:00Z', // 10:00 JST
+  });
+  const futureStart = new Date('2026-12-15T05:00:00Z'); // 14:00 JST (4h ahead)
+  const soonStart = new Date('2026-12-15T01:45:00Z'); // 10:45 JST (45m ahead < 60m)
+  await f.store.createMenu('salon-a', 'cut', { name: 'カット', durationMinutes: 45 });
+  await f.store.createSlot('salon-a', 'slot-open', { startAt: futureStart, durationMinutes: 45 });
+  await f.store.createSlot('salon-a', 'slot-soon', { startAt: soonStart, durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-closed', { startAt: futureStart, durationMinutes: 30 });
+  await f.store.closeSlot('salon-a', { slotId: 'slot-closed', reason: 'staff_cancelled' });
+  await f.store.createSlot('salon-a', 'slot-blocked', { startAt: futureStart, durationMinutes: 30 });
+  await f.store.setSlotBlocked('salon-a', 'slot-blocked', true);
+
+  await f.store.upsertWaitlistProfile('salon-a', 'U_CUST_1', {
+    customerName: '山田 花子',
+    visitType: 'new',
+    menuId: 'cut',
+  });
+
+  // 1. Eligible with saved profile + resolved menuName
+  const eligible = await f.flow.getApplyContext({
+    tenantId: 'salon-a',
+    slotId: 'slot-open',
+    userId: 'U_CUST_1',
+  });
+  assert.equal(eligible.canApply, true);
+  assert.equal(eligible.slotId, 'slot-open');
+  assert.equal(eligible.slot.status, 'open');
+  assert.equal(eligible.durationMinutes, 45);
+  assert.equal(eligible.timeRange, '12/15 14:00〜14:45');
+  assert.equal(eligible.profile.customerName, '山田 花子');
+  assert.equal(eligible.menuName, 'カット');
+
+  // 2. Profile missing on open slot -> profile_required (slot info still returned)
+  const noProfile = await f.flow.getApplyContext({
+    tenantId: 'salon-a',
+    slotId: 'slot-open',
+    userId: 'U_NEW_USER',
+  });
+  assert.equal(noProfile.canApply, false);
+  assert.equal(noProfile.reason, 'profile_required');
+  assert.equal(noProfile.slot?.status, 'open');
+  assert.equal(noProfile.profile, undefined);
+
+  // 3. Nonexistent & invalid slotId -> slot_not_found (saved profile still returned)
+  const missingSlot = await f.flow.getApplyContext({
+    tenantId: 'salon-a',
+    slotId: 'slot-does-not-exist',
+    userId: 'U_CUST_1',
+  });
+  assert.equal(missingSlot.canApply, false);
+  assert.equal(missingSlot.reason, 'slot_not_found');
+  assert.equal(missingSlot.profile?.customerName, '山田 花子');
+  assert.equal(missingSlot.menuName, 'カット');
+
+  const invalidSlot = await f.flow.getApplyContext({
+    tenantId: 'salon-a',
+    slotId: 'bad/slot/id',
+    userId: 'U_CUST_1',
+  });
+  assert.equal(invalidSlot.canApply, false);
+  assert.equal(invalidSlot.reason, 'slot_not_found');
+
+  // 4. Too close (< 60m lead time) -> too_close
+  const tooClose = await f.flow.getApplyContext({
+    tenantId: 'salon-a',
+    slotId: 'slot-soon',
+    userId: 'U_CUST_1',
+  });
+  assert.equal(tooClose.canApply, false);
+  assert.equal(tooClose.reason, 'too_close');
+  assert.equal(tooClose.slot?.status, 'open');
+
+  // 5. Closed / blocked slot -> slot_closed
+  const closedCtx = await f.flow.getApplyContext({
+    tenantId: 'salon-a',
+    slotId: 'slot-closed',
+    userId: 'U_CUST_1',
+  });
+  assert.equal(closedCtx.canApply, false);
+  assert.equal(closedCtx.reason, 'slot_closed');
+  assert.equal(closedCtx.slot?.closedReason, 'staff_cancelled');
+
+  const blockedCtx = await f.flow.getApplyContext({
+    tenantId: 'salon-a',
+    slotId: 'slot-blocked',
+    userId: 'U_CUST_1',
+  });
+  assert.equal(blockedCtx.canApply, false);
+  assert.equal(blockedCtx.reason, 'slot_closed');
+
+  // 6. Already applied -> already_applied with existingApplication
+  const sub = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-open',
+    userId: 'U_CUST_1',
+  });
+  assert.equal(sub.status, 'submitted');
+
+  const already = await f.flow.getApplyContext({
+    tenantId: 'salon-a',
+    slotId: 'slot-open',
+    userId: 'U_CUST_1',
+  });
+  assert.equal(already.canApply, false);
+  assert.equal(already.reason, 'already_applied');
+  assert.equal(already.existingApplication?.id, sub.application.id);
+  assert.equal(already.existingApplication?.status, 'reviewing');
+});
+
+test('direct submitApplication validates/saves profiles and approveApplication exclusively confirms winner and bulk-notifies all other applicants', async () => {
+  const f = createFixture();
+  const slotStart = new Date('2026-12-15T05:00:00Z'); // 14:00 JST
+  await f.store.createMenu('salon-a', 'cut', { name: 'カット', durationMinutes: 45 });
+  await f.store.createMenu('salon-a', 'inactive', { name: '休止メニュー', durationMinutes: 30, active: false });
+  await f.store.createSlot('salon-a', 'slot-direct-1', { startAt: slotStart, durationMinutes: 45 });
+  // salon-b has 0 active menus (free-text mode)
+  await f.store.createSlot('salon-b', 'slot-freetext-1', { startAt: slotStart, durationMinutes: 30 });
+
+  // Without saved profile and without profile override -> profile_required
+  const noProf = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    userId: 'U_D1',
+  });
+  assert.equal(noProf.status, 'profile_required');
+
+  // Profile validation against store with active menus
+  const badName = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    userId: 'U_D1',
+    profile: { customerName: '   ', visitType: 'new', menuId: 'cut' },
+  });
+  assert.deepEqual(badName, { status: 'invalid_profile', code: 'invalid_customer_name' });
+
+  const conflict = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    userId: 'U_D1',
+    profile: { customerName: '田中 一郎', visitType: 'new', menuId: 'cut', freeTextMenu: 'カット' },
+  });
+  assert.deepEqual(conflict, { status: 'invalid_profile', code: 'menu_or_free_text_conflict' });
+
+  const freeTextNotAllowed = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    userId: 'U_D1',
+    profile: { customerName: '田中 一郎', visitType: 'new', freeTextMenu: 'カット希望' },
+  });
+  assert.deepEqual(freeTextNotAllowed, { status: 'invalid_profile', code: 'menu_required' });
+
+  const inactiveMenu = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    userId: 'U_D1',
+    profile: { customerName: '田中 一郎', visitType: 'new', menuId: 'inactive' },
+  });
+  assert.deepEqual(inactiveMenu, { status: 'invalid_profile', code: 'invalid_menu' });
+
+  // Profile validation against store with 0 menus (free-text required)
+  const menuNotAllowedInFreeTextStore = await f.flow.submitApplication({
+    tenantId: 'salon-b',
+    slotId: 'slot-freetext-1',
+    userId: 'U_B_CUST',
+    profile: { customerName: '佐藤 健', visitType: 'returning', menuId: 'cut' },
+  });
+  assert.deepEqual(menuNotAllowedInFreeTextStore, { status: 'invalid_profile', code: 'invalid_menu' });
+
+  const blankFreeText = await f.flow.submitApplication({
+    tenantId: 'salon-b',
+    slotId: 'slot-freetext-1',
+    userId: 'U_B_CUST',
+    profile: { customerName: '佐藤 健', visitType: 'returning', freeTextMenu: '   ' },
+  });
+  assert.deepEqual(blankFreeText, { status: 'invalid_profile', code: 'invalid_free_text_menu' });
+
+  const validFreeTextSub = await f.flow.submitApplication({
+    tenantId: 'salon-b',
+    slotId: 'slot-freetext-1',
+    userId: 'U_B_CUST',
+    profile: { customerName: '佐藤 健', visitType: 'returning', freeTextMenu: 'カラー相談' },
+  });
+  assert.equal(validFreeTextSub.status, 'submitted');
+  assert.equal((await f.store.getWaitlistProfile('salon-b', 'U_B_CUST'))?.freeTextMenu, 'カラー相談');
+
+  // First-time profile save + submit on salon-a -> notifies max 5 staff & schedules 30m timeout
+  const sub1 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    userId: 'U_D1',
+    profile: { customerName: '田中 一郎', visitType: 'new', menuId: 'cut' },
+  });
+  assert.equal(sub1.status, 'submitted');
+  assert.equal(sub1.promotedToReview, true);
+  assert.equal(sub1.menuName, 'カット');
+  assert.equal(sub1.profile.customerName, '田中 一郎');
+  assert.equal((await f.store.getWaitlistProfile('salon-a', 'U_D1'))?.menuId, 'cut');
+  assert.equal(f.staffPushes('salon-a').length, MAX_STAFF_RECIPIENTS);
+  assert.deepEqual(
+    f.staffPushes('salon-a').map((p) => p.userId),
+    ['U_STAFF_1', 'U_STAFF_2', 'U_STAFF_3', 'U_STAFF_4', 'U_STAFF_5'],
+  );
+  assert.equal(f.scheduledTimeouts.length, 2); // 1 for salon-b + 1 for salon-a
+  assert.equal(f.scheduledTimeouts[1].applicationId, sub1.application.id);
+  assert.equal(f.scheduledTimeouts[1].timeoutMinutes, 30);
+
+  // Queue applicants 2 and 3
+  const sub2 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    userId: 'U_D2',
+    profile: { customerName: '鈴木 二郎', visitType: 'returning', menuId: 'cut' },
+  });
+  assert.equal(sub2.status, 'submitted');
+  assert.equal(sub2.promotedToReview, false);
+
+  await f.store.upsertWaitlistProfile('salon-a', 'U_D3', {
+    customerName: '高橋 三郎',
+    visitType: 'new',
+    menuId: 'cut',
+  });
+  const sub3 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    userId: 'U_D3',
+  });
+  assert.equal(sub3.status, 'submitted');
+  assert.equal(sub3.promotedToReview, false);
+
+  // Non-staff & other-tenant staff receive forbidden and cannot mutate state
+  const forbiddenNonStaff = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_D1',
+  });
+  assert.deepEqual(forbiddenNonStaff, { status: 'forbidden' });
+
+  const forbiddenOtherTenant = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_STAFF_B1',
+  });
+  assert.deepEqual(forbiddenOtherTenant, { status: 'forbidden' });
+
+  // Staff rejects applicant 1 -> promotes applicant 2 (no push to applicant 1 yet)
+  const rej1 = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(rej1.status, 'promoted');
+  assert.equal(rej1.nextApplication.id, sub2.application.id);
+  assert.equal(f.customerPushes('U_D1').length, 0);
+  assert.equal(f.staffPushes('salon-a').length, 10);
+
+  // Staff approves applicant 2 -> winner gets confirmation push; applicant 1 (rejected) & applicant 3 (queued->closed) get bulk filled push
+  const approved = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    applicationId: sub2.application.id,
+    staffUserId: 'U_STAFF_2',
+  });
+  assert.equal(approved.status, 'approved');
+  assert.equal(approved.application.status, 'approved');
+  assert.equal(approved.slot.status, 'reserved');
+  assert.equal(approved.durationMinutes, 45);
+  assert.equal(approved.menuName, 'カット');
+
+  assert.equal(f.customerPushes('U_D2').length, 1);
+  assert.match(f.customerPushes('U_D2')[0].messages[0].text, /ご予約が確定しました/);
+  assert.match(f.customerPushes('U_D2')[0].messages[0].text, /メニュー：カット/);
+
+  for (const loser of ['U_D1', 'U_D3']) {
+    const msgs = f.customerPushes(loser);
+    assert.equal(msgs.length, 1);
+    assert.match(msgs[0].messages[0].text, /埋まりました/);
+  }
+
+  // Approving another application on the already-filled slot returns already_filled without pushes
+  const alreadyFilled = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-1',
+    applicationId: sub3.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(alreadyFilled.status, 'already_filled');
+  assert.equal(alreadyFilled.approvedApplicationId, sub2.application.id);
+  assert.equal(f.customerPushes('U_D2').length, 1);
+  assert.equal(f.customerPushes('U_D3').length, 1);
+
+  // Approving on a cancelled/closed slot returns slot_closed
+  await f.store.createSlot('salon-a', 'slot-cancelled-check', { startAt: slotStart, durationMinutes: 30 });
+  const subCancelled = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancelled-check',
+    userId: 'U_D1',
+  });
+  assert.equal(subCancelled.status, 'submitted');
+  await f.store.closeSlot('salon-a', { slotId: 'slot-cancelled-check', reason: 'staff_cancelled' });
+  const closedApprove = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancelled-check',
+    applicationId: subCancelled.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.deepEqual(closedApprove, { status: 'slot_closed' });
+});
+
+test('direct rejectApplication promotes next applicant and triggers next refill batch when all applicants are rejected', async () => {
+  const f = createFixture({
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1, U_STAFF_2' },
+    reviewTimeoutMinutes: 20,
+  });
+  const slotStart = new Date('2026-12-15T06:00:00Z'); // 15:00 JST
+  await f.store.createSlot('salon-a', 'slot-rej-flow', { startAt: slotStart, durationMinutes: 30 });
+
+  const sub1 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-flow',
+    userId: 'U_R1',
+    profile: { customerName: '見送り1', visitType: 'new', freeTextMenu: 'カット' },
+  });
+  const sub2 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-flow',
+    userId: 'U_R2',
+    profile: { customerName: '見送り2', visitType: 'returning', freeTextMenu: 'カラー' },
+  });
+  assert.equal(sub1.status, 'submitted');
+  assert.equal(sub2.status, 'submitted');
+  assert.equal(f.staffPushes('salon-a').length, 2);
+  assert.equal(f.scheduledTimeouts.length, 1);
+
+  // Non-staff reject is forbidden
+  const forbidden = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-flow',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_R1',
+  });
+  assert.deepEqual(forbidden, { status: 'forbidden' });
+
+  // Reject 1st -> auto-promotes 2nd, resends staff card, schedules 20m timeout, no next batch yet
+  const rej1 = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-flow',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(rej1.status, 'promoted');
+  assert.equal(rej1.application.status, 'rejected');
+  assert.equal(rej1.nextApplication.id, sub2.application.id);
+  assert.equal(rej1.nextApplication.status, 'reviewing');
+  assert.equal(f.staffPushes('salon-a').length, 4);
+  assert.equal(f.scheduledTimeouts.length, 2);
+  assert.equal(f.scheduledTimeouts[1].applicationId, sub2.application.id);
+  assert.equal(f.scheduledTimeouts[1].timeoutMinutes, 20);
+  assert.equal(f.nextBatchCalls.length, 0);
+  assert.equal(f.customerPushes('U_R1').length, 0);
+
+  // Reject 2nd (last) -> exhausted & triggers next refill batch callback
+  const rej2 = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-flow',
+    applicationId: sub2.application.id,
+    staffUserId: 'U_STAFF_2',
+  });
+  assert.equal(rej2.status, 'exhausted');
+  assert.equal(rej2.nextBatchRequested, true);
+  assert.deepEqual(f.nextBatchCalls, [{
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-flow',
+    reason: 'applicants_exhausted',
+    triggerApplicationId: sub2.application.id,
+  }]);
+  assert.equal(f.customerPushes('U_R2').length, 0);
+});
+
+test('direct notifySlotCancelledApplicants notifies all non-approved applicants, deduplicates users, continues on partial failure, and avoids PII in error logs', async () => {
+  const secretName = '取消秘匿氏名テスト';
+  const secretFreeText = '取消秘匿施術テキスト';
+  const failingUserId = 'U_CANCEL_FAIL_999';
+  const okUser1 = 'U_CANCEL_OK_1';
+  const okUser2 = 'U_CANCEL_OK_2';
+
+  const f = createFixture({
+    pushImpl: async (_tenantId, userId) => {
+      if (userId === failingUserId) {
+        throw new Error(`push failed for ${userId} ${secretName} ${secretFreeText}`);
+      }
+    },
+  });
+
+  const slotStart = new Date('2026-12-15T05:00:00Z'); // 14:00 JST
+  await f.store.createSlot('salon-a', 'slot-cancel-notify', { startAt: slotStart, durationMinutes: 60 });
+
+  const sub1 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancel-notify',
+    userId: okUser1,
+    profile: { customerName: '応募者1', visitType: 'new', freeTextMenu: 'カット' },
+  });
+  await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancel-notify',
+    userId: failingUserId,
+    profile: { customerName: secretName, visitType: 'returning', freeTextMenu: secretFreeText },
+  });
+  await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancel-notify',
+    userId: okUser2,
+    profile: { customerName: '応募者3', visitType: 'new', freeTextMenu: 'パーマ' },
+  });
+  // Reject okUser1 beforehand: rejected applicants must still receive slot-cancelled notice
+  await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancel-notify',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+
+  const closed = await f.store.closeSlot('salon-a', {
+    slotId: 'slot-cancel-notify',
+    reason: 'staff_cancelled',
+  });
+  assert.equal(closed.status, 'closed');
+
+  const notifyRes = await f.flow.notifySlotCancelledApplicants({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancel-notify',
+    slot: closed.slot,
+    applications: closed.applications,
+  });
+  assert.deepEqual(notifyRes, { total: 3, notified: 2, failed: 1 });
+
+  for (const uid of [okUser1, okUser2]) {
+    const msgs = f.customerPushes(uid);
+    assert.equal(msgs.length, 1);
+    assert.match(msgs[0].messages[0].text, /キャンセル枠の募集終了のお知らせ/);
+    assert.match(msgs[0].messages[0].text, /12\/15 14:00〜15:00/);
+    assert.match(msgs[0].retryKey, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  }
+  assert.equal(f.customerPushes(failingUserId).length, 0);
+
+  // Partial failure logged without PII
+  assert.ok(f.errors.length >= 1);
+  for (const log of f.errors) {
+    assert.equal(log.includes(secretName), false);
+    assert.equal(log.includes(secretFreeText), false);
+    assert.equal(log.includes(failingUserId), false);
+  }
+
+  // Calling without slot/applications fetches from store and uses deterministic retry keys
+  const firstRetryKey = f.customerPushes(okUser1)[0].retryKey;
+  const fetchedRes = await f.flow.notifySlotCancelledApplicants({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancel-notify',
+  });
+  assert.deepEqual(fetchedRes, { total: 3, notified: 2, failed: 1 });
+  assert.equal(f.customerPushes(okUser1)[1].retryKey, firstRetryKey);
+
+  // Excludes approved applications, deduplicates userIds, and handles empty/missing slots cleanly
+  const dedupedRes = await f.flow.notifySlotCancelledApplicants({
+    tenantId: 'salon-a',
+    slotId: 'slot-cancel-notify',
+    slot: closed.slot,
+    applications: [
+      { ...closed.applications[0], userId: okUser1, status: 'closed' },
+      { ...closed.applications[0], id: 'dup-app', userId: okUser1, status: 'rejected' },
+      { ...closed.applications[0], id: 'approved-app', userId: 'U_APPROVED', status: 'approved' },
+    ],
+  });
+  assert.deepEqual(dedupedRes, { total: 1, notified: 1, failed: 0 });
+  assert.equal(f.customerPushes('U_APPROVED').length, 0);
+
+  const missingSlotRes = await f.flow.notifySlotCancelledApplicants({
+    tenantId: 'salon-a',
+    slotId: 'slot-missing',
+  });
+  assert.deepEqual(missingSlotRes, { total: 0, notified: 0, failed: 0 });
+});
+
+test('direct submitApplication, approveApplication, and rejectApplication are idempotent under double-taps and concurrency', async () => {
+  const f = createFixture({
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1, U_STAFF_2, U_STAFF_3' },
+  });
+  const slotStart = new Date('2026-12-15T05:00:00Z');
+  await f.store.createSlot('salon-a', 'slot-idem-approve', { startAt: slotStart, durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-idem-reject', { startAt: slotStart, durationMinutes: 30 });
+
+  // 1. Concurrent double-tap submitApplication (same user, no idempotencyKey)
+  const [s1, s2] = await Promise.all([
+    f.flow.submitApplication({
+      tenantId: 'salon-a',
+      slotId: 'slot-idem-approve',
+      userId: 'U_IDEM_1',
+      profile: { customerName: '冪等1', visitType: 'new', freeTextMenu: 'カット' },
+    }),
+    f.flow.submitApplication({
+      tenantId: 'salon-a',
+      slotId: 'slot-idem-approve',
+      userId: 'U_IDEM_1',
+      profile: { customerName: '冪等1', visitType: 'new', freeTextMenu: 'カット' },
+    }),
+  ]);
+  const statuses = [s1.status, s2.status].sort();
+  assert.deepEqual(statuses, ['already_applied', 'submitted']);
+  const alreadySub = s1.status === 'already_applied' ? s1 : s2;
+  assert.equal(alreadySub.retried, false);
+  assert.equal((await f.store.listApplicationsBySlot('salon-a', 'slot-idem-approve')).length, 1);
+  assert.equal(f.staffPushes('salon-a').length, 3); // 3 staff x 1 delivery
+  assert.equal(f.scheduledTimeouts.length, 1);
+
+  // Same idempotencyKey retry marks retried=true and keeps staff push deduplicated
+  const s3 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-idem-approve',
+    userId: 'U_IDEM_2',
+    idempotencyKey: 'req-key-idem-2',
+    profile: { customerName: '冪等2', visitType: 'returning', freeTextMenu: 'カラー' },
+  });
+  const s3Retry = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-idem-approve',
+    userId: 'U_IDEM_2',
+    idempotencyKey: 'req-key-idem-2',
+    profile: { customerName: '冪等2', visitType: 'returning', freeTextMenu: 'カラー' },
+  });
+  assert.equal(s3.status, 'submitted');
+  assert.equal(s3Retry.status, 'already_applied');
+  assert.equal(s3Retry.retried, true);
+  assert.equal(s3Retry.application.id, s3.application.id);
+
+  // 2. Concurrent double-tap approveApplication by 3 staff
+  const reviewingAppId = s1.application.id;
+  const approveResults = await Promise.all([
+    f.flow.approveApplication({ tenantId: 'salon-a', slotId: 'slot-idem-approve', applicationId: reviewingAppId, staffUserId: 'U_STAFF_1' }),
+    f.flow.approveApplication({ tenantId: 'salon-a', slotId: 'slot-idem-approve', applicationId: reviewingAppId, staffUserId: 'U_STAFF_2' }),
+    f.flow.approveApplication({ tenantId: 'salon-a', slotId: 'slot-idem-approve', applicationId: reviewingAppId, staffUserId: 'U_STAFF_3' }),
+  ]);
+  assert.equal(approveResults.filter((r) => r.status === 'approved').length, 1);
+  assert.equal(approveResults.filter((r) => r.status === 'already_approved').length, 2);
+  assert.equal(f.customerPushes('U_IDEM_1').length, 1);
+  assert.equal(f.customerPushes('U_IDEM_2').length, 1);
+
+  // Sequential repeat approve is also idempotent
+  const repeatApprove = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-idem-approve',
+    applicationId: reviewingAppId,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(repeatApprove.status, 'already_approved');
+  assert.equal(f.customerPushes('U_IDEM_1').length, 1);
+  assert.equal(f.customerPushes('U_IDEM_2').length, 1);
+
+  // 3. Concurrent double-tap rejectApplication
+  const rSub1 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-idem-reject',
+    userId: 'U_REJ_IDEM_1',
+    profile: { customerName: '見送り冪等1', visitType: 'new', freeTextMenu: 'カット' },
+  });
+  const rSub2 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-idem-reject',
+    userId: 'U_REJ_IDEM_2',
+    profile: { customerName: '見送り冪等2', visitType: 'returning', freeTextMenu: 'カラー' },
+  });
+  assert.equal(rSub1.status, 'submitted');
+  assert.equal(rSub2.status, 'submitted');
+  const staffBeforeReject = f.staffPushes('salon-a').length;
+  const timeoutsBeforeReject = f.scheduledTimeouts.length;
+
+  const [rejA, rejB] = await Promise.all([
+    f.flow.rejectApplication({ tenantId: 'salon-a', slotId: 'slot-idem-reject', applicationId: rSub1.application.id, staffUserId: 'U_STAFF_1' }),
+    f.flow.rejectApplication({ tenantId: 'salon-a', slotId: 'slot-idem-reject', applicationId: rSub1.application.id, staffUserId: 'U_STAFF_2' }),
+  ]);
+  const rejStatuses = [rejA.status, rejB.status].sort();
+  assert.deepEqual(rejStatuses, ['already_decided', 'promoted']);
+  assert.equal(f.staffPushes('salon-a').length, staffBeforeReject + 3); // promoted once, not twice
+  assert.equal(f.scheduledTimeouts.length, timeoutsBeforeReject + 1);
+
+  // Double-tap reject on last applicant triggers next batch only once
+  const [exA, exB] = await Promise.all([
+    f.flow.rejectApplication({ tenantId: 'salon-a', slotId: 'slot-idem-reject', applicationId: rSub2.application.id, staffUserId: 'U_STAFF_1' }),
+    f.flow.rejectApplication({ tenantId: 'salon-a', slotId: 'slot-idem-reject', applicationId: rSub2.application.id, staffUserId: 'U_STAFF_2' }),
+  ]);
+  assert.deepEqual([exA.status, exB.status].sort(), ['already_decided', 'exhausted']);
+  assert.equal(f.nextBatchCalls.length, 1);
+});
+
+test('direct methods never leak customerName, freeTextMenu, or userId in error logs across all failure paths', async () => {
+  const secretName = '直接API秘匿氏名花子';
+  const secretFreeText = '直接API秘匿自由記述メニュー';
+  const secretUserId = 'U_DIRECT_SECRET_111';
+  const secretLoserId = 'U_DIRECT_SECRET_222';
+
+  const f = createFixture({
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1' },
+    pushImpl: async (_tenantId, userId) => {
+      throw new Error(`direct push error ${userId} ${secretName} ${secretFreeText}`);
+    },
+    scheduleImpl: async () => {
+      throw new Error(`direct schedule error ${secretUserId} ${secretName} ${secretFreeText}`);
+    },
+    nextBatchImpl: async () => {
+      throw new Error(`direct next batch error ${secretUserId} ${secretName} ${secretFreeText}`);
+    },
+  });
+
+  // Also inject a failing upsertWaitlistProfile error containing PII
+  const originalUpsert = f.store.upsertWaitlistProfile.bind(f.store);
+  f.store.upsertWaitlistProfile = async () => {
+    throw new Error(`upsert failed ${secretUserId} ${secretName} ${secretFreeText}`);
+  };
+
+  const slotStart = new Date('2026-12-15T05:00:00Z');
+  await f.store.createSlot('salon-a', 'slot-direct-err-1', { startAt: slotStart, durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-direct-err-2', { startAt: slotStart, durationMinutes: 30 });
+  await originalUpsert('salon-a', secretLoserId, {
+    customerName: '敗者直接テスト',
+    visitType: 'returning',
+    freeTextMenu: 'カット',
+  });
+
+  const sub1 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-err-1',
+    userId: secretUserId,
+    profile: { customerName: secretName, visitType: 'new', freeTextMenu: secretFreeText },
+  });
+  assert.equal(sub1.status, 'submitted');
+  await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-err-1',
+    userId: secretLoserId,
+  });
+
+  const approved = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-err-1',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(approved.status, 'approved');
+
+  const sub2 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-err-2',
+    userId: secretUserId,
+    profile: { customerName: secretName, visitType: 'new', freeTextMenu: secretFreeText },
+  });
+  assert.equal(sub2.status, 'submitted');
+  const rejected = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-err-2',
+    applicationId: sub2.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(rejected.status, 'exhausted');
+  assert.equal(rejected.nextBatchRequested, false);
+
+  const closed = await f.store.closeSlot('salon-a', {
+    slotId: 'slot-direct-err-2',
+    reason: 'staff_cancelled',
+  });
+  assert.equal(closed.status, 'closed');
+  const cancelRes = await f.flow.notifySlotCancelledApplicants({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-err-2',
+    slot: closed.slot,
+    applications: closed.applications,
+  });
+  assert.deepEqual(cancelRes, { total: 1, notified: 0, failed: 1 });
+
+  assert.ok(f.errors.length >= 6, 'expected error logs from all failing dependencies');
+  for (const log of f.errors) {
+    assert.equal(log.includes(secretName), false, 'error log must never contain customerName');
+    assert.equal(log.includes(secretFreeText), false, 'error log must never contain freeTextMenu');
+    assert.equal(log.includes(secretUserId), false, 'error log must never contain secretUserId');
+    assert.equal(log.includes(secretLoserId), false, 'error log must never contain secretLoserId');
+  }
+});
