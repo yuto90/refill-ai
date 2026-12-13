@@ -8,30 +8,6 @@ export function assertTenantId(tenantId: unknown): asserts tenantId is string {
   }
 }
 
-export function isWebhookEventId(value: unknown): value is string {
-  return typeof value === 'string' && /^[\x21-\x7e]{1,1500}(?![\s\S])/.test(value) &&
-    !value.includes('/') && !value.includes(',') && value !== '.' && value !== '..' &&
-    !(value.startsWith('__') && value.endsWith('__'));
-}
-
-export interface WebhookEventData {
-  eventType: string;
-  userId?: string;
-  replyToken?: string;
-  text?: string;
-  postbackData?: string;
-  postbackDate?: string;
-  postbackDatetime?: string;
-  postbackTime?: string;
-}
-
-export interface WebhookEvent extends WebhookEventData {
-  status: 'queued' | 'processed';
-  createdAt: Date;
-  expiresAt: Date;
-  processedAt?: Date;
-}
-
 export interface Menu {
   name: string;
   durationMinutes: number;
@@ -264,43 +240,3 @@ export type CloseSlotResult =
   | { status: 'already_closed'; closedReason?: SlotCloseReason }
   | { status: 'already_reserved'; approvedApplicationId?: string }
   | { status: 'not_found' };
-
-export const CONVERSATION_STATE_TTL_MS = 30 * 60 * 1000;
-
-export type ConversationFlow =
-  | 'waitlist_register'
-  | 'waitlist_profile_edit'
-  | 'staff_slot_register';
-
-export function isConversationFlow(value: unknown): value is ConversationFlow {
-  return value === 'waitlist_register' ||
-    value === 'waitlist_profile_edit' ||
-    value === 'staff_slot_register';
-}
-
-export interface ConversationStateData {
-  customerName?: string;
-  visitType?: CustomerVisitType;
-  menuId?: string;
-  freeTextMenu?: string;
-  targetDate?: string;
-  slotDate?: string;
-  slotTime?: string;
-  slotDatetime?: string;
-  durationMinutes?: number;
-}
-
-export interface ConversationState {
-  flow: ConversationFlow;
-  step: string;
-  data: ConversationStateData;
-  updatedAt: Date;
-  expiresAt: Date;
-}
-
-export interface SetConversationStateInput {
-  flow: ConversationFlow;
-  step: string;
-  data?: ConversationStateData;
-  ttlMs?: number;
-}

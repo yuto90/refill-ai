@@ -17,19 +17,15 @@ import {
   type StoredApplication,
   type WaitlistProfile,
   type WaitlistProfileInput,
-  type WebhookEventData,
 } from '../data/types.js';
 import {
   LineMessagingError,
   pushMessage as defaultPushMessage,
-  replyMessage as defaultReplyMessage,
-  type LineMessage,
 } from './line-messaging.js';
 import { isStaffUser } from './staff-auth.js';
 import {
   createStaffNotifier,
   formatStaffTimeRange,
-  formatVisitTypeLabel,
   type StaffNotifier,
 } from './staff-notifier.js';
 import { formatSlotClosedApplicantMessage } from './store-admin.js';
@@ -38,20 +34,6 @@ const MAX_CUSTOMER_NAME_LENGTH = 100;
 const MAX_FREE_TEXT_MENU_LENGTH = 200;
 
 export const APPLICATION_REVIEW_TIMEOUT_ENV_KEY = 'APPLICATION_REVIEW_TIMEOUT_MINUTES';
-
-export const APPLICATION_FLOW_ACTIONS: ReadonlySet<string> = new Set([
-  'apply_slot',
-  'confirm_apply',
-  'cancel_apply',
-  'approve_application',
-  'reject_application',
-]);
-
-export function isApplicationFlowEvent(event: WebhookEventData): boolean {
-  if (event.eventType !== 'postback' || typeof event.postbackData !== 'string') return false;
-  const action = new URLSearchParams(event.postbackData).get('action') ?? '';
-  return APPLICATION_FLOW_ACTIONS.has(action);
-}
 
 export function resolveApplicationTimeoutMinutes({
   reviewTimeoutMinutes,
@@ -109,7 +91,6 @@ export type ApplicationFlowRepository = Pick<
 
 export interface ApplicationFlowOptions {
   getStore: () => ApplicationFlowRepository;
-  replyMessage?: typeof defaultReplyMessage;
   pushMessage?: typeof defaultPushMessage;
   staffNotifier?: StaffNotifier;
   scheduleApplicationTimeout?: (input: ScheduleApplicationTimeoutInput) => Promise<void> | void;
@@ -171,7 +152,7 @@ export interface SubmitApplicationDirectInput {
   userId: string;
   /** Optional profile to save/update and use for this application. When omitted, uses the saved WaitlistProfile. */
   profile?: WaitlistProfileInput;
-  /** Optional caller-supplied idempotency key (e.g. webhook eventId or client request key). */
+  /** Optional caller-supplied idempotency key (e.g. client request key). */
   idempotencyKey?: string;
 }
 
@@ -281,20 +262,10 @@ function describeError(error: unknown): { kind: string; status?: number | null }
   return { kind: 'unknown' };
 }
 
-function sanitizeInlineText(value: string | undefined, fallback: string): string {
-  const normalized = value?.replace(/[\r\n]+/g, ' ').trim();
-  return normalized && normalized.length > 0 ? normalized : fallback;
-}
-
 function truncateText(text: string, maxChars: number): string {
   let result = text.slice(0, maxChars);
   if (/[\uD800-\uDBFF]$/.test(result)) result = result.slice(0, -1);
   return result;
-}
-
-function actionData(parameters: Record<string, string>): string | undefined {
-  const data = new URLSearchParams(parameters).toString();
-  return Buffer.byteLength(data, 'utf8') <= 300 ? data : undefined;
 }
 
 function customerPushRetryKey(
@@ -337,85 +308,8 @@ function formatServiceLine({ menuName, freeTextMenu }: { menuName?: string; free
   return 'メニュー：登録済みメニュー';
 }
 
-export function buildApplicationConfirmCard({
-  slotId,
-  slot,
-  profile,
-  menuName,
-}: {
-  slotId: string;
-  slot: Slot;
-  profile: WaitlistProfile;
-  menuName?: string;
-}): LineMessage | undefined {
-  const confirmData = actionData({ action: 'confirm_apply', slotId });
-  const cancelData = actionData({ action: 'cancel_apply', slotId });
-  if (!confirmData || !cancelData) return undefined;
-
-  const durationMinutes = effectiveSlotDuration(slot) ?? DEFAULT_SLOT_DURATION_MINUTES;
-  const timeRange = formatStaffTimeRange(slot.startAt, durationMinutes);
-  const customerName = sanitizeInlineText(profile.customerName, 'お名前未設定');
-  const serviceLine = formatServiceLine({ menuName, freeTextMenu: profile.freeTextMenu });
-  const visitTypeLabel = formatVisitTypeLabel(profile.visitType);
-
-  return {
-    type: 'flex',
-    // Keep altText PII-free so names / free-text notes do not appear on lock-screen previews.
-    altText: truncateText(`応募内容の確認（${timeRange}）`, 400),
-    contents: {
-      type: 'bubble',
-      body: {
-        type: 'box',
-        layout: 'vertical',
-        spacing: 'sm',
-        contents: [
-          { type: 'text', text: '応募内容の確認', weight: 'bold', size: 'md', wrap: true },
-          {
-            type: 'text',
-            text: '以下のご登録内容でこのキャンセル枠に応募しますか？',
-            size: 'sm',
-            wrap: true,
-          },
-          { type: 'separator' },
-          { type: 'text', text: `日時：${timeRange}`, size: 'sm', wrap: true },
-          { type: 'text', text: `枠長：${durationMinutes}分`, size: 'sm', wrap: true },
-          { type: 'text', text: `お名前：${customerName}`, size: 'sm', wrap: true },
-          { type: 'text', text: serviceLine, size: 'sm', wrap: true },
-          { type: 'text', text: `ご来店区分：${visitTypeLabel}`, size: 'sm', wrap: true },
-        ],
-      },
-      footer: {
-        type: 'box',
-        layout: 'vertical',
-        spacing: 'sm',
-        contents: [
-          {
-            type: 'button',
-            style: 'primary',
-            action: {
-              type: 'postback',
-              label: 'この内容で応募する',
-              data: confirmData,
-            },
-          },
-          {
-            type: 'button',
-            style: 'secondary',
-            action: {
-              type: 'postback',
-              label: 'キャンセル',
-              data: cancelData,
-            },
-          },
-        ],
-      },
-    },
-  };
-}
-
 export function createApplicationFlow({
   getStore,
-  replyMessage: reply = defaultReplyMessage,
   pushMessage: push = defaultPushMessage,
   staffNotifier,
   scheduleApplicationTimeout,
@@ -1114,193 +1008,6 @@ export function createApplicationFlow({
     };
   }
 
-  async function handleEvent(
-    event: WebhookEventData,
-    { tenantId, eventId }: { tenantId: string; eventId?: string },
-  ): Promise<void> {
-    const { userId, replyToken, postbackData } = event;
-    if (event.eventType !== 'postback' || !userId || !replyToken || !postbackData) return;
-
-    const parameters = new URLSearchParams(postbackData);
-    const action = parameters.get('action');
-    if (!action || !APPLICATION_FLOW_ACTIONS.has(action)) return;
-
-    const send = (...messages: LineMessage[]) => reply(tenantId, replyToken, messages);
-    const say = (text: string) => send({ type: 'text', text });
-
-    // Staff-only operations: non-staff users must not trigger any state change or reply.
-    if (action === 'approve_application' || action === 'reject_application') {
-      const slotId = parameters.get('slotId') ?? '';
-      const applicationId = parameters.get('applicationId') ?? '';
-
-      if (action === 'approve_application') {
-        const result = await approveApplication({
-          tenantId,
-          slotId,
-          applicationId,
-          staffUserId: userId,
-        });
-        if (result.status === 'forbidden') return;
-
-        if (result.status === 'approved') {
-          const serviceLine = formatServiceLine({
-            menuName: result.menuName,
-            freeTextMenu: result.application.freeTextMenu,
-          });
-          await say([
-            '応募を確定しました。',
-            `日時：${result.timeRange}（${result.durationMinutes}分）`,
-            `お名前：${sanitizeInlineText(result.application.customerName, 'お名前未設定')}`,
-            serviceLine,
-            `ご来店区分：${formatVisitTypeLabel(result.application.visitType)}`,
-          ].join('\n'));
-          return;
-        }
-
-        if (result.status === 'already_approved') {
-          await say('この応募はすでに確定済みです。');
-          return;
-        }
-        if (result.status === 'already_filled') {
-          await say('この枠はすでに別の方の応募で確定しています。');
-          return;
-        }
-        if (result.status === 'slot_closed') {
-          await say('この枠の募集はすでに終了しています。');
-          return;
-        }
-        if (result.status === 'not_reviewing') {
-          const message = result.currentStatus === 'rejected'
-            ? 'この応募はすでに見送り済みです。'
-            : result.currentStatus === 'timed_out'
-              ? 'この応募はすでに時間切れ（無回答）で次の応募者へ繰り上がっています。'
-              : 'この応募は現在確認対象ではありません。';
-          await say(message);
-          return;
-        }
-        await say('指定された応募または枠が見つかりませんでした。');
-        return;
-      }
-
-      // action === 'reject_application'
-      const result = await rejectApplication({
-        tenantId,
-        slotId,
-        applicationId,
-        staffUserId: userId,
-      });
-      if (result.status === 'forbidden') return;
-
-      if (result.status === 'promoted') {
-        await say('応募を見送りました。次の応募者の確認カードをお送りしました。');
-        return;
-      }
-      if (result.status === 'exhausted') {
-        await say(result.nextBatchRequested
-          ? '応募を見送りました。他の応募者がいないため、次のキャンセル待ちの方へ自動で案内をお送りします。'
-          : '応募を見送りました。現在ほかに待機中の応募者はいません。');
-        return;
-      }
-      if (result.status === 'already_decided') {
-        const message = result.currentStatus === 'approved'
-          ? 'この応募はすでに確定済みです。'
-          : result.currentStatus === 'rejected'
-            ? 'この応募はすでに見送り済みです。'
-            : result.currentStatus === 'timed_out'
-              ? 'この応募はすでに時間切れ（無回答）で次の応募者へ繰り上がっています。'
-              : 'この応募はすでに処理済みです。';
-        await say(message);
-        return;
-      }
-      if (result.status === 'slot_closed') {
-        await say('この枠はすでに確定または募集終了しています。');
-        return;
-      }
-      await say('指定された応募または枠が見つかりませんでした。');
-      return;
-    }
-
-    // Customer-facing operations
-    const slotId = parameters.get('slotId');
-    if (!isScheduleDocumentId(slotId)) {
-      await say('指定された空き枠が見つかりませんでした。');
-      return;
-    }
-
-    if (action === 'cancel_apply') {
-      await say('応募をキャンセルしました。また空き枠のご案内をお待ちください。');
-      return;
-    }
-
-    if (action === 'apply_slot') {
-      const ctx = await getApplyContext({ tenantId, slotId, userId });
-      if (!ctx.canApply) {
-        switch (ctx.reason) {
-          case 'slot_not_found':
-            await say('指定された空き枠が見つかりませんでした。');
-            return;
-          case 'slot_closed':
-            await say('申し訳ありません。この枠はすでに埋まっているか、募集を終了しています。');
-            return;
-          case 'too_close':
-            await say('申し訳ありません。開始時刻が近いため、この枠の応募受付は終了しました。');
-            return;
-          case 'already_applied':
-            await say('この枠にはすでに応募済みです。店舗からの確認結果をお待ちください。');
-            return;
-          case 'profile_required':
-            await say('ご登録済みのプロフィール情報が見つかりませんでした。先にキャンセル待ち登録からプロフィールをご登録ください。');
-            return;
-        }
-      }
-
-      const card = buildApplicationConfirmCard({
-        slotId,
-        slot: ctx.slot,
-        profile: ctx.profile,
-        menuName: ctx.menuName,
-      });
-      if (!card) {
-        await say('この枠の応募確認画面を表示できませんでした。');
-        return;
-      }
-      await send(card);
-      return;
-    }
-
-    // action === 'confirm_apply'
-    const result = await submitApplication({
-      tenantId,
-      slotId,
-      userId,
-      ...(eventId !== undefined && { idempotencyKey: eventId }),
-    });
-
-    if (result.status === 'submitted') {
-      await say('応募を受け付けました。店舗で確認のうえ、結果をお知らせいたします。');
-      return;
-    }
-    if (result.status === 'already_applied') {
-      await say(result.retried
-        ? '応募を受け付けました。店舗で確認のうえ、結果をお知らせいたします。'
-        : 'この枠にはすでに応募済みです。店舗からの確認結果をお待ちください。');
-      return;
-    }
-    if (result.status === 'profile_required') {
-      await say('ご登録済みのプロフィール情報が見つかりませんでした。先にキャンセル待ち登録からプロフィールをご登録ください。');
-      return;
-    }
-    if (result.status === 'too_close') {
-      await say('申し訳ありません。開始時刻が近いため、この枠の応募受付は終了しました。');
-      return;
-    }
-    if (result.status === 'slot_closed') {
-      await say('申し訳ありません。この枠はすでに埋まっているか、募集を終了しています。');
-      return;
-    }
-    await say('指定された空き枠が見つかりませんでした。');
-  }
-
   async function handleApplicationTimeout({
     tenantId,
     slotId,
@@ -1411,7 +1118,6 @@ export function createApplicationFlow({
     approveApplication,
     rejectApplication,
     notifySlotCancelledApplicants,
-    handleEvent,
     handleApplicationTimeout,
     handleSlotAutoClose,
   };

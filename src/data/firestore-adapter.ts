@@ -3,11 +3,9 @@ import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   APPLICATION_TTL_DAYS,
   assertTenantId,
-  CONVERSATION_STATE_TTL_MS,
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
   hasRefillLeadTime,
   isBookableMenu,
-  isConversationFlow,
   isCustomerVisitType,
   isDuration,
   isScheduleDate,
@@ -20,13 +18,10 @@ import {
   type ApproveApplicationResult,
   type CancelWaitlistResult,
   type CloseSlotResult,
-  type ConversationState,
-  type ConversationStateData,
   type DailyScheduleSummary,
   type Menu,
   type RefillDispatch,
   type RegisterWaitlistResult,
-  type SetConversationStateInput,
   type Slot,
   type SlotCloseReason,
   type StoredApplication,
@@ -40,12 +35,9 @@ import {
   type WaitlistProfile,
   type WaitlistProfileInput,
   type WaitlistRegistration,
-  type WebhookEvent,
-  type WebhookEventData,
 } from './types.js';
 
 interface Collections {
-  webhookEvents: WebhookEvent;
   slots: Slot;
   waitlists: Waitlist;
   menus: Menu;
@@ -53,7 +45,6 @@ interface Collections {
   waitlistGuards: { operationId: string };
   waitlistProfiles: WaitlistProfile;
   applications: Application;
-  conversationStates: ConversationState;
 }
 
 type RecordData = Collections[keyof Collections];
@@ -71,7 +62,6 @@ interface Transaction extends Reader {
   create(path: string, data: RecordData): void;
   update(path: string, data: Partial<RecordData>, deleteFields?: string[]): void;
   delete(path: string): void;
-  completeWebhookEvent(path: string, processedAt: Date): void;
 }
 
 interface Store extends Reader {
@@ -136,20 +126,6 @@ function readApplication(value: unknown): Application | undefined {
   };
 }
 
-function readConversationState(value: unknown): ConversationState | undefined {
-  const state = value as (Omit<ConversationState, 'updatedAt' | 'expiresAt'> & {
-    updatedAt: Date | Timestamp;
-    expiresAt: Date | Timestamp;
-  }) | undefined;
-  if (!state) return undefined;
-  return {
-    ...state,
-    data: state.data ?? {},
-    updatedAt: asDate(state.updatedAt),
-    expiresAt: asDate(state.expiresAt),
-  };
-}
-
 function normalizeCustomerName(value: unknown): string {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   if (trimmed.length < 1 || trimmed.length > 100) {
@@ -164,48 +140,6 @@ function normalizeFreeTextMenu(value: unknown): string {
     throw new TypeError('freeTextMenu must be 1-200 non-whitespace characters');
   }
   return trimmed;
-}
-
-function sanitizeConversationData(data: ConversationStateData | undefined): ConversationStateData {
-  if (!data) return {};
-  const result: ConversationStateData = {};
-  if (data.customerName !== undefined) {
-    if (typeof data.customerName !== 'string') throw new TypeError('Invalid customerName');
-    result.customerName = data.customerName;
-  }
-  if (data.visitType !== undefined) {
-    if (!isCustomerVisitType(data.visitType)) throw new TypeError('Invalid visitType');
-    result.visitType = data.visitType;
-  }
-  if (data.menuId !== undefined) {
-    if (!isScheduleDocumentId(data.menuId)) throw new TypeError('Invalid menuId');
-    result.menuId = data.menuId;
-  }
-  if (data.freeTextMenu !== undefined) {
-    if (typeof data.freeTextMenu !== 'string') throw new TypeError('Invalid freeTextMenu');
-    result.freeTextMenu = data.freeTextMenu;
-  }
-  if (data.targetDate !== undefined) {
-    if (!isScheduleDate(data.targetDate)) throw new TypeError('Invalid targetDate');
-    result.targetDate = data.targetDate;
-  }
-  if (data.slotDate !== undefined) {
-    if (typeof data.slotDate !== 'string') throw new TypeError('Invalid slotDate');
-    result.slotDate = data.slotDate;
-  }
-  if (data.slotTime !== undefined) {
-    if (typeof data.slotTime !== 'string') throw new TypeError('Invalid slotTime');
-    result.slotTime = data.slotTime;
-  }
-  if (data.slotDatetime !== undefined) {
-    if (typeof data.slotDatetime !== 'string') throw new TypeError('Invalid slotDatetime');
-    result.slotDatetime = data.slotDatetime;
-  }
-  if (data.durationMinutes !== undefined) {
-    if (!isDuration(data.durationMinutes)) throw new TypeError('Invalid durationMinutes');
-    result.durationMinutes = data.durationMinutes;
-  }
-  return result;
 }
 
 function sortApplications(a: StoredApplication, b: StoredApplication): number {
@@ -228,31 +162,6 @@ function readWaitlist(value: unknown): Waitlist | undefined {
 
 class TenantAdapter implements AdminRepository {
   constructor(private readonly store: Store, private readonly now: () => Date) {}
-
-  async createWebhookEventOnce(
-    tenantId: string,
-    eventId: string,
-    data: WebhookEventData = { eventType: 'unknown' },
-  ): Promise<{ created: boolean }> {
-    const path = documentPath(tenantId, 'webhookEvents', eventId);
-    const createdAt = this.now();
-    const expiresAt = new Date(createdAt.getTime() + DAY_MS);
-
-    return this.store.runTransaction(async (transaction) => {
-      if (await transaction.get(path) !== undefined) return { created: false };
-      transaction.create(path, { ...data, status: 'queued', createdAt, expiresAt });
-      return { created: true };
-    });
-  }
-
-  async completeWebhookEvent(tenantId: string, eventId: string): Promise<void> {
-    const path = documentPath(tenantId, 'webhookEvents', eventId);
-    await this.store.runTransaction(async (transaction) => {
-      const event = await transaction.get(path) as WebhookEvent | undefined;
-      if (!event) throw new Error('Webhook event does not exist');
-      if (event.status !== 'processed') transaction.completeWebhookEvent(path, this.now());
-    });
-  }
 
   async getRefillDispatch(tenantId: string, dispatchId: string): Promise<RefillDispatch | undefined> {
     return this.readRefillDispatch(await this.store.get(documentPath(tenantId, 'refillDispatches', dispatchId)));
@@ -900,65 +809,6 @@ class TenantAdapter implements AdminRepository {
     });
   }
 
-  async getConversationState(tenantId: string, userId: string): Promise<ConversationState | undefined> {
-    const state = readConversationState(await this.store.get(documentPath(tenantId, 'conversationStates', userId)));
-    if (!state || state.expiresAt <= this.now()) return undefined;
-    return state;
-  }
-
-  async setConversationState(
-    tenantId: string, userId: string, input: SetConversationStateInput,
-  ): Promise<ConversationState> {
-    const path = documentPath(tenantId, 'conversationStates', userId);
-    if (!isConversationFlow(input.flow)) throw new TypeError('Invalid conversation flow');
-    const step = typeof input.step === 'string' ? input.step.trim() : '';
-    if (step.length < 1 || step.length > 64) throw new TypeError('step must be 1-64 non-whitespace characters');
-    const ttlMs = input.ttlMs ?? CONVERSATION_STATE_TTL_MS;
-    if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0) {
-      throw new TypeError('ttlMs must be a positive finite number');
-    }
-    const data = sanitizeConversationData(input.data);
-    const updatedAt = this.now();
-    const state: ConversationState = {
-      flow: input.flow,
-      step,
-      data,
-      updatedAt,
-      expiresAt: new Date(updatedAt.getTime() + ttlMs),
-    };
-    await this.store.runTransaction(async (transaction) => {
-      transaction.set(path, state);
-    });
-    return state;
-  }
-
-  async clearConversationState(tenantId: string, userId: string): Promise<void> {
-    const path = documentPath(tenantId, 'conversationStates', userId);
-    await this.store.runTransaction(async (transaction) => {
-      if (await transaction.get(path) !== undefined) transaction.delete(path);
-    });
-  }
-
-  async getWebhookEvent(tenantId: string, eventId: string): Promise<WebhookEvent | undefined> {
-    const event = await this.store.get(documentPath(tenantId, 'webhookEvents', eventId)) as
-      | (Omit<WebhookEvent, 'createdAt' | 'expiresAt' | 'processedAt'> & {
-          createdAt: Date | Timestamp;
-          expiresAt: Date | Timestamp;
-          processedAt?: Date | Timestamp;
-        })
-      | undefined;
-    if (event) {
-      const { processedAt, ...data } = event;
-      return {
-        ...data,
-        eventType: data.eventType ?? 'unknown',
-        createdAt: asDate(data.createdAt),
-        expiresAt: asDate(data.expiresAt),
-        ...(processedAt && { processedAt: asDate(processedAt) }),
-      };
-    }
-  }
-
   async getSlot(tenantId: string, slotId: string): Promise<Slot | undefined> {
     return readSlot(await this.store.get(documentPath(tenantId, 'slots', slotId)));
   }
@@ -1017,14 +867,6 @@ export function createFirestoreAdapter(
         delete(path) {
           transaction.delete(firestore.doc(path));
         },
-        completeWebhookEvent(path, processedAt) {
-          transaction.update(firestore.doc(path), {
-            status: 'processed',
-            processedAt,
-            replyToken: FieldValue.delete(),
-            text: FieldValue.delete(),
-          });
-        },
       }));
     },
   }, now);
@@ -1081,12 +923,6 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
         },
         delete(path) {
           pending.set(path, DELETED);
-        },
-        completeWebhookEvent(path, processedAt) {
-          const event = { ...records.get(path) as WebhookEvent };
-          delete event.replyToken;
-          delete event.text;
-          pending.set(path, { ...event, status: 'processed', processedAt: new Date(processedAt) });
         },
       });
       for (const [path, data] of pending) {

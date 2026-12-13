@@ -23,16 +23,16 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/test-line-receipts.mjs scripts/test-firestore-adapter.mjs scripts/test-store-admin.mjs scripts/test-store-admin-line.mjs scripts/test-line-messaging.mjs scripts/test-waitlist-refill.mjs scripts/test-waitlist-customer.mjs scripts/test-application-flow.mjs scripts/test-staff-notifier.mjs scripts/test-richmenu.mjs scripts/test-staff-id-lookup.mjs scripts/test-line-worker.mjs scripts/test-onboarding.mjs
+      - run: node --test scripts/test-firestore-adapter.mjs scripts/test-store-admin.mjs scripts/test-line-messaging.mjs scripts/test-waitlist-refill.mjs scripts/test-application-flow.mjs scripts/test-staff-notifier.mjs scripts/test-richmenu.mjs scripts/test-liff-auth.mjs scripts/test-liff-customer-api.mjs scripts/test-liff-admin-api.mjs scripts/test-liff-pages.mjs scripts/test-line-worker.mjs scripts/test-onboarding.mjs
 
-      - name: Check health and LINE webhook signatures over HTTP
+      - name: Check health, LIFF endpoints, auth, and 404 routes over HTTP
         env:
           PORT: '8080'
           APP_ENV: staging
           K_REVISION: fixture-staging-00001-abc
+          LINE_TENANT_LIFF_ID_DEMO_SALON: '2000000000-DemoSalonLiff'
+          LINE_TENANT_LIFF_CHANNEL_ID_DEMO_SALON: '2000000000'
         run: |
-          LINE_CHANNEL_SECRET=$(openssl rand -hex 32)
-          export LINE_CHANNEL_SECRET
           setsid npm start &
           server=$!
           trap 'kill -- "-$server" 2>/dev/null || true' EXIT
@@ -46,4 +46,8 @@ jobs:
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/refill-notify")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/application-timeout")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/slot-auto-close")" == 404 ]]
-          node scripts/verify-staging-webhook.mjs "http://127.0.0.1:$PORT"
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/webhook/line")" == 404 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/webhook/line/demo-salon")" == 404 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/liff/demo-salon")" == 200 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/liff/assets/common.js")" == 200 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/liff/demo-salon/me")" == 401 ]]
