@@ -1,0 +1,113 @@
+(() => {
+  'use strict';
+
+  function clearNode(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function closeDialog(dialog, bodyEl) {
+    if (!dialog) return;
+    const video = bodyEl ? bodyEl.querySelector('video') : null;
+    if (video && typeof video.pause === 'function') {
+      video.pause();
+    }
+    if (typeof dialog.close === 'function' && dialog.open) {
+      dialog.close();
+    } else {
+      dialog.removeAttribute('open');
+    }
+    if (bodyEl) {
+      clearNode(bodyEl);
+    }
+  }
+
+  function initDemoZoom() {
+    const dialog = document.getElementById('lp-demo-dialog');
+    const bodyEl = dialog ? dialog.querySelector('[data-demo-dialog-body]') : null;
+    const closeBtn = dialog ? dialog.querySelector('[data-demo-dialog-close]') : null;
+    const triggers = document.querySelectorAll('[data-demo-zoom]');
+
+    if (!dialog || !bodyEl || triggers.length === 0) {
+      return;
+    }
+
+    for (const trigger of triggers) {
+      trigger.addEventListener('click', () => {
+        const mode = trigger.getAttribute('data-demo-zoom');
+        const src = trigger.getAttribute('data-demo-src') || '';
+        const alt = trigger.getAttribute('data-demo-alt') || '';
+        clearNode(bodyEl);
+
+        if (mode === 'video' && src) {
+          const video = document.createElement('video');
+          video.className = 'lp-dialog-media';
+          video.src = src;
+          video.autoplay = true;
+          video.muted = true;
+          video.loop = true;
+          video.playsInline = true;
+          video.controls = true;
+          if (alt) {
+            video.setAttribute('aria-label', alt);
+          }
+          bodyEl.appendChild(video);
+        } else if (mode === 'gif' && src) {
+          const img = document.createElement('img');
+          img.className = 'lp-dialog-media';
+          img.src = src;
+          img.alt = alt;
+          bodyEl.appendChild(img);
+        } else {
+          const mockSource = document.querySelector('[data-demo-mock-content]');
+          if (mockSource) {
+            bodyEl.appendChild(mockSource.cloneNode(true));
+          }
+        }
+
+        if (typeof dialog.showModal === 'function') {
+          dialog.showModal();
+        } else {
+          dialog.setAttribute('open', '');
+        }
+      });
+    }
+
+    if (closeBtn) {
+      closeBtn.addEventListener('click', () => closeDialog(dialog, bodyEl));
+    }
+
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) {
+        closeDialog(dialog, bodyEl);
+      }
+    });
+
+    dialog.addEventListener('cancel', () => {
+      closeDialog(dialog, bodyEl);
+    });
+  }
+
+  function initFaqAccessibility() {
+    const items = document.querySelectorAll('.lp-faq-item');
+    for (const item of items) {
+      const summary = item.querySelector('summary');
+      if (!summary) continue;
+      summary.setAttribute('aria-expanded', item.hasAttribute('open') ? 'true' : 'false');
+      item.addEventListener('toggle', () => {
+        summary.setAttribute('aria-expanded', item.hasAttribute('open') ? 'true' : 'false');
+      });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      initDemoZoom();
+      initFaqAccessibility();
+    });
+  } else {
+    initDemoZoom();
+    initFaqAccessibility();
+  }
+})();

@@ -6,6 +6,7 @@ Webhook を使わない純粋な **LIFF 駆動（LIFF Web 画面 ＋ 公式 LINE
 
 ## ドキュメント
 
+- [アキウメ（AkiUme）紹介 LP・プライバシーポリシー運用ガイド（文言・フォーム URL・デモ動画・OGP 差し替え）](docs/lp.md)
 - [新店舗の導入手順（LIFF 駆動・staging / prod オンボーディング・本番運用）](docs/onboarding.md)
 - [全機能の実機確認チェックリスト（LIFF 画面＋公式 LINE Push 通知）](docs/line-e2e-checklist.md)
 - [本番 Terraform 基盤（infra/envs/prod）](infra/envs/prod/README.md)
@@ -108,14 +109,14 @@ TTL は店舗配下を含む `applications` コレクショングループ全体
 
 ## ローカルビルド・テスト
 
-Node.js 22.x 環境で CI（[`.github/workflows/staging-app-check.yml`](.github/workflows/staging-app-check.yml)）と同等のビルド・全 13 テストスイート・デプロイ検証を実行できます。
+Node.js 22.x 環境で CI（[`.github/workflows/staging-app-check.yml`](.github/workflows/staging-app-check.yml)）と同等のビルド・全 14 テストスイート・デプロイ検証を実行できます。
 
 ```sh
 # 依存インストールと TypeScript ビルド
 npm ci
 npm run build
 
-# 全単体・結合テスト（全 13 スイート）
+# 全単体・結合テスト（全 14 スイート）
 node --test \
   scripts/test-firestore-adapter.mjs \
   scripts/test-store-admin.mjs \
@@ -128,6 +129,7 @@ node --test \
   scripts/test-liff-customer-api.mjs \
   scripts/test-liff-admin-api.mjs \
   scripts/test-liff-pages.mjs \
+  scripts/test-lp-pages.mjs \
   scripts/test-line-worker.mjs \
   scripts/test-onboarding.mjs
 

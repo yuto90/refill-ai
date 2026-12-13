@@ -12,6 +12,8 @@ import {
 import { createLiffAdminApi } from './routes/liff-admin-api.js';
 import { createLiffCustomerApi } from './routes/liff-customer-api.js';
 import { createLiffPagesApp } from './routes/liff-pages.js';
+import { createLpPagesApp } from './routes/lp-pages.js';
+import type { LpContent } from './lp/content.js';
 import { createApplicationFlow, type ApplicationFlow } from './services/application-flow.js';
 import type { LiffAuthMiddlewareOptions } from './services/liff-auth.js';
 import { LineMessagingError, pushMessage as defaultPushMessage } from './services/line-messaging.js';
@@ -29,6 +31,8 @@ export interface PublicAppOptions {
   reviewTimeoutMinutes?: number;
   leadMinutes?: number;
   assetsDir?: string;
+  lpAssetsDir?: string;
+  lpContent?: LpContent;
   authOptions?: LiffAuthMiddlewareOptions;
   verifyToken?: LiffAuthMiddlewareOptions['verifyToken'];
   fetch?: LiffAuthMiddlewareOptions['fetch'];
@@ -63,6 +67,8 @@ export function createPublicApp({
   reviewTimeoutMinutes,
   leadMinutes,
   assetsDir,
+  lpAssetsDir,
+  lpContent,
   authOptions,
   verifyToken,
   fetch: fetchRequest,
@@ -171,6 +177,12 @@ export function createPublicApp({
     ...(mergedAuthOptions.fetch !== undefined && { fetch: mergedAuthOptions.fetch }),
     ...(mergedAuthOptions.verifyUrl !== undefined && { verifyUrl: mergedAuthOptions.verifyUrl }),
     ...(mergedAuthOptions.timeoutMs !== undefined && { timeoutMs: mergedAuthOptions.timeoutMs }),
+  }));
+
+  app.route('/', createLpPagesApp({
+    env,
+    ...(lpAssetsDir !== undefined && { assetsDir: lpAssetsDir }),
+    ...(lpContent !== undefined && { content: lpContent }),
   }));
 
   app.notFound((c) => {
