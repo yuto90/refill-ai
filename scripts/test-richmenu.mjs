@@ -15,9 +15,7 @@ import {
   buildLiffUri,
   buildRichMenuAreas,
   isValidLiffId,
-  WAITLIST_MANAGE_LABEL,
-  WAITLIST_MANAGE_TAB,
-  WAITLIST_REGISTER_LABEL,
+  WAITLIST_BUTTON_LABEL,
   WAITLIST_REGISTER_TAB,
 } from './richmenu/template.mjs';
 import {
@@ -105,12 +103,15 @@ test('Argument parsing validates tenant, liff-id, color, store name, help, and r
   assert.equal(maxLenTenant.length, 48);
   assert.equal(parseCliArgs(['--tenant', maxLenTenant]).tenantId, maxLenTenant);
 
-  // Help output documents --liff-id and LIFF ID env vars
+  // Help output documents 1-button LIFF URI spec, --liff-id, and LIFF ID env vars
   assert.deepEqual(parseCliArgs(['--help']), { help: true });
   const usage = formatUsage();
   assert.match(usage, /--liff-id/);
   assert.match(usage, /LINE_LIFF_ID/);
   assert.match(usage, /LINE_TENANT_LIFF_ID_/);
+  assert.match(usage, /1 ボタン|1 エリア/);
+  assert.match(usage, /キャンセル待ち/);
+  assert.match(usage, /\?tab=register/);
 
   // Missing tenant
   assert.throws(() => parseCliArgs([]), /--tenant/);
@@ -263,7 +264,7 @@ test('LIFF ID resolution supports --liff-id and tenant env vars without fallback
   assert.throws(() => resolveLiffId('bad', { env }), /LINE_TENANT_LIFF_ID_BAD/);
 });
 
-test('Rich menu definition has 2-split layout and LIFF URI actions without legacy postback actions', () => {
+test('Rich menu definition has 1-button full-area layout and LIFF URI action without legacy postback or 2-split actions', () => {
   const def = buildRichMenuDefinition({ tenantId: 'salon-a', liffId: TEST_LIFF_ID });
   assert.deepEqual(def, {
     size: { width: 2500, height: 843 },
@@ -272,35 +273,23 @@ test('Rich menu definition has 2-split layout and LIFF URI actions without legac
     chatBarText: 'メニュー',
     areas: [
       {
-        bounds: { x: 0, y: 0, width: 1250, height: 843 },
+        bounds: { x: 0, y: 0, width: 2500, height: 843 },
         action: {
           type: 'uri',
-          label: 'キャンセル待ち登録',
+          label: 'キャンセル待ち',
           uri: `https://liff.line.me/${TEST_LIFF_ID}?tab=register`,
-        },
-      },
-      {
-        bounds: { x: 1250, y: 0, width: 1250, height: 843 },
-        action: {
-          type: 'uri',
-          label: '登録内容の確認・解除',
-          uri: `https://liff.line.me/${TEST_LIFF_ID}?tab=manage`,
         },
       },
     ],
   });
 
+  assert.equal(def.areas.length, 1);
+  assert.deepEqual(def.areas[0].bounds, { x: 0, y: 0, width: 2500, height: 843 });
   assert.equal(def.areas[0].action.type, 'uri');
-  assert.equal(def.areas[0].action.label, WAITLIST_REGISTER_LABEL);
+  assert.equal(def.areas[0].action.label, WAITLIST_BUTTON_LABEL);
   assert.equal(def.areas[0].action.uri, buildLiffUri(TEST_LIFF_ID, WAITLIST_REGISTER_TAB));
   assert.equal('data' in def.areas[0].action, false);
   assert.equal('displayText' in def.areas[0].action, false);
-
-  assert.equal(def.areas[1].action.type, 'uri');
-  assert.equal(def.areas[1].action.label, WAITLIST_MANAGE_LABEL);
-  assert.equal(def.areas[1].action.uri, buildLiffUri(TEST_LIFF_ID, WAITLIST_MANAGE_TAB));
-  assert.equal('data' in def.areas[1].action, false);
-  assert.equal('displayText' in def.areas[1].action, false);
 
   // Missing or invalid LIFF ID or tab rejected
   assert.throws(() => buildRichMenuDefinition({ tenantId: 'default' }), /LIFF ID/);
@@ -308,21 +297,20 @@ test('Rich menu definition has 2-split layout and LIFF URI actions without legac
   assert.throws(() => buildRichMenuAreas({ liffId: 'bad-id' }), /LIFF ID/);
   assert.throws(() => buildLiffUri(TEST_LIFF_ID, 'unknown'), /LIFF タブ/);
 
-  // Custom valid dimensions split cleanly with full coverage
-  const oddWidthDef = buildRichMenuDefinition({
+  // Custom valid dimensions map cleanly to single full-area bounds
+  const customDimDef = buildRichMenuDefinition({
     tenantId: 'default',
     liffId: TEST_LIFF_ID,
     width: 1201,
     height: 405,
   });
-  assert.equal(oddWidthDef.size.width, 1201);
-  assert.equal(oddWidthDef.areas[0].bounds.x, 0);
-  assert.equal(oddWidthDef.areas[0].bounds.width, 600);
-  assert.equal(oddWidthDef.areas[1].bounds.x, 600);
-  assert.equal(oddWidthDef.areas[1].bounds.width, 601);
+  assert.equal(customDimDef.size.width, 1201);
+  assert.equal(customDimDef.size.height, 405);
+  assert.equal(customDimDef.areas.length, 1);
+  assert.deepEqual(customDimDef.areas[0].bounds, { x: 0, y: 0, width: 1201, height: 405 });
 });
 
-test('Image generator produces valid Japanese PNGs and image validator enforces LINE constraints', () => {
+test('Image generator produces valid Japanese 1-button PNGs and image validator enforces LINE constraints', () => {
   const withStore = renderRichMenuPng({ storeName: 'テスト店', color: '#1E6B52' });
   assert.equal(withStore.meta.format, 'png');
   assert.equal(withStore.meta.contentType, 'image/png');
@@ -330,8 +318,9 @@ test('Image generator produces valid Japanese PNGs and image validator enforces 
   assert.equal(withStore.meta.height, 843);
   assert.ok(withStore.meta.byteLength > 10_000 && withStore.meta.byteLength <= MAX_IMAGE_BYTES);
   assert.ok(withStore.svg.includes('テスト店'));
-  assert.ok(withStore.svg.includes('キャンセル待ち登録'));
-  assert.ok(withStore.svg.includes('登録内容の確認・解除'));
+  assert.ok(withStore.svg.includes('>キャンセル待ち</text>'));
+  assert.equal(withStore.svg.includes('キャンセル待ち登録'), false);
+  assert.equal(withStore.svg.includes('登録内容の確認・解除'), false);
   assert.equal(withStore.svg.includes('新規予約'), false);
   assert.equal(withStore.svg.includes('予約の変更・キャンセル'), false);
 
@@ -445,8 +434,9 @@ test('--dry-run requires valid LIFF ID, does not call LINE API, does not require
   assert.match(output, /dry-run/);
   assert.match(output, /LINE_CHANNEL_ACCESS_TOKEN/);
   assert.match(output, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID}\\?tab=register`));
-  assert.match(output, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID}\\?tab=manage`));
+  assert.match(output, /"label": "キャンセル待ち"/);
   assert.match(output, /"type": "uri"/);
+  assert.equal(output.includes('?tab=manage'), false);
   assert.equal(output.includes('postback'), false);
   assert.equal(output.includes('action=start_waitlist_register'), false);
   assert.equal(output.includes('action=manage_waitlist'), false);
@@ -478,7 +468,7 @@ test('--dry-run requires valid LIFF ID, does not call LINE API, does not require
   const envOutText = envDryRunOut.join('\n');
   assert.match(envOutText, /LINE_TENANT_LIFF_ID_SALON_A/);
   assert.match(envOutText, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID_ALT}\\?tab=register`));
-  assert.match(envOutText, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID_ALT}\\?tab=manage`));
+  assert.equal(envOutText.includes('?tab=manage'), false);
 
   // Also test actual CLI invocation via subprocess (success + failure)
   const cliOut = join(dir, 'cli-dry-run.png');
@@ -496,8 +486,9 @@ test('--dry-run requires valid LIFF ID, does not call LINE API, does not require
   );
   assert.match(stdout, /dry-run/);
   assert.match(stdout, /メニュー/);
+  assert.match(stdout, /"label": "キャンセル待ち"/);
   assert.match(stdout, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID}\\?tab=register`));
-  assert.match(stdout, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID}\\?tab=manage`));
+  assert.equal(stdout.includes('?tab=manage'), false);
   assert.equal(stderr.includes('エラー:'), false);
   const cliPng = validateRichMenuImage(await readFile(cliOut));
   assert.equal(cliPng.width, 2500);
@@ -596,10 +587,11 @@ test('Registration executes create -> upload -> set default, then deletes only o
     ],
   );
   const created1 = storedMenus.get('richmenu-created-1');
+  assert.equal(created1.areas.length, 1);
+  assert.deepEqual(created1.areas[0].bounds, { x: 0, y: 0, width: 2500, height: 843 });
   assert.equal(created1.areas[0].action.type, 'uri');
+  assert.equal(created1.areas[0].action.label, 'キャンセル待ち');
   assert.equal(created1.areas[0].action.uri, `https://liff.line.me/${TEST_LIFF_ID}?tab=register`);
-  assert.equal(created1.areas[1].action.type, 'uri');
-  assert.equal(created1.areas[1].action.uri, `https://liff.line.me/${TEST_LIFF_ID}?tab=manage`);
   // Manual and other-tenant menus are untouched
   assert.ok(storedMenus.has('richmenu-manual-initial'));
   assert.ok(storedMenus.has('richmenu-other-tenant'));
@@ -634,8 +626,9 @@ test('Registration executes create -> upload -> set default, then deletes only o
     ],
   );
   const created2 = storedMenus.get('richmenu-created-2');
+  assert.equal(created2.areas.length, 1);
+  assert.equal(created2.areas[0].action.label, 'キャンセル待ち');
   assert.equal(created2.areas[0].action.uri, `https://liff.line.me/${TEST_LIFF_ID_ALT}?tab=register`);
-  assert.equal(created2.areas[1].action.uri, `https://liff.line.me/${TEST_LIFF_ID_ALT}?tab=manage`);
   // Only one managed menu for salon-a remains, and unmanaged menus remain intact
   const salonAMenus = [...storedMenus.values()].filter((m) => m.name === managedRichMenuName('salon-a'));
   assert.deepEqual(
@@ -686,10 +679,11 @@ test('Custom --image JPEG is uploaded with image/jpeg content-type and matching 
 
   assert.equal(result.richMenuId, 'richmenu-jpg-1');
   assert.deepEqual(createdDef.size, { width: 1200, height: 405 });
+  assert.equal(createdDef.areas.length, 1);
+  assert.deepEqual(createdDef.areas[0].bounds, { x: 0, y: 0, width: 1200, height: 405 });
   assert.equal(createdDef.areas[0].action.type, 'uri');
+  assert.equal(createdDef.areas[0].action.label, 'キャンセル待ち');
   assert.equal(createdDef.areas[0].action.uri, `https://liff.line.me/${TEST_LIFF_ID}?tab=register`);
-  assert.equal(createdDef.areas[1].action.type, 'uri');
-  assert.equal(createdDef.areas[1].action.uri, `https://liff.line.me/${TEST_LIFF_ID}?tab=manage`);
   assert.equal(uploadedContentType, 'image/jpeg');
   assert.ok(Buffer.from(uploadedBody).equals(jpegBytes));
 });

@@ -329,7 +329,7 @@ function buildDateSelector({ initialDate, bounds }) {
   };
 }
 
-function renderHeader(root, { title, subtitle, rightAction }) {
+function renderHeader(root, { title, subtitle }) {
   root.appendChild(
     el(
       'header',
@@ -343,14 +343,13 @@ function renderHeader(root, { title, subtitle, rightAction }) {
           el('h1', { className: 'app-title', textContent: title }),
           subtitle ? el('p', { className: 'app-subtitle', textContent: subtitle }) : null,
         ),
-        rightAction || null,
       ),
     ),
   );
 }
 
 async function mountCustomerTabs(ctx, activeTab) {
-  const { root, api, navigate } = ctx;
+  const { root, api } = ctx;
   const [config, me] = await Promise.all([
     api.get('/config', { auth: false }),
     api.get('/me'),
@@ -382,14 +381,6 @@ async function mountCustomerTabs(ctx, activeTab) {
     renderHeader(root, {
       title: 'キャンセル待ち',
       subtitle: '空きが出たら LINE でお知らせします',
-      rightAction: me?.isStaff
-        ? el('button', {
-            type: 'button',
-            className: 'btn btn-link',
-            textContent: 'スタッフ管理',
-            onClick: () => navigate({ mode: 'admin', view: 'admin', section: 'register' }),
-          })
-        : null,
     });
 
     const main = el('main', { className: 'container' });

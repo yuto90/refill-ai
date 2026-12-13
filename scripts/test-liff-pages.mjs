@@ -20,6 +20,7 @@ import {
   getWaitlistDateBounds,
   parseRoute,
 } from '../public/liff/common.js';
+import { mountCustomerView } from '../public/liff/customer.js';
 
 const DEFAULT_LIFF_ID = '1657000001-DefAult1';
 const SHOP_A_LIFF_ID = '2001234567-ShopALiff';
@@ -300,4 +301,180 @@ test('customer.js and admin.js cover all #102 customer and #103 staff API endpoi
   ]) {
     assert.ok(adminSrc.includes(snippet), `admin.js should include ${snippet}`);
   }
+
+  // Customer UI must never expose a staff admin navigation link
+  assert.equal(customerSrc.includes('スタッフ管理'), false, 'customer.js must not include スタッフ管理 link');
+  assert.equal(/\bview\s*:\s*['"]admin/.test(customerSrc), false, 'customer.js must not navigate to admin view');
+  assert.equal(/\bmode\s*:\s*['"]admin/.test(customerSrc), false, 'customer.js must not navigate to admin mode');
+  assert.equal(customerSrc.includes('?view=admin'), false, 'customer.js must not contain ?view=admin link');
+});
+
+test('Customer views omit staff admin link even for registered staff (isStaff: true), while admin routes remain accessible', async (t) => {
+  function createFakeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const dataset = {};
+    const classSet = new Set();
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      readOnly: false,
+      required: false,
+      dataset,
+      classList: {
+        toggle(name, force) {
+          if (force) classSet.add(name);
+          else classSet.delete(name);
+        },
+        contains(name) {
+          return classSet.has(name);
+        },
+      },
+      get className() {
+        return [...classSet].join(' ');
+      },
+      set className(val) {
+        classSet.clear();
+        for (const token of String(val || '').split(/\s+/).filter(Boolean)) {
+          classSet.add(token);
+        }
+      },
+      get firstChild() {
+        return this.children[0] ?? null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        return child;
+      },
+      setAttribute(name, val) {
+        attrs.set(name, String(val));
+        if (name.startsWith('data-')) {
+          const camel = name
+            .slice(5)
+            .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          dataset[camel] = String(val);
+        }
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      addEventListener(event, fn) {
+        listeners.set(event, fn);
+      },
+      _attrs: attrs,
+      _listeners: listeners,
+    };
+    return node;
+  }
+
+  function collectNodes(rootNode) {
+    const out = [];
+    const visit = (n) => {
+      if (!n) return;
+      out.push(n);
+      if (Array.isArray(n.children)) {
+        for (const child of n.children) visit(child);
+      }
+    };
+    visit(rootNode);
+    return out;
+  }
+
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => createFakeNode(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text), children: [] }),
+  };
+  t.after(() => {
+    if (prevDocument === undefined) {
+      delete globalThis.document;
+    } else {
+      globalThis.document = prevDocument;
+    }
+  });
+
+  const staffApi = {
+    async get(path) {
+      if (path === '/config') {
+        return { tenantId: 'demo-salon', hasRegisteredMenus: false, menus: [] };
+      }
+      if (path === '/me') {
+        return {
+          userId: 'U_STAFF_001',
+          isStaff: true,
+          profile: { customerName: 'スタッフ太郎', visitType: 'returning', freeTextMenu: 'カット' },
+          waitlists: [],
+        };
+      }
+      if (path === '/slots/slot-1/apply') {
+        return {
+          canApply: true,
+          slot: { id: 'slot-1', startAt: '2026-12-20T05:00:00Z', durationMinutes: 60 },
+          durationMinutes: 60,
+          timeRange: '12/20 14:00〜15:00',
+          profile: { customerName: 'スタッフ太郎', visitType: 'returning', freeTextMenu: 'カット' },
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    },
+  };
+
+  for (const route of [
+    { mode: 'customer', view: 'register', tab: 'register' },
+    { mode: 'customer', view: 'manage', tab: 'manage' },
+    { mode: 'customer', view: 'apply', slotId: 'slot-1' },
+  ]) {
+    const root = createFakeNode('div');
+    const navigations = [];
+    await mountCustomerView({
+      root,
+      api: staffApi,
+      route,
+      navigate: (next) => navigations.push(next),
+      closeWindow: () => {},
+      liff: { isInClient: () => true },
+    });
+
+    const allNodes = collectNodes(root);
+    const header = allNodes.find((n) => n.tagName === 'HEADER');
+    assert.ok(header, `Header should render for customer view ${route.view}`);
+    const headerNodes = collectNodes(header);
+    assert.equal(
+      headerNodes.some((n) => n.tagName === 'BUTTON' || n.tagName === 'A'),
+      false,
+      `Customer header must not render any navigation button/link for ${route.view} even when isStaff is true`,
+    );
+    assert.equal(
+      allNodes.some((n) => String(n.textContent || '').includes('スタッフ管理')),
+      false,
+      `Customer view ${route.view} must never render スタッフ管理 text`,
+    );
+    assert.equal(
+      allNodes.some((n) => String(n._attrs?.get('href') || '').includes('view=admin')),
+      false,
+      `Customer view ${route.view} must never link to ?view=admin`,
+    );
+    assert.deepEqual(navigations, []);
+  }
+
+  // Direct ?view=admin and Push card ?view=admin-review routes remain intact
+  assert.deepEqual(parseRoute('?view=admin'), { mode: 'admin', view: 'admin', section: 'register' });
+  assert.deepEqual(parseRoute('?view=admin-review&slotId=slot-1&applicationId=app-1'), {
+    mode: 'admin',
+    view: 'admin-review',
+    slotId: 'slot-1',
+    applicationId: 'app-1',
+  });
 });
