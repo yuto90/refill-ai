@@ -6,15 +6,16 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { renderRichMenuPng, validateRichMenuImage } from './richmenu/image.mjs';
 import {
-  BOOKING_LABEL,
-  BOOKING_POSTBACK_DATA,
-  CANCEL_LABEL,
-  CANCEL_POSTBACK_DATA,
+  buildRichMenuAreas,
   CHAT_BAR_TEXT,
   DEFAULT_HEIGHT,
   DEFAULT_THEME_COLOR,
   DEFAULT_WIDTH,
+  isValidLiffId,
+  LIFF_ID_PATTERN,
 } from './richmenu/template.mjs';
+
+export { isValidLiffId, LIFF_ID_PATTERN };
 
 export const TENANT_ID_PATTERN = /^[a-z][a-z0-9-]{0,47}(?![\s\S])/;
 export const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}(?![\s\S])/;
@@ -49,6 +50,33 @@ export function resolveAccessToken(tenantId, env = process.env) {
   return { envVarName, token: raw.trim() };
 }
 
+export function resolveLiffIdEnvVarName(tenantId) {
+  if (!isValidTenantId(tenantId)) {
+    throw new Error('店舗 ID が不正です。小文字英字で始まる 48 文字以内の英小文字・数字・ハイフンを指定してください。');
+  }
+  return tenantId === 'default'
+    ? 'LINE_LIFF_ID'
+    : 'LINE_TENANT_LIFF_ID_' + tenantId.toUpperCase().replaceAll('-', '_');
+}
+
+export function resolveLiffId(tenantId, { liffId, env = process.env } = {}) {
+  const envVarName = resolveLiffIdEnvVarName(tenantId);
+  if (liffId !== undefined) {
+    if (!isValidLiffId(liffId)) {
+      throw new Error('--liff-id の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
+    }
+    return { envVarName, liffId, source: 'cli' };
+  }
+  const raw = env[envVarName];
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`LIFF ID が未設定です。--liff-id <LIFF_ID> を指定するか、環境変数 ${envVarName} を設定してください。`);
+  }
+  if (!isValidLiffId(raw)) {
+    throw new Error(`環境変数 ${envVarName} の LIFF ID 形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。`);
+  }
+  return { envVarName, liffId: raw, source: 'env' };
+}
+
 export function managedRichMenuName(tenantId) {
   if (!isValidTenantId(tenantId)) {
     throw new Error('店舗 ID が不正です。');
@@ -58,63 +86,47 @@ export function managedRichMenuName(tenantId) {
 
 export function buildRichMenuDefinition({
   tenantId,
+  liffId,
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
 }) {
   if (!isValidTenantId(tenantId)) {
     throw new Error('店舗 ID が不正です。');
   }
-  if (!Number.isInteger(width) || width < 2 || !Number.isInteger(height) || height < 1) {
-    throw new Error('リッチメニューのサイズが不正です。');
+  if (!isValidLiffId(liffId)) {
+    throw new Error('LIFF ID の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
   }
-  const leftWidth = Math.floor(width / 2);
-  const rightWidth = width - leftWidth;
+  const areas = buildRichMenuAreas({ liffId, width, height });
 
   return {
     size: { width, height },
     selected: true,
     name: managedRichMenuName(tenantId),
     chatBarText: CHAT_BAR_TEXT,
-    areas: [
-      {
-        bounds: { x: 0, y: 0, width: leftWidth, height },
-        action: {
-          type: 'postback',
-          label: BOOKING_LABEL,
-          data: BOOKING_POSTBACK_DATA,
-          displayText: BOOKING_LABEL,
-        },
-      },
-      {
-        bounds: { x: leftWidth, y: 0, width: rightWidth, height },
-        action: {
-          type: 'postback',
-          label: CANCEL_LABEL,
-          data: CANCEL_POSTBACK_DATA,
-          displayText: CANCEL_LABEL,
-        },
-      },
-    ],
+    areas,
   };
 }
 
 export function formatUsage() {
   return [
     '使い方:',
-    "  node scripts/setup-richmenu.mjs --tenant <店舗ID> [--store-name '<表示名>'] [--color '#RRGGBB'] [--image <PNG/JPEG パス>] [--dry-run] [--out <PNG 出力パス>]",
+    "  node scripts/setup-richmenu.mjs --tenant <店舗ID> [--liff-id <LIFF_ID>] [--store-name '<表示名>'] [--color '#RRGGBB'] [--image <PNG/JPEG パス>] [--dry-run] [--out <PNG 出力パス>]",
     '',
     'オプション:',
     '  --tenant <店舗ID>       必須。小文字英字で始まる 48 文字以内の英小文字・数字・ハイフン（default 可）',
+    '  --liff-id <LIFF_ID>     任意。LINE LIFF ID（例: 2000000000-AbCdEfGh）。未指定時は対応する環境変数から解決',
     '  --store-name <表示名>   任意。自動生成画像の上部に表示する店舗名',
     `  --color <#RRGGBB>       任意。自動生成画像のテーマ色（既定: ${DEFAULT_THEME_COLOR}）`,
     '  --image <パス>          任意。差し替え用 PNG/JPEG 画像（指定時は自動生成を行わず検証して使用）',
-    '  --dry-run               任意。LINE API を呼ばず画像生成・検証と登録内容のみ表示',
+    '  --dry-run               任意。LINE API を呼ばず画像生成・検証と登録内容のみ表示（LIFF ID の指定または環境変数設定は必要）',
     '  --out <パス>            任意。生成（または検証済み）画像の保存先パス',
     '  -h, --help              ヘルプを表示',
     '',
     '環境変数:',
-    '  default 店舗:           LINE_CHANNEL_ACCESS_TOKEN',
-    '  その他店舗 (<id>):      LINE_TENANT_ACCESS_TOKEN_<IDの大文字・ハイフンはアンダースコア>',
+    '  アクセストークン (default 店舗):      LINE_CHANNEL_ACCESS_TOKEN',
+    '  アクセストークン (その他店舗 <id>):   LINE_TENANT_ACCESS_TOKEN_<IDの大文字・ハイフンはアンダースコア>',
+    '  LIFF ID (default 店舗):               LINE_LIFF_ID',
+    '  LIFF ID (その他店舗 <id>):            LINE_TENANT_LIFF_ID_<IDの大文字・ハイフンはアンダースコア>',
   ].join('\n');
 }
 
@@ -142,6 +154,7 @@ export function parseCliArgs(argv) {
       args: argv,
       options: {
         tenant: { type: 'string' },
+        'liff-id': { type: 'string' },
         'store-name': { type: 'string' },
         color: { type: 'string' },
         image: { type: 'string' },
@@ -166,6 +179,10 @@ export function parseCliArgs(argv) {
   }
   if (!isValidTenantId(values.tenant)) {
     throw new Error('--tenant は小文字英字で始まる 48 文字以内の英小文字・数字・ハイフン（または default）を指定してください。');
+  }
+
+  if (values['liff-id'] !== undefined && !isValidLiffId(values['liff-id'])) {
+    throw new Error('--liff-id の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
   }
 
   const color = values.color ?? DEFAULT_THEME_COLOR;
@@ -197,6 +214,7 @@ export function parseCliArgs(argv) {
   return {
     help: false,
     tenantId: values.tenant,
+    liffId: values['liff-id'],
     storeName,
     color: color.toUpperCase(),
     imagePath: values.image?.trim(),
@@ -302,7 +320,15 @@ export async function setupRichMenu(
     writeFileImpl,
   } = {},
 ) {
-  const { tenantId, storeName, color = DEFAULT_THEME_COLOR, imagePath, dryRun = false, outPath } = options;
+  const {
+    tenantId,
+    liffId,
+    storeName,
+    color = DEFAULT_THEME_COLOR,
+    imagePath,
+    dryRun = false,
+    outPath,
+  } = options;
 
   if (!isValidTenantId(tenantId)) {
     throw new Error('--tenant は小文字英字で始まる 48 文字以内の英小文字・数字・ハイフン（または default）を指定してください。');
@@ -310,6 +336,7 @@ export async function setupRichMenu(
   if (!isValidHexColor(color)) {
     throw new Error('--color は #RRGGBB 形式で指定してください。');
   }
+  const resolvedLiff = resolveLiffId(tenantId, { liffId, env });
 
   let imageBuffer;
   let imageMeta;
@@ -337,6 +364,7 @@ export async function setupRichMenu(
 
   const richMenu = buildRichMenuDefinition({
     tenantId,
+    liffId: resolvedLiff.liffId,
     width: imageMeta.width,
     height: imageMeta.height,
   });
@@ -346,6 +374,9 @@ export async function setupRichMenu(
     return {
       dryRun: true,
       tenantId,
+      liffId: resolvedLiff.liffId,
+      liffIdEnvVar: resolvedLiff.envVarName,
+      liffIdSource: resolvedLiff.source,
       tokenEnvVar,
       imageSource: imagePath ? 'file' : 'generated',
       imageMeta,
@@ -451,6 +482,9 @@ export async function setupRichMenu(
   return {
     dryRun: false,
     tenantId,
+    liffId: resolvedLiff.liffId,
+    liffIdEnvVar: resolvedLiff.envVarName,
+    liffIdSource: resolvedLiff.source,
     tokenEnvVar,
     richMenuId,
     defaultSet: true,
@@ -511,6 +545,7 @@ export async function runCli(
       const lines = [
         '[dry-run] LINE API は呼び出していません。',
         `店舗 ID: ${result.tenantId}`,
+        `LIFF ID: ${result.liffId} (${result.liffIdSource === 'cli' ? '--liff-id' : `環境変数 ${result.liffIdEnvVar}`})`,
         `トークン環境変数: ${result.tokenEnvVar}`,
         `画像: ${result.imageMeta.format.toUpperCase()} ${result.imageMeta.width}x${result.imageMeta.height} (${result.imageMeta.byteLength} bytes, ${result.imageSource === 'file' ? '指定ファイル' : '自動生成'})`,
         ...(result.outPath ? [`画像保存先: ${result.outPath}`] : []),
@@ -524,6 +559,7 @@ export async function runCli(
     const lines = [
       'リッチメニューの登録と既定設定が完了しました。',
       `店舗 ID: ${result.tenantId}`,
+      `LIFF ID: ${result.liffId}`,
       `リッチメニュー ID: ${result.richMenuId}`,
       '既定設定: 全ユーザーの既定リッチメニューに設定済み',
       ...(result.deletedRichMenuIds.length > 0

@@ -1,0 +1,932 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import { inspect } from 'node:util';
+
+import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import { createLiffCustomerApi } from '../dist/routes/liff-customer-api.js';
+
+const SHOP_A = 'shop-a';
+const SHOP_B = 'shop-b';
+const SHOP_NO_MENU = 'shop-no-menu';
+const SHOP_PAUSED_MENU = 'shop-paused-menu';
+
+const LIFF_ID_A = '2001111111-ShopALiff';
+const LIFF_ID_B = '2002222222-ShopBLiff';
+const LIFF_ID_NO_MENU = '2003333333-NoMenuLiff';
+const LIFF_ID_PAUSED = '2004444444-PausedLiff';
+
+function createBaseEnv() {
+  return {
+    LINE_TENANT_LIFF_ID_SHOP_A: LIFF_ID_A,
+    LINE_TENANT_STAFF_USER_IDS_SHOP_A: 'Ustaff-a',
+    LINE_TENANT_LIFF_ID_SHOP_B: LIFF_ID_B,
+    LINE_TENANT_STAFF_USER_IDS_SHOP_B: 'Ustaff-b',
+    LINE_TENANT_LIFF_ID_SHOP_NO_MENU: LIFF_ID_NO_MENU,
+    LINE_TENANT_STAFF_USER_IDS_SHOP_NO_MENU: 'Ustaff-no-menu',
+    LINE_TENANT_LIFF_ID_SHOP_PAUSED_MENU: LIFF_ID_PAUSED,
+    LINE_TENANT_LIFF_ID_BROKEN_SHOP: 'not-a-valid-liff-id',
+  };
+}
+
+function createTokenVerifier(tokenMap) {
+  return async ({ idToken, clientId }) => {
+    const entry = tokenMap[idToken];
+    if (!entry) return { ok: false, reason: 'invalid_token' };
+    if (entry.clientId !== undefined && entry.clientId !== clientId) {
+      return { ok: false, reason: 'client_id_mismatch' };
+    }
+    return { ok: true, userId: entry.userId };
+  };
+}
+
+function assertSecurityHeaders(res) {
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+}
+
+function createHarness({
+  nowDate = new Date('2026-12-13T15:30:00Z'), // 2026-12-14 00:30:00 JST
+  env = createBaseEnv(),
+  tokenMap = {
+    'tok-a-user1': { userId: 'Uuser-a1', clientId: '2001111111' },
+    'tok-a-user2': { userId: 'Uuser-a2', clientId: '2001111111' },
+    'tok-a-staff': { userId: 'Ustaff-a', clientId: '2001111111' },
+    'tok-b-user1': { userId: 'Uuser-a1', clientId: '2002222222' },
+    'tok-b-staff-a': { userId: 'Ustaff-a', clientId: '2002222222' },
+    'tok-nomenu-user1': { userId: 'Uuser-nm1', clientId: '2003333333' },
+    'tok-paused-user1': { userId: 'Uuser-pm1', clientId: '2004444444' },
+  },
+  store: customStore,
+  pushMessage: customPush,
+  scheduleApplicationTimeout: customScheduleTimeout,
+} = {}) {
+  let currentTime = new Date(nowDate);
+  const now = () => new Date(currentTime);
+  const store = customStore ?? createInMemoryFirestoreAdapter(now);
+  const pushes = [];
+  const timeouts = [];
+  const errorLogs = [];
+
+  const pushMessage = customPush ?? (async (tenantId, to, messages, retryKey) => {
+    pushes.push({ tenantId, to, messages, retryKey });
+  });
+  const scheduleApplicationTimeout = customScheduleTimeout ?? (async (input) => {
+    timeouts.push(input);
+  });
+
+  const app = createLiffCustomerApi({
+    getStore: () => store,
+    verifyToken: createTokenVerifier(tokenMap),
+    pushMessage,
+    scheduleApplicationTimeout,
+    env,
+    now,
+    logError: (msg) => {
+      errorLogs.push(typeof msg === 'string' ? msg : inspect(msg));
+    },
+  });
+
+  async function request(method, path, { token, body, rawBody, headers = {} } = {}) {
+    const reqHeaders = new Headers(headers);
+    if (token !== undefined) {
+      reqHeaders.set('Authorization', `Bearer ${token}`);
+    }
+    let payload;
+    if (rawBody !== undefined) {
+      payload = rawBody;
+    } else if (body !== undefined) {
+      reqHeaders.set('Content-Type', 'application/json');
+      payload = JSON.stringify(body);
+    }
+    const res = await app.request(path, {
+      method,
+      headers: reqHeaders,
+      ...(payload !== undefined && { body: payload }),
+    });
+    assertSecurityHeaders(res);
+    const json = await res.json();
+    return { status: res.status, headers: res.headers, json };
+  }
+
+  return {
+    app,
+    store,
+    pushes,
+    timeouts,
+    errorLogs,
+    setNow(nextDate) {
+      currentTime = new Date(nextDate);
+    },
+    request,
+  };
+}
+
+test('GET /api/liff/:tenantId/config is public, returns minimal active menus, and rejects unknown/invalid tenants', async () => {
+  const h = createHarness();
+  await h.store.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await h.store.createMenu(SHOP_A, 'color', { name: 'カラー', durationMinutes: 90 }); // active undefined => active
+  await h.store.createMenu(SHOP_A, 'paused', { name: '休止メニュー', durationMinutes: 30, active: false });
+  await h.store.createMenu(SHOP_PAUSED_MENU, 'only-paused', { name: '停止中', durationMinutes: 30, active: false });
+
+  // Active menus store (no auth header)
+  const okA = await h.request('GET', `/api/liff/${SHOP_A}/config`);
+  assert.equal(okA.status, 200);
+  assert.deepEqual(okA.json, {
+    tenantId: SHOP_A,
+    liffId: LIFF_ID_A,
+    menus: [
+      { id: 'color', name: 'カラー', durationMinutes: 90 },
+      { id: 'cut', name: 'カット', durationMinutes: 60 },
+    ],
+    hasMenus: true,
+  });
+  assert.equal('loginChannelId' in okA.json, false);
+  assert.equal('staffUserIds' in okA.json, false);
+
+  // Store with 0 menus
+  const noMenu = await h.request('GET', `/api/liff/${SHOP_NO_MENU}/config`);
+  assert.equal(noMenu.status, 200);
+  assert.deepEqual(noMenu.json, {
+    tenantId: SHOP_NO_MENU,
+    liffId: LIFF_ID_NO_MENU,
+    menus: [],
+    hasMenus: false,
+  });
+
+  // Store where all menus are inactive => active menus list is empty
+  const paused = await h.request('GET', `/api/liff/${SHOP_PAUSED_MENU}/config`);
+  assert.equal(paused.status, 200);
+  assert.deepEqual(paused.json, {
+    tenantId: SHOP_PAUSED_MENU,
+    liffId: LIFF_ID_PAUSED,
+    menus: [],
+    hasMenus: false,
+  });
+
+  // Unconfigured tenant => 404
+  const unknown = await h.request('GET', '/api/liff/unconfigured-shop/config');
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.json.error, 'not_found');
+
+  // Invalid tenant ID => 404
+  for (const invalidTenant of ['Invalid_Shop', '1bad-tenant', '-leading-dash']) {
+    const res = await h.request('GET', `/api/liff/${invalidTenant}/config`);
+    assert.equal(res.status, 404);
+    assert.equal(res.json.error, 'not_found');
+  }
+
+  // Misconfigured LIFF ID => 503
+  const broken = await h.request('GET', '/api/liff/broken-shop/config');
+  assert.equal(broken.status, 503);
+  assert.equal(broken.json.error, 'liff_misconfigured');
+});
+
+test('all protected endpoints enforce requireLiffAuth (401 on missing/invalid/wrong-channel token, 404 on unknown tenant)', async () => {
+  const h = createHarness();
+  const protectedEndpoints = [
+    ['GET', `/api/liff/${SHOP_A}/me`],
+    ['PUT', `/api/liff/${SHOP_A}/profile`],
+    ['POST', `/api/liff/${SHOP_A}/waitlists`],
+    ['DELETE', `/api/liff/${SHOP_A}/waitlists/wl-1`],
+    ['GET', `/api/liff/${SHOP_A}/slots/slot-1/apply`],
+    ['POST', `/api/liff/${SHOP_A}/slots/slot-1/apply`],
+  ];
+
+  for (const [method, path] of protectedEndpoints) {
+    // No Authorization header
+    const noAuth = await h.request(method, path);
+    assert.equal(noAuth.status, 401, `${method} ${path} without auth must be 401`);
+    assert.equal(noAuth.json.error, 'unauthorized');
+
+    // Invalid token
+    const badAuth = await h.request(method, path, { token: 'invalid-token' });
+    assert.equal(badAuth.status, 401, `${method} ${path} with invalid token must be 401`);
+    assert.equal(badAuth.json.error, 'unauthorized');
+
+    // Token minted for shop-b channel used on shop-a => client_id_mismatch => 401
+    const wrongChannel = await h.request(method, path, { token: 'tok-b-user1' });
+    assert.equal(wrongChannel.status, 401, `${method} ${path} with wrong channel token must be 401`);
+    assert.equal(wrongChannel.json.error, 'unauthorized');
+  }
+
+  // Unconfigured tenant on protected endpoint => 404
+  const unconfigured = await h.request('GET', '/api/liff/unconfigured-shop/me', { token: 'tok-a-user1' });
+  assert.equal(unconfigured.status, 404);
+  assert.equal(unconfigured.json.error, 'liff_not_configured');
+});
+
+test('PUT /profile validates store with active menus (required fields, boundaries, first save -> reuse -> update)', async () => {
+  const h = createHarness();
+  await h.store.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await h.store.createMenu(SHOP_A, 'perm', { name: 'パーマ', durationMinutes: 120, active: true });
+  await h.store.createMenu(SHOP_A, 'inactive-menu', { name: '休止中', durationMinutes: 30, active: false });
+
+  // Initially profile is null, isStaff is false for customer and true for staff
+  const initialMe = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(initialMe.status, 200);
+  assert.deepEqual(initialMe.json, {
+    tenantId: SHOP_A,
+    userId: 'Uuser-a1',
+    isStaff: false,
+    profile: null,
+    waitlists: [],
+  });
+
+  const staffMe = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-staff' });
+  assert.equal(staffMe.status, 200);
+  assert.equal(staffMe.json.isStaff, true);
+
+  // Staff in shop-a is NOT staff in shop-b
+  const staffInB = await h.request('GET', `/api/liff/${SHOP_B}/me`, { token: 'tok-b-staff-a' });
+  assert.equal(staffInB.status, 200);
+  assert.equal(staffInB.json.isStaff, false);
+
+  // Invalid JSON / non-object / oversized payload
+  assert.equal((await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    rawBody: '{not-json',
+  })).status, 400);
+  assert.equal((await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    rawBody: '[]',
+  })).status, 400);
+  assert.equal((await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    rawBody: JSON.stringify({ customerName: 'a'.repeat(70 * 1024) }),
+  })).status, 413);
+
+  // Invalid customerName cases
+  for (const badName of ['', '   \n\t  ', 'あ'.repeat(101), '山田\u0007太郎', 123, null, undefined]) {
+    const res = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+      token: 'tok-a-user1',
+      body: { customerName: badName, visitType: 'new', menuId: 'cut' },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, 'invalid_customer_name');
+  }
+
+  // Invalid visitType cases
+  for (const badVisit of ['', 'first', 'repeat', null, undefined, 1]) {
+    const res = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+      token: 'tok-a-user1',
+      body: { customerName: '山田花子', visitType: badVisit, menuId: 'cut' },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, 'invalid_visit_type');
+  }
+
+  // Active menu required on menu-enabled store
+  const noMenuId = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'new' },
+  });
+  assert.equal(noMenuId.status, 400);
+  assert.equal(noMenuId.json.error, 'menu_required');
+
+  const onlyFreeText = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'new', freeTextMenu: 'カット希望' },
+  });
+  assert.equal(onlyFreeText.status, 400);
+  assert.equal(onlyFreeText.json.error, 'menu_required');
+
+  const bothProvided = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'new', menuId: 'cut', freeTextMenu: 'カット希望' },
+  });
+  assert.equal(bothProvided.status, 400);
+  assert.equal(bothProvided.json.error, 'menu_or_free_text_conflict');
+
+  for (const badMenuId of ['unknown-menu', 'inactive-menu', '../bad', 42]) {
+    const res = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+      token: 'tok-a-user1',
+      body: { customerName: '山田花子', visitType: 'new', menuId: badMenuId },
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.error, 'invalid_menu');
+  }
+
+  // Boundary: 1-char name works
+  const minName = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '  あ  ', visitType: 'new', menuId: 'cut', freeTextMenu: '' },
+  });
+  assert.equal(minName.status, 200);
+  assert.equal(minName.json.profile.customerName, 'あ');
+  assert.equal(minName.json.profile.visitType, 'new');
+  assert.equal(minName.json.profile.menuId, 'cut');
+  assert.equal(minName.json.profile.menuName, 'カット');
+  assert.equal(minName.json.profile.freeTextMenu, undefined);
+
+  // Boundary: 100-char name works, and updates existing profile (2nd time update)
+  const maxNameStr = '山'.repeat(100);
+  const updated = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: `  ${maxNameStr}\n`, visitType: 'returning', menuId: 'perm' },
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.json.profile.customerName, maxNameStr);
+  assert.equal(updated.json.profile.visitType, 'returning');
+  assert.equal(updated.json.profile.menuId, 'perm');
+  assert.equal(updated.json.profile.menuName, 'パーマ');
+
+  // Verify GET /me reuses saved profile
+  const afterMe = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(afterMe.status, 200);
+  assert.equal(afterMe.json.profile.customerName, maxNameStr);
+  assert.equal(afterMe.json.profile.visitType, 'returning');
+  assert.equal(afterMe.json.profile.menuId, 'perm');
+  assert.equal(afterMe.json.profile.menuName, 'パーマ');
+});
+
+test('PUT /profile validates stores with 0 active menus (freeTextMenu required, 1-200 chars, menuId rejected)', async () => {
+  const h = createHarness();
+  await h.store.createMenu(SHOP_PAUSED_MENU, 'paused', { name: '休止中', durationMinutes: 30, active: false });
+
+  for (const [tenantId, token] of [
+    [SHOP_NO_MENU, 'tok-nomenu-user1'],
+    [SHOP_PAUSED_MENU, 'tok-paused-user1'],
+  ]) {
+    // Missing freeTextMenu
+    const missing = await h.request('PUT', `/api/liff/${tenantId}/profile`, {
+      token,
+      body: { customerName: '佐藤太郎', visitType: 'new' },
+    });
+    assert.equal(missing.status, 400);
+    assert.equal(missing.json.error, 'free_text_required');
+
+    // Empty / whitespace / >200 chars / control char freeTextMenu
+    for (const badFreeText of ['', '   \t\n ', 'あ'.repeat(201), 'カット\u0000カラー', 99]) {
+      const res = await h.request('PUT', `/api/liff/${tenantId}/profile`, {
+        token,
+        body: { customerName: '佐藤太郎', visitType: 'new', freeTextMenu: badFreeText },
+      });
+      assert.equal(res.status, 400);
+      assert.equal(res.json.error, 'invalid_free_text_menu');
+    }
+
+    // menuId rejected on 0 active menus store
+    const withMenu = await h.request('PUT', `/api/liff/${tenantId}/profile`, {
+      token,
+      body: { customerName: '佐藤太郎', visitType: 'new', menuId: 'paused' },
+    });
+    assert.equal(withMenu.status, 400);
+    assert.equal(withMenu.json.error, 'invalid_menu');
+
+    // Boundary: 1 char & 200 chars freeTextMenu accepted
+    const oneChar = await h.request('PUT', `/api/liff/${tenantId}/profile`, {
+      token,
+      body: { customerName: '佐藤太郎', visitType: 'new', freeTextMenu: '  a  ', menuId: '' },
+    });
+    assert.equal(oneChar.status, 200);
+    assert.equal(oneChar.json.profile.freeTextMenu, 'a');
+    assert.equal(oneChar.json.profile.menuId, undefined);
+
+    const maxFree = '施'.repeat(200);
+    const maxRes = await h.request('PUT', `/api/liff/${tenantId}/profile`, {
+      token,
+      body: { customerName: '佐藤太郎', visitType: 'returning', freeTextMenu: `\n${maxFree} ` },
+    });
+    assert.equal(maxRes.status, 200);
+    assert.equal(maxRes.json.profile.freeTextMenu, maxFree);
+    assert.equal(maxRes.json.profile.visitType, 'returning');
+  }
+});
+
+test('POST/DELETE /waitlists enforces JST date range (today..+30d), duplicate prevention, ownership, and profile reuse', async () => {
+  // 2026-12-13T15:30:00Z == 2026-12-14 00:30:00 JST
+  const h = createHarness({ nowDate: new Date('2026-12-13T15:30:00Z') });
+  await h.store.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await h.store.createMenu(SHOP_A, 'color', { name: 'カラー', durationMinutes: 90, active: true });
+
+  // Without saved profile => 400 profile_required
+  const noProfile = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-14' },
+  });
+  assert.equal(noProfile.status, 400);
+  assert.equal(noProfile.json.error, 'profile_required');
+
+  // Save profile once
+  const saved = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'new', menuId: 'cut' },
+  });
+  assert.equal(saved.status, 200);
+
+  // Invalid / out-of-range dates => 400
+  for (const badDate of [
+    '2026-12-13', // yesterday in JST (even though today in UTC)
+    '2027-01-14', // +31 days from 2026-12-14 JST
+    '2026-02-30', // non-existent date
+    '2026-13-01', // invalid month
+    '2026-12-14\n',
+    '',
+    null,
+    12345,
+  ]) {
+    const res = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+      token: 'tok-a-user1',
+      body: { targetDate: badDate },
+    });
+    assert.equal(res.status, 400, `targetDate=${String(badDate)} should be 400`);
+    assert.equal(res.json.error, 'invalid_date');
+  }
+
+  // Today JST (offset 0) => 201
+  const regToday = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-14' },
+  });
+  assert.equal(regToday.status, 201);
+  assert.equal(regToday.json.waitlist.targetDate, '2026-12-14');
+  assert.equal(regToday.json.waitlist.menuId, 'cut');
+  assert.equal(regToday.json.waitlist.menuName, 'カット');
+  assert.equal(regToday.json.waitlist.status, 'waiting');
+  const waitlistTodayId = regToday.json.waitlist.id;
+
+  // +30 days JST (2027-01-13) => 201 (reusing saved profile without re-sending profile)
+  const regMax = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2027-01-13' },
+  });
+  assert.equal(regMax.status, 201);
+  assert.equal(regMax.json.waitlist.targetDate, '2027-01-13');
+
+  // Same-day duplicate => 409 already_waiting
+  const dupSameMenu = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-14' },
+  });
+  assert.equal(dupSameMenu.status, 409);
+  assert.equal(dupSameMenu.json.error, 'already_waiting');
+
+  // Even after switching profile to another menu, same-day duplicate is prevented => 409
+  await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'returning', menuId: 'color' },
+  });
+  const dupDiffMenu = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-14' },
+  });
+  assert.equal(dupDiffMenu.status, 409);
+  assert.equal(dupDiffMenu.json.error, 'already_waiting');
+
+  // GET /me lists both active waitlists
+  const meList = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(meList.status, 200);
+  assert.equal(meList.json.waitlists.length, 2);
+  assert.deepEqual(
+    meList.json.waitlists.map((w) => w.targetDate),
+    ['2026-12-14', '2027-01-13'],
+  );
+
+  // Another user (user2) CANNOT delete user1's waitlist => 404
+  const otherDelete = await h.request('DELETE', `/api/liff/${SHOP_A}/waitlists/${waitlistTodayId}`, {
+    token: 'tok-a-user2',
+  });
+  assert.equal(otherDelete.status, 404);
+  assert.equal(otherDelete.json.error, 'not_found');
+
+  // Confirm user1's waitlist is still waiting
+  const stillThere = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(stillThere.json.waitlists.length, 2);
+
+  // Owner deletes own waitlist => 200 cancelled
+  const ownDelete = await h.request('DELETE', `/api/liff/${SHOP_A}/waitlists/${waitlistTodayId}`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(ownDelete.status, 200);
+  assert.deepEqual(ownDelete.json, { id: waitlistTodayId, status: 'cancelled' });
+
+  // Deleting again is idempotent => 200 already_cancelled
+  const deleteAgain = await h.request('DELETE', `/api/liff/${SHOP_A}/waitlists/${waitlistTodayId}`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(deleteAgain.status, 200);
+  assert.deepEqual(deleteAgain.json, { id: waitlistTodayId, status: 'already_cancelled' });
+
+  // GET /me now only shows remaining waiting entry
+  const afterDelete = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(afterDelete.json.waitlists.length, 1);
+  assert.equal(afterDelete.json.waitlists[0].targetDate, '2027-01-13');
+
+  // Re-registering the cancelled date succeeds (201) with updated profile menu
+  const rereg = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-14' },
+  });
+  assert.equal(rereg.status, 201);
+  assert.equal(rereg.json.waitlist.menuId, 'color');
+
+  // Free-text store (0 menus) waitlist registration works end-to-end
+  await h.request('PUT', `/api/liff/${SHOP_NO_MENU}/profile`, {
+    token: 'tok-nomenu-user1',
+    body: { customerName: '田中一郎', visitType: 'new', freeTextMenu: 'カットとヘッドスパ' },
+  });
+  const freeReg = await h.request('POST', `/api/liff/${SHOP_NO_MENU}/waitlists`, {
+    token: 'tok-nomenu-user1',
+    body: { targetDate: '2026-12-20' },
+  });
+  assert.equal(freeReg.status, 201);
+  assert.equal(freeReg.json.waitlist.freeTextMenu, 'カットとヘッドスパ');
+  assert.equal(freeReg.json.waitlist.menuId, undefined);
+
+  // Deactivating the user's saved menu while another menu remains active => 400 invalid_menu
+  await h.store.setMenuActive(SHOP_A, 'color', false);
+  const pausedMenuReg = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-18' },
+  });
+  assert.equal(pausedMenuReg.status, 400);
+  assert.equal(pausedMenuReg.json.error, 'invalid_menu');
+
+  // Deactivating all menus => 400 free_text_required
+  await h.store.setMenuActive(SHOP_A, 'cut', false);
+  const allPausedReg = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-18' },
+  });
+  assert.equal(allPausedReg.status, 400);
+  assert.equal(allPausedReg.json.error, 'free_text_required');
+
+  // Invalid / reserved / non-existent waitlistId on DELETE => 404
+  for (const badId of ['__reserved__', 'non-existent-id']) {
+    const res = await h.request('DELETE', `/api/liff/${SHOP_A}/waitlists/${badId}`, {
+      token: 'tok-a-user1',
+    });
+    assert.equal(res.status, 404);
+    assert.equal(res.json.error, 'not_found');
+  }
+});
+
+test('GET/POST /slots/:slotId/apply integrates with application-flow (confirm -> submit -> notify + timeout)', async () => {
+  const nowDate = new Date('2026-12-14T01:00:00Z'); // 10:00 JST
+  const h = createHarness({ nowDate });
+  await h.store.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+
+  // Slot 3 hours in future (eligible)
+  const slotStart = new Date('2026-12-14T04:00:00Z'); // 13:00 JST
+  await h.store.createSlot(SHOP_A, 'slot-open', { startAt: slotStart, durationMinutes: 60 });
+
+  // Slot 30 minutes in future (too close: lead time is 60 min)
+  await h.store.createSlot(SHOP_A, 'slot-soon', {
+    startAt: new Date('2026-12-14T01:30:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Closed slot
+  await h.store.createSlot(SHOP_A, 'slot-closed', { startAt: slotStart, durationMinutes: 60 });
+  await h.store.closeSlot(SHOP_A, { slotId: 'slot-closed', reason: 'staff_cancelled' });
+
+  // Non-existent slot => 404
+  const missingGet = await h.request('GET', `/api/liff/${SHOP_A}/slots/no-such-slot/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(missingGet.status, 404);
+  assert.equal(missingGet.json.error, 'not_found');
+  assert.equal(missingGet.json.reason, 'slot_not_found');
+
+  // Before saving profile => GET returns profile_required, POST without profile returns 400
+  const beforeProfile = await h.request('GET', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(beforeProfile.status, 200);
+  assert.equal(beforeProfile.json.canApply, false);
+  assert.equal(beforeProfile.json.reason, 'profile_required');
+  assert.equal(beforeProfile.json.profile, null);
+  assert.equal(beforeProfile.json.slot.id, 'slot-open');
+  assert.equal(beforeProfile.json.slot.durationMinutes, 60);
+
+  const postNoProfile = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(postNoProfile.status, 400);
+  assert.equal(postNoProfile.json.error, 'profile_required');
+
+  // Save profile
+  await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'returning', menuId: 'cut' },
+  });
+
+  // GET apply context => canApply: true with slot + saved profile
+  const ctx = await h.request('GET', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(ctx.status, 200);
+  assert.equal(ctx.json.canApply, true);
+  assert.equal(ctx.json.slot.id, 'slot-open');
+  assert.equal(ctx.json.slot.status, 'open');
+  assert.equal(ctx.json.slot.durationMinutes, 60);
+  assert.equal(typeof ctx.json.slot.timeRange, 'string');
+  assert.equal(ctx.json.durationMinutes, 60);
+  assert.equal(ctx.json.timeRange, ctx.json.slot.timeRange);
+  assert.equal(ctx.json.menuName, 'カット');
+  assert.equal('reviewingApplicationId' in ctx.json.slot, false);
+  assert.equal('approvedApplicationId' in ctx.json.slot, false);
+  assert.equal(ctx.json.profile.customerName, '山田花子');
+  assert.equal(ctx.json.profile.visitType, 'returning');
+  assert.equal(ctx.json.profile.menuName, 'カット');
+
+  // POST apply (1-tap, empty body + Idempotency-Key) => 201 submitted + staff push + timeout scheduled
+  const idempotencyKey = `apply-${randomUUID()}`;
+  const submitted = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user1',
+    headers: { 'Idempotency-Key': idempotencyKey },
+  });
+  assert.equal(submitted.status, 201);
+  assert.equal(submitted.json.status, 'submitted');
+  assert.equal(submitted.json.promotedToReview, true);
+  assert.equal(submitted.json.application.slotId, 'slot-open');
+  assert.equal(submitted.json.application.status, 'reviewing');
+  assert.equal(submitted.json.application.customerName, '山田花子');
+  assert.equal(submitted.json.application.menuName, 'カット');
+
+  // Staff notification and review timeout were executed
+  assert.equal(h.pushes.length, 1);
+  assert.equal(h.pushes[0].tenantId, SHOP_A);
+  assert.equal(h.pushes[0].to, 'Ustaff-a');
+  assert.equal(h.timeouts.length, 1);
+  assert.equal(h.timeouts[0].tenantId, SHOP_A);
+  assert.equal(h.timeouts[0].slotId, 'slot-open');
+  assert.equal(h.timeouts[0].applicationId, submitted.json.application.id);
+
+  // Idempotent retry with same Idempotency-Key => 200 retried: true
+  const retried = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user1',
+    headers: { 'Idempotency-Key': idempotencyKey },
+  });
+  assert.equal(retried.status, 200);
+  assert.equal(retried.json.status, 'already_applied');
+  assert.equal(retried.json.retried, true);
+  assert.equal(retried.json.application.id, submitted.json.application.id);
+
+  // Duplicate apply with different request => 409 already_applied
+  const duplicate = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user1',
+    body: {},
+  });
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.json.error, 'already_applied');
+  assert.equal(duplicate.json.retried, false);
+
+  // GET after applying => canApply: false, reason: already_applied, existingApplication included
+  const afterApply = await h.request('GET', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(afterApply.status, 200);
+  assert.equal(afterApply.json.canApply, false);
+  assert.equal(afterApply.json.reason, 'already_applied');
+  assert.equal(afterApply.json.existingApplication.id, submitted.json.application.id);
+
+  // Second user can submit with inline profile override (queued behind user1)
+  const secondApply = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user2',
+    body: {
+      profile: { customerName: '鈴木次郎', visitType: 'new', menuId: 'cut' },
+    },
+  });
+  assert.equal(secondApply.status, 201);
+  assert.equal(secondApply.json.promotedToReview, false);
+  assert.equal(secondApply.json.application.status, 'queued');
+  // Profile was persisted for user2
+  const user2Me = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user2' });
+  assert.equal(user2Me.json.profile.customerName, '鈴木次郎');
+
+  // Too close slot => GET canApply: false (too_close), POST => 409 too_close
+  const soonGet = await h.request('GET', `/api/liff/${SHOP_A}/slots/slot-soon/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(soonGet.status, 200);
+  assert.equal(soonGet.json.canApply, false);
+  assert.equal(soonGet.json.reason, 'too_close');
+
+  const soonPost = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-soon/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(soonPost.status, 409);
+  assert.equal(soonPost.json.error, 'too_close');
+
+  // Closed slot => GET canApply: false (slot_closed), POST => 409 slot_closed
+  const closedGet = await h.request('GET', `/api/liff/${SHOP_A}/slots/slot-closed/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(closedGet.status, 200);
+  assert.equal(closedGet.json.canApply, false);
+  assert.equal(closedGet.json.reason, 'slot_closed');
+
+  const closedPost = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-closed/apply`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(closedPost.status, 409);
+  assert.equal(closedPost.json.error, 'slot_closed');
+
+  // Invalid inline profile, invalid JSON, and invalid Idempotency-Key => 400
+  const badInlineProfile = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user2',
+    body: { profile: { customerName: '鈴木次郎', visitType: 'new', freeTextMenu: 'メニュー未選択' } },
+  });
+  assert.equal(badInlineProfile.status, 400);
+  assert.equal(badInlineProfile.json.error, 'menu_required');
+
+  const badApplyJson = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user2',
+    rawBody: '{broken',
+  });
+  assert.equal(badApplyJson.status, 400);
+  assert.equal(badApplyJson.json.error, 'invalid_json');
+
+  const badIdemKey = await h.request('POST', `/api/liff/${SHOP_A}/slots/slot-open/apply`, {
+    token: 'tok-a-user2',
+    headers: { 'Idempotency-Key': 'a'.repeat(129) },
+  });
+  assert.equal(badIdemKey.status, 400);
+  assert.equal(badIdemKey.json.error, 'invalid_idempotency_key');
+});
+
+test('strict tenant isolation prevents cross-tenant access to profiles, menus, waitlists, and slots', async () => {
+  const h = createHarness();
+  await h.store.createMenu(SHOP_A, 'menu-a', { name: 'A店カット', durationMinutes: 60, active: true });
+  await h.store.createMenu(SHOP_B, 'menu-b', { name: 'B店カット', durationMinutes: 60, active: true });
+  await h.store.createSlot(SHOP_A, 'slot-a-only', {
+    startAt: new Date('2026-12-15T04:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Same LINE userId ('Uuser-a1') saves profile and registers waitlist in shop-a
+  await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'new', menuId: 'menu-a' },
+  });
+  const wlA = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-16' },
+  });
+  assert.equal(wlA.status, 201);
+
+  // In shop-b, same userId sees NO profile and NO waitlists from shop-a
+  const meB = await h.request('GET', `/api/liff/${SHOP_B}/me`, { token: 'tok-b-user1' });
+  assert.equal(meB.status, 200);
+  assert.equal(meB.json.profile, null);
+  assert.deepEqual(meB.json.waitlists, []);
+
+  // Cannot select shop-a's menu in shop-b
+  const crossMenu = await h.request('PUT', `/api/liff/${SHOP_B}/profile`, {
+    token: 'tok-b-user1',
+    body: { customerName: '山田花子', visitType: 'new', menuId: 'menu-a' },
+  });
+  assert.equal(crossMenu.status, 400);
+  assert.equal(crossMenu.json.error, 'invalid_menu');
+
+  // Cannot delete shop-a's waitlist via shop-b
+  const crossDelete = await h.request('DELETE', `/api/liff/${SHOP_B}/waitlists/${wlA.json.waitlist.id}`, {
+    token: 'tok-b-user1',
+  });
+  assert.equal(crossDelete.status, 404);
+
+  // Shop-a's waitlist is still intact
+  const meA = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(meA.json.waitlists.length, 1);
+
+  // Cannot view or apply to shop-a's slot via shop-b
+  const crossApplyGet = await h.request('GET', `/api/liff/${SHOP_B}/slots/slot-a-only/apply`, {
+    token: 'tok-b-user1',
+  });
+  assert.equal(crossApplyGet.status, 404);
+
+  const crossApplyPost = await h.request('POST', `/api/liff/${SHOP_B}/slots/slot-a-only/apply`, {
+    token: 'tok-b-user1',
+    body: { profile: { customerName: '山田花子', visitType: 'new', menuId: 'menu-b' } },
+  });
+  assert.equal(crossApplyPost.status, 404);
+});
+
+test('error logs and error responses never leak customerName, freeTextMenu, userId, or ID token', async () => {
+  const secretName = `秘密氏名-${randomUUID()}`;
+  const secretFreeText = `秘密施術内容-${randomUUID()}`;
+  const secretUserId = `Usecret-${randomUUID().replaceAll('-', '')}`;
+  const secretToken = `jwt.${randomUUID()}.secret-signature`;
+  const leakedErrorMessage = `Backend boom for ${secretUserId} ${secretName} ${secretFreeText} ${secretToken}`;
+
+  const failingStore = {
+    async listMenus() {
+      throw new Error(leakedErrorMessage);
+    },
+    async getMenu() {
+      throw new Error(leakedErrorMessage);
+    },
+    async getWaitlistProfile() {
+      throw new Error(leakedErrorMessage);
+    },
+    async upsertWaitlistProfile() {
+      throw new Error(leakedErrorMessage);
+    },
+    async registerWaitlist() {
+      throw new Error(leakedErrorMessage);
+    },
+    async listWaitlistsByUser() {
+      throw new Error(leakedErrorMessage);
+    },
+    async cancelWaitlist() {
+      throw new Error(leakedErrorMessage);
+    },
+    async getSlot() {
+      throw new Error(leakedErrorMessage);
+    },
+    async submitApplication() {
+      throw new Error(leakedErrorMessage);
+    },
+    async approveApplication() {
+      throw new Error(leakedErrorMessage);
+    },
+    async rejectApplication() {
+      throw new Error(leakedErrorMessage);
+    },
+    async timeoutApplication() {
+      throw new Error(leakedErrorMessage);
+    },
+    async getApplication() {
+      throw new Error(leakedErrorMessage);
+    },
+    async listApplicationsBySlot() {
+      throw new Error(leakedErrorMessage);
+    },
+    async closeSlot() {
+      throw new Error(leakedErrorMessage);
+    },
+  };
+
+  const h = createHarness({
+    store: failingStore,
+    tokenMap: {
+      [secretToken]: { userId: secretUserId, clientId: '2003333333' },
+    },
+  });
+
+  const responses = [
+    await h.request('GET', `/api/liff/${SHOP_NO_MENU}/config`),
+    await h.request('GET', `/api/liff/${SHOP_NO_MENU}/me`, { token: secretToken }),
+    await h.request('PUT', `/api/liff/${SHOP_NO_MENU}/profile`, {
+      token: secretToken,
+      body: { customerName: secretName, visitType: 'new', freeTextMenu: secretFreeText },
+    }),
+    await h.request('POST', `/api/liff/${SHOP_NO_MENU}/waitlists`, {
+      token: secretToken,
+      body: { targetDate: '2026-12-15' },
+    }),
+    await h.request('DELETE', `/api/liff/${SHOP_NO_MENU}/waitlists/wl-1`, { token: secretToken }),
+    await h.request('GET', `/api/liff/${SHOP_NO_MENU}/slots/slot-1/apply`, { token: secretToken }),
+    await h.request('POST', `/api/liff/${SHOP_NO_MENU}/slots/slot-1/apply`, {
+      token: secretToken,
+      body: { profile: { customerName: secretName, visitType: 'new', freeTextMenu: secretFreeText } },
+    }),
+  ];
+
+  assert.equal(h.errorLogs.length, responses.length);
+
+  for (const res of responses) {
+    assert.equal(res.status, 500);
+    assert.equal(res.json.error, 'internal_error');
+    const serializedBody = JSON.stringify(res.json);
+    for (const secret of [secretName, secretFreeText, secretUserId, secretToken]) {
+      assert.equal(serializedBody.includes(secret), false);
+    }
+  }
+
+  const allLogs = h.errorLogs.join('\n');
+  for (const secret of [secretName, secretFreeText, secretUserId, secretToken]) {
+    assert.equal(allLogs.includes(secret), false, `Error logs must not contain secret: ${secret}`);
+  }
+
+  // Also verify PII does not leak when staff push or timeout scheduling fails during POST /apply
+  const h2 = createHarness({
+    tokenMap: {
+      [secretToken]: { userId: secretUserId, clientId: '2003333333' },
+    },
+    pushMessage: async () => {
+      throw new Error(leakedErrorMessage);
+    },
+    scheduleApplicationTimeout: async () => {
+      throw new Error(leakedErrorMessage);
+    },
+  });
+  await h2.store.createSlot(SHOP_NO_MENU, 'slot-err', {
+    startAt: new Date('2026-12-15T04:00:00Z'),
+    durationMinutes: 60,
+  });
+  const applyRes = await h2.request('POST', `/api/liff/${SHOP_NO_MENU}/slots/slot-err/apply`, {
+    token: secretToken,
+    body: {
+      profile: { customerName: secretName, visitType: 'new', freeTextMenu: secretFreeText },
+    },
+  });
+  assert.equal(applyRes.status, 201);
+  assert.ok(h2.errorLogs.length >= 2);
+  const allApplyLogs = h2.errorLogs.join('\n');
+  for (const secret of [secretName, secretFreeText, secretUserId, secretToken]) {
+    assert.equal(allApplyLogs.includes(secret), false, `Apply logs must not contain secret: ${secret}`);
+  }
+});

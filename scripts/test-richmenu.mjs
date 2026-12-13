@@ -6,21 +6,35 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { inspect, promisify } from 'node:util';
-import { isBookingEvent } from '../dist/services/booking.js';
 import {
   MAX_IMAGE_BYTES,
   renderRichMenuPng,
   validateRichMenuImage,
 } from './richmenu/image.mjs';
 import {
+  buildLiffUri,
+  buildRichMenuAreas,
+  isValidLiffId,
+  WAITLIST_MANAGE_LABEL,
+  WAITLIST_MANAGE_TAB,
+  WAITLIST_REGISTER_LABEL,
+  WAITLIST_REGISTER_TAB,
+} from './richmenu/template.mjs';
+import {
   buildRichMenuDefinition,
+  formatUsage,
   managedRichMenuName,
   parseCliArgs,
   resolveAccessToken,
+  resolveLiffId,
+  resolveLiffIdEnvVarName,
   resolveTokenEnvVarName,
   runCli,
   setupRichMenu,
 } from './setup-richmenu.mjs';
+
+const TEST_LIFF_ID = '2000000000-AbCdEfGh';
+const TEST_LIFF_ID_ALT = '1234567890-XyZ98765';
 
 const execFileAsync = promisify(execFile);
 
@@ -64,21 +78,24 @@ function makeMinimalJpeg(width, height, extraBytes = 0) {
   return Buffer.concat([soi, app0, sof0, padding, eoi]);
 }
 
-test('Argument parsing validates tenant, color, store name, and rejects token flags', () => {
+test('Argument parsing validates tenant, liff-id, color, store name, help, and rejects token flags', () => {
   const defaultArgs = parseCliArgs(['--tenant', 'default']);
   assert.equal(defaultArgs.tenantId, 'default');
+  assert.equal(defaultArgs.liffId, undefined);
   assert.equal(defaultArgs.color, '#1E6B52');
   assert.equal(defaultArgs.storeName, undefined);
   assert.equal(defaultArgs.dryRun, false);
 
   const customArgs = parseCliArgs([
     '--tenant', 'salon-01',
+    '--liff-id', TEST_LIFF_ID,
     '--store-name', '  テスト店  ',
     '--color', '#2a6f97',
     '--dry-run',
     '--out', '/tmp/menu.png',
   ]);
   assert.equal(customArgs.tenantId, 'salon-01');
+  assert.equal(customArgs.liffId, TEST_LIFF_ID);
   assert.equal(customArgs.storeName, 'テスト店');
   assert.equal(customArgs.color, '#2A6F97');
   assert.equal(customArgs.dryRun, true);
@@ -88,6 +105,13 @@ test('Argument parsing validates tenant, color, store name, and rejects token fl
   assert.equal(maxLenTenant.length, 48);
   assert.equal(parseCliArgs(['--tenant', maxLenTenant]).tenantId, maxLenTenant);
 
+  // Help output documents --liff-id and LIFF ID env vars
+  assert.deepEqual(parseCliArgs(['--help']), { help: true });
+  const usage = formatUsage();
+  assert.match(usage, /--liff-id/);
+  assert.match(usage, /LINE_LIFF_ID/);
+  assert.match(usage, /LINE_TENANT_LIFF_ID_/);
+
   // Missing tenant
   assert.throws(() => parseCliArgs([]), /--tenant/);
 
@@ -95,6 +119,29 @@ test('Argument parsing validates tenant, color, store name, and rejects token fl
   for (const invalid of ['', 'Default', 'salon_a', '1salon', '-salon', 'salon\n', 'a'.repeat(49)]) {
     assert.throws(() => parseCliArgs(['--tenant', invalid]), /--tenant/);
   }
+
+  // Invalid LIFF IDs (empty, whitespace, non-digit prefix, missing suffix, URL, extra chars)
+  for (const badLiffId of [
+    '',
+    '   ',
+    ` ${TEST_LIFF_ID}`,
+    `${TEST_LIFF_ID} `,
+    `${TEST_LIFF_ID}\n`,
+    '2000000000-AbCd EfGh',
+    'abc-AbCdEfGh',
+    '2000000000',
+    '2000000000-',
+    '-AbCdEfGh',
+    '2000000000-Ab_Cd',
+    '2000000000-Ab-Cd',
+    '2000000000-AbCd?tab=register',
+    `https://liff.line.me/${TEST_LIFF_ID}`,
+  ]) {
+    assert.equal(isValidLiffId(badLiffId), false);
+    assert.throws(() => parseCliArgs(['--tenant', 'default', '--liff-id', badLiffId]), /--liff-id/);
+  }
+  assert.equal(isValidLiffId(TEST_LIFF_ID), true);
+  assert.equal(isValidLiffId(TEST_LIFF_ID_ALT), true);
 
   // Invalid colors
   for (const badColor of ['red', '#fff', '1E6B52', '#12345G', '#1234567']) {
@@ -160,8 +207,64 @@ test('Token environment variable resolution matches app conventions without fall
   );
 });
 
-test('Rich menu definition has 2-split layout and postback actions matching app handlers', () => {
-  const def = buildRichMenuDefinition({ tenantId: 'salon-a' });
+test('LIFF ID resolution supports --liff-id and tenant env vars without fallback and validates format', () => {
+  assert.equal(resolveLiffIdEnvVarName('default'), 'LINE_LIFF_ID');
+  assert.equal(resolveLiffIdEnvVarName('salon-a'), 'LINE_TENANT_LIFF_ID_SALON_A');
+  assert.equal(resolveLiffIdEnvVarName('shop-01-tokyo'), 'LINE_TENANT_LIFF_ID_SHOP_01_TOKYO');
+  assert.throws(() => resolveLiffIdEnvVarName('Invalid_Tenant'), /店舗 ID/);
+
+  const env = {
+    LINE_LIFF_ID: TEST_LIFF_ID,
+    LINE_TENANT_LIFF_ID_SALON_A: TEST_LIFF_ID_ALT,
+    LINE_TENANT_LIFF_ID_BLANK: '   ',
+    LINE_TENANT_LIFF_ID_SPACED: ` ${TEST_LIFF_ID} `,
+    LINE_TENANT_LIFF_ID_BAD: 'not-a-liff-id',
+  };
+
+  // Env resolution for default and tenant
+  assert.deepEqual(resolveLiffId('default', { env }), {
+    envVarName: 'LINE_LIFF_ID',
+    liffId: TEST_LIFF_ID,
+    source: 'env',
+  });
+  assert.deepEqual(resolveLiffId('salon-a', { env }), {
+    envVarName: 'LINE_TENANT_LIFF_ID_SALON_A',
+    liffId: TEST_LIFF_ID_ALT,
+    source: 'env',
+  });
+
+  // CLI --liff-id takes precedence over env var
+  assert.deepEqual(resolveLiffId('salon-a', { liffId: TEST_LIFF_ID, env }), {
+    envVarName: 'LINE_TENANT_LIFF_ID_SALON_A',
+    liffId: TEST_LIFF_ID,
+    source: 'cli',
+  });
+
+  // Invalid CLI --liff-id fails without falling back to env
+  assert.throws(
+    () => resolveLiffId('salon-a', { liffId: 'invalid', env }),
+    /--liff-id/,
+  );
+  assert.throws(
+    () => resolveLiffId('default', { liffId: '', env }),
+    /--liff-id/,
+  );
+
+  // Missing or blank env fails cleanly with env var name and never falls back across tenants
+  assert.throws(() => resolveLiffId('salon-b', { env }), /LINE_TENANT_LIFF_ID_SALON_B/);
+  assert.throws(() => resolveLiffId('blank', { env }), /LINE_TENANT_LIFF_ID_BLANK/);
+  assert.throws(
+    () => resolveLiffId('default', { env: { LINE_TENANT_LIFF_ID_SALON_A: TEST_LIFF_ID_ALT } }),
+    /LINE_LIFF_ID/,
+  );
+
+  // Whitespace or malformed env value fails cleanly
+  assert.throws(() => resolveLiffId('spaced', { env }), /LINE_TENANT_LIFF_ID_SPACED/);
+  assert.throws(() => resolveLiffId('bad', { env }), /LINE_TENANT_LIFF_ID_BAD/);
+});
+
+test('Rich menu definition has 2-split layout and LIFF URI actions without legacy postback actions', () => {
+  const def = buildRichMenuDefinition({ tenantId: 'salon-a', liffId: TEST_LIFF_ID });
   assert.deepEqual(def, {
     size: { width: 2500, height: 843 },
     selected: true,
@@ -171,37 +274,47 @@ test('Rich menu definition has 2-split layout and postback actions matching app 
       {
         bounds: { x: 0, y: 0, width: 1250, height: 843 },
         action: {
-          type: 'postback',
-          label: '新規予約',
-          data: 'action=start_booking',
-          displayText: '新規予約',
+          type: 'uri',
+          label: 'キャンセル待ち登録',
+          uri: `https://liff.line.me/${TEST_LIFF_ID}?tab=register`,
         },
       },
       {
         bounds: { x: 1250, y: 0, width: 1250, height: 843 },
         action: {
-          type: 'postback',
-          label: '予約の変更・キャンセル',
-          data: 'action=start_cancel',
-          displayText: '予約の変更・キャンセル',
+          type: 'uri',
+          label: '登録内容の確認・解除',
+          uri: `https://liff.line.me/${TEST_LIFF_ID}?tab=manage`,
         },
       },
     ],
   });
 
-  // Verify exact integration with app-side booking handler
-  assert.equal(
-    isBookingEvent({ eventType: 'postback', postbackData: def.areas[0].action.data }),
-    true,
-  );
-  assert.equal(
-    isBookingEvent({ eventType: 'postback', postbackData: def.areas[1].action.data }),
-    false,
-  );
-  assert.equal(def.areas[1].action.data, 'action=start_cancel');
+  assert.equal(def.areas[0].action.type, 'uri');
+  assert.equal(def.areas[0].action.label, WAITLIST_REGISTER_LABEL);
+  assert.equal(def.areas[0].action.uri, buildLiffUri(TEST_LIFF_ID, WAITLIST_REGISTER_TAB));
+  assert.equal('data' in def.areas[0].action, false);
+  assert.equal('displayText' in def.areas[0].action, false);
+
+  assert.equal(def.areas[1].action.type, 'uri');
+  assert.equal(def.areas[1].action.label, WAITLIST_MANAGE_LABEL);
+  assert.equal(def.areas[1].action.uri, buildLiffUri(TEST_LIFF_ID, WAITLIST_MANAGE_TAB));
+  assert.equal('data' in def.areas[1].action, false);
+  assert.equal('displayText' in def.areas[1].action, false);
+
+  // Missing or invalid LIFF ID or tab rejected
+  assert.throws(() => buildRichMenuDefinition({ tenantId: 'default' }), /LIFF ID/);
+  assert.throws(() => buildRichMenuDefinition({ tenantId: 'default', liffId: 'bad-id' }), /LIFF ID/);
+  assert.throws(() => buildRichMenuAreas({ liffId: 'bad-id' }), /LIFF ID/);
+  assert.throws(() => buildLiffUri(TEST_LIFF_ID, 'unknown'), /LIFF タブ/);
 
   // Custom valid dimensions split cleanly with full coverage
-  const oddWidthDef = buildRichMenuDefinition({ tenantId: 'default', width: 1201, height: 405 });
+  const oddWidthDef = buildRichMenuDefinition({
+    tenantId: 'default',
+    liffId: TEST_LIFF_ID,
+    width: 1201,
+    height: 405,
+  });
   assert.equal(oddWidthDef.size.width, 1201);
   assert.equal(oddWidthDef.areas[0].bounds.x, 0);
   assert.equal(oddWidthDef.areas[0].bounds.width, 600);
@@ -217,8 +330,10 @@ test('Image generator produces valid Japanese PNGs and image validator enforces 
   assert.equal(withStore.meta.height, 843);
   assert.ok(withStore.meta.byteLength > 10_000 && withStore.meta.byteLength <= MAX_IMAGE_BYTES);
   assert.ok(withStore.svg.includes('テスト店'));
-  assert.ok(withStore.svg.includes('新規予約'));
-  assert.ok(withStore.svg.includes('予約の変更・キャンセル'));
+  assert.ok(withStore.svg.includes('キャンセル待ち登録'));
+  assert.ok(withStore.svg.includes('登録内容の確認・解除'));
+  assert.equal(withStore.svg.includes('新規予約'), false);
+  assert.equal(withStore.svg.includes('予約の変更・キャンセル'), false);
 
   const withoutStore = renderRichMenuPng({ color: '#FDE68A' });
   assert.equal(withoutStore.meta.width, 2500);
@@ -259,16 +374,59 @@ test('Image generator produces valid Japanese PNGs and image validator enforces 
   assert.throws(() => validateRichMenuImage(oversized), /上限/);
 });
 
-test('--dry-run does not call LINE API, does not require token, and writes --out image', async (t) => {
+test('--dry-run requires valid LIFF ID, does not call LINE API, does not require token, and writes --out image', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'refill-richmenu-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const outPath = join(dir, 'dry-run.png');
 
+  // Missing LIFF ID fails cleanly with non-zero exit code and does not write --out
   let fetchCalls = 0;
+  const missingStderr = [];
+  const missingOutPath = join(dir, 'should-not-exist.png');
+  const missingCode = await runCli(
+    ['--tenant', 'default', '--dry-run', '--out', missingOutPath],
+    {
+      env: {},
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      },
+      stdout: () => {
+        throw new Error('stdout should not be called when LIFF ID is missing');
+      },
+      stderr: (line) => missingStderr.push(line),
+    },
+  );
+  assert.equal(missingCode, 1);
+  assert.equal(fetchCalls, 0);
+  assert.match(missingStderr.join('\n'), /LINE_LIFF_ID/);
+  await assert.rejects(readFile(missingOutPath));
+
+  // Invalid LIFF ID in env fails cleanly
+  const invalidEnvStderr = [];
+  const invalidEnvCode = await runCli(
+    ['--tenant', 'salon-a', '--dry-run'],
+    {
+      env: { LINE_TENANT_LIFF_ID_SALON_A: 'invalid liff id' },
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      },
+      stdout: () => {
+        throw new Error('stdout should not be called when LIFF ID is invalid');
+      },
+      stderr: (line) => invalidEnvStderr.push(line),
+    },
+  );
+  assert.equal(invalidEnvCode, 1);
+  assert.equal(fetchCalls, 0);
+  assert.match(invalidEnvStderr.join('\n'), /LINE_TENANT_LIFF_ID_SALON_A/);
+
+  // Valid --dry-run via --liff-id
   const stdoutLines = [];
   const stderrLines = [];
   const exitCode = await runCli(
-    ['--tenant', 'default', '--store-name', 'テスト店', '--dry-run', '--out', outPath],
+    ['--tenant', 'default', '--store-name', 'テスト店', '--liff-id', TEST_LIFF_ID, '--dry-run', '--out', outPath],
     {
       env: {},
       fetch: async () => {
@@ -286,8 +444,12 @@ test('--dry-run does not call LINE API, does not require token, and writes --out
   const output = stdoutLines.join('\n');
   assert.match(output, /dry-run/);
   assert.match(output, /LINE_CHANNEL_ACCESS_TOKEN/);
-  assert.match(output, /action=start_booking/);
-  assert.match(output, /action=start_cancel/);
+  assert.match(output, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID}\\?tab=register`));
+  assert.match(output, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID}\\?tab=manage`));
+  assert.match(output, /"type": "uri"/);
+  assert.equal(output.includes('postback'), false);
+  assert.equal(output.includes('action=start_waitlist_register'), false);
+  assert.equal(output.includes('action=manage_waitlist'), false);
 
   const written = await readFile(outPath);
   const meta = validateRichMenuImage(written);
@@ -295,24 +457,72 @@ test('--dry-run does not call LINE API, does not require token, and writes --out
   assert.equal(meta.width, 2500);
   assert.equal(meta.height, 843);
 
-  // Also test actual CLI invocation via subprocess
+  // Valid --dry-run via tenant env var
+  const envDryRunOut = [];
+  const envDryRunCode = await runCli(
+    ['--tenant', 'salon-a', '--dry-run'],
+    {
+      env: { LINE_TENANT_LIFF_ID_SALON_A: TEST_LIFF_ID_ALT },
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      },
+      stdout: (line) => envDryRunOut.push(line),
+      stderr: () => {
+        throw new Error('stderr should not be called on env dry-run success');
+      },
+    },
+  );
+  assert.equal(envDryRunCode, 0);
+  assert.equal(fetchCalls, 0);
+  const envOutText = envDryRunOut.join('\n');
+  assert.match(envOutText, /LINE_TENANT_LIFF_ID_SALON_A/);
+  assert.match(envOutText, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID_ALT}\\?tab=register`));
+  assert.match(envOutText, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID_ALT}\\?tab=manage`));
+
+  // Also test actual CLI invocation via subprocess (success + failure)
   const cliOut = join(dir, 'cli-dry-run.png');
   const { stdout, stderr } = await execFileAsync(
     process.execPath,
-    ['scripts/setup-richmenu.mjs', '--tenant', 'default', '--store-name', 'テスト店', '--dry-run', '--out', cliOut],
+    [
+      'scripts/setup-richmenu.mjs',
+      '--tenant', 'default',
+      '--store-name', 'テスト店',
+      '--liff-id', TEST_LIFF_ID,
+      '--dry-run',
+      '--out', cliOut,
+    ],
     { env: { PATH: process.env.PATH } },
   );
   assert.match(stdout, /dry-run/);
   assert.match(stdout, /メニュー/);
+  assert.match(stdout, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID}\\?tab=register`));
+  assert.match(stdout, new RegExp(`https://liff\\.line\\.me/${TEST_LIFF_ID}\\?tab=manage`));
   assert.equal(stderr.includes('エラー:'), false);
   const cliPng = validateRichMenuImage(await readFile(cliOut));
   assert.equal(cliPng.width, 2500);
   assert.equal(cliPng.height, 843);
+
+  await assert.rejects(
+    execFileAsync(
+      process.execPath,
+      ['scripts/setup-richmenu.mjs', '--tenant', 'default', '--dry-run'],
+      { env: { PATH: process.env.PATH } },
+    ),
+    (err) => {
+      assert.equal(err.code, 1);
+      assert.match(err.stderr, /LINE_LIFF_ID/);
+      return true;
+    },
+  );
 });
 
 test('Registration executes create -> upload -> set default, then deletes only old managed menus on rerun', async () => {
   const token = `tok-${randomUUID()}`;
-  const env = { LINE_TENANT_ACCESS_TOKEN_SALON_A: token };
+  const env = {
+    LINE_TENANT_ACCESS_TOKEN_SALON_A: token,
+    LINE_TENANT_LIFF_ID_SALON_A: TEST_LIFF_ID,
+  };
 
   // Stateful mock LINE Rich Menu API
   let nextId = 1;
@@ -364,7 +574,7 @@ test('Registration executes create -> upload -> set default, then deletes only o
     throw new Error(`Unexpected request: ${init.method} ${href}`);
   };
 
-  // Run 1: initial setup
+  // Run 1: initial setup using tenant LIFF ID env var
   const stdout1 = [];
   const code1 = await runCli(['--tenant', 'salon-a', '--store-name', 'サロンA'], {
     env,
@@ -385,19 +595,25 @@ test('Registration executes create -> upload -> set default, then deletes only o
       'GET https://api.line.me/v2/bot/richmenu/list',
     ],
   );
+  const created1 = storedMenus.get('richmenu-created-1');
+  assert.equal(created1.areas[0].action.type, 'uri');
+  assert.equal(created1.areas[0].action.uri, `https://liff.line.me/${TEST_LIFF_ID}?tab=register`);
+  assert.equal(created1.areas[1].action.type, 'uri');
+  assert.equal(created1.areas[1].action.uri, `https://liff.line.me/${TEST_LIFF_ID}?tab=manage`);
   // Manual and other-tenant menus are untouched
   assert.ok(storedMenus.has('richmenu-manual-initial'));
   assert.ok(storedMenus.has('richmenu-other-tenant'));
   const out1 = stdout1.join('\n');
   assert.match(out1, /salon-a/);
+  assert.match(out1, new RegExp(TEST_LIFF_ID));
   assert.match(out1, /richmenu-created-1/);
   assert.match(out1, /既定/);
   assert.equal(out1.includes(token), false);
 
-  // Run 2: rerun replaces default first, then deletes richmenu-created-1 only
+  // Run 2: rerun with --liff-id override replaces default first, then deletes richmenu-created-1 only
   callLog.length = 0;
   const stdout2 = [];
-  const code2 = await runCli(['--tenant', 'salon-a', '--color', '#2563EB'], {
+  const code2 = await runCli(['--tenant', 'salon-a', '--liff-id', TEST_LIFF_ID_ALT, '--color', '#2563EB'], {
     env,
     fetch: mockFetch,
     stdout: (line) => stdout2.push(line),
@@ -417,6 +633,9 @@ test('Registration executes create -> upload -> set default, then deletes only o
       'DELETE https://api.line.me/v2/bot/richmenu/richmenu-created-1',
     ],
   );
+  const created2 = storedMenus.get('richmenu-created-2');
+  assert.equal(created2.areas[0].action.uri, `https://liff.line.me/${TEST_LIFF_ID_ALT}?tab=register`);
+  assert.equal(created2.areas[1].action.uri, `https://liff.line.me/${TEST_LIFF_ID_ALT}?tab=manage`);
   // Only one managed menu for salon-a remains, and unmanaged menus remain intact
   const salonAMenus = [...storedMenus.values()].filter((m) => m.name === managedRichMenuName('salon-a'));
   assert.deepEqual(
@@ -441,7 +660,7 @@ test('Custom --image JPEG is uploaded with image/jpeg content-type and matching 
   let uploadedBody = null;
 
   const result = await setupRichMenu(
-    { tenantId: 'default', imagePath: jpegPath },
+    { tenantId: 'default', liffId: TEST_LIFF_ID, imagePath: jpegPath },
     {
       env: { LINE_CHANNEL_ACCESS_TOKEN: token },
       fetch: async (url, init) => {
@@ -467,13 +686,17 @@ test('Custom --image JPEG is uploaded with image/jpeg content-type and matching 
 
   assert.equal(result.richMenuId, 'richmenu-jpg-1');
   assert.deepEqual(createdDef.size, { width: 1200, height: 405 });
+  assert.equal(createdDef.areas[0].action.type, 'uri');
+  assert.equal(createdDef.areas[0].action.uri, `https://liff.line.me/${TEST_LIFF_ID}?tab=register`);
+  assert.equal(createdDef.areas[1].action.type, 'uri');
+  assert.equal(createdDef.areas[1].action.uri, `https://liff.line.me/${TEST_LIFF_ID}?tab=manage`);
   assert.equal(uploadedContentType, 'image/jpeg');
   assert.ok(Buffer.from(uploadedBody).equals(jpegBytes));
 });
 
 test('Mid-flow failure cleans up partially created rich menu and leaves existing default untouched', async () => {
   const token = `tok-fail-${randomUUID()}`;
-  const env = { LINE_CHANNEL_ACCESS_TOKEN: token };
+  const env = { LINE_CHANNEL_ACCESS_TOKEN: token, LINE_LIFF_ID: TEST_LIFF_ID };
 
   // Case 1: Image upload fails -> created rich menu is deleted, default is NOT changed
   const calls1 = [];
@@ -554,7 +777,7 @@ test('Mid-flow failure cleans up partially created rich menu and leaves existing
 
 test('Token never appears in thrown errors when API rejects create or times out', async () => {
   const token = `tok-secret-${randomUUID()}`;
-  const env = { LINE_CHANNEL_ACCESS_TOKEN: token };
+  const env = { LINE_CHANNEL_ACCESS_TOKEN: token, LINE_LIFF_ID: TEST_LIFF_ID };
 
   await assert.rejects(
     setupRichMenu(

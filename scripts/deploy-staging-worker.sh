@@ -11,4 +11,4 @@ image=$(gcloud run revisions describe "${revision:?}" "${scope[@]}" --format='va
 gcloud run deploy refill-staging-smoke "${scope[@]}" --image="$image" \
   --service-account="refill-smoke-worker@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
   --ingress=internal --invoker-iam-check --min=0 --max=1 --concurrency=1 --timeout=30s \
-  --update-env-vars="REFILL_SERVICE_ROLE=smoke-worker,APP_ENV=staging,LINE_TASK_QUEUE=${LINE_TASK_QUEUE},GOOGLE_CLOUD_PROJECT=${GCP_PROJECT_ID},TASKS_REGION=${GCP_REGION},LINE_WORKER_URL=${LINE_WORKER_URL},LINE_TASK_SERVICE_ACCOUNT=${LINE_TASK_SERVICE_ACCOUNT}" --quiet
+  --update-env-vars="REFILL_SERVICE_ROLE=line-receipt-worker,APP_ENV=staging,LINE_TASK_QUEUE=${LINE_TASK_QUEUE},GOOGLE_CLOUD_PROJECT=${GCP_PROJECT_ID},TASKS_REGION=${GCP_REGION},LINE_WORKER_URL=${LINE_WORKER_URL},LINE_TASK_SERVICE_ACCOUNT=${LINE_TASK_SERVICE_ACCOUNT}" --quiet

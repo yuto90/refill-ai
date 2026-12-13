@@ -20,7 +20,6 @@ body:
         - label: LINE Messaging API / Flex Message
         - label: Cloud Run（TypeScript / Hono）
         - label: Cloud Tasks / Cloud Scheduler
-        - label: Vertex AI（Gemini / Tool Calling）
         - label: Firestore（データモデル / Adapter）
         - label: インフラ / CI / 検証スクリプト
 

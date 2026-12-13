@@ -2,11 +2,61 @@ export const DEFAULT_WIDTH = 2500;
 export const DEFAULT_HEIGHT = 843;
 export const DEFAULT_THEME_COLOR = '#1E6B52';
 export const CHAT_BAR_TEXT = 'メニュー';
-export const BOOKING_LABEL = '新規予約';
-export const BOOKING_POSTBACK_DATA = 'action=start_booking';
-export const CANCEL_LABEL = '予約の変更・キャンセル';
-export const CANCEL_POSTBACK_DATA = 'action=start_cancel';
+export const LIFF_BASE_URL = 'https://liff.line.me';
+export const LIFF_ID_PATTERN = /^\d+-[A-Za-z0-9]+(?![\s\S])/;
+export const WAITLIST_REGISTER_LABEL = 'キャンセル待ち登録';
+export const WAITLIST_REGISTER_TAB = 'register';
+export const WAITLIST_MANAGE_LABEL = '登録内容の確認・解除';
+export const WAITLIST_MANAGE_TAB = 'manage';
 export const FONT_FAMILY = 'BIZ UDPGothic';
+
+export function isValidLiffId(liffId) {
+  return typeof liffId === 'string' && LIFF_ID_PATTERN.test(liffId);
+}
+
+export function buildLiffUri(liffId, tab) {
+  if (!isValidLiffId(liffId)) {
+    throw new Error('LIFF ID の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
+  }
+  if (tab !== WAITLIST_REGISTER_TAB && tab !== WAITLIST_MANAGE_TAB) {
+    throw new Error(`LIFF タブ指定が不正です: ${String(tab)}`);
+  }
+  return `${LIFF_BASE_URL}/${liffId}?tab=${tab}`;
+}
+
+export function buildRichMenuAreas({
+  liffId,
+  width = DEFAULT_WIDTH,
+  height = DEFAULT_HEIGHT,
+}) {
+  if (!isValidLiffId(liffId)) {
+    throw new Error('LIFF ID の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
+  }
+  if (!Number.isInteger(width) || width < 2 || !Number.isInteger(height) || height < 1) {
+    throw new Error('リッチメニューのサイズが不正です。');
+  }
+  const leftWidth = Math.floor(width / 2);
+  const rightWidth = width - leftWidth;
+
+  return [
+    {
+      bounds: { x: 0, y: 0, width: leftWidth, height },
+      action: {
+        type: 'uri',
+        label: WAITLIST_REGISTER_LABEL,
+        uri: buildLiffUri(liffId, WAITLIST_REGISTER_TAB),
+      },
+    },
+    {
+      bounds: { x: leftWidth, y: 0, width: rightWidth, height },
+      action: {
+        type: 'uri',
+        label: WAITLIST_MANAGE_LABEL,
+        uri: buildLiffUri(liffId, WAITLIST_MANAGE_TAB),
+      },
+    },
+  ];
+}
 
 function escapeXml(value) {
   return String(value)
@@ -114,30 +164,27 @@ export function buildRichMenuSvg({
   <line x1="${halfWidth}" y1="${contentTop}" x2="${halfWidth}" y2="${height}" stroke="#CBD5E1" stroke-width="4" />
   <rect x="${halfWidth}" y="${height - 16}" width="${width - halfWidth}" height="16" fill="${color}" />${headerMarkup}
 
-  <!-- Left panel: New booking -->
+  <!-- Left panel: Register waitlist -->
   <circle cx="${leftCenterX}" cy="${iconCenterY}" r="${iconRadius}" fill="${primaryIconBg}" />
   <g transform="translate(${leftCenterX - 44}, ${iconCenterY - 44})" fill="none" stroke="${onThemeText}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="8" y="16" width="72" height="64" rx="10" />
-    <line x1="8" y1="36" x2="80" y2="36" />
-    <line x1="28" y1="6" x2="28" y2="24" />
-    <line x1="60" y1="6" x2="60" y2="24" />
-    <line x1="44" y1="48" x2="44" y2="68" />
-    <line x1="34" y1="58" x2="54" y2="58" />
+    <path d="M44 10 V18" />
+    <path d="M24 44 C24 28 32 18 44 18 C56 18 64 28 64 44 L70 58 H18 L24 44 Z" />
+    <path d="M36 66 C38 73 50 73 52 66" />
   </g>
-  <text x="${leftCenterX}" y="${titleY}" text-anchor="middle" fill="${onThemeText}" font-family="${FONT_FAMILY}" font-size="96" font-weight="700" letter-spacing="4">${escapeXml(BOOKING_LABEL)}</text>
-  <text x="${leftCenterX}" y="${subTitleY}" text-anchor="middle" fill="${primarySubText}" font-family="${FONT_FAMILY}" font-size="40" font-weight="400">日時を選んでかんたん予約</text>
+  <text x="${leftCenterX}" y="${titleY}" text-anchor="middle" fill="${onThemeText}" font-family="${FONT_FAMILY}" font-size="80" font-weight="700" letter-spacing="2">${escapeXml(WAITLIST_REGISTER_LABEL)}</text>
+  <text x="${leftCenterX}" y="${subTitleY}" text-anchor="middle" fill="${primarySubText}" font-family="${FONT_FAMILY}" font-size="40" font-weight="400">空きが出たら LINE でお知らせ</text>
 
-  <!-- Right panel: Change / Cancel -->
+  <!-- Right panel: Check / cancel waitlist -->
   <circle cx="${rightCenterX}" cy="${iconCenterY}" r="${iconRadius}" fill="${secondaryIconBg}" />
   <g transform="translate(${rightCenterX - 44}, ${iconCenterY - 44})" fill="none" stroke="${secondaryIconStroke}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="8" y="16" width="72" height="64" rx="10" />
-    <line x1="8" y1="36" x2="80" y2="36" />
-    <line x1="28" y1="6" x2="28" y2="24" />
-    <line x1="60" y1="6" x2="60" y2="24" />
-    <path d="M30 58 H58 M48 48 L58 58 L48 68" />
+    <rect x="14" y="14" width="60" height="60" rx="10" />
+    <path d="M26 35 L31 40 L40 30" />
+    <line x1="48" y1="35" x2="62" y2="35" />
+    <line x1="27" y1="53" x2="39" y2="53" />
+    <line x1="48" y1="53" x2="62" y2="53" />
   </g>
-  <text x="${rightCenterX}" y="${titleY}" text-anchor="middle" fill="${secondaryText}" font-family="${FONT_FAMILY}" font-size="80" font-weight="700" letter-spacing="2">${escapeXml(CANCEL_LABEL)}</text>
-  <text x="${rightCenterX}" y="${subTitleY}" text-anchor="middle" fill="${secondarySubText}" font-family="${FONT_FAMILY}" font-size="40" font-weight="400">予約日時の変更・取り消し</text>
+  <text x="${rightCenterX}" y="${titleY}" text-anchor="middle" fill="${secondaryText}" font-family="${FONT_FAMILY}" font-size="80" font-weight="700" letter-spacing="2">${escapeXml(WAITLIST_MANAGE_LABEL)}</text>
+  <text x="${rightCenterX}" y="${subTitleY}" text-anchor="middle" fill="${secondarySubText}" font-family="${FONT_FAMILY}" font-size="40" font-weight="400">登録中の希望を確認・解除</text>
 </svg>
 `;
 }

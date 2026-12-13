@@ -1,20 +1,8 @@
-# Only metadata enters state. A channel administrator supplies the version in Secret Manager.
-resource "google_secret_manager_secret" "line_channel" {
-  secret_id = "line-channel-secret"
-  replication {
-    user_managed {
-      replicas {
-        location = "asia-northeast1"
-      }
-    }
-  }
+# Detach the legacy LINE channel secret from Terraform state without destroying the Secret Manager resource.
+removed {
+  from = google_secret_manager_secret.line_channel
 
   lifecycle {
-    prevent_destroy = true
+    destroy = false
   }
-}
-
-import {
-  to = google_secret_manager_secret.line_channel
-  id = "line-channel-secret"
 }

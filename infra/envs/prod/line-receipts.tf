@@ -2,7 +2,7 @@ data "google_project" "prod" {
   project_id = var.project_id
 }
 
-# Reuse the existing bootstrap identity for the public webhook.
+# Reuse the existing bootstrap identity for the public LIFF/API service.
 data "google_service_account" "webhook" {
   account_id = "refill-runtime"
 }
@@ -17,6 +17,7 @@ resource "google_service_account" "dispatch" {
   display_name = "Cloud Tasks OIDC identity for LINE receipts"
 }
 
+# Shared Cloud Tasks queue for internal refill/timeout/slot-close tasks.
 resource "google_cloud_tasks_queue" "receipts" {
   name     = "refill-prod-line-receipts"
   location = var.region
@@ -35,18 +36,11 @@ resource "google_cloud_tasks_queue" "receipts" {
   }
 }
 
-# Channel administrators add the secret version outside of Terraform.
-resource "google_secret_manager_secret" "line_channel" {
-  secret_id = "line-channel-secret"
-  replication {
-    user_managed {
-      replicas {
-        location = var.region
-      }
-    }
-  }
+# Detach the legacy LINE channel secret from Terraform state without destroying the Secret Manager resource.
+removed {
+  from = google_secret_manager_secret.line_channel
 
   lifecycle {
-    prevent_destroy = true
+    destroy = false
   }
 }

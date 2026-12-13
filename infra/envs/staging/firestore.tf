@@ -8,9 +8,9 @@ resource "google_firestore_database" "default" {
   }
 }
 
-resource "google_firestore_field" "webhook_events_ttl" {
+resource "google_firestore_field" "applications_ttl" {
   database   = google_firestore_database.default.name
-  collection = "webhookEvents"
+  collection = "applications"
   field      = "expiresAt"
 
   ttl_config {}

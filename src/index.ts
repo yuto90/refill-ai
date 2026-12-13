@@ -1,23 +1,199 @@
-import { getRuntimeFirestoreAdapter } from './data/firestore-adapter.js'
-import { serve } from '@hono/node-server'
-import { Hono } from 'hono'
-import { enqueueLineReceipt } from './line-receipt.js'
-import { createWebhook } from './routes/webhook.js'
+import { Hono } from 'hono';
+import { getRuntimeFirestoreAdapter, type FirestoreAdapter } from './data/firestore-adapter.js';
+import {
+  enqueueApplicationTimeout,
+  enqueueRefillNotify,
+  enqueueSlotAutoClose,
+  resolveApplicationTimeoutMinutes,
+  type EnqueueApplicationTimeoutInput,
+  type EnqueueSlotAutoCloseInput,
+  type RefillTask,
+} from './refill-task.js';
+import { createLiffAdminApi } from './routes/liff-admin-api.js';
+import { createLiffCustomerApi } from './routes/liff-customer-api.js';
+import { createLiffPagesApp } from './routes/liff-pages.js';
+import { createApplicationFlow, type ApplicationFlow } from './services/application-flow.js';
+import type { LiffAuthMiddlewareOptions } from './services/liff-auth.js';
+import { LineMessagingError, pushMessage as defaultPushMessage } from './services/line-messaging.js';
+import { createStaffNotifier, type StaffNotifier } from './services/staff-notifier.js';
+import { createNextRefillBatchTrigger } from './services/waitlist-refill.js';
 
-const app = new Hono()
+export interface PublicAppOptions {
+  getStore?: () => FirestoreAdapter;
+  pushMessage?: typeof defaultPushMessage;
+  enqueueRefill?: (input: RefillTask) => Promise<void>;
+  enqueueTimeout?: (input: EnqueueApplicationTimeoutInput) => Promise<void>;
+  enqueueAutoClose?: (input: EnqueueSlotAutoCloseInput) => Promise<void>;
+  staffNotifier?: StaffNotifier;
+  applicationFlow?: ApplicationFlow;
+  reviewTimeoutMinutes?: number;
+  leadMinutes?: number;
+  assetsDir?: string;
+  authOptions?: LiffAuthMiddlewareOptions;
+  verifyToken?: LiffAuthMiddlewareOptions['verifyToken'];
+  fetch?: LiffAuthMiddlewareOptions['fetch'];
+  verifyUrl?: LiffAuthMiddlewareOptions['verifyUrl'];
+  timeoutMs?: LiffAuthMiddlewareOptions['timeoutMs'];
+  now?: () => Date;
+  env?: NodeJS.ProcessEnv;
+  logError?: (message: string) => void;
+}
 
-app.route('/', createWebhook(enqueueLineReceipt, getRuntimeFirestoreAdapter))
-app.get('/health', (c) => {
-  c.header('Cache-Control', 'no-store')
-  c.header('X-Content-Type-Options', 'nosniff')
-  if (process.env.APP_ENV === 'staging' && process.env.K_REVISION) {
-    c.header('X-Cloud-Run-Revision', process.env.K_REVISION)
+function describeError(error: unknown): { kind: string; status?: number | null } {
+  if (error instanceof LineMessagingError) {
+    return {
+      kind: error.kind,
+      status: typeof error.status === 'number' ? error.status : null,
+    };
   }
-  return c.json({ status: 'ok' })
-})
+  if (error instanceof Error) {
+    return { kind: error.name || 'Error' };
+  }
+  return { kind: 'unknown' };
+}
 
-serve({
-  fetch: app.fetch,
-  hostname: '0.0.0.0',
-  port: Number(process.env.PORT ?? 8080),
-})
+export function createPublicApp({
+  getStore = getRuntimeFirestoreAdapter,
+  pushMessage = defaultPushMessage,
+  enqueueRefill = enqueueRefillNotify,
+  enqueueTimeout = enqueueApplicationTimeout,
+  enqueueAutoClose = enqueueSlotAutoClose,
+  staffNotifier,
+  applicationFlow,
+  reviewTimeoutMinutes,
+  leadMinutes,
+  assetsDir,
+  authOptions,
+  verifyToken,
+  fetch: fetchRequest,
+  verifyUrl,
+  timeoutMs,
+  now = () => new Date(),
+  env = process.env,
+  logError = console.error,
+}: PublicAppOptions = {}) {
+  const notifier = staffNotifier ?? createStaffNotifier({
+    pushMessage,
+    env,
+    logError,
+  });
+
+  const triggerNextBatch = createNextRefillBatchTrigger({
+    getStore,
+    enqueue: enqueueRefill,
+    now,
+  });
+
+  const effectiveReviewTimeoutMinutes = reviewTimeoutMinutes !== undefined
+    ? reviewTimeoutMinutes
+    : env.APPLICATION_REVIEW_TIMEOUT_MINUTES?.trim()
+      ? undefined
+      : env.APPLICATION_TIMEOUT_MINUTES?.trim()
+        ? resolveApplicationTimeoutMinutes(undefined, env)
+        : undefined;
+
+  const flow = applicationFlow ?? createApplicationFlow({
+    getStore,
+    pushMessage,
+    staffNotifier: notifier,
+    scheduleApplicationTimeout: async ({ tenantId, slotId, applicationId, reviewDeadlineAt }) => {
+      await enqueueTimeout({
+        tenantId,
+        slotId,
+        applicationId,
+        scheduleTime: reviewDeadlineAt,
+      });
+    },
+    enqueueNextRefillBatch: async ({ tenantId, slotId }) => {
+      await triggerNextBatch({ tenantId, slotId });
+    },
+    ...(effectiveReviewTimeoutMinutes !== undefined && {
+      reviewTimeoutMinutes: effectiveReviewTimeoutMinutes,
+    }),
+    ...(leadMinutes !== undefined && { leadMinutes }),
+    now,
+    env,
+    logError,
+  });
+
+  const mergedAuthOptions: LiffAuthMiddlewareOptions = {
+    ...authOptions,
+    ...(verifyToken !== undefined && { verifyToken }),
+    ...(fetchRequest !== undefined && { fetch: fetchRequest }),
+    ...(verifyUrl !== undefined && { verifyUrl }),
+    ...(timeoutMs !== undefined && { timeoutMs }),
+  };
+
+  const app = new Hono();
+
+  app.get('/health', (c) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    if (env.APP_ENV === 'staging' && env.K_REVISION) {
+      c.header('X-Cloud-Run-Revision', env.K_REVISION);
+    }
+    return c.json({ status: 'ok' });
+  });
+
+  app.route('/', createLiffPagesApp({
+    env,
+    ...(assetsDir !== undefined && { assetsDir }),
+  }));
+
+  app.route('/', createLiffCustomerApi({
+    getStore,
+    applicationFlow: flow,
+    pushMessage,
+    staffNotifier: notifier,
+    enqueueTimeout,
+    ...(effectiveReviewTimeoutMinutes !== undefined && {
+      reviewTimeoutMinutes: effectiveReviewTimeoutMinutes,
+    }),
+    ...(leadMinutes !== undefined && { leadMinutes }),
+    authOptions: mergedAuthOptions,
+    env,
+    now,
+    logError,
+  }));
+
+  app.route('/', createLiffAdminApi({
+    getStore,
+    pushMessage,
+    enqueueRefill,
+    enqueueTimeout,
+    enqueueAutoClose,
+    staffNotifier: notifier,
+    applicationFlow: flow,
+    now,
+    env,
+    logError,
+    ...(mergedAuthOptions.verifyToken !== undefined && { verifyToken: mergedAuthOptions.verifyToken }),
+    ...(mergedAuthOptions.fetch !== undefined && { fetch: mergedAuthOptions.fetch }),
+    ...(mergedAuthOptions.verifyUrl !== undefined && { verifyUrl: mergedAuthOptions.verifyUrl }),
+    ...(mergedAuthOptions.timeoutMs !== undefined && { timeoutMs: mergedAuthOptions.timeoutMs }),
+  }));
+
+  app.notFound((c) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    if (c.req.path.startsWith('/api/')) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+    return c.text('Not Found', 404);
+  });
+
+  app.onError((error, c) => {
+    logError(JSON.stringify({
+      event: 'public_app_error',
+      method: c.req.method,
+      route: c.req.routePath,
+      ...describeError(error),
+    }));
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    return c.json({ error: 'internal_error' }, 500);
+  });
+
+  return app;
+}
