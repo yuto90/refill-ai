@@ -1,0 +1,1116 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import { createLiffAdminApi } from '../dist/routes/liff-admin-api.js';
+import { createApplicationFlow } from '../dist/services/application-flow.js';
+import { LineMessagingError } from '../dist/services/line-messaging.js';
+
+const SHOP_A_LIFF_ID = '2001234567-ShopALiff';
+const SHOP_B_LIFF_ID = '2009876543-ShopBLiff';
+
+const STAFF_A = 'Ustaff-shop-a-001';
+const STAFF_B = 'Ustaff-shop-b-001';
+const CUSTOMER_1 = 'Ucust-secret-001';
+const CUSTOMER_2 = 'Ucust-secret-002';
+const CUSTOMER_3 = 'Ucust-secret-003';
+
+const TOKENS = {
+  staffA: 'idtoken-staff-a-secret',
+  staffB: 'idtoken-staff-b-secret',
+  customer1: 'idtoken-customer-1-secret',
+};
+
+const BASE_NOW = new Date('2026-12-20T01:00:00Z'); // 2026-12-20 10:00 JST
+
+function createEnv(overrides = {}) {
+  return {
+    LINE_TENANT_LIFF_ID_SHOP_A: SHOP_A_LIFF_ID,
+    LINE_TENANT_STAFF_USER_IDS_SHOP_A: STAFF_A,
+    LINE_TENANT_LIFF_ID_SHOP_B: SHOP_B_LIFF_ID,
+    LINE_TENANT_STAFF_USER_IDS_SHOP_B: STAFF_B,
+    APPLICATION_REVIEW_TIMEOUT_MINUTES: '30',
+    ...overrides,
+  };
+}
+
+function createVerifyToken() {
+  const map = new Map([
+    [TOKENS.staffA, STAFF_A],
+    [TOKENS.staffB, STAFF_B],
+    [TOKENS.customer1, CUSTOMER_1],
+  ]);
+  return async ({ idToken }) => {
+    const userId = map.get(idToken);
+    if (!userId) return { ok: false, reason: 'invalid_token' };
+    return { ok: true, userId };
+  };
+}
+
+function assertSecurityHeaders(res) {
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+}
+
+function authHeaders(token, extra = {}) {
+  return {
+    Authorization: `Bearer ${token}`,
+    ...extra,
+  };
+}
+
+function jsonHeaders(token) {
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    'Content-Type': 'application/json',
+  };
+}
+
+function setupHarness(options = {}) {
+  let currentTime = options.now ?? new Date(BASE_NOW.getTime());
+  const now = () => new Date(currentTime.getTime());
+  const store = options.store ?? createInMemoryFirestoreAdapter(now);
+  const env = createEnv(options.env);
+  const pushes = [];
+  const refillTasks = [];
+  const timeoutTasks = [];
+  const autoCloseTasks = [];
+  const errorLogs = [];
+
+  const pushMessage = options.pushMessage ?? (async (tenantId, to, messages, retryKey) => {
+    pushes.push({ tenantId, to, messages, retryKey });
+  });
+  const enqueueRefill = options.enqueueRefill ?? (async (task) => {
+    refillTasks.push(task);
+  });
+  const enqueueTimeout = options.enqueueTimeout ?? (async (task) => {
+    timeoutTasks.push(task);
+  });
+  const enqueueAutoClose = options.enqueueAutoClose ?? (async (task) => {
+    autoCloseTasks.push(task);
+  });
+  const logError = (msg) => {
+    errorLogs.push(String(msg));
+  };
+
+  const app = createLiffAdminApi({
+    getStore: () => store,
+    pushMessage,
+    enqueueRefill,
+    enqueueTimeout,
+    enqueueAutoClose,
+    now,
+    env,
+    logError,
+    verifyToken: createVerifyToken(),
+  });
+
+  // Helper applicationFlow for creating realistic submitted applications
+  const submitHelper = createApplicationFlow({
+    getStore: () => store,
+    pushMessage: async () => {},
+    now,
+    env,
+    logError: () => {},
+  });
+
+  return {
+    app,
+    store,
+    env,
+    pushes,
+    refillTasks,
+    timeoutTasks,
+    autoCloseTasks,
+    errorLogs,
+    submitHelper,
+    setNow(date) {
+      currentTime = new Date(date.getTime());
+    },
+  };
+}
+
+test('staff auth guard protects all 10 admin endpoints with 401/403/404/400 and security headers', async () => {
+  const { app, store } = setupHarness();
+  await store.createMenu('shop-a', 'menu-cut', { name: 'カット', durationMinutes: 45, active: true });
+  await store.createSlot('shop-a', 'slot-20261220-1500', {
+    startAt: new Date('2026-12-20T06:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  const requests = [
+    () => new Request('http://localhost/api/liff/shop-a/admin/summary?date=2026-12-20'),
+    () => new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date: '2026-12-20', time: '16:00', durationMinutes: 60 }),
+    }),
+    () => new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/block', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ blocked: true }),
+    }),
+    () => new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/cancel', {
+      method: 'POST',
+    }),
+    () => new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/app-1'),
+    () => new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/app-1/approve', {
+      method: 'POST',
+    }),
+    () => new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/app-1/reject', {
+      method: 'POST',
+    }),
+    () => new Request('http://localhost/api/liff/shop-a/admin/menus'),
+    () => new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'カラー', durationMinutes: 90 }),
+    }),
+    () => new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active: false }),
+    }),
+  ];
+
+  for (const makeReq of requests) {
+    // 1. Unauthenticated -> 401
+    const unauthRes = await app.fetch(makeReq());
+    assert.equal(unauthRes.status, 401);
+    assertSecurityHeaders(unauthRes);
+
+    // 2. Invalid bearer token -> 401
+    const badReq = makeReq();
+    badReq.headers.set('Authorization', 'Bearer invalid-token-xyz');
+    const badRes = await app.fetch(badReq);
+    assert.equal(badRes.status, 401);
+    assertSecurityHeaders(badRes);
+
+    // 3. Non-staff customer -> 403
+    const custReq = makeReq();
+    custReq.headers.set('Authorization', `Bearer ${TOKENS.customer1}`);
+    const custRes = await app.fetch(custReq);
+    assert.equal(custRes.status, 403);
+    assertSecurityHeaders(custRes);
+
+    // 4. Other tenant staff (shop-b staff on shop-a endpoint) -> 403
+    const otherStaffReq = makeReq();
+    otherStaffReq.headers.set('Authorization', `Bearer ${TOKENS.staffB}`);
+    const otherStaffRes = await app.fetch(otherStaffReq);
+    assert.equal(otherStaffRes.status, 403);
+    assertSecurityHeaders(otherStaffRes);
+  }
+
+  // Unconfigured tenant -> 404
+  const unknownTenantRes = await app.fetch(
+    new Request('http://localhost/api/liff/unknown-shop/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(unknownTenantRes.status, 404);
+  assertSecurityHeaders(unknownTenantRes);
+
+  // Invalid tenant ID syntax -> 400
+  const invalidTenantRes = await app.fetch(
+    new Request('http://localhost/api/liff/Invalid_Shop/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(invalidTenantRes.status, 400);
+  assertSecurityHeaders(invalidTenantRes);
+
+  // Registered staff -> 200
+  const okRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(okRes.status, 200);
+  assertSecurityHeaders(okRes);
+});
+
+test('GET /admin/summary returns JST default date, specified date summary, and 400 for invalid date', async () => {
+  // 2026-12-20T16:00:00Z is 2026-12-21 01:00 JST!
+  const { app, store, submitHelper } = setupHarness({
+    now: new Date('2026-12-20T16:00:00Z'),
+  });
+
+  await store.createMenu('shop-a', 'menu-cut', { name: 'カット', durationMinutes: 45, active: true });
+  // Create slots on 2026-12-21 JST
+  await store.createSlot('shop-a', 'slot-20261221-1000', {
+    startAt: new Date('2026-12-21T01:00:00Z'), // 10:00 JST
+    durationMinutes: 60,
+  });
+  await store.createSlot('shop-a', 'slot-20261221-1200', {
+    startAt: new Date('2026-12-21T03:00:00Z'), // 12:00 JST
+    durationMinutes: 60,
+  });
+  await store.setSlotBlocked('shop-a', 'slot-20261221-1200', true);
+
+  // Waitlist on 2026-12-21 JST
+  await store.registerWaitlist('shop-a', {
+    waitlistId: 'wl-1',
+    targetDate: '2026-12-21',
+    userId: CUSTOMER_3,
+    menuId: 'menu-cut',
+  });
+
+  // Two applications on slot-20261221-1000 (one reviewing, one queued)
+  await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261221-1000',
+    userId: CUSTOMER_1,
+    profile: { customerName: '山田太郎', visitType: 'returning', menuId: 'menu-cut' },
+  });
+  await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261221-1000',
+    userId: CUSTOMER_2,
+    profile: { customerName: '佐藤花子', visitType: 'new', menuId: 'menu-cut' },
+  });
+
+  // Default date (omitted) -> JST today 2026-12-21
+  const defaultRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/summary', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(defaultRes.status, 200);
+  assertSecurityHeaders(defaultRes);
+  const body = await defaultRes.json();
+  assert.equal(body.date, '2026-12-21');
+  assert.equal(body.targetDate, '2026-12-21');
+  assert.equal(body.waitingCount, 1);
+  assert.equal(body.openCount, 1);
+  assert.equal(body.blockedCount, 1);
+  assert.equal(body.reservedCount, 0);
+  assert.equal(body.closedCount, 0);
+  assert.equal(body.totalApplicationCount, 2);
+  assert.equal(body.reviewingApplicationCount, 1);
+  assert.equal(body.queuedApplicationCount, 1);
+  assert.equal(body.slots.length, 2);
+  assert.equal(body.slots[0].id, 'slot-20261221-1000');
+  assert.equal(body.slots[0].activeApplicationCount, 2);
+  assert.equal(body.slots[0].applications.length, 2);
+  assert.equal(body.slots[0].applications[0].customerName, '山田太郎');
+  assert.equal(body.slots[0].applications[0].menuName, 'カット');
+  // Customer LINE userId must not be exposed in API payload
+  assert.equal('userId' in body.slots[0].applications[0], false);
+
+  // Specified date with no slots
+  const emptyRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/summary?date=2026-12-25', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(emptyRes.status, 200);
+  assertSecurityHeaders(emptyRes);
+  const emptyBody = await emptyRes.json();
+  assert.equal(emptyBody.date, '2026-12-25');
+  assert.equal(emptyBody.slots.length, 0);
+  assert.equal(emptyBody.waitingCount, 0);
+
+  // Invalid date formats -> 400
+  for (const badDate of ['2026-02-30', '2026/12/21', 'invalid', '']) {
+    const res = await app.fetch(
+      new Request(`http://localhost/api/liff/shop-a/admin/summary?date=${encodeURIComponent(badDate)}`, {
+        headers: authHeaders(TOKENS.staffA),
+      }),
+    );
+    assert.equal(res.status, 400);
+    assertSecurityHeaders(res);
+    const errBody = await res.json();
+    assert.equal(errBody.error, 'invalid_date');
+  }
+});
+
+test('POST /admin/slots registers slot and enqueues refillNotify and slotAutoClose tasks', async () => {
+  const { app, store, refillTasks, autoCloseTasks } = setupHarness();
+
+  // Valid slot registration (BASE_NOW is 2026-12-20 10:00 JST, 14:00 JST is 4h ahead)
+  const res = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ date: '2026-12-20', time: '14:00', durationMinutes: 60 }),
+    }),
+  );
+  assert.equal(res.status, 201);
+  assertSecurityHeaders(res);
+  const body = await res.json();
+  assert.equal(body.status, 'created');
+  assert.equal(body.slotId, 'slot-20261220-1400');
+  assert.equal(body.durationMinutes, 60);
+  assert.equal(body.startAt, '2026-12-20T05:00:00.000Z');
+  assert.equal(body.autoCloseAt, '2026-12-20T04:00:00.000Z');
+  assert.equal(body.slot.id, 'slot-20261220-1400');
+  assert.equal(body.slot.status, 'open');
+
+  // Verify stored in Firestore
+  const stored = await store.getSlot('shop-a', 'slot-20261220-1400');
+  assert.ok(stored);
+  assert.equal(stored.status, 'open');
+  assert.equal(stored.durationMinutes, 60);
+
+  // Verify both background tasks were enqueued
+  assert.equal(refillTasks.length, 1);
+  assert.deepEqual(refillTasks[0], {
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1400',
+    batchNumber: 1,
+  });
+  assert.equal(autoCloseTasks.length, 1);
+  assert.deepEqual(autoCloseTasks[0], {
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1400',
+    startAt: new Date('2026-12-20T05:00:00.000Z'),
+  });
+
+  // Duplicate slot -> 409 and does NOT re-enqueue tasks
+  const dupRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ date: '2026-12-20', time: '14:00', durationMinutes: 60 }),
+    }),
+  );
+  assert.equal(dupRes.status, 409);
+  assertSecurityHeaders(dupRes);
+  const dupBody = await dupRes.json();
+  assert.equal(dupBody.error, 'slot_exists');
+  assert.equal(refillTasks.length, 1);
+  assert.equal(autoCloseTasks.length, 1);
+
+  // Slot too close (< 1 hour before start: 10:30 JST when now is 10:00 JST) -> 400
+  const closeRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ date: '2026-12-20', time: '10:30', durationMinutes: 30 }),
+    }),
+  );
+  assert.equal(closeRes.status, 400);
+  assertSecurityHeaders(closeRes);
+  assert.equal((await closeRes.json()).error, 'slot_too_close');
+
+  // Invalid inputs -> 400
+  for (const payload of [
+    { date: '2026-02-30', time: '14:00' },
+    { date: '2026-12-20', time: '25:00' },
+    { date: '2026-12-20', time: '15:00', durationMinutes: 10 },
+    { date: '2026-12-20', time: '15:00', durationMinutes: '60' },
+  ]) {
+    const badRes = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/slots', {
+        method: 'POST',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify(payload),
+      }),
+    );
+    assert.equal(badRes.status, 400);
+    assertSecurityHeaders(badRes);
+  }
+});
+
+test('POST /admin/slots/:slotId/block toggles blocked/open and rejects invalid states', async () => {
+  const { app, store } = setupHarness();
+  await store.createSlot('shop-a', 'slot-20261220-1500', {
+    startAt: new Date('2026-12-20T06:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Block open slot -> 200 updated
+  const blockRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/block', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ blocked: true }),
+    }),
+  );
+  assert.equal(blockRes.status, 200);
+  assertSecurityHeaders(blockRes);
+  assert.deepEqual(await blockRes.json(), {
+    status: 'updated',
+    slotId: 'slot-20261220-1500',
+    blocked: true,
+    slotStatus: 'blocked',
+  });
+  assert.equal((await store.getSlot('shop-a', 'slot-20261220-1500')).status, 'blocked');
+
+  // Block again -> 200 unchanged
+  const sameRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/block', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ blocked: true }),
+    }),
+  );
+  assert.equal(sameRes.status, 200);
+  assert.equal((await sameRes.json()).status, 'unchanged');
+
+  // Unblock -> 200 updated (open)
+  const unblockRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/block', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ blocked: false }),
+    }),
+  );
+  assert.equal(unblockRes.status, 200);
+  assertSecurityHeaders(unblockRes);
+  assert.deepEqual(await unblockRes.json(), {
+    status: 'updated',
+    slotId: 'slot-20261220-1500',
+    blocked: false,
+    slotStatus: 'open',
+  });
+  assert.equal((await store.getSlot('shop-a', 'slot-20261220-1500')).status, 'open');
+
+  // Missing slot -> 404
+  const missingRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-nonexistent/block', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ blocked: true }),
+    }),
+  );
+  assert.equal(missingRes.status, 404);
+  assertSecurityHeaders(missingRes);
+
+  // Invalid body -> 400
+  const invalidRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/block', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ blocked: 'yes' }),
+    }),
+  );
+  assert.equal(invalidRes.status, 400);
+  assertSecurityHeaders(invalidRes);
+
+  // Closed slot -> 409
+  await store.closeSlot('shop-a', { slotId: 'slot-20261220-1500', reason: 'staff_cancelled' });
+  const closedRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/block', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ blocked: true }),
+    }),
+  );
+  assert.equal(closedRes.status, 409);
+  assertSecurityHeaders(closedRes);
+  assert.equal((await closedRes.json()).error, 'slot_closed');
+});
+
+test('POST /admin/slots/:slotId/cancel closes slot and notifies applicants via notifySlotCancelledApplicants', async () => {
+  const { app, store, pushes, submitHelper } = setupHarness();
+  await store.createMenu('shop-a', 'menu-cut', { name: 'カット', durationMinutes: 45, active: true });
+  await store.createSlot('shop-a', 'slot-20261220-1600', {
+    startAt: new Date('2026-12-20T07:00:00Z'), // 16:00 JST
+    durationMinutes: 60,
+  });
+
+  await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1600',
+    userId: CUSTOMER_1,
+    profile: { customerName: '応募者1', visitType: 'returning', menuId: 'menu-cut' },
+  });
+  await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1600',
+    userId: CUSTOMER_2,
+    profile: { customerName: '応募者2', visitType: 'new', menuId: 'menu-cut' },
+  });
+
+  const res = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1600/cancel', {
+      method: 'POST',
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(res.status, 200);
+  assertSecurityHeaders(res);
+  const body = await res.json();
+  assert.equal(body.status, 'closed');
+  assert.equal(body.closedReason, 'staff_cancelled');
+  assert.deepEqual(body.notifiedApplicants, { total: 2, notified: 2, failed: 0 });
+
+  // Verify slot & applications are closed
+  const slot = await store.getSlot('shop-a', 'slot-20261220-1600');
+  assert.equal(slot.status, 'closed');
+  assert.equal(slot.closedReason, 'staff_cancelled');
+  const apps = await store.listApplicationsBySlot('shop-a', 'slot-20261220-1600');
+  assert.equal(apps.every((a) => a.status === 'closed'), true);
+
+  // Verify Push notifications sent to both applicants
+  assert.equal(pushes.length, 2);
+  const recipients = pushes.map((p) => p.to).sort();
+  assert.deepEqual(recipients, [CUSTOMER_1, CUSTOMER_2].sort());
+  for (const push of pushes) {
+    assert.equal(push.tenantId, 'shop-a');
+    assert.match(push.messages[0].text, /募集終了/);
+  }
+
+  // Cancelling again -> 409 already_closed, no extra pushes
+  const againRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1600/cancel', {
+      method: 'POST',
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(againRes.status, 409);
+  assertSecurityHeaders(againRes);
+  assert.equal((await againRes.json()).error, 'already_closed');
+  assert.equal(pushes.length, 2);
+
+  // Non-existent slot -> 404
+  const notFoundRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-missing/cancel', {
+      method: 'POST',
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(notFoundRes.status, 404);
+  assertSecurityHeaders(notFoundRes);
+});
+
+test('GET application detail and POST approve confirm winner and notify winner + other applicants', async () => {
+  const { app, store, pushes, submitHelper } = setupHarness();
+  await store.createMenu('shop-a', 'menu-cut', { name: 'カット', durationMinutes: 45, active: true });
+  await store.createSlot('shop-a', 'slot-20261220-1500', {
+    startAt: new Date('2026-12-20T06:00:00Z'),
+    durationMinutes: 60,
+  });
+  await store.createSlot('shop-a', 'slot-20261220-1700', {
+    startAt: new Date('2026-12-20T08:00:00Z'),
+    durationMinutes: 60,
+  });
+  await store.registerWaitlist('shop-a', {
+    waitlistId: 'wl-c1',
+    targetDate: '2026-12-20',
+    userId: CUSTOMER_1,
+    menuId: 'menu-cut',
+  });
+
+  const sub1 = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1500',
+    userId: CUSTOMER_1,
+    profile: { customerName: '当選太郎', visitType: 'returning', menuId: 'menu-cut' },
+  });
+  const sub2 = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1500',
+    userId: CUSTOMER_2,
+    profile: { customerName: '待機花子', visitType: 'new', menuId: 'menu-cut' },
+  });
+  assert.equal(sub1.status, 'submitted');
+  assert.equal(sub2.status, 'submitted');
+
+  // Detail for reviewing application -> 200, canApprove & canReject true
+  const detailRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub1.application.id}`,
+      { headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(detailRes.status, 200);
+  assertSecurityHeaders(detailRes);
+  const detail = await detailRes.json();
+  assert.equal(detail.slot.id, 'slot-20261220-1500');
+  assert.equal(detail.durationMinutes, 60);
+  assert.equal(detail.timeRange, detail.slot.timeRange);
+  assert.equal(detail.application.id, sub1.application.id);
+  assert.equal(detail.application.customerName, '当選太郎');
+  assert.equal(detail.application.visitTypeLabel, '再来');
+  assert.equal(detail.application.menuName, 'カット');
+  assert.equal('userId' in detail.application, false);
+  assert.equal(detail.canApprove, true);
+  assert.equal(detail.canReject, true);
+  assert.equal(detail.reviewTimeoutMinutes, 30);
+
+  // Detail for queued application -> 200, canApprove false
+  const queuedDetailRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub2.application.id}`,
+      { headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(queuedDetailRes.status, 200);
+  const queuedDetail = await queuedDetailRes.json();
+  assert.equal(queuedDetail.canApprove, false);
+  assert.equal(queuedDetail.canReject, false);
+  assert.equal(queuedDetail.unavailableReason, 'not_reviewing');
+
+  // Application belonging to another slot -> 404
+  const wrongSlotRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1700/applications/${sub1.application.id}`,
+      { headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(wrongSlotRes.status, 404);
+  assertSecurityHeaders(wrongSlotRes);
+
+  // Attempting to approve queued application directly -> 409 not_reviewing
+  const approveQueuedRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub2.application.id}/approve`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(approveQueuedRes.status, 409);
+  assertSecurityHeaders(approveQueuedRes);
+  assert.equal((await approveQueuedRes.json()).error, 'not_reviewing');
+
+  // Approve reviewing application -> 200 approved
+  const approveRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub1.application.id}/approve`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(approveRes.status, 200);
+  assertSecurityHeaders(approveRes);
+  const approveBody = await approveRes.json();
+  assert.equal(approveBody.status, 'approved');
+  assert.equal(approveBody.slot.status, 'reserved');
+  assert.equal(approveBody.application.status, 'approved');
+  assert.equal(approveBody.otherApplicationCount, 1);
+
+  // Winner notified + other applicant notified
+  assert.equal(pushes.length, 2);
+  const winnerPush = pushes.find((p) => p.to === CUSTOMER_1);
+  const otherPush = pushes.find((p) => p.to === CUSTOMER_2);
+  assert.ok(winnerPush);
+  assert.ok(otherPush);
+  assert.match(winnerPush.messages[0].text, /確定しました/);
+  assert.match(otherPush.messages[0].text, /埋まりました/);
+
+  // Winner's waitlist converted
+  assert.equal((await store.getWaitlist('shop-a', 'wl-c1')).status, 'converted');
+
+  // Re-approving same application -> 409 already_approved
+  const reApproveRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub1.application.id}/approve`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(reApproveRes.status, 409);
+  assert.equal((await reApproveRes.json()).error, 'already_approved');
+
+  // Approving other application on filled slot -> 409 already_filled
+  const filledRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub2.application.id}/approve`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(filledRes.status, 409);
+  assert.equal((await filledRes.json()).error, 'already_filled');
+
+  // Detail after approval shows already_approved
+  const postDetailRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub1.application.id}`,
+      { headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(postDetailRes.status, 200);
+  const postDetail = await postDetailRes.json();
+  assert.equal(postDetail.canApprove, false);
+  assert.equal(postDetail.unavailableReason, 'already_approved');
+});
+
+test('POST reject promotes next queued applicant, then triggers next refill batch when exhausted', async () => {
+  const { app, store, pushes, refillTasks, timeoutTasks, submitHelper } = setupHarness();
+  await store.createMenu('shop-a', 'menu-cut', { name: 'カット', durationMinutes: 45, active: true });
+  await store.createSlot('shop-a', 'slot-20261220-1500', {
+    startAt: new Date('2026-12-20T06:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Batch 1 already notified CUSTOMER_1 and CUSTOMER_2; CUSTOMER_3 is still waiting for next batch
+  await store.acquireRefillDispatch('shop-a', 'dispatch-batch-1', {
+    slotId: 'slot-20261220-1500',
+    batchNumber: 1,
+    recipients: [
+      { userId: CUSTOMER_1, menuId: 'menu-cut', menuName: 'カット' },
+      { userId: CUSTOMER_2, menuId: 'menu-cut', menuName: 'カット' },
+    ],
+  });
+  await store.registerWaitlist('shop-a', {
+    waitlistId: 'wl-c3',
+    targetDate: '2026-12-20',
+    userId: CUSTOMER_3,
+    menuId: 'menu-cut',
+  });
+
+  const sub1 = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1500',
+    userId: CUSTOMER_1,
+    profile: { customerName: '一番手', visitType: 'returning', menuId: 'menu-cut' },
+  });
+  const sub2 = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1500',
+    userId: CUSTOMER_2,
+    profile: { customerName: '二番手', visitType: 'new', menuId: 'menu-cut' },
+  });
+
+  // Reject first applicant -> promotes second applicant, notifies staff, schedules timeout, does NOT push rejected customer
+  const reject1Res = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub1.application.id}/reject`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(reject1Res.status, 200);
+  assertSecurityHeaders(reject1Res);
+  const reject1Body = await reject1Res.json();
+  assert.equal(reject1Body.status, 'promoted');
+  assert.equal(reject1Body.application.status, 'rejected');
+  assert.equal(reject1Body.nextApplication.id, sub2.application.id);
+  assert.equal(reject1Body.nextApplication.status, 'reviewing');
+
+  // Timeout scheduled for promoted applicant
+  assert.equal(timeoutTasks.length, 1);
+  assert.equal(timeoutTasks[0].applicationId, sub2.application.id);
+
+  // Staff notified for promoted applicant, rejected customer NOT pushed
+  assert.equal(pushes.some((p) => p.to === CUSTOMER_1), false);
+  assert.equal(pushes.some((p) => p.to === STAFF_A), true);
+
+  // Re-rejecting already rejected applicant -> 409 already_decided
+  const dupRejectRes = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub1.application.id}/reject`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(dupRejectRes.status, 409);
+  assert.equal((await dupRejectRes.json()).error, 'already_decided');
+
+  // Reject second applicant -> exhausted, triggers next refill batch (batchNumber: 2)
+  const reject2Res = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1500/applications/${sub2.application.id}/reject`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(reject2Res.status, 200);
+  assertSecurityHeaders(reject2Res);
+  const reject2Body = await reject2Res.json();
+  assert.equal(reject2Body.status, 'exhausted');
+  assert.equal(reject2Body.nextBatchRequested, true);
+  assert.equal(refillTasks.length, 1);
+  assert.deepEqual(refillTasks[0], {
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1500',
+    batchNumber: 2,
+  });
+});
+
+test('GET/POST/PATCH /admin/menus lists, adds, validates, and toggles menus', async () => {
+  const { app } = setupHarness();
+
+  // Initially empty
+  const initRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(initRes.status, 200);
+  assertSecurityHeaders(initRes);
+  assert.deepEqual(await initRes.json(), { menus: [] });
+
+  // Add menu with explicit menuId
+  const addRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ name: '  カット  ', durationMinutes: 45, menuId: 'cut' }),
+    }),
+  );
+  assert.equal(addRes.status, 201);
+  assertSecurityHeaders(addRes);
+  const added = await addRes.json();
+  assert.equal(added.status, 'created');
+  assert.equal(added.menuId, 'menu-cut');
+  assert.deepEqual(added.menu, {
+    id: 'menu-cut',
+    name: 'カット',
+    durationMinutes: 45,
+    active: true,
+  });
+
+  // Duplicate menuId -> 409
+  const dupRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ name: '別カット', durationMinutes: 60, menuId: 'menu-cut' }),
+    }),
+  );
+  assert.equal(dupRes.status, 409);
+  assertSecurityHeaders(dupRes);
+  assert.equal((await dupRes.json()).error, 'menu_exists');
+
+  // Validation errors -> 400
+  for (const payload of [
+    { name: '   ', durationMinutes: 45 },
+    { name: 'あ'.repeat(41), durationMinutes: 45 },
+    { name: 'カット', durationMinutes: 10 },
+    { name: 'カット', durationMinutes: 500 },
+    { name: 'カット', durationMinutes: 45.5 },
+    { name: 'カット', durationMinutes: 45, menuId: '../bad' },
+  ]) {
+    const badRes = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/menus', {
+        method: 'POST',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify(payload),
+      }),
+    );
+    assert.equal(badRes.status, 400);
+    assertSecurityHeaders(badRes);
+  }
+
+  // PATCH pause menu (active: false)
+  const pauseRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ active: false }),
+    }),
+  );
+  assert.equal(pauseRes.status, 200);
+  assertSecurityHeaders(pauseRes);
+  assert.deepEqual(await pauseRes.json(), {
+    status: 'updated',
+    menuId: 'menu-cut',
+    menu: { id: 'menu-cut', name: 'カット', durationMinutes: 45, active: false },
+  });
+
+  // PATCH resume menu (active: true)
+  const resumeRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ active: true }),
+    }),
+  );
+  assert.equal(resumeRes.status, 200);
+  assert.equal((await resumeRes.json()).menu.active, true);
+
+  // PATCH missing menu -> 404
+  const missingRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-missing', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ active: false }),
+    }),
+  );
+  assert.equal(missingRes.status, 404);
+  assertSecurityHeaders(missingRes);
+
+  // PATCH invalid active type -> 400
+  const invalidPatchRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ active: 'false' }),
+    }),
+  );
+  assert.equal(invalidPatchRes.status, 400);
+  assertSecurityHeaders(invalidPatchRes);
+
+  // GET menus reflects updates
+  const listRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(listRes.status, 200);
+  const listBody = await listRes.json();
+  assert.equal(listBody.menus.length, 1);
+  assert.equal(listBody.menus[0].id, 'menu-cut');
+  assert.equal(listBody.menus[0].active, true);
+});
+
+test('strict tenant isolation prevents accessing another tenant slots, applications, or menus', async () => {
+  const { app, store, submitHelper } = setupHarness();
+
+  // Seed shop-b resources only
+  await store.createMenu('shop-b', 'menu-b-only', { name: 'B店限定メニュー', durationMinutes: 60, active: true });
+  await store.createSlot('shop-b', 'slot-b-only', {
+    startAt: new Date('2026-12-20T06:00:00Z'),
+    durationMinutes: 60,
+  });
+  const subB = await submitHelper.submitApplication({
+    tenantId: 'shop-b',
+    slotId: 'slot-b-only',
+    userId: CUSTOMER_1,
+    profile: { customerName: 'B店顧客', visitType: 'new', menuId: 'menu-b-only' },
+  });
+  assert.equal(subB.status, 'submitted');
+
+  // shop-a staff querying shop-a summary sees 0 slots
+  const summaryA = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/summary?date=2026-12-20', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(summaryA.status, 200);
+  assert.equal((await summaryA.json()).slots.length, 0);
+
+  // shop-a staff cannot view, block, cancel, approve, reject, or patch shop-b IDs via shop-a path -> 404
+  const crossIdChecks = [
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-b-only/block', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ blocked: true }),
+    }),
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-b-only/cancel', {
+      method: 'POST',
+      headers: authHeaders(TOKENS.staffA),
+    }),
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-b-only/applications/${subB.application.id}`,
+      { headers: authHeaders(TOKENS.staffA) },
+    ),
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-b-only/applications/${subB.application.id}/approve`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-b-only/applications/${subB.application.id}/reject`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-b-only', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ active: false }),
+    }),
+  ];
+  for (const req of crossIdChecks) {
+    const res = await app.fetch(req);
+    assert.equal(res.status, 404);
+    assertSecurityHeaders(res);
+  }
+
+  // shop-a staff cannot access shop-b path directly -> 403
+  const directB = await app.fetch(
+    new Request('http://localhost/api/liff/shop-b/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(directB.status, 403);
+  assertSecurityHeaders(directB);
+
+  // Verify shop-b data remains untouched
+  assert.equal((await store.getSlot('shop-b', 'slot-b-only')).status, 'open');
+  assert.equal((await store.getApplication('shop-b', subB.application.id)).status, 'reviewing');
+  assert.equal((await store.getMenu('shop-b', 'menu-b-only')).active, true);
+});
+
+test('error logs never include customer names, free-text menus, userIds, or ID tokens', async () => {
+  const secretName = '極秘氏名テスト花子';
+  const secretFreeText = '極秘希望施術メモ_SECRET_999';
+
+  const baseStore = createInMemoryFirestoreAdapter(() => new Date(BASE_NOW.getTime()));
+  await baseStore.createSlot('shop-a', 'slot-20261220-1600', {
+    startAt: new Date('2026-12-20T07:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Submit application with sensitive customerName and freeTextMenu (no menus configured -> freeTextMenu allowed)
+  const submitHelper = createApplicationFlow({
+    getStore: () => baseStore,
+    pushMessage: async () => {},
+    now: () => new Date(BASE_NOW.getTime()),
+    env: createEnv(),
+    logError: () => {},
+  });
+  const sub = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261220-1600',
+    userId: CUSTOMER_1,
+    profile: {
+      customerName: secretName,
+      visitType: 'new',
+      freeTextMenu: secretFreeText,
+    },
+  });
+  assert.equal(sub.status, 'submitted');
+
+  // Wrap store to throw an error whose message contains sensitive values on listMenus
+  const leakyStore = Object.assign(Object.create(baseStore), {
+    async listMenus() {
+      throw new Error(
+        `Firestore failed for ${secretName} / ${secretFreeText} / ${CUSTOMER_1} / ${STAFF_A} / ${TOKENS.staffA}`,
+      );
+    },
+  });
+
+  let pushAttempt = 0;
+  const { app, errorLogs } = setupHarness({
+    store: leakyStore,
+    pushMessage: async () => {
+      pushAttempt++;
+      if (pushAttempt === 1) {
+        throw new Error(`LINE push failed for ${secretName} ${secretFreeText} ${CUSTOMER_1} ${TOKENS.staffA}`);
+      }
+      throw new LineMessagingError('http', 500);
+    },
+    enqueueRefill: async () => {
+      throw new Error(`Tasks failed for ${secretName} ${CUSTOMER_1} ${STAFF_A} ${TOKENS.staffA}`);
+    },
+  });
+
+  // 1. Trigger unhandled store error -> 500
+  const errRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(errRes.status, 500);
+  assertSecurityHeaders(errRes);
+
+  // 2. Trigger enqueue failure -> 503
+  const enqueueErrRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ date: '2026-12-20', time: '18:00', durationMinutes: 60 }),
+    }),
+  );
+  assert.equal(enqueueErrRes.status, 503);
+  assertSecurityHeaders(enqueueErrRes);
+
+  // 3. Trigger push failure on cancel slot applicant notification
+  const cancelRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/slot-20261220-1600/cancel', {
+      method: 'POST',
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(cancelRes.status, 200);
+  assertSecurityHeaders(cancelRes);
+  assert.equal((await cancelRes.json()).notifiedApplicants.failed, 1);
+
+  // Confirm logs were actually produced
+  assert.ok(errorLogs.length >= 3, `Expected at least 3 error logs, got ${errorLogs.length}`);
+
+  const combinedLogs = errorLogs.join('\n');
+  for (const sensitive of [secretName, secretFreeText, CUSTOMER_1, STAFF_A, TOKENS.staffA]) {
+    assert.equal(
+      combinedLogs.includes(sensitive),
+      false,
+      `Error logs must not contain sensitive value: ${sensitive}`,
+    );
+  }
+});
