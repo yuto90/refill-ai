@@ -18,9 +18,11 @@ import {
   createRefillNotifyHandler,
   createSlotAutoCloseHandler,
 } from '../dist/routes/refill-notify.js';
+import { LiffConfigError } from '../dist/services/liff-config.js';
 import { createLineMessagingClient } from '../dist/services/line-messaging.js';
+import * as waitlistRefillModule from '../dist/services/waitlist-refill.js';
 import {
-  applySlotData,
+  buildRefillApplyUri,
   createApplicationTimeoutProcessor,
   createNextRefillBatchTrigger,
   createSlotAutoCloseProcessor,
@@ -32,6 +34,11 @@ const tenantId = 'salon-a';
 const slotId = 'first-slot';
 const menuId = 'cut';
 const queue = 'fixture';
+const salonALiffId = '2000000001-SalonALiff';
+const defaultLiffEnv = {
+  LINE_LIFF_ID: '2000000000-DefaultLiff',
+  LINE_TENANT_LIFF_ID_SALON_A: salonALiffId,
+};
 
 function notifyHeaders(task, { includeBatch = true } = {}) {
   const headers = {
@@ -113,7 +120,8 @@ function withTaskEnv(t, extra = {}) {
   }
 }
 
-test('dispatches slot-origin refill push to menu and free-text waitlists with apply_slot postback, partial failure recording, and dedupe', async () => {
+test('dispatches slot-origin refill push to menu and free-text waitlists with LIFF URI button, partial failure recording, and dedupe', async () => {
+  assert.equal('applySlotData' in waitlistRefillModule, false, 'legacy postback applySlotData export must be removed');
   const f = await fixture();
   await f.registerMenu('duration-mismatch', -1, 'long');
   await f.registerFreeText('cross-tenant', -3, '他店舗希望', 'salon-b');
@@ -128,6 +136,7 @@ test('dispatches slot-origin refill push to menu and free-text waitlists with ap
   const notify = createWaitlistRefill({
     getStore: f.getStore,
     now: f.now,
+    env: defaultLiffEnv,
     push: async (...args) => {
       pushed.push(args);
       if (args[1] === 'u2') throw new Error('blocked');
@@ -150,30 +159,31 @@ test('dispatches slot-origin refill push to menu and free-text waitlists with ap
     [tenantId, 'u3'],
   ]);
 
-  const expectedData = applySlotData(slotId);
-  assert.equal(expectedData, `action=apply_slot&slotId=${slotId}`);
+  const expectedUri = buildRefillApplyUri(tenantId, slotId, defaultLiffEnv);
+  assert.equal(expectedUri, `https://liff.line.me/${salonALiffId}?view=apply&slotId=${slotId}`);
 
-  // Free-text recipient receives Flex card with free-text label and apply_slot button.
+  // Free-text recipient receives Flex card with free-text label and LIFF URI button (no postback).
   const [, , [freeTextCard], freeTextRetryKey] = pushed[0];
   assert.equal(freeTextCard.type, 'flex');
   assert.match(JSON.stringify(freeTextCard), /45分/);
   assert.match(JSON.stringify(freeTextCard), /前髪カットとヘッドスパ相談/);
+  assert.equal(JSON.stringify(freeTextCard).includes('"postback"'), false);
   const freeTextButton = freeTextCard.contents.body.contents.find((item) => item.type === 'button');
   assert.deepEqual(freeTextButton.action, {
-    type: 'postback',
+    type: 'uri',
     label: 'この枠に応募する',
-    data: expectedData,
+    uri: expectedUri,
   });
   assert.match(freeTextRetryKey, /^[a-f0-9-]{36}$/);
 
-  // Formal menu recipient also receives apply_slot button.
+  // Formal menu recipient also receives LIFF URI button.
   const [, , [menuCard]] = pushed[1];
   assert.match(JSON.stringify(menuCard), /カット/);
   const menuButton = menuCard.contents.body.contents.find((item) => item.type === 'button');
   assert.deepEqual(menuButton.action, {
-    type: 'postback',
+    type: 'uri',
     label: 'この枠に応募する',
-    data: expectedData,
+    uri: expectedUri,
   });
 
   const dispatch = await f.store.getRefillDispatch(tenantId, refillTaskId(task));
@@ -182,6 +192,115 @@ test('dispatches slot-origin refill push to menu and free-text waitlists with ap
   assert.deepEqual(dispatch.failedUserIds, ['u2']);
   assert.deepEqual(dispatch.dispatchedAt, f.now());
   assert.equal(await f.store.getRefillDispatch('salon-b', refillTaskId(task)), undefined);
+});
+
+test('handles missing/invalid LIFF config safely without pushing or leaking PII, and supports default tenant and custom resolveApplyUri', async () => {
+  // Default tenant uses LINE_LIFF_ID
+  assert.equal(
+    buildRefillApplyUri('default', 'slot-default', defaultLiffEnv),
+    'https://liff.line.me/2000000000-DefaultLiff?view=apply&slotId=slot-default',
+  );
+  assert.throws(
+    () => buildRefillApplyUri(tenantId, slotId, {}),
+    (err) => err instanceof LiffConfigError && err.kind === 'missing_liff_id',
+  );
+  assert.throws(
+    () => buildRefillApplyUri(tenantId, slotId, { LINE_TENANT_LIFF_ID_SALON_A: 'invalid-liff-id' }),
+    (err) => err instanceof LiffConfigError && err.kind === 'invalid_liff_id',
+  );
+
+  // Missing LIFF ID: logs safe error, does not push, does not create dispatch record
+  const missingFixture = await fixture();
+  await missingFixture.registerMenu('u1', 1);
+  const missingLogs = [];
+  const notifyMissing = createWaitlistRefill({
+    getStore: missingFixture.getStore,
+    now: missingFixture.now,
+    env: {},
+    logError: (msg) => { missingLogs.push(msg); },
+    push: () => assert.fail('must not push when LIFF ID is missing'),
+  });
+  const missingApp = createRefillNotifyHandler(queue, notifyMissing);
+  assert.equal(
+    (await missingApp.request('/internal/refill-notify', {
+      method: 'POST',
+      headers: notifyHeaders({ tenantId, slotId }),
+    })).status,
+    204,
+  );
+  assert.equal(await missingFixture.store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId })), undefined);
+  assert.equal(missingLogs.length, 1);
+  assert.deepEqual(JSON.parse(missingLogs[0]), {
+    event: 'waitlist_refill_liff_uri_failed',
+    tenantId,
+    slotId,
+    kind: 'missing_liff_id',
+  });
+
+  // Invalid LIFF ID and throwing/non-LIFF custom resolver: safe error log without leaking secrets
+  const badFixture = await fixture();
+  await badFixture.registerMenu('u1', 1);
+  const badLogs = [];
+  const notifyBad = createWaitlistRefill({
+    getStore: badFixture.getStore,
+    now: badFixture.now,
+    env: { LINE_TENANT_LIFF_ID_SALON_A: 'SECRET_TOKEN_INVALID' },
+    logError: (msg) => { badLogs.push(msg); },
+    push: () => assert.fail('must not push when LIFF ID is invalid'),
+  });
+  await notifyBad({ tenantId, slotId });
+  assert.equal(badLogs.length, 1);
+  assert.equal(badLogs[0].includes('SECRET_TOKEN_INVALID'), false);
+  assert.deepEqual(JSON.parse(badLogs[0]), {
+    event: 'waitlist_refill_liff_uri_failed',
+    tenantId,
+    slotId,
+    kind: 'invalid_liff_id',
+  });
+
+  const throwLogs = [];
+  const notifyThrowingResolver = createWaitlistRefill({
+    getStore: badFixture.getStore,
+    now: badFixture.now,
+    resolveApplyUri: () => { throw new Error('secret-token U_SECRET 山田花子'); },
+    logError: (msg) => { throwLogs.push(msg); },
+    push: () => assert.fail('must not push when resolveApplyUri throws'),
+  });
+  await notifyThrowingResolver({ tenantId, slotId });
+  assert.equal(throwLogs.length, 1);
+  assert.equal(throwLogs[0].includes('secret-token'), false);
+  assert.equal(throwLogs[0].includes('U_SECRET'), false);
+  assert.equal(throwLogs[0].includes('山田花子'), false);
+
+  const nonLiffLogs = [];
+  const notifyNonLiff = createWaitlistRefill({
+    getStore: badFixture.getStore,
+    now: badFixture.now,
+    resolveApplyUri: () => 'https://example.invalid/phish',
+    logError: (msg) => { nonLiffLogs.push(msg); },
+    push: () => assert.fail('must not push non-LIFF URI'),
+  });
+  await notifyNonLiff({ tenantId, slotId });
+  assert.equal(nonLiffLogs.length, 1);
+  assert.equal(JSON.parse(nonLiffLogs[0]).kind, 'invalid_uri');
+
+  // Valid custom resolveApplyUri DI works cleanly
+  const diPushed = [];
+  const customUri = `https://liff.line.me/2000000099-CustomDI?view=apply&slotId=${slotId}`;
+  const notifyDi = createWaitlistRefill({
+    getStore: badFixture.getStore,
+    now: badFixture.now,
+    resolveApplyUri: () => customUri,
+    push: async (...args) => { diPushed.push(args); },
+  });
+  await notifyDi({ tenantId, slotId });
+  assert.equal(diPushed.length, 1);
+  const diBtn = diPushed[0][2][0].contents.body.contents.find((item) => item.type === 'button');
+  assert.deepEqual(diBtn.action, {
+    type: 'uri',
+    label: 'この枠に応募する',
+    uri: customUri,
+  });
 });
 
 test('automatically pushes next unnotified batch without duplicates when all applicants are rejected or timed out', async () => {
@@ -199,6 +318,7 @@ test('automatically pushes next unnotified batch without duplicates when all app
   const notify = createWaitlistRefill({
     getStore: f.getStore,
     now: f.now,
+    env: defaultLiffEnv,
     limit: 3,
     push: async (...args) => {
       pushed.push(args);
@@ -262,6 +382,12 @@ test('automatically pushes next unnotified batch without duplicates when all app
   assert.deepEqual(await triggerNextBatch({ tenantId, slotId }), { status: 'enqueued', batchNumber: 2 });
   assert.deepEqual(enqueuedBatches, [{ tenantId, slotId, batchNumber: 2 }]);
   assert.deepEqual(pushed.slice(3).map(([, user]) => user), ['u4', 'u5', 'u6']);
+  const batch2Btn = pushed[3][2][0].contents.body.contents.find((item) => item.type === 'button');
+  assert.deepEqual(batch2Btn.action, {
+    type: 'uri',
+    label: 'この枠に応募する',
+    uri: `https://liff.line.me/${salonALiffId}?view=apply&slotId=${slotId}`,
+  });
   // Distinct retry keys across batches and zero duplicates across all notified/failed users.
   assert.equal(new Set(pushed.map(([, user]) => user)).size, 6);
 
@@ -289,7 +415,7 @@ test('skips refill dispatch for blocked, closed, reserved, or sub-60-minute slot
   const soon = await fixture(3_600_000 - 1);
   await soon.registerFreeText('u1', 1, '相談');
   const notifySoon = createWaitlistRefill({
-    getStore: soon.getStore, now: soon.now, push: () => assert.fail('unexpected push below lead time'),
+    getStore: soon.getStore, now: soon.now, env: defaultLiffEnv, push: () => assert.fail('unexpected push below lead time'),
   });
   await notifySoon({ tenantId, slotId });
   assert.equal(await soon.store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId })), undefined);
@@ -299,7 +425,7 @@ test('skips refill dispatch for blocked, closed, reserved, or sub-60-minute slot
   await blocked.registerMenu('u1', 1);
   await blocked.store.setSlotBlocked(tenantId, slotId, true);
   const notifyBlocked = createWaitlistRefill({
-    getStore: blocked.getStore, now: blocked.now, push: () => assert.fail('blocked slot must not push'),
+    getStore: blocked.getStore, now: blocked.now, env: defaultLiffEnv, push: () => assert.fail('blocked slot must not push'),
   });
   await notifyBlocked({ tenantId, slotId });
   assert.equal(await blocked.store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId })), undefined);
@@ -309,7 +435,7 @@ test('skips refill dispatch for blocked, closed, reserved, or sub-60-minute slot
   await closed.registerMenu('u1', 1);
   await closed.store.closeSlot(tenantId, { slotId, reason: 'staff_cancelled' });
   const notifyClosed = createWaitlistRefill({
-    getStore: closed.getStore, now: closed.now, push: () => assert.fail('closed slot must not push'),
+    getStore: closed.getStore, now: closed.now, env: defaultLiffEnv, push: () => assert.fail('closed slot must not push'),
   });
   await notifyClosed({ tenantId, slotId });
   assert.equal(await closed.store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId })), undefined);

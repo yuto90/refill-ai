@@ -4,11 +4,18 @@ import {
   isDuration,
   type CustomerVisitType,
 } from '../data/types.js';
+import {
+  buildLiffAdminReviewUrl,
+  buildTenantLiffUrl,
+  LIFF_BASE_URL,
+  LiffConfigError,
+} from './liff-config.js';
 import { LineMessagingError, pushMessage, type LineMessage } from './line-messaging.js';
 import { getStaffUserIds } from './staff-auth.js';
 
 export const MAX_STAFF_RECIPIENTS = 5;
 const MAX_SEEN_DEDUPE_KEYS = 10_000;
+const MAX_LINE_URI_LENGTH = 1000;
 
 export type StaffNotificationEvent =
   | {
@@ -60,6 +67,14 @@ export interface LineStaffNotificationChannelOptions {
 
 export interface StaffNotifierOptions extends LineStaffNotificationChannelOptions {
   channels?: readonly StaffNotificationChannel[];
+  resolveReviewUri?: (tenantId: string, slotId: string, applicationId: string) => string;
+}
+
+export interface BuildApplicationReviewCardOptions {
+  tenantId?: string;
+  liffId?: string;
+  reviewUri?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 const jstPartsFormat = new Intl.DateTimeFormat('en-US', {
@@ -110,12 +125,40 @@ function truncateText(text: string, maxChars: number): string {
   return result;
 }
 
-function postbackDataOrThrow(parameters: Record<string, string>): string {
-  const data = new URLSearchParams(parameters).toString();
-  if (Buffer.byteLength(data, 'utf8') > 300) {
-    throw new RangeError('LINE postback data exceeds 300 bytes');
+export function buildStaffAdminReviewUri(
+  tenantId: string,
+  slotId: string,
+  applicationId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return buildTenantLiffUrl(
+    tenantId,
+    { view: 'admin-review', slotId, applicationId },
+    env,
+  );
+}
+
+function resolveApplicationReviewUri(
+  event: ApplicationReceivedStaffEvent,
+  options: BuildApplicationReviewCardOptions = {},
+): string {
+  let uri: string;
+  if (options.reviewUri !== undefined) {
+    uri = options.reviewUri;
+  } else if (options.liffId !== undefined) {
+    uri = buildLiffAdminReviewUrl(options.liffId, event.slotId, event.applicationId);
+  } else {
+    uri = buildStaffAdminReviewUri(
+      options.tenantId ?? 'default',
+      event.slotId,
+      event.applicationId,
+      options.env ?? process.env,
+    );
   }
-  return data;
+  if (!uri.startsWith(`${LIFF_BASE_URL}/`) || uri.length > MAX_LINE_URI_LENGTH) {
+    throw new LiffConfigError('invalid_url_param');
+  }
+  return uri;
 }
 
 export function formatVisitTypeLabel(visitType: CustomerVisitType): string {
@@ -130,7 +173,10 @@ function resolveRequestedServiceLine(event: Pick<ApplicationReceivedStaffEvent, 
   return 'メニュー：未指定';
 }
 
-export function buildApplicationReviewCard(event: ApplicationReceivedStaffEvent): LineMessage {
+export function buildApplicationReviewCard(
+  event: ApplicationReceivedStaffEvent,
+  options: BuildApplicationReviewCardOptions = {},
+): LineMessage {
   const effectiveMinutes = isDuration(event.durationMinutes)
     ? event.durationMinutes
     : DEFAULT_SLOT_DURATION_MINUTES;
@@ -138,16 +184,7 @@ export function buildApplicationReviewCard(event: ApplicationReceivedStaffEvent)
   const customerName = sanitizeInlineText(event.customerName, 'お名前未設定');
   const serviceLine = resolveRequestedServiceLine(event);
   const visitTypeLabel = formatVisitTypeLabel(event.visitType);
-  const approveData = postbackDataOrThrow({
-    action: 'approve_application',
-    slotId: event.slotId,
-    applicationId: event.applicationId,
-  });
-  const rejectData = postbackDataOrThrow({
-    action: 'reject_application',
-    slotId: event.slotId,
-    applicationId: event.applicationId,
-  });
+  const reviewUri = resolveApplicationReviewUri(event, options);
 
   const bodyContents: Record<string, unknown>[] = [
     { type: 'text', text: 'キャンセル枠への応募が届きました', weight: 'bold', size: 'md', wrap: true },
@@ -183,25 +220,16 @@ export function buildApplicationReviewCard(event: ApplicationReceivedStaffEvent)
       },
       footer: {
         type: 'box',
-        layout: 'horizontal',
+        layout: 'vertical',
         spacing: 'sm',
         contents: [
           {
             type: 'button',
             style: 'primary',
             action: {
-              type: 'postback',
-              label: 'OK（確定）',
-              data: approveData,
-            },
-          },
-          {
-            type: 'button',
-            style: 'secondary',
-            action: {
-              type: 'postback',
-              label: '見送り',
-              data: rejectData,
+              type: 'uri',
+              label: '応募を確認する（OK / 見送り）',
+              uri: reviewUri,
             },
           },
         ],
@@ -238,9 +266,12 @@ export function formatStaffNotification(event: StaffNotificationEvent): string {
   }
 }
 
-export function buildStaffNotificationMessages(event: StaffNotificationEvent): LineMessage[] {
+export function buildStaffNotificationMessages(
+  event: StaffNotificationEvent,
+  options: BuildApplicationReviewCardOptions = {},
+): LineMessage[] {
   if (event.type === 'application_received') {
-    return [buildApplicationReviewCard(event)];
+    return [buildApplicationReviewCard(event, options)];
   }
   return [{ type: 'text', text: formatStaffNotification(event) }];
 }
@@ -259,6 +290,9 @@ function staffRetryKey(tenantId: string, dedupeKey: string, userId: string): str
 function describeError(error: unknown): { kind: string; status?: number | null } {
   if (error instanceof LineMessagingError) {
     return { kind: error.kind, status: error.status };
+  }
+  if (error instanceof LiffConfigError) {
+    return { kind: error.kind };
   }
   if (error instanceof Error) {
     return { kind: error.name || 'Error' };
@@ -317,6 +351,7 @@ export function createStaffNotifier({
   env = process.env,
   maxRecipients = MAX_STAFF_RECIPIENTS,
   logError = console.error,
+  resolveReviewUri,
 }: StaffNotifierOptions = {}): StaffNotifier {
   const activeChannels = channels ?? [
     createLineStaffNotificationChannel({ pushMessage: push, env, maxRecipients, logError }),
@@ -343,7 +378,11 @@ export function createStaffNotifier({
       let messages: LineMessage[];
       try {
         text = formatStaffNotification(event);
-        messages = buildStaffNotificationMessages(event);
+        const cardOptions: BuildApplicationReviewCardOptions =
+          event.type === 'application_received' && resolveReviewUri
+            ? { reviewUri: resolveReviewUri(tenantId, event.slotId, event.applicationId) }
+            : { tenantId, env };
+        messages = buildStaffNotificationMessages(event, cardOptions);
       } catch (error) {
         logError(JSON.stringify({
           event: 'staff_notify_format_failed',

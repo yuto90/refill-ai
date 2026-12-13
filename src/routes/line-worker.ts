@@ -91,7 +91,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   const waitlistCustomer = createWaitlistCustomer({ getStore, replyMessage: reply, now });
   const rawLimit = env.REFILL_NOTIFY_LIMIT?.trim();
   const limit = refillNotifyLimit ?? (rawLimit ? Number(rawLimit) : 3);
-  const notify = createWaitlistRefill({ getStore, push, now, limit });
+  const notify = createWaitlistRefill({ getStore, push, now, limit, env });
 
   async function routeEvent(event: WebhookEvent, ids: { tenantId: string; eventId: string }) {
     if (isStaffIdLookupEvent(event)) {

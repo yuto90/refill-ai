@@ -47,6 +47,12 @@ function createFixture({
     nextBatchCalls.push(input);
   };
 
+  const mergedEnv = {
+    LINE_TENANT_LIFF_ID_SALON_A: '2000000001-SalonALiff',
+    LINE_TENANT_LIFF_ID_SALON_B: '2000000002-SalonBLiff',
+    ...env,
+  };
+
   const flow = createApplicationFlow({
     getStore: () => store,
     replyMessage,
@@ -56,7 +62,7 @@ function createFixture({
     reviewTimeoutMinutes,
     leadMinutes,
     now: () => clock,
-    env,
+    env: mergedEnv,
     logError: (msg) => { errors.push(msg); },
   });
 

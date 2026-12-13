@@ -6,9 +6,11 @@ import { lineReceiptTaskId } from '../dist/line-receipt.js';
 import { slotAutoCloseTaskId } from '../dist/refill-task.js';
 import { createLineWorker } from '../dist/routes/line-worker.js';
 import { createWebhook } from '../dist/routes/webhook.js';
+import { LiffConfigError } from '../dist/services/liff-config.js';
 import { createLineMessagingClient, LineMessagingError } from '../dist/services/line-messaging.js';
 import {
   buildApplicationReviewCard,
+  buildStaffAdminReviewUri,
   buildStaffNotificationMessages,
   createStaffNotifier,
   formatStaffNotification,
@@ -16,6 +18,9 @@ import {
 } from '../dist/services/staff-notifier.js';
 
 const queue = 'fixture-staff-notify';
+const salonALiffId = '2000000001-SalonALiff';
+const salonBLiffId = '2000000002-SalonBLiff';
+const defaultLiffId = '2000000000-DefaultLiff';
 
 function createWorkerFixture(t, { initialNow = '2026-12-15T01:00:00Z', staffEnv = {}, secrets = {}, pushImpl, replyImpl } = {}) {
   const tenantSecrets = {
@@ -137,16 +142,27 @@ function createWorkerFixture(t, { initialNow = '2026-12-15T01:00:00Z', staffEnv 
   };
 }
 
-test('sends Flex Message application review card (menu and free-text) to up to 5 staff and supports slot_auto_closed without leaking PII in logs', async () => {
+test('sends Flex Message application review card with LIFF URI button (menu and free-text) to up to 5 staff and supports slot_auto_closed without leaking PII in logs', async () => {
   const slotStart = new Date('2026-12-15T05:00:00Z'); // 12/15 14:00 JST
   const pushed = [];
   const errors = [];
   const env = {
+    LINE_LIFF_ID: defaultLiffId,
+    LINE_TENANT_LIFF_ID_SALON_A: salonALiffId,
+    LINE_TENANT_LIFF_ID_SALON_B: salonBLiffId,
     LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_S1, U_S2, U_S3, U_S4, U_S5, U_S6, U_S7',
     LINE_TENANT_STAFF_USER_IDS_SALON_B: 'U_B1',
   };
 
   assert.equal(MAX_STAFF_RECIPIENTS, 5);
+  assert.equal(
+    buildStaffAdminReviewUri('salon-a', 'slot-100', 'app-100', env),
+    `https://liff.line.me/${salonALiffId}?view=admin-review&slotId=slot-100&applicationId=app-100`,
+  );
+  assert.equal(
+    buildStaffAdminReviewUri('default', 'slot-def', 'app-def', env),
+    `https://liff.line.me/${defaultLiffId}?view=admin-review&slotId=slot-def&applicationId=app-def`,
+  );
 
   const menuEvent = {
     type: 'application_received',
@@ -159,10 +175,11 @@ test('sends Flex Message application review card (menu and free-text) to up to 5
     menuName: 'カット＆カラー',
     reviewTimeoutMinutes: 30,
   };
-  const menuCard = buildApplicationReviewCard(menuEvent);
+  const menuCard = buildApplicationReviewCard(menuEvent, { tenantId: 'salon-a', env });
   assert.equal(menuCard.type, 'flex');
   assert.match(menuCard.altText, /12\/15 14:00〜14:45/);
   assert.equal(menuCard.altText.includes('山田'), false, 'altText must not expose customer name');
+  assert.equal(JSON.stringify(menuCard).includes('"postback"'), false, 'review card must not contain postback actions');
   const menuBodyTexts = menuCard.contents.body.contents
     .filter((c) => c.type === 'text')
     .map((c) => c.text);
@@ -173,15 +190,12 @@ test('sends Flex Message application review card (menu and free-text) to up to 5
   assert.ok(menuBodyTexts.some((t) => t.includes('ご来店区分：新規')));
   assert.ok(menuBodyTexts.some((t) => t.includes('30分以内')));
   const footerButtons = menuCard.contents.footer.contents;
-  assert.equal(footerButtons.length, 2);
-  assert.equal(
-    footerButtons[0].action.data,
-    'action=approve_application&slotId=slot-100&applicationId=app-100',
-  );
-  assert.equal(
-    footerButtons[1].action.data,
-    'action=reject_application&slotId=slot-100&applicationId=app-100',
-  );
+  assert.equal(footerButtons.length, 1);
+  assert.deepEqual(footerButtons[0].action, {
+    type: 'uri',
+    label: '応募を確認する（OK / 見送り）',
+    uri: `https://liff.line.me/${salonALiffId}?view=admin-review&slotId=slot-100&applicationId=app-100`,
+  });
 
   const freeTextEvent = {
     type: 'application_received',
@@ -193,7 +207,7 @@ test('sends Flex Message application review card (menu and free-text) to up to 5
     visitType: 'returning',
     freeTextMenu: '前髪カットとヘッドスパ相談',
   };
-  const freeCard = buildStaffNotificationMessages(freeTextEvent)[0];
+  const freeCard = buildStaffNotificationMessages(freeTextEvent, { tenantId: 'salon-b', env })[0];
   assert.equal(freeCard.type, 'flex');
   assert.equal(freeCard.altText.includes('佐藤'), false);
   assert.equal(freeCard.altText.includes('ヘッドスパ'), false);
@@ -204,6 +218,12 @@ test('sends Flex Message application review card (menu and free-text) to up to 5
   assert.ok(freeBodyTexts.some((t) => t.includes('お名前：佐藤 太郎')));
   assert.ok(freeBodyTexts.some((t) => t.includes('希望施術：前髪カットとヘッドスパ相談')));
   assert.ok(freeBodyTexts.some((t) => t.includes('ご来店区分：再来')));
+  assert.equal(freeCard.contents.footer.contents.length, 1);
+  assert.deepEqual(freeCard.contents.footer.contents[0].action, {
+    type: 'uri',
+    label: '応募を確認する（OK / 見送り）',
+    uri: `https://liff.line.me/${salonBLiffId}?view=admin-review&slotId=slot-101&applicationId=app-101`,
+  });
 
   const autoClosedText = formatStaffNotification({
     type: 'slot_auto_closed',
@@ -226,7 +246,7 @@ test('sends Flex Message application review card (menu and free-text) to up to 5
   });
 
   await notifier.notify('salon-a', menuEvent, { dedupeKey: 'app-review-100' });
-  // 7 configured -> capped at 5 -> 1 failed (U_S2) -> 4 delivered with Flex Message
+  // 7 configured -> capped at 5 -> 1 failed (U_S2) -> 4 delivered with Flex Message carrying LIFF URI button
   assert.deepEqual(
     pushed.map((p) => [p.tenantId, p.userId, p.messages[0].type]),
     [
@@ -236,6 +256,11 @@ test('sends Flex Message application review card (menu and free-text) to up to 5
       ['salon-a', 'U_S5', 'flex'],
     ],
   );
+  assert.deepEqual(pushed[0].messages[0].contents.footer.contents[0].action, {
+    type: 'uri',
+    label: '応募を確認する（OK / 見送り）',
+    uri: `https://liff.line.me/${salonALiffId}?view=admin-review&slotId=slot-100&applicationId=app-100`,
+  });
   assert.equal(new Set(pushed.map((p) => p.retryKey)).size, 4);
 
   // Dedupe prevents re-sending the same application review card
@@ -260,6 +285,90 @@ test('sends Flex Message application review card (menu and free-text) to up to 5
     assert.equal(log.includes('U_SECRET_USER'), false);
     assert.equal(log.includes('U_S2'), false);
   }
+});
+
+test('handles missing/invalid LIFF ID safely for application_received without breaking slot_auto_closed or leaking PII', async () => {
+  const slotStart = new Date('2026-12-15T05:00:00Z');
+  const appEvent = {
+    type: 'application_received',
+    slotId: 'slot-missing-liff',
+    applicationId: 'app-missing-liff',
+    startAt: slotStart,
+    durationMinutes: 30,
+    customerName: '秘匿氏名 太郎',
+    visitType: 'new',
+    freeTextMenu: '秘匿希望施術',
+  };
+
+  // Builder throws LiffConfigError on missing or invalid LIFF ID
+  assert.throws(
+    () => buildApplicationReviewCard(appEvent, { tenantId: 'salon-a', env: {} }),
+    (err) => err instanceof LiffConfigError && err.kind === 'missing_liff_id',
+  );
+  assert.throws(
+    () => buildApplicationReviewCard(appEvent, {
+      tenantId: 'salon-a',
+      env: { LINE_TENANT_LIFF_ID_SALON_A: 'invalid-liff' },
+    }),
+    (err) => err instanceof LiffConfigError && err.kind === 'invalid_liff_id',
+  );
+  assert.throws(
+    () => buildApplicationReviewCard(appEvent, { reviewUri: 'https://example.invalid/bad' }),
+    (err) => err instanceof LiffConfigError && err.kind === 'invalid_url_param',
+  );
+
+  // createStaffNotifier logs structured PII-free error and skips push on missing LIFF ID,
+  // while still sending slot_auto_closed text notification
+  const pushed = [];
+  const errors = [];
+  const notifier = createStaffNotifier({
+    env: {
+      LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_S1, U_S2',
+    },
+    pushMessage: async (tenantId, userId, messages, retryKey) => {
+      pushed.push({ tenantId, userId, messages, retryKey });
+    },
+    logError: (msg) => { errors.push(msg); },
+  });
+
+  await notifier.notify('salon-a', appEvent, { dedupeKey: 'missing-liff-app' });
+  assert.equal(pushed.length, 0);
+  assert.equal(errors.length, 1);
+  assert.deepEqual(JSON.parse(errors[0]), {
+    event: 'staff_notify_format_failed',
+    tenantId: 'salon-a',
+    eventType: 'application_received',
+    kind: 'missing_liff_id',
+  });
+  assert.equal(errors[0].includes('秘匿氏名'), false);
+  assert.equal(errors[0].includes('秘匿希望施術'), false);
+
+  await notifier.notify('salon-a', {
+    type: 'slot_auto_closed',
+    startAt: slotStart,
+    durationMinutes: 30,
+  }, { dedupeKey: 'missing-liff-close' });
+  assert.equal(pushed.length, 2);
+  assert.equal(pushed[0].messages[0].type, 'text');
+  assert.match(pushed[0].messages[0].text, /誰も決まらず募集が終わりました/);
+
+  // Custom resolveReviewUri DI works cleanly
+  const diPushed = [];
+  const customUri = 'https://liff.line.me/2000000099-CustomDI?view=admin-review&slotId=slot-missing-liff&applicationId=app-missing-liff';
+  const diNotifier = createStaffNotifier({
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_S1' },
+    resolveReviewUri: () => customUri,
+    pushMessage: async (tenantId, userId, messages, retryKey) => {
+      diPushed.push({ tenantId, userId, messages, retryKey });
+    },
+  });
+  await diNotifier.notify('salon-a', appEvent, { dedupeKey: 'di-app' });
+  assert.equal(diPushed.length, 1);
+  assert.deepEqual(diPushed[0].messages[0].contents.footer.contents[0].action, {
+    type: 'uri',
+    label: '応募を確認する（OK / 見送り）',
+    uri: customUri,
+  });
 });
 
 test('uses tenant-scoped LINE Messaging API tokens and supports multi-channel extension', async () => {
@@ -325,6 +434,8 @@ test('uses tenant-scoped LINE Messaging API tokens and supports multi-channel ex
 test('isolates staff push failures from customer application acceptance and auto-close through createLineWorker', async (t) => {
   const f = createWorkerFixture(t, {
     staffEnv: {
+      LINE_TENANT_LIFF_ID_SALON_A: salonALiffId,
+      LINE_TENANT_LIFF_ID_SALON_B: salonBLiffId,
       LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1, U_STAFF_2',
       LINE_TENANT_STAFF_USER_IDS_SALON_B: 'U_STAFF_B',
       LINE_TENANT_STAFF_USER_IDS_SALON_EMPTY: '',
@@ -355,6 +466,13 @@ test('isolates staff push failures from customer application acceptance and auto
       ['salon-a', 'U_STAFF_1', 'flex'],
       ['salon-a', 'U_STAFF_2', 'flex'],
     ],
+  );
+  const pushedAction = f.pushed[1].messages[0].contents.footer.contents[0].action;
+  assert.equal(pushedAction.type, 'uri');
+  assert.equal(pushedAction.label, '応募を確認する（OK / 見送り）');
+  assert.match(
+    pushedAction.uri,
+    new RegExp(`^https://liff\\.line\\.me/${salonALiffId}\\?view=admin-review&slotId=slot-1&applicationId=`),
   );
   // Salon B staff never notified.
   assert.equal(f.pushed.some((p) => p.tenantId === 'salon-b'), false);
