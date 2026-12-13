@@ -185,6 +185,7 @@ test('wires full gap-filler lifecycle end-to-end: customer waitlist -> staff slo
   const f = createIntegrationFixture(t, {
     initialNow: '2026-03-01T00:00:00Z', // 2026-03-01 09:00 JST
     staffEnv: {
+      LINE_TENANT_LIFF_ID_SALON_A: '2000000001-SalonALiff',
       LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_S1, U_S2, U_S3, U_S4, U_S5, U_S6',
       LINE_TENANT_STAFF_USER_IDS_SALON_B: 'U_B_STAFF',
       APPLICATION_TIMEOUT_MINUTES: '20',
@@ -251,15 +252,19 @@ test('wires full gap-filler lifecycle end-to-end: customer waitlist -> staff slo
   assert.equal(f.autoCloseQueue[0].slotId, 'slot-20260302-1400');
   assert.equal(f.autoCloseQueue[0].startAt.toISOString(), '2026-03-02T05:00:00.000Z');
 
-  // 4. Deliver batch-1 /internal/refill-notify -> pushes apply_slot Flex card to U_C1 & U_C2 (limit=2)
+  // 4. Deliver batch-1 /internal/refill-notify -> pushes LIFF URI Flex card to U_C1 & U_C2 (limit=2)
   assert.equal((await f.deliverRefillNotify(f.refillQueue[0])).status, 204);
   const batch1Pushes = f.pushes.filter((p) => p.userId.startsWith('U_C'));
   assert.deepEqual(batch1Pushes.map((p) => p.userId), ['U_C1', 'U_C2']);
-  const applyData = collectActions(batch1Pushes[0].messages[0].contents)[0].data;
-  assert.equal(applyData, 'action=apply_slot&slotId=slot-20260302-1400');
+  const applyAction = collectActions(batch1Pushes[0].messages[0].contents)[0];
+  assert.deepEqual(applyAction, {
+    type: 'uri',
+    label: 'この枠に応募する',
+    uri: 'https://liff.line.me/2000000001-SalonALiff?view=apply&slotId=slot-20260302-1400',
+  });
 
   // 5. U_C1 and U_C2 confirm applications -> U_C1 promoted to reviewing, staff (capped at 5) get Flex review card + timeout task
-  const c1ConfirmCard = await f.sendPostback('salon-a', 'U_C1', applyData);
+  const c1ConfirmCard = await f.sendPostback('salon-a', 'U_C1', 'action=apply_slot&slotId=slot-20260302-1400');
   const c1ConfirmBtn = collectActions(c1ConfirmCard[0].contents).find((a) => a.data.startsWith('action=confirm_apply'));
   assert.ok(c1ConfirmBtn);
   const c1SubmitReply = await f.sendPostback('salon-a', 'U_C1', c1ConfirmBtn.data);
@@ -340,6 +345,7 @@ test('supports free-text store mode, staff slot cancellation push, slot auto-clo
     staffEnv: {
       APP_ENV: 'staging',
       K_REVISION: 'worker-rev-001',
+      LINE_TENANT_LIFF_ID_SALON_A: '2000000001-SalonALiff',
       LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_S1',
     },
   });

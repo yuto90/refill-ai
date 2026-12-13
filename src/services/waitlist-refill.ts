@@ -21,7 +21,14 @@ import {
   type RefillTask,
   type SlotAutoCloseTask,
 } from '../refill-task.js';
+import {
+  buildTenantLiffUrl,
+  LIFF_BASE_URL,
+  LiffConfigError,
+} from './liff-config.js';
 import { type LineMessage, type pushMessage } from './line-messaging.js';
+
+const MAX_LINE_URI_LENGTH = 1000;
 
 const dateFormat = new Intl.DateTimeFormat('ja-JP', {
   dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Tokyo',
@@ -31,17 +38,40 @@ export function formatRefillTime(startAt: Date): string {
   return dateFormat.format(startAt);
 }
 
-export function applySlotData(slotId: string): string {
-  return new URLSearchParams({ action: 'apply_slot', slotId }).toString();
+export function buildRefillApplyUri(
+  tenantId: string,
+  slotId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return buildTenantLiffUrl(tenantId, { view: 'apply', slotId }, env);
 }
 
-function card(
+function isValidFlexUri(uri: unknown): uri is string {
+  return (
+    typeof uri === 'string' &&
+    uri.length > 0 &&
+    uri.length <= MAX_LINE_URI_LENGTH &&
+    uri.startsWith(`${LIFF_BASE_URL}/`)
+  );
+}
+
+function describeError(error: unknown): { kind: string } {
+  if (error instanceof LiffConfigError) {
+    return { kind: error.kind };
+  }
+  if (error instanceof Error) {
+    return { kind: error.name || 'Error' };
+  }
+  return { kind: 'unknown' };
+}
+
+export function buildRefillOfferCard(
   startAt: Date,
   slotDuration: number,
-  slotId: string,
+  applyUri: string,
   recipient: RefillRecipient,
 ): LineMessage {
-  const action = { type: 'postback', label: 'この枠に応募する', data: applySlotData(slotId) };
+  const action = { type: 'uri', label: 'この枠に応募する', uri: applyUri };
   return {
     type: 'flex',
     altText: 'キャンセル待ちの空き枠が出ました',
@@ -94,12 +124,21 @@ async function collectExcludedUsersForSlot(
 }
 
 export function createWaitlistRefill({
-  getStore, push, now = () => new Date(), limit = Number(process.env.REFILL_NOTIFY_LIMIT ?? 3),
+  getStore,
+  push,
+  now = () => new Date(),
+  env = process.env,
+  limit = Number(env.REFILL_NOTIFY_LIMIT ?? 3),
+  resolveApplyUri,
+  logError = console.error,
 }: {
   getStore: () => FirestoreAdapter;
   push: typeof pushMessage;
   now?: () => Date;
+  env?: NodeJS.ProcessEnv;
   limit?: number;
+  resolveApplyUri?: (tenantId: string, slotId: string) => string;
+  logError?: (message: string) => void;
 }) {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
   return async (input: RefillTask): Promise<'busy' | void> => {
@@ -116,6 +155,30 @@ export function createWaitlistRefill({
     const slotDuration = effectiveSlotDuration(slot);
     if (slot?.status !== 'open' || !hasRefillLeadTime(slot.startAt, now()) || slotDuration === undefined) return;
 
+    let applyUri: string;
+    try {
+      applyUri = resolveApplyUri
+        ? resolveApplyUri(tenantId, slotId)
+        : buildRefillApplyUri(tenantId, slotId, env);
+    } catch (error) {
+      logError(JSON.stringify({
+        event: 'waitlist_refill_liff_uri_failed',
+        tenantId,
+        slotId,
+        ...describeError(error),
+      }));
+      return;
+    }
+    if (!isValidFlexUri(applyUri)) {
+      logError(JSON.stringify({
+        event: 'waitlist_refill_liff_uri_failed',
+        tenantId,
+        slotId,
+        kind: 'invalid_uri',
+      }));
+      return;
+    }
+
     const recipients: RefillRecipient[] = [];
     if (!existing) {
       const { excluded } = await collectExcludedUsersForSlot(store, tenantId, slotId, dispatchId);
@@ -126,10 +189,9 @@ export function createWaitlistRefill({
         slotDurationMinutes: slotDuration,
         ...(excludeUserIds.length > 0 && { excludeUserIds }),
       });
-      const applyDataByteLength = Buffer.byteLength(applySlotData(slotId));
       const seen = new Set<string>();
       for (const { userId, menuId, freeTextMenu } of matching) {
-        if (!userId || seen.has(userId) || applyDataByteLength > 300) continue;
+        if (!userId || seen.has(userId)) continue;
         if (menuId !== undefined) {
           const menu = await store.getMenu(tenantId, menuId);
           if (!menu?.name?.trim() || !isDuration(menu.durationMinutes) || menu.durationMinutes > slotDuration) continue;
@@ -163,7 +225,7 @@ export function createWaitlistRefill({
             await push(
               tenantId,
               userId,
-              [card(startAt, currentDuration, slotId, recipient)],
+              [buildRefillOfferCard(startAt, currentDuration, applyUri, recipient)],
               retryKey(dispatchId, userId),
             );
             return { userId, failed: false };
@@ -207,8 +269,7 @@ export function createNextRefillBatchTrigger({
     if (applications.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
       return { status: 'skipped', reason: 'has_active_application' };
     }
-    const applyDataByteLength = Buffer.byteLength(applySlotData(slotId));
-    if (applyDataByteLength > 300) return { status: 'no_more_recipients' };
+    if (!slotId.trim()) return { status: 'no_more_recipients' };
 
     const matching = await store.listMatchingWaitlists(tenantId, {
       slotId,
