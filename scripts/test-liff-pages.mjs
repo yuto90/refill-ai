@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { inspect } from 'node:util';
+import { test } from 'node:test';
+
+import {
+  ALLOWED_LIFF_ASSETS,
+  LIFF_SDK_URL,
+  buildLiffContentSecurityPolicy,
+  createLiffPagesApp,
+  resolvePublicLiffDir,
+} from '../dist/routes/liff-pages.js';
+import {
+  buildApiPath,
+  buildQueryForRoute,
+  createApiClient,
+  getWaitlistDateBounds,
+  parseRoute,
+} from '../public/liff/common.js';
+
+const DEFAULT_LIFF_ID = '1657000001-DefAult1';
+const SHOP_A_LIFF_ID = '2001234567-ShopALiff';
+
+function createBaseEnv() {
+  return {
+    LINE_LIFF_ID: DEFAULT_LIFF_ID,
+    LINE_TENANT_LIFF_ID_SHOP_A: SHOP_A_LIFF_ID,
+  };
+}
+
+function captureConsole() {
+  const records = [];
+  const methods = ['log', 'info', 'warn', 'error', 'debug'];
+  const originals = new Map();
+  for (const method of methods) {
+    originals.set(method, console[method]);
+    console[method] = (...args) => {
+      records.push(args.map((arg) => (typeof arg === 'string' ? arg : inspect(arg, { showHidden: true }))).join(' '));
+    };
+  }
+  return {
+    records,
+    restore() {
+      for (const [method, fn] of originals.entries()) {
+        console[method] = fn;
+      }
+    },
+  };
+}
+
+test('GET /liff/:tenantId returns mobile HTML shell with required security headers for default and named tenants', async () => {
+  const app = createLiffPagesApp({ env: createBaseEnv() });
+
+  for (const [tenantId, expectedLiffId] of [
+    ['default', DEFAULT_LIFF_ID],
+    ['shop-a', SHOP_A_LIFF_ID],
+  ]) {
+    const res = await app.request(`/liff/${tenantId}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+
+    const csp = res.headers.get('content-security-policy');
+    assert.equal(csp, buildLiffContentSecurityPolicy());
+    assert.ok(csp.includes("script-src 'self' https://static.line-scdn.net"));
+    assert.ok(csp.includes("object-src 'none'"));
+    assert.ok(csp.includes("base-uri 'self'"));
+    assert.ok(csp.includes("frame-ancestors 'none'"));
+    assert.equal(csp.includes("'unsafe-inline'"), false);
+    assert.equal(csp.includes("'unsafe-eval'"), false);
+
+    const html = await res.text();
+    assert.ok(html.includes('<!DOCTYPE html>'));
+    assert.ok(html.includes('<html lang="ja">'));
+    assert.ok(html.includes('<meta name="viewport"'));
+    assert.ok(html.includes(`src="${LIFF_SDK_URL}"`));
+    assert.ok(html.includes('href="/liff/assets/styles.css"'));
+    assert.ok(html.includes('<script type="module" src="/liff/assets/common.js"></script>'));
+    assert.ok(html.includes('<script type="module" src="/liff/assets/customer.js"></script>'));
+    assert.ok(html.includes('<script type="module" src="/liff/assets/admin.js"></script>'));
+    assert.ok(html.includes(`data-tenant-id="${tenantId}"`));
+    assert.ok(html.includes(`data-liff-id="${expectedLiffId}"`));
+
+    // Ensure there are no inline executable scripts in the HTML shell.
+    const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scriptTags.length, 4);
+    for (const [, attrs, body] of scriptTags) {
+      assert.ok(/\bsrc="/i.test(attrs), 'Every script tag must load an external src');
+      assert.equal(body.trim(), '', 'Script tags must have empty inline body');
+    }
+  }
+});
+
+test('GET /liff/:tenantId returns 404 for unconfigured or invalid tenants and 503 for misconfigured LIFF ID without leaking secrets', async () => {
+  const secretInvalidLiffId = `invalid-secret-${randomUUID()}`;
+  const env = {
+    ...createBaseEnv(),
+    LINE_TENANT_LIFF_ID_BROKEN_SHOP: secretInvalidLiffId,
+  };
+  const app = createLiffPagesApp({ env });
+  const consoleCapture = captureConsole();
+
+  try {
+    // Unconfigured tenant -> 404
+    const missingRes = await app.request('/liff/unknown-shop');
+    assert.equal(missingRes.status, 404);
+    assert.equal(missingRes.headers.get('cache-control'), 'no-store');
+    assert.equal(missingRes.headers.get('x-content-type-options'), 'nosniff');
+
+    // Invalid tenant IDs -> 404
+    for (const invalidPath of [
+      '/liff/INVALID',
+      '/liff/shop_a',
+      '/liff/1shop',
+      '/liff/-shop',
+      `/liff/${'a'.repeat(49)}`,
+      '/liff/%2e%2e',
+      '/liff/shop-a/extra',
+    ]) {
+      const res = await app.request(invalidPath);
+      assert.equal(res.status, 404, `Expected 404 for ${invalidPath}`);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    }
+
+    // Misconfigured LIFF ID -> 503 and no secret leakage
+    const brokenRes = await app.request('/liff/broken-shop');
+    assert.equal(brokenRes.status, 503);
+    assert.equal(brokenRes.headers.get('cache-control'), 'no-store');
+    assert.equal(brokenRes.headers.get('x-content-type-options'), 'nosniff');
+    const brokenBody = await brokenRes.text();
+    assert.equal(brokenBody.includes(secretInvalidLiffId), false);
+  } finally {
+    consoleCapture.restore();
+  }
+
+  const allLogs = consoleCapture.records.join('\n');
+  assert.equal(allLogs.includes(secretInvalidLiffId), false);
+});
+
+test('GET /liff/assets/:filename serves all 4 allowlisted static assets from resolved public/liff directory', async () => {
+  const assetsDir = resolvePublicLiffDir();
+  assert.ok(assetsDir.endsWith('/public/liff'));
+
+  const app = createLiffPagesApp({ env: createBaseEnv() });
+
+  for (const [filename, expectedContentType] of Object.entries(ALLOWED_LIFF_ASSETS)) {
+    const res = await app.request(`/liff/assets/${filename}`);
+    assert.equal(res.status, 200, `Expected 200 for ${filename}`);
+    assert.equal(res.headers.get('content-type'), expectedContentType);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    const body = await res.text();
+    assert.ok(body.length > 0, `Expected non-empty content for ${filename}`);
+
+    const diskContent = await readFile(resolve(assetsDir, filename), 'utf8');
+    assert.equal(body, diskContent);
+  }
+});
+
+test('GET /liff/assets/* rejects path traversal, encoded dots, subdirectories, and unknown files with 404', async () => {
+  const app = createLiffPagesApp({ env: createBaseEnv() });
+
+  const blockedPaths = [
+    '/liff/assets',
+    '/liff/assets/',
+    '/liff/assets/../package.json',
+    '/liff/assets/../../package.json',
+    '/liff/assets/%2e%2e/package.json',
+    '/liff/assets/%2e%2e%2fpackage.json',
+    '/liff/assets/..%2fpackage.json',
+    '/liff/assets/%2E%2E/package.json',
+    '/liff/assets/styles.css%00.txt',
+    '/liff/assets/sub/common.js',
+    '/liff/assets/common.js/extra',
+    '/liff/assets/unknown.js',
+    '/liff/assets/package.json',
+    '/liff/assets/.env',
+    '/liff/assets/..',
+  ];
+
+  for (const path of blockedPaths) {
+    const res = await app.request(path);
+    assert.equal(res.status, 404, `Expected 404 for traversal/unknown path: ${path}`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+  }
+});
+
+test('Frontend JS modules pass Node syntax checks and avoid unsafe DOM sinks', async () => {
+  const assetsDir = resolvePublicLiffDir();
+  const jsFiles = ['common.js', 'customer.js', 'admin.js'];
+
+  for (const filename of jsFiles) {
+    const fullPath = resolve(assetsDir, filename);
+    execFileSync(process.execPath, ['--check', fullPath], { stdio: 'pipe' });
+
+    const source = await readFile(fullPath, 'utf8');
+    assert.equal(/\binnerHTML\b/.test(source), false, `${filename} must not use innerHTML`);
+    assert.equal(/\bouterHTML\b/.test(source), false, `${filename} must not use outerHTML`);
+    assert.equal(/\binsertAdjacentHTML\b/.test(source), false, `${filename} must not use insertAdjacentHTML`);
+    assert.equal(/\bdocument\.write\b/.test(source), false, `${filename} must not use document.write`);
+    assert.equal(/\beval\s*\(/.test(source), false, `${filename} must not use eval()`);
+    assert.equal(/\bconsole\.(log|info|debug|warn|error)\b/.test(source), false, `${filename} must not log PII/tokens to console`);
+  }
+});
+
+test('common.js route parsing, date bounds, and Bearer API client match #102/#103 contracts', async () => {
+  assert.deepEqual(parseRoute(''), { mode: 'customer', view: 'register', tab: 'register' });
+  assert.deepEqual(parseRoute('?tab=register'), { mode: 'customer', view: 'register', tab: 'register' });
+  assert.deepEqual(parseRoute('?tab=manage'), { mode: 'customer', view: 'manage', tab: 'manage' });
+  assert.deepEqual(parseRoute('?view=apply&slotId=slot-20261220-1400'), {
+    mode: 'customer',
+    view: 'apply',
+    slotId: 'slot-20261220-1400',
+  });
+  assert.deepEqual(parseRoute('?view=admin'), { mode: 'admin', view: 'admin', section: 'register' });
+  assert.deepEqual(parseRoute('?view=admin&section=summary'), { mode: 'admin', view: 'admin', section: 'summary' });
+  assert.deepEqual(parseRoute('?view=admin-review&slotId=slot-1&applicationId=app-9'), {
+    mode: 'admin',
+    view: 'admin-review',
+    slotId: 'slot-1',
+    applicationId: 'app-9',
+  });
+
+  // LIFF liff.state fallback parsing
+  assert.deepEqual(parseRoute('?liff.state=%3Fview%3Dapply%26slotId%3Dslot-42'), {
+    mode: 'customer',
+    view: 'apply',
+    slotId: 'slot-42',
+  });
+
+  assert.equal(buildQueryForRoute({ view: 'manage' }), '?tab=manage');
+  assert.equal(buildQueryForRoute({ view: 'admin-review', slotId: 's1', applicationId: 'a1' }), '?view=admin-review&slotId=s1&applicationId=a1');
+  assert.equal(buildApiPath('shop-a', '/me'), '/api/liff/shop-a/me');
+
+  // Date bounds: JST today through +30 days
+  const bounds = getWaitlistDateBounds(new Date('2026-12-13T16:00:00Z')); // 2026-12-14 01:00 JST
+  assert.deepEqual(bounds, { min: '2026-12-14', max: '2027-01-13' });
+
+  // API client attaches Bearer token for authenticated endpoints and omits it for public /config
+  const calls = [];
+  const api = createApiClient({
+    tenantId: 'shop-a',
+    getIdToken: () => 'id-tok-123',
+    fetchFn: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+
+  await api.get('/config', { auth: false });
+  await api.put('/profile', { customerName: 'テスト', visitType: 'new', menuId: 'menu-1' });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, '/api/liff/shop-a/config');
+  assert.equal(calls[0].init.headers.Authorization, undefined);
+  assert.equal(calls[1].url, '/api/liff/shop-a/profile');
+  assert.equal(calls[1].init.method, 'PUT');
+  assert.equal(calls[1].init.headers.Authorization, 'Bearer id-tok-123');
+});
+
+test('customer.js and admin.js cover all #102 customer and #103 staff API endpoints plus non-staff ID copy flow', async () => {
+  const assetsDir = resolvePublicLiffDir();
+  const customerSrc = await readFile(resolve(assetsDir, 'customer.js'), 'utf8');
+  const adminSrc = await readFile(resolve(assetsDir, 'admin.js'), 'utf8');
+
+  // #102 Customer API endpoints
+  for (const snippet of [
+    "'/config'",
+    "'/me'",
+    "'/profile'",
+    "'/waitlists'",
+    '/waitlists/${encodeURIComponent(',
+    '/slots/${encodeURIComponent(slotId)}/apply',
+  ]) {
+    assert.ok(customerSrc.includes(snippet), `customer.js should call ${snippet}`);
+  }
+
+  // #103 Staff Admin API endpoints + non-staff ID copy UI
+  for (const snippet of [
+    "'/me'",
+    '/admin/summary?date=',
+    "'/admin/slots'",
+    '/admin/slots/${encodeURIComponent(slot.id)}/block',
+    '/admin/slots/${encodeURIComponent(slot.id)}/cancel',
+    '/admin/slots/${encodeURIComponent(slotId)}/applications/${encodeURIComponent(applicationId)}',
+    '/approve',
+    '/reject',
+    "'/admin/menus'",
+    '/admin/menus/${encodeURIComponent(menu.id)}',
+    'copyTextToClipboard',
+    'my-staff-id-input',
+  ]) {
+    assert.ok(adminSrc.includes(snippet), `admin.js should include ${snippet}`);
+  }
+});
