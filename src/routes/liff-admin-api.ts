@@ -251,7 +251,7 @@ export function createLiffAdminApi({
 
   const app = new Hono<LiffAuthEnv>();
 
-  app.use('*', async (c, next) => {
+  app.use('/api/liff/:tenantId/admin/*', async (c, next) => {
     applySecurityHeaders(c);
     await next();
     applySecurityHeaders(c);
