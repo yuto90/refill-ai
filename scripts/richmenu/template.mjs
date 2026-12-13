@@ -2,11 +2,66 @@ export const DEFAULT_WIDTH = 2500;
 export const DEFAULT_HEIGHT = 843;
 export const DEFAULT_THEME_COLOR = '#1E6B52';
 export const CHAT_BAR_TEXT = 'メニュー';
+export const LIFF_BASE_URL = 'https://liff.line.me';
+export const LIFF_ID_PATTERN = /^\d+-[A-Za-z0-9]+(?![\s\S])/;
 export const WAITLIST_REGISTER_LABEL = 'キャンセル待ち登録';
-export const WAITLIST_REGISTER_POSTBACK_DATA = 'action=start_waitlist_register';
+export const WAITLIST_REGISTER_TAB = 'register';
 export const WAITLIST_MANAGE_LABEL = '登録内容の確認・解除';
-export const WAITLIST_MANAGE_POSTBACK_DATA = 'action=manage_waitlist';
+export const WAITLIST_MANAGE_TAB = 'manage';
 export const FONT_FAMILY = 'BIZ UDPGothic';
+
+// Legacy postback constants retained temporarily for scripts/test-waitlist-customer.mjs
+// until the webhook waitlist customer flow is retired in a later wave.
+export const WAITLIST_REGISTER_POSTBACK_DATA = 'action=start_waitlist_register';
+export const WAITLIST_MANAGE_POSTBACK_DATA = 'action=manage_waitlist';
+
+export function isValidLiffId(liffId) {
+  return typeof liffId === 'string' && LIFF_ID_PATTERN.test(liffId);
+}
+
+export function buildLiffUri(liffId, tab) {
+  if (!isValidLiffId(liffId)) {
+    throw new Error('LIFF ID の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
+  }
+  if (tab !== WAITLIST_REGISTER_TAB && tab !== WAITLIST_MANAGE_TAB) {
+    throw new Error(`LIFF タブ指定が不正です: ${String(tab)}`);
+  }
+  return `${LIFF_BASE_URL}/${liffId}?tab=${tab}`;
+}
+
+export function buildRichMenuAreas({
+  liffId,
+  width = DEFAULT_WIDTH,
+  height = DEFAULT_HEIGHT,
+}) {
+  if (!isValidLiffId(liffId)) {
+    throw new Error('LIFF ID の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
+  }
+  if (!Number.isInteger(width) || width < 2 || !Number.isInteger(height) || height < 1) {
+    throw new Error('リッチメニューのサイズが不正です。');
+  }
+  const leftWidth = Math.floor(width / 2);
+  const rightWidth = width - leftWidth;
+
+  return [
+    {
+      bounds: { x: 0, y: 0, width: leftWidth, height },
+      action: {
+        type: 'uri',
+        label: WAITLIST_REGISTER_LABEL,
+        uri: buildLiffUri(liffId, WAITLIST_REGISTER_TAB),
+      },
+    },
+    {
+      bounds: { x: leftWidth, y: 0, width: rightWidth, height },
+      action: {
+        type: 'uri',
+        label: WAITLIST_MANAGE_LABEL,
+        uri: buildLiffUri(liffId, WAITLIST_MANAGE_TAB),
+      },
+    },
+  ];
+}
 
 function escapeXml(value) {
   return String(value)
