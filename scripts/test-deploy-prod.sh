@@ -26,18 +26,21 @@ cat > "$MOCK_GCLOUD_STATE" <<EOF
       "latestRevision": "refill-prod-api-00001-aaa",
       "env": {
         "APP_ENV": "prod",
-        "CUSTOM_EXISTING_VAR": "keep-me"
+        "CUSTOM_EXISTING_VAR": "keep-me",
+        "LINE_TENANT_LIFF_ID_SALON_A": "2000000000-SalonALiff",
+        "LINE_TENANT_LOGIN_CHANNEL_ID_SALON_A": "2000000000",
+        "LINE_TENANT_STAFF_USER_IDS_SALON_A": "U_STAFF_A1,U_STAFF_A2"
       },
       "secrets": {
-        "LINE_CHANNEL_SECRET": "line-channel-secret:1",
-        "LINE_TENANT_SECRET_SALON_A": "line-tenant-secret-salon-a:4",
-        "LINE_TENANT_SECRET_SHOP_01": "line-tenant-secret-shop-01:2"
+        "LINE_TENANT_ACCESS_TOKEN_SALON_A": "line-tenant-access-token-salon-a:3",
+        "LINE_TENANT_ACCESS_TOKEN_SHOP_01": "line-tenant-access-token-shop-01:5"
       }
     },
     "refill-prod-worker": {
       "latestRevision": "refill-prod-worker-00001-aaa",
       "env": {
         "REFILL_SERVICE_ROLE": "line-receipt-worker",
+        "LINE_TENANT_LIFF_ID_SALON_A": "2000000000-SalonALiff",
         "LINE_TENANT_STAFF_USER_IDS_SALON_A": "U_STAFF_A1,U_STAFF_A2",
         "LINE_STAFF_USER_IDS": "U_STAFF_DEFAULT",
         "REFILL_STAFF_USER_IDS": "U_LEGACY_STAFF_1",
@@ -129,13 +132,14 @@ if (args[0] === 'run' && args[1] === 'deploy') {
     process.exit(1);
   }
 
-  // Enforce no destructive flags ever reach Cloud Run.
+  // Enforce no destructive or secret-mutating flags ever reach Cloud Run.
   for (const arg of args) {
     for (const forbidden of [
       '--set-env-vars',
       '--clear-env-vars',
       '--remove-env-vars',
       '--set-secrets',
+      '--update-secrets',
       '--clear-secrets',
       '--remove-secrets',
       '--allow-unauthenticated',
@@ -144,6 +148,10 @@ if (args[0] === 'run' && args[1] === 'deploy') {
         process.stderr.write(`Forbidden flag: ${arg}\n`);
         process.exit(1);
       }
+    }
+    if (arg.includes('LINE_CHANNEL_SECRET')) {
+      process.stderr.write(`Forbidden secret reference: ${arg}\n`);
+      process.exit(1);
     }
   }
 
@@ -235,15 +243,6 @@ GITHUB_SHA=$(git rev-parse HEAD)
 touch gha-creds-test.json
 
 # 2. Validation guards fail before any gcloud call.
-for bad_ver in latest 0 -1 1a; do
-  : > "$MOCK_GCLOUD_CALLS"
-  if PROD_LINE_SECRET_VERSION="$bad_ver" bash "$deploy_public" >/dev/null 2>&1; then
-    echo "FAIL: invalid PROD_LINE_SECRET_VERSION '$bad_ver' was accepted" >&2
-    exit 1
-  fi
-  [[ ! -s "$MOCK_GCLOUD_CALLS" ]]
-done
-
 for bad_url in 'http://refill-prod-worker.run.app' 'https://refill-prod-worker.run.app/path' 'https://bad,comma.run.app'; do
   : > "$MOCK_GCLOUD_CALLS"
   if LINE_WORKER_URL="$bad_url" bash "$deploy_public" >/dev/null 2>&1; then
@@ -260,19 +259,20 @@ if PROD_CLOUD_RUN_SERVICE='Invalid_Service' bash "$deploy_public" >/dev/null 2>&
 fi
 [[ ! -s "$MOCK_GCLOUD_CALLS" ]]
 
-# 3. Deploy public prod service without PROD_LINE_SECRET_VERSION (defaults queue & dispatch SA from infra/envs/prod).
+# 3. Deploy public prod service (defaults queue & dispatch SA from infra/envs/prod) with --update-env-vars only.
 : > "$GITHUB_OUTPUT"
 : > "$MOCK_GCLOUD_CALLS"
 bash "$deploy_public"
 grep -qx 'revision=refill-prod-api-00002-bbb' "$GITHUB_OUTPUT"
 
-# Confirm --update-secrets was NOT passed and --invoker-iam-check was NOT passed on public service.
+# Confirm no secret flags were passed and per-tenant secrets, LIFF IDs, and staff IDs survived untouched.
 node --input-type=module -e '
 import { readFileSync } from "node:fs";
 const calls = readFileSync(process.env.MOCK_GCLOUD_CALLS, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 if (calls.length !== 1) throw new Error("expected 1 gcloud call, got " + calls.length);
 const args = calls[0].args;
-if (args.some((a) => a.startsWith("--update-secrets"))) throw new Error("unexpected --update-secrets");
+if (!args.some((a) => a.startsWith("--update-env-vars="))) throw new Error("missing --update-env-vars");
+if (args.some((a) => a.includes("secrets"))) throw new Error("unexpected secrets flag");
 if (args.includes("--invoker-iam-check")) throw new Error("public deploy must not pass --invoker-iam-check");
 if (!args.includes("--service-account=refill-runtime@refill-prod-fixture.iam.gserviceaccount.com")) {
   throw new Error("missing prod runtime service account");
@@ -291,21 +291,30 @@ if (pub.env.LINE_TASK_SERVICE_ACCOUNT !== "refill-line-dispatch@refill-prod-fixt
 }
 if (pub.env.LINE_WORKER_URL !== "https://refill-prod-worker-xyz.a.run.app") throw new Error("LINE_WORKER_URL mismatch");
 if (pub.env.CUSTOM_EXISTING_VAR !== "keep-me") throw new Error("existing env var was wiped");
-if (pub.secrets.LINE_CHANNEL_SECRET !== "line-channel-secret:1") throw new Error("existing default secret was changed");
-if (pub.secrets.LINE_TENANT_SECRET_SALON_A !== "line-tenant-secret-salon-a:4") throw new Error("salon-a secret was wiped");
-if (pub.secrets.LINE_TENANT_SECRET_SHOP_01 !== "line-tenant-secret-shop-01:2") throw new Error("shop-01 secret was wiped");
+if (pub.env.LINE_TENANT_LIFF_ID_SALON_A !== "2000000000-SalonALiff") throw new Error("salon-a LIFF ID was wiped");
+if (pub.env.LINE_TENANT_LOGIN_CHANNEL_ID_SALON_A !== "2000000000") throw new Error("salon-a login channel ID was wiped");
+if (pub.env.LINE_TENANT_STAFF_USER_IDS_SALON_A !== "U_STAFF_A1,U_STAFF_A2") throw new Error("salon-a staff IDs were wiped");
+if ("LINE_CHANNEL_SECRET" in pub.secrets) throw new Error("unexpected LINE_CHANNEL_SECRET on public service");
+if (pub.secrets.LINE_TENANT_ACCESS_TOKEN_SALON_A !== "line-tenant-access-token-salon-a:3") throw new Error("salon-a token was wiped");
+if (pub.secrets.LINE_TENANT_ACCESS_TOKEN_SHOP_01 !== "line-tenant-access-token-shop-01:5") throw new Error("shop-01 token was wiped");
 '
 
-# 4. Deploy public prod service WITH pinned numeric PROD_LINE_SECRET_VERSION preserves per-tenant secrets.
-: > "$GITHUB_OUTPUT"
-PROD_LINE_SECRET_VERSION=7 bash "$deploy_public"
+# 4. Legacy PROD_LINE_SECRET_VERSION env var must be completely ignored without touching secrets.
+for legacy_ver in latest 7; do
+  : > "$GITHUB_OUTPUT"
+  : > "$MOCK_GCLOUD_CALLS"
+  PROD_LINE_SECRET_VERSION="$legacy_ver" bash "$deploy_public"
+  grep -qx 'revision=refill-prod-api-00002-bbb' "$GITHUB_OUTPUT"
+done
 node --input-type=module -e '
 import { readFileSync } from "node:fs";
 const state = JSON.parse(readFileSync(process.env.MOCK_GCLOUD_STATE, "utf8"));
 const pub = state.services["refill-prod-api"];
-if (pub.secrets.LINE_CHANNEL_SECRET !== "line-channel-secret:7") throw new Error("default secret version not updated");
-if (pub.secrets.LINE_TENANT_SECRET_SALON_A !== "line-tenant-secret-salon-a:4") throw new Error("salon-a secret was wiped");
-if (pub.secrets.LINE_TENANT_SECRET_SHOP_01 !== "line-tenant-secret-shop-01:2") throw new Error("shop-01 secret was wiped");
+if ("LINE_CHANNEL_SECRET" in pub.secrets) throw new Error("LINE_CHANNEL_SECRET must never be set");
+if (pub.secrets.LINE_TENANT_ACCESS_TOKEN_SALON_A !== "line-tenant-access-token-salon-a:3") throw new Error("salon-a token was wiped");
+if (pub.secrets.LINE_TENANT_ACCESS_TOKEN_SHOP_01 !== "line-tenant-access-token-shop-01:5") throw new Error("shop-01 token was wiped");
+if (pub.env.LINE_TENANT_LIFF_ID_SALON_A !== "2000000000-SalonALiff") throw new Error("salon-a LIFF ID was wiped");
+if (pub.env.LINE_TENANT_STAFF_USER_IDS_SALON_A !== "U_STAFF_A1,U_STAFF_A2") throw new Error("salon-a staff IDs were wiped");
 '
 
 # 5. Worker safety checks: reject identical service name and non-digest image.
@@ -360,7 +369,8 @@ if (worker.env.LINE_WORKER_URL !== "https://refill-prod-worker-xyz.a.run.app") t
 if (worker.env.LINE_TASK_SERVICE_ACCOUNT !== "refill-line-dispatch@refill-prod-fixture.iam.gserviceaccount.com") {
   throw new Error("worker dispatch SA mismatch");
 }
-// Existing per-tenant tokens, staff IDs, and tuning vars must survive untouched.
+// Existing per-tenant tokens, LIFF IDs, staff IDs, and tuning vars must survive untouched.
+if (worker.env.LINE_TENANT_LIFF_ID_SALON_A !== "2000000000-SalonALiff") throw new Error("tenant LIFF ID wiped");
 if (worker.env.LINE_TENANT_STAFF_USER_IDS_SALON_A !== "U_STAFF_A1,U_STAFF_A2") throw new Error("tenant staff IDs wiped");
 if (worker.env.LINE_STAFF_USER_IDS !== "U_STAFF_DEFAULT") throw new Error("default staff IDs wiped");
 if (worker.env.REFILL_STAFF_USER_IDS !== "U_LEGACY_STAFF_1") throw new Error("REFILL_STAFF_USER_IDS wiped");
@@ -398,6 +408,21 @@ fi
 node --input-type=module -e '
 import { readFileSync } from "node:fs";
 const yml = readFileSync(process.argv[1], "utf8");
+const deployPublic = readFileSync(process.argv[2], "utf8");
+for (const [label, content] of [["deploy-prod.yml", yml], ["deploy-prod.sh", deployPublic]]) {
+  if (/STAGING_LINE_SECRET_VERSION|PROD_LINE_SECRET_VERSION|LINE_CHANNEL_SECRET/.test(content)) {
+    throw new Error(`${label} must not reference legacy channel secret env vars`);
+  }
+  if (/--(set|clear|remove)-env-vars|--(set|update|clear|remove)-secrets/.test(content)) {
+    throw new Error(`${label} must not use destructive or secret-mutating gcloud flags`);
+  }
+  if (/\/webhook/.test(content)) {
+    throw new Error(`${label} must not reference legacy /webhook endpoint`);
+  }
+}
+if (!/--update-env-vars=/.test(deployPublic)) {
+  throw new Error("deploy-prod.sh must use --update-env-vars");
+}
 if (!/push:\s*\n\s*branches:\s*\[main\]/.test(yml)) {
   throw new Error("deploy-prod.yml push trigger must target only [main]");
 }
@@ -425,6 +450,6 @@ if (/terraform\s+.*apply/.test(yml)) {
 if (/check-health\.sh\s+"\$url"\s+"\$\{?EXPECTED_REVISION/.test(yml)) {
   throw new Error("deploy-prod.yml must not require staging-only X-Cloud-Run-Revision header on prod /health");
 }
-' "$workflow_file"
+' "$workflow_file" "$deploy_public"
 
 echo "ALL PROD DEPLOY TESTS PASSED"
