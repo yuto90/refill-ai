@@ -561,7 +561,7 @@ test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs
   assert.deepEqual(parsePngDimensions(generated.buffer), { width: 1200, height: 630 });
 });
 
-test('createPublicApp mounts LP routes without altering /health, /liff/*, /api/liff/*, /internal/* 404, or /webhook/* 404', async () => {
+test('createPublicApp preserves LP Cache-Control and LIFF security headers across all mounted routes', async () => {
   const app = createPublicApp({
     env: {
       APP_ENV: 'staging',
@@ -572,25 +572,81 @@ test('createPublicApp mounts LP routes without altering /health, /liff/*, /api/l
     },
   });
 
-  // New LP routes
-  assert.equal((await app.request('/')).status, 200);
-  assert.equal((await app.request('/privacy')).status, 200);
-  assert.equal((await app.request('/robots.txt')).status, 200);
-  assert.equal((await app.request('/lp/assets/styles.css')).status, 200);
-  assert.equal((await app.request('/lp/assets/..%2fpackage.json')).status, 404);
+  // LP HTML and robots.txt must retain Cache-Control: public, max-age=300 (not overwritten by LIFF middleware)
+  for (const path of ['/', '/privacy', '/robots.txt']) {
+    const res = await app.request(path);
+    assert.equal(res.status, 200, `Expected 200 for GET ${path}`);
+    assert.equal(
+      res.headers.get('cache-control'),
+      'public, max-age=300',
+      `Expected public, max-age=300 for GET ${path}`,
+    );
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
 
-  // Existing routes unchanged
+    const headRes = await app.request(path, { method: 'HEAD' });
+    assert.equal(headRes.status, 200, `Expected 200 for HEAD ${path}`);
+    assert.equal(
+      headRes.headers.get('cache-control'),
+      'public, max-age=300',
+      `Expected public, max-age=300 for HEAD ${path}`,
+    );
+  }
+
+  // LP static assets must retain Cache-Control: no-cache
+  for (const filename of ['styles.css', 'lp.js', 'favicon.svg', 'og-image.png']) {
+    const path = `/lp/assets/${filename}`;
+    const res = await app.request(path);
+    assert.equal(res.status, 200, `Expected 200 for GET ${path}`);
+    assert.equal(res.headers.get('cache-control'), 'no-cache', `Expected no-cache for GET ${path}`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  }
+
+  const traversalRes = await app.request('/lp/assets/..%2fpackage.json');
+  assert.equal(traversalRes.status, 404);
+  assert.equal(traversalRes.headers.get('cache-control'), 'no-store');
+  assert.equal(traversalRes.headers.get('x-content-type-options'), 'nosniff');
+
+  // Health route unchanged
   const healthRes = await app.request('/health');
   assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get('cache-control'), 'no-store');
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(healthRes.headers.get('x-cloud-run-revision'), 'fixture-staging-lp-001');
   assert.deepEqual(await healthRes.json(), { status: 'ok' });
 
-  assert.equal((await app.request('/liff/demo-salon')).status, 200);
-  assert.equal((await app.request('/liff/assets/common.js')).status, 200);
-  assert.equal((await app.request('/api/liff/demo-salon/me')).status, 401);
-  assert.equal((await app.request('/internal/refill-notify', { method: 'POST' })).status, 404);
-  assert.equal((await app.request('/internal/line-receipt', { method: 'POST' })).status, 404);
-  assert.equal((await app.request('/webhook/line', { method: 'POST' })).status, 404);
-  assert.equal((await app.request('/webhook/line/demo-salon', { method: 'POST' })).status, 404);
-  assert.equal((await app.request('/unknown-route')).status, 404);
+  // LIFF pages and assets retain their respective headers
+  const liffPageRes = await app.request('/liff/demo-salon');
+  assert.equal(liffPageRes.status, 200);
+  assert.equal(liffPageRes.headers.get('cache-control'), 'no-store');
+  assert.equal(liffPageRes.headers.get('x-content-type-options'), 'nosniff');
+
+  const liffAssetRes = await app.request('/liff/assets/common.js');
+  assert.equal(liffAssetRes.status, 200);
+  assert.equal(liffAssetRes.headers.get('cache-control'), 'no-cache');
+  assert.equal(liffAssetRes.headers.get('x-content-type-options'), 'nosniff');
+
+  // LIFF customer & admin APIs (unauthenticated) must retain 401 + no-store + nosniff
+  const customerMeRes = await app.request('/api/liff/demo-salon/me');
+  assert.equal(customerMeRes.status, 401);
+  assert.equal(customerMeRes.headers.get('cache-control'), 'no-store');
+  assert.equal(customerMeRes.headers.get('x-content-type-options'), 'nosniff');
+
+  const adminSummaryRes = await app.request('/api/liff/demo-salon/admin/summary');
+  assert.equal(adminSummaryRes.status, 401);
+  assert.equal(adminSummaryRes.headers.get('cache-control'), 'no-store');
+  assert.equal(adminSummaryRes.headers.get('x-content-type-options'), 'nosniff');
+
+  // Internal/webhook/unknown routes remain 404 with no-store
+  for (const [path, init] of [
+    ['/internal/refill-notify', { method: 'POST' }],
+    ['/internal/line-receipt', { method: 'POST' }],
+    ['/webhook/line', { method: 'POST' }],
+    ['/webhook/line/demo-salon', { method: 'POST' }],
+    ['/unknown-route', undefined],
+  ]) {
+    const res = await app.request(path, init);
+    assert.equal(res.status, 404, `Expected 404 for ${path}`);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  }
 });
