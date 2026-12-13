@@ -4,21 +4,19 @@ export const DEFAULT_THEME_COLOR = '#1E6B52';
 export const CHAT_BAR_TEXT = 'メニュー';
 export const LIFF_BASE_URL = 'https://liff.line.me';
 export const LIFF_ID_PATTERN = /^\d+-[A-Za-z0-9]+(?![\s\S])/;
-export const WAITLIST_REGISTER_LABEL = 'キャンセル待ち登録';
+export const WAITLIST_BUTTON_LABEL = 'キャンセル待ち';
 export const WAITLIST_REGISTER_TAB = 'register';
-export const WAITLIST_MANAGE_LABEL = '登録内容の確認・解除';
-export const WAITLIST_MANAGE_TAB = 'manage';
 export const FONT_FAMILY = 'BIZ UDPGothic';
 
 export function isValidLiffId(liffId) {
   return typeof liffId === 'string' && LIFF_ID_PATTERN.test(liffId);
 }
 
-export function buildLiffUri(liffId, tab) {
+export function buildLiffUri(liffId, tab = WAITLIST_REGISTER_TAB) {
   if (!isValidLiffId(liffId)) {
     throw new Error('LIFF ID の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
   }
-  if (tab !== WAITLIST_REGISTER_TAB && tab !== WAITLIST_MANAGE_TAB) {
+  if (tab !== WAITLIST_REGISTER_TAB) {
     throw new Error(`LIFF タブ指定が不正です: ${String(tab)}`);
   }
   return `${LIFF_BASE_URL}/${liffId}?tab=${tab}`;
@@ -32,27 +30,17 @@ export function buildRichMenuAreas({
   if (!isValidLiffId(liffId)) {
     throw new Error('LIFF ID の形式が不正です。数字-英数字（例: 2000000000-AbCdEfGh）の形式で指定してください。');
   }
-  if (!Number.isInteger(width) || width < 2 || !Number.isInteger(height) || height < 1) {
+  if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1) {
     throw new Error('リッチメニューのサイズが不正です。');
   }
-  const leftWidth = Math.floor(width / 2);
-  const rightWidth = width - leftWidth;
 
   return [
     {
-      bounds: { x: 0, y: 0, width: leftWidth, height },
+      bounds: { x: 0, y: 0, width, height },
       action: {
         type: 'uri',
-        label: WAITLIST_REGISTER_LABEL,
+        label: WAITLIST_BUTTON_LABEL,
         uri: buildLiffUri(liffId, WAITLIST_REGISTER_TAB),
-      },
-    },
-    {
-      bounds: { x: leftWidth, y: 0, width: rightWidth, height },
-      action: {
-        type: 'uri',
-        label: WAITLIST_MANAGE_LABEL,
-        uri: buildLiffUri(liffId, WAITLIST_MANAGE_TAB),
       },
     },
   ];
@@ -127,64 +115,51 @@ export function buildRichMenuSvg({
   const primaryIconBg = isLightTheme
     ? mixColors(color, '#000000', 0.12)
     : mixColors(color, '#FFFFFF', 0.16);
-  const primarySubText = isLightTheme ? '#334155' : mixColors(color, '#FFFFFF', 0.85);
-
-  const secondaryPanelBg = '#F8FAFC';
-  const secondaryText = '#1E293B';
-  const secondarySubText = '#475569';
-  const secondaryIconBg = mixColors(color, '#FFFFFF', 0.86);
-  const secondaryIconStroke = isLightTheme ? '#1E293B' : color;
+  const primarySubText = isLightTheme ? '#334155' : mixColors(color, '#FFFFFF', 0.86);
+  const accentBarBg = isLightTheme
+    ? mixColors(color, '#000000', 0.14)
+    : mixColors(color, '#FFFFFF', 0.22);
 
   const headerBg = mixColors(color, '#000000', isLightTheme ? 0.1 : 0.24);
   const headerText = relativeLuminance(headerBg) > 0.55 ? '#1A202C' : '#FFFFFF';
   const dividerColor = isLightTheme ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.24)';
 
-  const halfWidth = Math.floor(width / 2);
   const headerHeight = hasStoreName ? 176 : 0;
   const contentTop = headerHeight;
   const contentHeight = height - contentTop;
-  const leftCenterX = Math.floor(halfWidth / 2);
-  const rightCenterX = halfWidth + Math.floor((width - halfWidth) / 2);
+  const centerX = Math.floor(width / 2);
 
-  const iconCenterY = contentTop + Math.round(contentHeight * 0.34);
-  const titleY = contentTop + Math.round(contentHeight * 0.65);
+  const frameInsetX = 88;
+  const frameInsetTop = hasStoreName ? 40 : 56;
+  const frameInsetBottom = hasStoreName ? 56 : 72;
+  const iconCenterY = contentTop + Math.round(contentHeight * 0.30);
+  const titleY = contentTop + Math.round(contentHeight * 0.63);
   const subTitleY = contentTop + Math.round(contentHeight * 0.78);
-  const iconRadius = hasStoreName ? 84 : 96;
+  const iconRadius = hasStoreName ? 80 : 94;
+  const titleFontSize = hasStoreName ? 96 : 104;
+  const subTitleFontSize = hasStoreName ? 42 : 44;
 
   const headerMarkup = hasStoreName
     ? `
   <rect x="0" y="0" width="${width}" height="${headerHeight}" fill="${headerBg}" />
   <line x1="0" y1="${headerHeight}" x2="${width}" y2="${headerHeight}" stroke="${dividerColor}" stroke-width="4" />
-  <text x="${Math.floor(width / 2)}" y="${Math.round(headerHeight * 0.63)}" text-anchor="middle" fill="${headerText}" font-family="${FONT_FAMILY}" font-size="${storeNameFontSize(trimmedStoreName)}" font-weight="700" letter-spacing="4">${escapeXml(trimmedStoreName)}</text>`
+  <text x="${centerX}" y="${Math.round(headerHeight * 0.63)}" text-anchor="middle" fill="${headerText}" font-family="${FONT_FAMILY}" font-size="${storeNameFontSize(trimmedStoreName)}" font-weight="700" letter-spacing="4">${escapeXml(trimmedStoreName)}</text>`
     : '';
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-  <rect x="0" y="${contentTop}" width="${halfWidth}" height="${contentHeight}" fill="${primaryPanelBg}" />
-  <rect x="${halfWidth}" y="${contentTop}" width="${width - halfWidth}" height="${contentHeight}" fill="${secondaryPanelBg}" />
-  <line x1="${halfWidth}" y1="${contentTop}" x2="${halfWidth}" y2="${height}" stroke="#CBD5E1" stroke-width="4" />
-  <rect x="${halfWidth}" y="${height - 16}" width="${width - halfWidth}" height="16" fill="${color}" />${headerMarkup}
+  <rect x="0" y="${contentTop}" width="${width}" height="${contentHeight}" fill="${primaryPanelBg}" />
+  <rect x="0" y="${height - 16}" width="${width}" height="16" fill="${accentBarBg}" />
+  <rect x="${frameInsetX}" y="${contentTop + frameInsetTop}" width="${width - frameInsetX * 2}" height="${contentHeight - frameInsetTop - frameInsetBottom}" rx="32" fill="none" stroke="${dividerColor}" stroke-width="4" />${headerMarkup}
 
-  <!-- Left panel: Register waitlist -->
-  <circle cx="${leftCenterX}" cy="${iconCenterY}" r="${iconRadius}" fill="${primaryIconBg}" />
-  <g transform="translate(${leftCenterX - 44}, ${iconCenterY - 44})" fill="none" stroke="${onThemeText}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Single full-width waitlist button -->
+  <circle cx="${centerX}" cy="${iconCenterY}" r="${iconRadius}" fill="${primaryIconBg}" />
+  <g transform="translate(${centerX - 44}, ${iconCenterY - 44})" fill="none" stroke="${onThemeText}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
     <path d="M44 10 V18" />
     <path d="M24 44 C24 28 32 18 44 18 C56 18 64 28 64 44 L70 58 H18 L24 44 Z" />
     <path d="M36 66 C38 73 50 73 52 66" />
   </g>
-  <text x="${leftCenterX}" y="${titleY}" text-anchor="middle" fill="${onThemeText}" font-family="${FONT_FAMILY}" font-size="80" font-weight="700" letter-spacing="2">${escapeXml(WAITLIST_REGISTER_LABEL)}</text>
-  <text x="${leftCenterX}" y="${subTitleY}" text-anchor="middle" fill="${primarySubText}" font-family="${FONT_FAMILY}" font-size="40" font-weight="400">空きが出たら LINE でお知らせ</text>
-
-  <!-- Right panel: Check / cancel waitlist -->
-  <circle cx="${rightCenterX}" cy="${iconCenterY}" r="${iconRadius}" fill="${secondaryIconBg}" />
-  <g transform="translate(${rightCenterX - 44}, ${iconCenterY - 44})" fill="none" stroke="${secondaryIconStroke}" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="14" y="14" width="60" height="60" rx="10" />
-    <path d="M26 35 L31 40 L40 30" />
-    <line x1="48" y1="35" x2="62" y2="35" />
-    <line x1="27" y1="53" x2="39" y2="53" />
-    <line x1="48" y1="53" x2="62" y2="53" />
-  </g>
-  <text x="${rightCenterX}" y="${titleY}" text-anchor="middle" fill="${secondaryText}" font-family="${FONT_FAMILY}" font-size="80" font-weight="700" letter-spacing="2">${escapeXml(WAITLIST_MANAGE_LABEL)}</text>
-  <text x="${rightCenterX}" y="${subTitleY}" text-anchor="middle" fill="${secondarySubText}" font-family="${FONT_FAMILY}" font-size="40" font-weight="400">登録中の希望を確認・解除</text>
+  <text x="${centerX}" y="${titleY}" text-anchor="middle" fill="${onThemeText}" font-family="${FONT_FAMILY}" font-size="${titleFontSize}" font-weight="700" letter-spacing="4">${escapeXml(WAITLIST_BUTTON_LABEL)}</text>
+  <text x="${centerX}" y="${subTitleY}" text-anchor="middle" fill="${primarySubText}" font-family="${FONT_FAMILY}" font-size="${subTitleFontSize}" font-weight="400">登録・確認・解除はこちら（空きが出たら LINE でお知らせ）</text>
 </svg>
 `;
 }

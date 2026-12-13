@@ -796,9 +796,12 @@ test('check-tenant.mjs validates CLI args and reports 7 LIFF checks (PASS / FAIL
     richMenuDetailBody = {
       richMenuId: 'richmenu-abc123',
       name: 'refill-ai:demo-salon',
+      size: { width: 2500, height: 843 },
       areas: [
-        { action: { type: 'uri', label: 'キャンセル待ち登録', uri: `https://liff.line.me/${liffId}?tab=register` } },
-        { action: { type: 'uri', label: '登録内容の確認・解除', uri: `https://liff.line.me/${liffId}?tab=manage` } },
+        {
+          bounds: { x: 0, y: 0, width: 2500, height: 843 },
+          action: { type: 'uri', label: 'キャンセル待ち', uri: `https://liff.line.me/${liffId}?tab=register` },
+        },
       ],
     },
     publicLiffEnvValue = liffId,
@@ -908,7 +911,7 @@ test('check-tenant.mjs validates CLI args and reports 7 LIFF checks (PASS / FAIL
     const text = out.join('\n');
     assert.match(text, /結果: PASS 7 \/ FAIL 0 \/ SKIP 0/);
     assert.match(text, /公開・ワーカー双方で設定・一致（2 名）/);
-    assert.match(text, /URI 型 LIFF URL 確認済み/);
+    assert.match(text, /URI 型 LIFF URL 確認済み \(richmenu-abc123, 1 エリア\)/);
     for (const sensitive of [token, staff1, staff2, 'U_BOT_INTERNAL_ID']) {
       assert.equal(text.includes(sensitive), false, `sensitive value leaked: ${sensitive}`);
     }
@@ -951,6 +954,30 @@ test('check-tenant.mjs validates CLI args and reports 7 LIFF checks (PASS / FAIL
     );
     assert.equal(report.hasFailures, false);
     assert.equal(report.results.find((r) => r.id === 'default_richmenu')?.status, 'PASS');
+  }
+
+  // Case 3b: Custom 1-button store rich menu pointing directly to the tenant LIFF URL passes
+  {
+    const report = await checkTenant(
+      'demo-salon',
+      makeMockEnv({
+        richMenuDetailBody: {
+          richMenuId: 'richmenu-abc123',
+          name: 'custom-1btn-menu',
+          size: { width: 2500, height: 843 },
+          areas: [
+            {
+              bounds: { x: 0, y: 0, width: 2500, height: 843 },
+              action: { type: 'uri', label: 'キャンセル待ち', uri: `https://liff.line.me/${liffId}?tab=register` },
+            },
+          ],
+        },
+      }),
+    );
+    assert.equal(report.hasFailures, false);
+    const richMenuResult = report.results.find((r) => r.id === 'default_richmenu');
+    assert.equal(richMenuResult?.status, 'PASS');
+    assert.match(richMenuResult?.reason ?? '', /1 エリア/);
   }
 
   // Case 4: Individual FAIL scenarios return exit 1 without leaking secrets
@@ -1220,9 +1247,12 @@ test('check-tenant.mjs supports --env prod, explicit target flags, and misfire g
         JSON.stringify({
           richMenuId: 'richmenu-prod-01',
           name: 'refill-ai:salon-prod',
+          size: { width: 2500, height: 843 },
           areas: [
-            { action: { type: 'uri', uri: `https://liff.line.me/${prodLiffId}?tab=register` } },
-            { action: { type: 'uri', uri: `https://liff.line.me/${prodLiffId}?tab=manage` } },
+            {
+              bounds: { x: 0, y: 0, width: 2500, height: 843 },
+              action: { type: 'uri', label: 'キャンセル待ち', uri: `https://liff.line.me/${prodLiffId}?tab=register` },
+            },
           ],
         }),
         { status: 200 },
