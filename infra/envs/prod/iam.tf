@@ -1,9 +1,3 @@
-resource "google_secret_manager_secret_iam_member" "webhook_reads_channel_secret" {
-  secret_id = google_secret_manager_secret.line_channel.id
-  role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${data.google_service_account.webhook.email}"
-}
-
 resource "google_cloud_tasks_queue_iam_member" "webhook_enqueues" {
   name     = google_cloud_tasks_queue.receipts.name
   location = google_cloud_tasks_queue.receipts.location
