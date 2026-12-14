@@ -1,5 +1,5 @@
 import type {
-  DemoMockCard,
+  FlowStepItem,
   LpContent,
   RichText,
 } from './content.js';
@@ -9,6 +9,9 @@ export const ALLOWED_LP_ASSETS = Object.freeze({
   'lp.js': 'text/javascript; charset=utf-8',
   'og-image.png': 'image/png',
   'favicon.svg': 'image/svg+xml',
+  'hero-salon.jpg': 'image/jpeg',
+  'flow-salon-bg.jpg': 'image/jpeg',
+  'rose-marble-bg.jpg': 'image/jpeg',
   'demo.mp4': 'video/mp4',
   'demo.webm': 'video/webm',
   'demo.gif': 'image/gif',
@@ -47,6 +50,15 @@ const VALID_HOST_PATTERN = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
 const VALID_EMAIL_PATTERN = /^[^\s@<>'"\\]+@[^\s@<>'"\\]+\.[^\s@<>'"\\]+$/;
 const VIDEO_EXT_PATTERN = /\.(mp4|webm)$/i;
 const IMAGE_EXT_PATTERN = /\.(gif|webp|png|jpe?g)$/i;
+
+const GOOGLE_FONTS_STYLESHEET_URL =
+  'https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Shippori+Mincho:wght@500;600;700&display=swap';
+
+const SVG_ARROW_RIGHT =
+  '<svg class="lp-arrow-icon" width="28" height="12" viewBox="0 0 28 12" fill="none" aria-hidden="true"><path d="M0 6H26M26 6L21 1.5M26 6L21 10.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+const SVG_ARROW_UP_RIGHT =
+  '<svg class="lp-arrow-ne" width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden="true"><path d="M3 10L10 3M10 3H4.5M10 3V8.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 export function isAllowedLpAssetName(name: string): name is AllowedLpAssetName {
   return Object.prototype.hasOwnProperty.call(ALLOWED_LP_ASSETS, name);
@@ -193,7 +205,7 @@ export function resolveDemoMedia(
     mode: 'mock',
     src: '',
     alt: baseAlt,
-    caption: content.hero.demoMock.caption,
+    caption: baseCaption,
     externalOrigin: null,
   };
 }
@@ -203,7 +215,7 @@ export function resolveSiteBaseUrl(
   requestUrl: string,
   headers?: RenderPageContext['headers'],
 ): string {
-  const fromEnv = parseSafeHttpsUrl(env.LP_SITE_URL);
+  const fromEnv = parseSafeHttpsUrl(env.LP_SITE_URL) ?? parseSafeHttpsUrl(env.LP_PUBLIC_BASE_URL);
   if (fromEnv) {
     const cleanPath = fromEnv.pathname.replace(/\/+$/, '');
     return `${fromEnv.origin}${cleanPath}`;
@@ -274,10 +286,10 @@ export function buildLpContentSecurityPolicy(demoMedia?: ResolvedDemoMedia): str
   return [
     "default-src 'self'",
     "script-src 'self'",
-    "style-src 'self'",
+    "style-src 'self' https://fonts.googleapis.com",
     `img-src ${imgSources.join(' ')}`,
     `media-src ${mediaSources.join(' ')}`,
-    "font-src 'self'",
+    "font-src 'self' https://fonts.gstatic.com",
     "connect-src 'none'",
     "object-src 'none'",
     "base-uri 'self'",
@@ -305,60 +317,107 @@ function renderCtaControl(params: {
   slot: 'header' | 'hero' | 'final';
   consultFormUrl: string | null;
   label: string;
+  mobileLabel?: string;
   pendingLabel: string;
   ariaSuffix: string;
   className: string;
+  iconSvg: string;
 }): string {
   if (params.consultFormUrl) {
     const ariaLabel = escapeHtml(`${params.label}${params.ariaSuffix}`);
-    return `<a class="${params.className}" href="${escapeHtml(params.consultFormUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${ariaLabel}" data-cta="${params.slot}" data-cta-state="active">${escapeHtml(params.label)}</a>`;
+    const labelHtml = params.mobileLabel
+      ? `<span class="lp-label-desktop">${escapeHtml(params.label)}</span><span class="lp-label-mobile">${escapeHtml(params.mobileLabel)}</span>`
+      : `<span>${escapeHtml(params.label)}</span>`;
+    return `<a class="${params.className}" href="${escapeHtml(params.consultFormUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${ariaLabel}" data-cta="${params.slot}" data-cta-state="active">${labelHtml}${params.iconSvg}</a>`;
   }
   return `<button type="button" class="${params.className} lp-btn-pending" disabled aria-disabled="true" data-cta="${params.slot}" data-cta-state="pending">${escapeHtml(params.pendingLabel)}</button>`;
 }
 
-function renderMockPhoneCard(card: DemoMockCard, variant: 'customer' | 'staff'): string {
-  const linesHtml = card.messageLines
-    .map((line) => `<li>${escapeHtml(line)}</li>`)
-    .join('');
-
-  const actionsHtml = card.secondaryAction
-    ? `<div class="lp-mock-actions lp-mock-actions-split">
-        <span class="lp-mock-btn lp-mock-btn-primary">${escapeHtml(card.primaryAction)}</span>
-        <span class="lp-mock-btn lp-mock-btn-secondary">${escapeHtml(card.secondaryAction)}</span>
-      </div>`
-    : `<div class="lp-mock-actions">
-        <span class="lp-mock-btn lp-mock-btn-primary">${escapeHtml(card.primaryAction)}</span>
-      </div>`;
+function renderHeroRefillModule(content: LpContent): string {
+  const mod = content.hero.refillModule;
+  const timelineHtml = mod.timeline
+    .map((slot) => {
+      const activeClass = slot.active ? ' is-active' : '';
+      const statusHtml = slot.status
+        ? `<span class="lp-timeline-status">${escapeHtml(slot.status)}</span>`
+        : '';
+      return [
+        `<li class="lp-timeline-row${activeClass}">`,
+        `  <span class="lp-timeline-time">${escapeHtml(slot.time)}</span>`,
+        statusHtml ? `  ${statusHtml}` : '',
+        `</li>`,
+      ].filter(Boolean).join('\n');
+    })
+    .join('\n');
 
   return [
-    `<article class="lp-mock-phone lp-mock-phone-${variant}">`,
-    `  <div class="lp-mock-phone-top">`,
-    `    <span class="lp-mock-badge lp-mock-badge-${variant}">${escapeHtml(card.badge)}</span>`,
-    `    <span class="lp-mock-screen-title">${escapeHtml(card.screenTitle)}</span>`,
-    `  </div>`,
-    `  <div class="lp-mock-chat-body">`,
-    `    <div class="lp-mock-card">`,
-    `      <p class="lp-mock-card-kicker">${escapeHtml(card.subTitle)}</p>`,
-    `      <p class="lp-mock-card-title">${escapeHtml(card.messageTitle)}</p>`,
-    `      <ul class="lp-mock-list">${linesHtml}</ul>`,
-    `      ${actionsHtml}`,
+    `<aside class="lp-refill-module" aria-label="${escapeHtml(mod.ariaLabel)}">`,
+    `  <ol class="lp-timeline">`,
+    timelineHtml,
+    `  </ol>`,
+    `  <div class="lp-refill-divider" aria-hidden="true"></div>`,
+    `  <div class="lp-approval-preview">`,
+    `    <p class="lp-approval-source">${escapeHtml(mod.sourceLabel)}</p>`,
+    `    <p class="lp-approval-customer">${escapeHtml(mod.customerName)}</p>`,
+    `    <p class="lp-approval-menu">${escapeHtml(mod.menuDetail)}</p>`,
+    `    <div class="lp-approval-actions" aria-hidden="true">`,
+    `      <span class="lp-mock-approve">${escapeHtml(mod.approveLabel)}</span>`,
+    `      <span class="lp-mock-pass">${escapeHtml(mod.passLabel)}</span>`,
     `    </div>`,
-    `    <p class="lp-mock-status">${escapeHtml(card.statusNote)}</p>`,
     `  </div>`,
-    `</article>`,
+    `</aside>`,
   ].join('\n');
 }
 
-function renderDemoFrame(content: LpContent, demoMedia: ResolvedDemoMedia): string {
+function renderFlowPhoneScreen(step: FlowStepItem, index: number, activeIndex: number): string {
+  const isActive = index === activeIndex;
+  const hiddenAttr = isActive ? '' : ' hidden';
+  const activeClass = isActive ? ' is-active' : '';
+  const rowsHtml = step.screen.rows
+    .map((row) => `<li class="lp-phone-row">${escapeHtml(row)}</li>`)
+    .join('\n');
+
+  const actionsHtml = step.screen.secondaryAction
+    ? [
+        `<div class="lp-phone-actions lp-phone-actions-split" aria-hidden="true">`,
+        `  <span class="lp-phone-btn-approve">${escapeHtml(step.screen.primaryAction)}</span>`,
+        `  <span class="lp-phone-btn-pass">${escapeHtml(step.screen.secondaryAction)}</span>`,
+        `</div>`,
+      ].join('\n')
+    : [
+        `<div class="lp-phone-actions" aria-hidden="true">`,
+        `  <span class="lp-phone-btn-approve">${escapeHtml(step.screen.primaryAction)}</span>`,
+        `</div>`,
+      ].join('\n');
+
+  return [
+    `<div class="lp-phone-screen${activeClass}" id="lp-flow-panel-${index}" role="tabpanel" aria-labelledby="lp-flow-tab-${index}" data-flow-panel="${index}"${hiddenAttr}>`,
+    `  <div class="lp-phone-topbar">`,
+    `    <span class="lp-phone-chevron" aria-hidden="true">&lsaquo;</span>`,
+    `    <span class="lp-phone-brand">${escapeHtml(step.screen.appHeader)}</span>`,
+    `    <span class="lp-phone-close" aria-hidden="true">&times;</span>`,
+    `  </div>`,
+    `  <div class="lp-phone-content">`,
+    `    <p class="lp-phone-title">${escapeHtml(step.screen.screenTitle)}</p>`,
+    `    <ul class="lp-phone-list">`,
+    rowsHtml,
+    `    </ul>`,
+    actionsHtml,
+    `  </div>`,
+    `</div>`,
+  ].join('\n');
+}
+
+function renderFlowStage(content: LpContent, demoMedia: ResolvedDemoMedia): string {
   if (demoMedia.mode === 'video') {
     const posterAttr = demoMedia.poster ? ` poster="${escapeHtml(demoMedia.poster)}"` : '';
     return [
-      `<figure class="lp-demo-frame" data-demo-mode="video" aria-label="${escapeHtml(content.ui.heroDemoAriaLabel)}">`,
+      `<figure class="lp-flow-stage lp-flow-stage-media" data-demo-mode="video" aria-label="${escapeHtml(content.ui.flowStageAriaLabel)}">`,
       `  <div class="lp-demo-media-wrap">`,
-      `    <video class="lp-demo-video" src="${escapeHtml(demoMedia.src)}"${posterAttr} autoplay muted loop playsinline preload="metadata" width="720" height="480" aria-label="${escapeHtml(demoMedia.alt)}"></video>`,
+      `    <video class="lp-demo-video" src="${escapeHtml(demoMedia.src)}"${posterAttr} autoplay muted loop playsinline preload="metadata" width="720" height="540" aria-label="${escapeHtml(demoMedia.alt)}"></video>`,
       `  </div>`,
       `  <div class="lp-demo-footer">`,
-      `    <figcaption class="lp-demo-caption">${escapeHtml(demoMedia.caption)}</figcaption>`,
+      `    <figcaption class="lp-flow-caption">${escapeHtml(demoMedia.caption)}</figcaption>`,
       `    <button type="button" class="lp-demo-zoom-btn" data-demo-zoom="video" data-demo-src="${escapeHtml(demoMedia.src)}" data-demo-alt="${escapeHtml(demoMedia.alt)}">${escapeHtml(content.ui.demoZoomLabel)}</button>`,
       `  </div>`,
       `</figure>`,
@@ -367,29 +426,35 @@ function renderDemoFrame(content: LpContent, demoMedia: ResolvedDemoMedia): stri
 
   if (demoMedia.mode === 'gif') {
     return [
-      `<figure class="lp-demo-frame" data-demo-mode="gif" aria-label="${escapeHtml(content.ui.heroDemoAriaLabel)}">`,
+      `<figure class="lp-flow-stage lp-flow-stage-media" data-demo-mode="gif" aria-label="${escapeHtml(content.ui.flowStageAriaLabel)}">`,
       `  <div class="lp-demo-media-wrap">`,
-      `    <img class="lp-demo-image" src="${escapeHtml(demoMedia.src)}" alt="${escapeHtml(demoMedia.alt)}" width="720" height="480" loading="lazy" decoding="async">`,
+      `    <img class="lp-demo-image" src="${escapeHtml(demoMedia.src)}" alt="${escapeHtml(demoMedia.alt)}" width="720" height="540" loading="lazy" decoding="async">`,
       `  </div>`,
       `  <div class="lp-demo-footer">`,
-      `    <figcaption class="lp-demo-caption">${escapeHtml(demoMedia.caption)}</figcaption>`,
+      `    <figcaption class="lp-flow-caption">${escapeHtml(demoMedia.caption)}</figcaption>`,
       `    <button type="button" class="lp-demo-zoom-btn" data-demo-zoom="gif" data-demo-src="${escapeHtml(demoMedia.src)}" data-demo-alt="${escapeHtml(demoMedia.alt)}">${escapeHtml(content.ui.demoZoomLabel)}</button>`,
       `  </div>`,
       `</figure>`,
     ].join('\n');
   }
 
+  const activeIndex = Math.min(
+    Math.max(0, content.howTo.defaultActiveIndex),
+    Math.max(0, content.howTo.steps.length - 1),
+  );
+  const activeStep = content.howTo.steps[activeIndex];
+  const screensHtml = content.howTo.steps
+    .map((step, index) => renderFlowPhoneScreen(step, index, activeIndex))
+    .join('\n');
+
   return [
-    `<figure class="lp-demo-frame" data-demo-mode="mock" aria-label="${escapeHtml(content.ui.heroDemoAriaLabel)}">`,
-    `  <p class="lp-demo-eyebrow">${escapeHtml(content.hero.demoMock.eyebrow)}</p>`,
-    `  <div class="lp-mock-grid" data-demo-mock-content>`,
-    renderMockPhoneCard(content.hero.demoMock.customerCard, 'customer'),
-    renderMockPhoneCard(content.hero.demoMock.staffCard, 'staff'),
+    `<figure class="lp-flow-stage" data-demo-mode="mock" aria-label="${escapeHtml(content.ui.flowStageAriaLabel)}">`,
+    `  <img class="lp-flow-bg-photo" src="/lp/assets/flow-salon-bg.jpg" alt="" width="1152" height="864" loading="lazy" decoding="async" aria-hidden="true">`,
+    `  <div class="lp-phone-device" data-demo-mock-content>`,
+    `    <div class="lp-phone-notch" aria-hidden="true"></div>`,
+    screensHtml,
     `  </div>`,
-    `  <div class="lp-demo-footer">`,
-    `    <figcaption class="lp-demo-caption">${escapeHtml(demoMedia.caption)}</figcaption>`,
-    `    <button type="button" class="lp-demo-zoom-btn" data-demo-zoom="mock" data-demo-alt="${escapeHtml(demoMedia.alt)}">${escapeHtml(content.ui.demoZoomLabel)}</button>`,
-    `  </div>`,
+    `  <figcaption class="lp-flow-caption" data-flow-stage-caption>${escapeHtml(activeStep ? activeStep.screen.stageCaption : demoMedia.caption)}</figcaption>`,
     `</figure>`,
   ].join('\n');
 }
@@ -448,7 +513,10 @@ function renderHead(params: {
     `  <meta name="twitter:title" content="${escapeHtml(title)}">`,
     `  <meta name="twitter:description" content="${escapeHtml(description)}">`,
     `  <meta name="twitter:image" content="${escapeHtml(ogImageUrl)}">`,
-    '  <meta name="theme-color" content="#06c755">',
+    '  <meta name="theme-color" content="#FAF4F6">',
+    '  <link rel="preconnect" href="https://fonts.googleapis.com">',
+    '  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>',
+    `  <link rel="stylesheet" href="${GOOGLE_FONTS_STYLESHEET_URL}">`,
     '  <link rel="stylesheet" href="/lp/assets/styles.css">',
   );
 
@@ -460,25 +528,30 @@ function renderHead(params: {
   return lines.join('\n');
 }
 
-function renderHeader(content: LpContent, consultFormUrl: string | null): string {
+function renderHeader(
+  content: LpContent,
+  consultFormUrl: string | null,
+  variant: 'overlay' | 'solid',
+): string {
   const headerCta = renderCtaControl({
     slot: 'header',
     consultFormUrl,
     label: content.cta.headerLabel,
+    mobileLabel: content.cta.headerLabelMobile,
     pendingLabel: content.cta.pendingLabel,
     ariaSuffix: content.cta.externalLinkAriaSuffix,
-    className: 'lp-btn lp-btn-header',
+    className: 'lp-header-link',
+    iconSvg: SVG_ARROW_UP_RIGHT,
   });
 
+  const headerClass = variant === 'overlay' ? 'lp-header lp-header-overlay' : 'lp-header lp-header-solid';
+
   return [
-    `<header class="lp-header">`,
+    `<header class="${headerClass}" data-lp-header>`,
     `  <div class="lp-container lp-header-inner">`,
     `    <a class="lp-logo" href="/">`,
-    `      <span class="lp-logo-mark" aria-hidden="true">A</span>`,
-    `      <span class="lp-logo-text">`,
-    `        <span class="lp-logo-name">${escapeHtml(content.brand.name)}</span>`,
-    `        <span class="lp-logo-sub">${escapeHtml(content.brand.englishName)}</span>`,
-    `      </span>`,
+    `      <span class="lp-logo-name">${escapeHtml(content.brand.name)}</span>`,
+    `      <span class="lp-logo-slug">${escapeHtml(content.brand.slug)}</span>`,
     `    </a>`,
     `    <nav class="lp-header-nav" aria-label="${escapeHtml(content.ui.headerNavAriaLabel)}">`,
     `      ${headerCta}`,
@@ -507,15 +580,21 @@ function renderFooter(
     `<footer class="lp-footer">`,
     `  <div class="lp-container lp-footer-inner">`,
     `    <div class="lp-footer-brand">`,
-    `      <p class="lp-footer-name">${escapeHtml(content.footer.serviceName)}</p>`,
+    `      <p class="lp-footer-wordmark">`,
+    `        <span class="lp-footer-name">${escapeHtml(content.footer.serviceName)}</span>`,
+    `        <span class="lp-footer-slug">${escapeHtml(content.footer.serviceSlug)}</span>`,
+    `      </p>`,
     `      <p class="lp-footer-sub">${escapeHtml(content.footer.subText)}</p>`,
+    `      <p class="lp-footer-url">${escapeHtml(content.footer.publicUrl)}</p>`,
     `    </div>`,
-    `    <nav class="lp-footer-links" aria-label="${escapeHtml(content.ui.footerNavAriaLabel)}">`,
-    topLinkHtml,
-    `      <a class="lp-footer-link" href="/privacy">${escapeHtml(content.ui.privacyLinkLabel)}</a>`,
-    `      ${contactHtml}`,
-    `    </nav>`,
-    `    <p class="lp-footer-copy">${escapeHtml(content.footer.copyright)}</p>`,
+    `    <div class="lp-footer-meta">`,
+    `      <nav class="lp-footer-links" aria-label="${escapeHtml(content.ui.footerNavAriaLabel)}">`,
+    topLinkHtml ? `        ${topLinkHtml}` : '',
+    `        <a class="lp-footer-link" href="/privacy">${escapeHtml(content.ui.privacyLinkLabel)}</a>`,
+    `        ${contactHtml}`,
+    `      </nav>`,
+    `      <p class="lp-footer-copy">${escapeHtml(content.footer.copyright)}</p>`,
+    `    </div>`,
     `  </div>`,
     `</footer>`,
   ].filter(Boolean).join('\n');
@@ -541,76 +620,79 @@ export function renderLpHtml(ctx: RenderPageContext): {
     slot: 'hero',
     consultFormUrl,
     label: content.cta.mainLabel,
+    mobileLabel: content.cta.mainLabelMobile,
     pendingLabel: content.cta.pendingLabel,
     ariaSuffix: content.cta.externalLinkAriaSuffix,
-    className: 'lp-btn lp-btn-primary lp-btn-full',
+    className: 'lp-btn lp-btn-primary',
+    iconSvg: SVG_ARROW_RIGHT,
   });
 
   const finalCtaBtn = renderCtaControl({
     slot: 'final',
     consultFormUrl,
     label: content.cta.mainLabel,
+    mobileLabel: content.cta.mainLabelMobile,
     pendingLabel: content.cta.pendingLabel,
     ariaSuffix: content.cta.externalLinkAriaSuffix,
-    className: 'lp-btn lp-btn-primary lp-btn-full',
+    className: 'lp-btn lp-btn-light',
+    iconSvg: SVG_ARROW_RIGHT,
   });
 
   const catchHtml = content.hero.catchLines
     .map((line) => `<span class="lp-hero-catch-line">${escapeHtml(line)}</span>`)
     .join('');
 
-  const subCopyHtml = content.hero.subCopyLines
-    .map((line) => `<p class="lp-hero-sub-line">${escapeHtml(line)}</p>`)
-    .join('');
-
-  const badgesHtml = content.hero.badges
-    .map((badge) => `<li class="lp-badge-item">${renderRichText(badge)}</li>`)
-    .join('');
-
   const checklistHtml = content.empathy.checklist
-    .map((item) => `<li class="lp-check-item">${renderRichText(item)}</li>`)
-    .join('');
+    .map((item) => `<li class="lp-hairline-item">${renderRichText(item)}</li>`)
+    .join('\n');
 
   const keepItemsHtml = content.solution.keepItems
-    .map((item) => `<li>${escapeHtml(item)}</li>`)
-    .join('');
+    .map((item) => `<li class="lp-hairline-item">${escapeHtml(item)}</li>`)
+    .join('\n');
 
   const needItemsHtml = content.solution.needItems
-    .map((item) => `<li>${renderRichText(item)}</li>`)
-    .join('');
+    .map((item) => `<li class="lp-hairline-item">${renderRichText(item)}</li>`)
+    .join('\n');
 
-  const renderSteps = (steps: LpContent['howTo']['customerSteps']) =>
-    steps
-      .map(
-        (step) => [
-          `<li class="lp-step-card">`,
-          `  <span class="lp-step-num">${escapeHtml(content.ui.stepPrefix)} ${escapeHtml(step.number)}</span>`,
-          `  <h4 class="lp-step-title">${escapeHtml(step.title)}</h4>`,
-          `  <p class="lp-step-body">${escapeHtml(step.body)}</p>`,
-          `</li>`,
-        ].join('\n'),
-      )
-      .join('\n');
+  const defaultStepIdx = Math.min(
+    Math.max(0, content.howTo.defaultActiveIndex),
+    Math.max(0, content.howTo.steps.length - 1),
+  );
+
+  const flowStepsHtml = content.howTo.steps
+    .map((step, index) => {
+      const isActive = index === defaultStepIdx;
+      const activeClass = isActive ? ' is-active' : '';
+      return [
+        `<div class="lp-flow-step${activeClass}" data-flow-step="${index}">`,
+        `  <button type="button" class="lp-flow-step-trigger" id="lp-flow-tab-${index}" role="tab" aria-selected="${isActive ? 'true' : 'false'}" aria-controls="lp-flow-panel-${index}" data-flow-step-trigger="${index}" data-flow-caption="${escapeHtml(step.screen.stageCaption)}">`,
+        `    <span class="lp-flow-step-num">${escapeHtml(step.number)}</span>`,
+        `    <span class="lp-flow-step-title">${escapeHtml(step.title)}</span>`,
+        `  </button>`,
+        `  <p class="lp-flow-step-body">${escapeHtml(step.body)}</p>`,
+        `</div>`,
+      ].join('\n');
+    })
+    .join('\n');
 
   const safetyItemsHtml = content.safety.items
     .map(
       (item) => [
-        `<article class="lp-feature-card">`,
-        `  <span class="lp-feature-num" aria-hidden="true">${escapeHtml(item.number)}</span>`,
-        `  <h3 class="lp-feature-title">${escapeHtml(item.title)}</h3>`,
-        `  <p class="lp-feature-body">${escapeHtml(item.body)}</p>`,
+        `<article class="lp-safety-item">`,
+        `  <h3 class="lp-item-title">${escapeHtml(item.title)}</h3>`,
+        `  <p class="lp-item-body">${escapeHtml(item.body)}</p>`,
         `</article>`,
       ].join('\n'),
     )
     .join('\n');
 
   const goodItemsHtml = content.fit.goodItems
-    .map((item) => `<li>${escapeHtml(item)}</li>`)
-    .join('');
+    .map((item) => `<li class="lp-hairline-item">${escapeHtml(item)}</li>`)
+    .join('\n');
 
   const notGoodItemsHtml = content.fit.notGoodItems
-    .map((item) => `<li>${escapeHtml(item)}</li>`)
-    .join('');
+    .map((item) => `<li class="lp-hairline-item">${escapeHtml(item)}</li>`)
+    .join('\n');
 
   const monitorDetailsHtml = content.monitor.details
     .map(
@@ -624,12 +706,12 @@ export function renderLpHtml(ctx: RenderPageContext): {
     .join('\n');
 
   const monitorRequestsHtml = content.monitor.requests
-    .map((req) => `<li>${renderRichText(req)}</li>`)
-    .join('');
+    .map((req) => `<li class="lp-ordered-item">${renderRichText(req)}</li>`)
+    .join('\n');
 
   const monitorFlowHtml = content.monitor.flowSteps
-    .map((step) => `<li>${escapeHtml(step)}</li>`)
-    .join('');
+    .map((step) => `<li class="lp-ordered-item">${renderRichText(step)}</li>`)
+    .join('\n');
 
   const faqItemsHtml = content.faq.items
     .map(
@@ -638,6 +720,7 @@ export function renderLpHtml(ctx: RenderPageContext): {
         `  <summary class="lp-faq-question">`,
         `    <span class="lp-faq-q-mark" aria-hidden="true">${escapeHtml(content.ui.faqQPrefix)}</span>`,
         `    <span class="lp-faq-q-text">${escapeHtml(item.question)}</span>`,
+        `    <span class="lp-faq-toggle-icon" aria-hidden="true"></span>`,
         `  </summary>`,
         `  <div class="lp-faq-answer">`,
         `    <span class="lp-faq-a-mark" aria-hidden="true">${escapeHtml(content.ui.faqAPrefix)}</span>`,
@@ -646,6 +729,10 @@ export function renderLpHtml(ctx: RenderPageContext): {
         `</details>`,
       ].join('\n'),
     )
+    .join('\n');
+
+  const finalLeadHtml = content.finalCta.leadLines
+    .map((line) => `<p class="lp-final-lead-line">${escapeHtml(line)}</p>`)
     .join('\n');
 
   const pendingHintHtml = consultFormUrl
@@ -666,126 +753,164 @@ export function renderLpHtml(ctx: RenderPageContext): {
     }),
     '<body>',
     `  <a class="lp-skip-link" href="#main-content">${escapeHtml(content.ui.skipToMain)}</a>`,
-    renderHeader(content, consultFormUrl),
+    renderHeader(content, consultFormUrl, 'overlay'),
     '  <main id="main-content">',
-    '    <section class="lp-section lp-hero" id="top">',
-    '      <div class="lp-container">',
-    `        <h1 class="lp-hero-title">${catchHtml}</h1>`,
-    `        <div class="lp-hero-sub">${subCopyHtml}</div>`,
-    `        <ul class="lp-badge-list">${badgesHtml}</ul>`,
-    '        <div class="lp-cta-block">',
-    `          ${heroCta}`,
-    `          <p class="lp-cta-note">${escapeHtml(content.hero.ctaNote)}</p>`,
-    pendingHintHtml,
-    '        </div>',
-    renderDemoFrame(content, demoMedia),
+    '    <section class="lp-hero" id="top">',
+    '      <div class="lp-hero-canvas">',
+    `        <img class="lp-hero-photo" src="/lp/assets/hero-salon.jpg" alt="${escapeHtml(content.ui.heroImageAlt)}" width="1344" height="756" fetchpriority="high" decoding="async">`,
+    '        <div class="lp-hero-veil" aria-hidden="true"></div>',
     '      </div>',
-    '    </section>',
-    '',
-    '    <section class="lp-section lp-section-alt" id="empathy">',
-    '      <div class="lp-container">',
-    `        <p class="lp-eyebrow">${escapeHtml(content.empathy.eyebrow)}</p>`,
-    `        <h2 class="lp-section-title">${escapeHtml(content.empathy.heading)}</h2>`,
-    `        <ul class="lp-check-list">${checklistHtml}</ul>`,
-    `        <p class="lp-bridge-box">${renderRichText(content.empathy.bridge)}</p>`,
-    '      </div>',
-    '    </section>',
-    '',
-    '    <section class="lp-section" id="solution">',
-    '      <div class="lp-container">',
-    `        <p class="lp-eyebrow">${escapeHtml(content.solution.eyebrow)}</p>`,
-    `        <h2 class="lp-section-title">${escapeHtml(content.solution.heading)}</h2>`,
-    '        <div class="lp-two-col">',
-    '          <div class="lp-card lp-card-keep">',
-    `            <h3 class="lp-card-title">${escapeHtml(content.solution.keepTitle)}</h3>`,
-    `            <ul class="lp-bullet-list">${keepItemsHtml}</ul>`,
-    '          </div>',
-    '          <div class="lp-card lp-card-need">',
-    `            <h3 class="lp-card-title">${escapeHtml(content.solution.needTitle)}</h3>`,
-    `            <ul class="lp-bullet-list">${needItemsHtml}</ul>`,
+    '      <div class="lp-container lp-hero-content">',
+    '        <div class="lp-hero-copy">',
+    `          <h1 class="lp-hero-title">${catchHtml}</h1>`,
+    `          <p class="lp-hero-sub">${escapeHtml(content.hero.subCopy)}</p>`,
+    '          <div class="lp-cta-block">',
+    `            ${heroCta}`,
+    `            <p class="lp-cta-note">${escapeHtml(content.hero.ctaNote)}</p>`,
+    pendingHintHtml ? `            ${pendingHintHtml}` : '',
     '          </div>',
     '        </div>',
-    '      </div>',
-    '    </section>',
-    '',
-    '    <section class="lp-section lp-section-alt" id="how-to">',
-    '      <div class="lp-container">',
-    `        <p class="lp-eyebrow">${escapeHtml(content.howTo.eyebrow)}</p>`,
-    `        <h2 class="lp-section-title">${escapeHtml(content.howTo.heading)}</h2>`,
-    '        <div class="lp-role-block">',
-    `          <h3 class="lp-role-title lp-role-customer">${escapeHtml(content.howTo.customerTitle)}</h3>`,
-    `          <ol class="lp-step-list">${renderSteps(content.howTo.customerSteps)}</ol>`,
-    '        </div>',
-    '        <div class="lp-role-block">',
-    `          <h3 class="lp-role-title lp-role-staff">${escapeHtml(content.howTo.staffTitle)}</h3>`,
-    `          <ol class="lp-step-list">${renderSteps(content.howTo.staffSteps)}</ol>`,
+    '        <div class="lp-hero-visual">',
+    renderHeroRefillModule(content),
     '        </div>',
     '      </div>',
     '    </section>',
     '',
-    '    <section class="lp-section" id="safety">',
-    '      <div class="lp-container">',
-    `        <p class="lp-eyebrow">${escapeHtml(content.safety.eyebrow)}</p>`,
-    `        <h2 class="lp-section-title">${escapeHtml(content.safety.heading)}</h2>`,
-    `        <div class="lp-feature-grid">${safetyItemsHtml}</div>`,
+    '    <section class="lp-section lp-section-marble" id="empathy">',
+    '      <div class="lp-container lp-editorial-grid">',
+    '        <div class="lp-editorial-lead">',
+    `          <h2 class="lp-section-title">${escapeHtml(content.empathy.heading)}</h2>`,
+    '        </div>',
+    '        <div class="lp-editorial-body">',
+    '          <ul class="lp-hairline-list">',
+    checklistHtml,
+    '          </ul>',
+    `          <p class="lp-bridge-statement">${renderRichText(content.empathy.bridge)}</p>`,
+    '        </div>',
     '      </div>',
     '    </section>',
     '',
-    '    <section class="lp-section lp-section-alt" id="fit">',
+    '    <section class="lp-section lp-section-pearl" id="solution">',
     '      <div class="lp-container">',
-    `        <p class="lp-eyebrow">${escapeHtml(content.fit.eyebrow)}</p>`,
-    `        <h2 class="lp-section-title">${escapeHtml(content.fit.heading)}</h2>`,
-    '        <div class="lp-two-col">',
-    '          <div class="lp-card lp-card-good">',
-    `            <h3 class="lp-card-title">${escapeHtml(content.fit.goodTitle)}</h3>`,
-    `            <ul class="lp-bullet-list">${goodItemsHtml}</ul>`,
+    '        <div class="lp-section-intro">',
+    `          <h2 class="lp-section-title">${escapeHtml(content.solution.heading)}</h2>`,
+    `          <p class="lp-section-desc">${escapeHtml(content.solution.lead)}</p>`,
+    '        </div>',
+    '        <div class="lp-split-columns">',
+    '          <div class="lp-column-group">',
+    `            <h3 class="lp-column-heading">${escapeHtml(content.solution.keepTitle)}</h3>`,
+    '            <ul class="lp-hairline-list">',
+    keepItemsHtml,
+    '            </ul>',
     '          </div>',
-    '          <div class="lp-card lp-card-not-good">',
-    `            <h3 class="lp-card-title">${escapeHtml(content.fit.notGoodTitle)}</h3>`,
-    `            <ul class="lp-bullet-list">${notGoodItemsHtml}</ul>`,
+    '          <div class="lp-column-group">',
+    `            <h3 class="lp-column-heading">${escapeHtml(content.solution.needTitle)}</h3>`,
+    '            <ul class="lp-hairline-list">',
+    needItemsHtml,
+    '            </ul>',
+    '          </div>',
+    '        </div>',
+    '      </div>',
+    '    </section>',
+    '',
+    '    <section class="lp-section lp-section-flow" id="how-to">',
+    '      <div class="lp-flow-layout">',
+    '        <div class="lp-flow-copy">',
+    `          <h2 class="lp-section-title">${escapeHtml(content.howTo.heading)}</h2>`,
+    `          <div class="lp-flow-steps" role="tablist" aria-orientation="vertical" aria-label="${escapeHtml(content.ui.flowStepsAriaLabel)}">`,
+    flowStepsHtml,
+    '          </div>',
+    '        </div>',
+    renderFlowStage(content, demoMedia),
+    '      </div>',
+    '    </section>',
+    '',
+    '    <section class="lp-section lp-section-pearl" id="safety">',
+    '      <div class="lp-container">',
+    '        <div class="lp-section-intro">',
+    `          <h2 class="lp-section-title">${escapeHtml(content.safety.heading)}</h2>`,
+    '        </div>',
+    '        <div class="lp-safety-grid">',
+    safetyItemsHtml,
+    '        </div>',
+    '      </div>',
+    '    </section>',
+    '',
+    '    <section class="lp-section lp-section-marble" id="fit">',
+    '      <div class="lp-container">',
+    '        <div class="lp-section-intro">',
+    `          <h2 class="lp-section-title">${escapeHtml(content.fit.heading)}</h2>`,
+    '        </div>',
+    '        <div class="lp-split-columns">',
+    '          <div class="lp-column-group lp-column-good">',
+    `            <h3 class="lp-column-heading">${escapeHtml(content.fit.goodTitle)}</h3>`,
+    '            <ul class="lp-hairline-list">',
+    goodItemsHtml,
+    '            </ul>',
+    '          </div>',
+    '          <div class="lp-column-group lp-column-not-good">',
+    `            <h3 class="lp-column-heading">${escapeHtml(content.fit.notGoodTitle)}</h3>`,
+    '            <ul class="lp-hairline-list">',
+    notGoodItemsHtml,
+    '            </ul>',
     '          </div>',
     '        </div>',
     `        <p class="lp-fit-note">${escapeHtml(content.fit.note)}</p>`,
     '      </div>',
     '    </section>',
     '',
-    '    <section class="lp-section lp-section-monitor" id="monitor">',
+    '    <section class="lp-section lp-section-blush" id="monitor">',
     '      <div class="lp-container">',
-    `        <p class="lp-eyebrow">${escapeHtml(content.monitor.eyebrow)}</p>`,
-    `        <h2 class="lp-section-title">${renderRichText(content.monitor.heading)}</h2>`,
-    '        <div class="lp-card lp-monitor-card">',
-    `          <h3 class="lp-card-title">${escapeHtml(content.monitor.detailsTitle)}</h3>`,
-    `          <dl class="lp-dl">${monitorDetailsHtml}</dl>`,
+    '        <div class="lp-section-intro">',
+    '          <h2 class="lp-section-title">',
+    `            <span class="lp-title-line">${escapeHtml(content.monitor.headingLine1)}</span>`,
+    `            <span class="lp-title-line">${renderRichText(content.monitor.headingLine2)}</span>`,
+    '          </h2>',
     '        </div>',
-    '        <div class="lp-two-col">',
-    '          <div class="lp-card">',
-    `            <h3 class="lp-card-title">${escapeHtml(content.monitor.requestsTitle)}</h3>`,
-    `            <ol class="lp-num-list">${monitorRequestsHtml}</ol>`,
+    '        <div class="lp-monitor-summary">',
+    `          <h3 class="lp-column-heading">${escapeHtml(content.monitor.detailsTitle)}</h3>`,
+    '          <dl class="lp-dl">',
+    monitorDetailsHtml,
+    '          </dl>',
+    '        </div>',
+    '        <div class="lp-split-columns lp-monitor-columns">',
+    '          <div class="lp-column-group">',
+    `            <h3 class="lp-column-heading">${escapeHtml(content.monitor.requestsTitle)}</h3>`,
+    '            <ol class="lp-ordered-list">',
+    monitorRequestsHtml,
+    '            </ol>',
     '          </div>',
-    '          <div class="lp-card">',
-    `            <h3 class="lp-card-title">${escapeHtml(content.monitor.flowTitle)}</h3>`,
-    `            <ol class="lp-num-list">${monitorFlowHtml}</ol>`,
+    '          <div class="lp-column-group">',
+    `            <h3 class="lp-column-heading">${escapeHtml(content.monitor.flowTitle)}</h3>`,
+    '            <ol class="lp-ordered-list">',
+    monitorFlowHtml,
+    '            </ol>',
     '          </div>',
     '        </div>',
     '      </div>',
     '    </section>',
     '',
-    '    <section class="lp-section lp-section-alt" id="faq">',
-    '      <div class="lp-container">',
-    `        <p class="lp-eyebrow">${escapeHtml(content.faq.eyebrow)}</p>`,
-    `        <h2 class="lp-section-title">${escapeHtml(content.faq.heading)}</h2>`,
-    `        <div class="lp-faq-list" aria-label="${escapeHtml(content.ui.faqListAriaLabel)}">${faqItemsHtml}</div>`,
+    '    <section class="lp-section lp-section-pearl" id="faq">',
+    '      <div class="lp-container lp-faq-layout">',
+    '        <div class="lp-faq-intro">',
+    `          <h2 class="lp-section-title">${escapeHtml(content.faq.heading)}</h2>`,
+    '        </div>',
+    `        <div class="lp-faq-list" aria-label="${escapeHtml(content.ui.faqListAriaLabel)}">`,
+    faqItemsHtml,
+    '        </div>',
     '      </div>',
     '    </section>',
     '',
-    '    <section class="lp-section lp-section-cta" id="consult">',
-    '      <div class="lp-container">',
+    '    <section class="lp-section lp-section-final" id="consult">',
+    '      <div class="lp-container lp-final-inner">',
     `        <h2 class="lp-final-title">${escapeHtml(content.finalCta.heading)}</h2>`,
-    `        <p class="lp-final-lead">${escapeHtml(content.finalCta.lead)}</p>`,
-    '        <div class="lp-cta-block">',
+    '        <div class="lp-final-lead">',
+    finalLeadHtml,
+    '        </div>',
+    '        <div class="lp-cta-block lp-cta-block-final">',
     `          ${finalCtaBtn}`,
-    `          <p class="lp-cta-note">${escapeHtml(content.finalCta.ctaNote)}</p>`,
-    pendingHintHtml,
+    `          <p class="lp-cta-note lp-cta-note-final">${escapeHtml(content.finalCta.ctaNote)}</p>`,
+    pendingHintHtml ? `          ${pendingHintHtml}` : '',
     '        </div>',
     '      </div>',
     '    </section>',
@@ -832,12 +957,12 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
         }
       }
       if (section.bullets) {
-        const items = section.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('');
-        parts.push(`  <ul class="lp-bullet-list">${items}</ul>`);
+        const items = section.bullets.map((b) => `<li class="lp-hairline-item">${escapeHtml(b)}</li>`).join('');
+        parts.push(`  <ul class="lp-hairline-list">${items}</ul>`);
       }
       if (section.includeContactAction) {
         const actionHtml = contact.kind === 'email'
-          ? `<p class="lp-privacy-contact">${escapeHtml(content.privacy.contactMailPrefix)}<a href="${escapeHtml(contact.href)}" data-contact-link="email">${escapeHtml(contact.email)}</a></p>`
+          ? `<p class="lp-privacy-contact">${escapeHtml(content.privacy.contactMailPrefix)}<a class="lp-inline-link" href="${escapeHtml(contact.href)}" data-contact-link="email">${escapeHtml(contact.email)}</a></p>`
           : `<p class="lp-privacy-contact">${renderContactLink(content, contact, 'lp-inline-link', content.privacy.contactActionLabel)}</p>`;
         parts.push(`  ${actionHtml}`);
       }
@@ -860,11 +985,10 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
     }),
     '<body>',
     `  <a class="lp-skip-link" href="#main-content">${escapeHtml(content.ui.skipToMain)}</a>`,
-    renderHeader(content, consultFormUrl),
+    renderHeader(content, consultFormUrl, 'solid'),
     '  <main id="main-content" class="lp-privacy-main">',
     '    <div class="lp-container">',
     '      <article class="lp-privacy-article">',
-    `        <p class="lp-eyebrow">${escapeHtml(content.privacy.eyebrow)}</p>`,
     `        <h1 class="lp-privacy-title">${escapeHtml(content.privacy.heading)}</h1>`,
     `        <p class="lp-privacy-lead">${escapeHtml(content.privacy.lead)}</p>`,
     '        <div class="lp-privacy-meta">',
@@ -877,7 +1001,7 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
     '        </div>',
     sectionsHtml,
     '        <div class="lp-privacy-back">',
-    `          <a class="lp-btn lp-btn-secondary" href="/">${escapeHtml(content.ui.backToTopLabel)}</a>`,
+    `          <a class="lp-btn lp-btn-outline" href="/">${escapeHtml(content.ui.backToTopLabel)}</a>`,
     '        </div>',
     '      </article>',
     '    </div>',

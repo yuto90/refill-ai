@@ -15,25 +15,39 @@ export interface DemoMediaConfig {
   caption: string;
 }
 
-export interface DemoMockCard {
-  badge: string;
-  screenTitle: string;
-  subTitle: string;
-  messageTitle: string;
-  messageLines: readonly string[];
-  primaryAction: string;
-  secondaryAction?: string;
-  statusNote: string;
+export interface HeroTimelineSlot {
+  time: string;
+  status?: string;
+  active?: boolean;
 }
 
-export interface StepItem {
+export interface HeroRefillModule {
+  ariaLabel: string;
+  timeline: readonly HeroTimelineSlot[];
+  sourceLabel: string;
+  customerName: string;
+  menuDetail: string;
+  approveLabel: string;
+  passLabel: string;
+}
+
+export interface FlowStepScreen {
+  appHeader: string;
+  screenTitle: string;
+  rows: readonly string[];
+  primaryAction: string;
+  secondaryAction?: string;
+  stageCaption: string;
+}
+
+export interface FlowStepItem {
   number: string;
   title: string;
   body: string;
+  screen: FlowStepScreen;
 }
 
 export interface FeatureItem {
-  number: string;
   title: string;
   body: string;
 }
@@ -58,8 +72,9 @@ export interface PrivacySection {
 export interface LpContent {
   brand: {
     name: string;
-    englishName: string;
-    fullName: string;
+    slug: string;
+    publicDomain: string;
+    publicUrl: string;
     tagline: string;
   };
   seo: {
@@ -78,7 +93,9 @@ export interface LpContent {
   cta: {
     defaultConsultFormUrl: string;
     headerLabel: string;
+    headerLabelMobile: string;
     mainLabel: string;
+    mainLabelMobile: string;
     pendingLabel: string;
     pendingNote: string;
     externalLinkAriaSuffix: string;
@@ -87,7 +104,9 @@ export interface LpContent {
     skipToMain: string;
     headerNavAriaLabel: string;
     footerNavAriaLabel: string;
-    heroDemoAriaLabel: string;
+    heroImageAlt: string;
+    flowStepsAriaLabel: string;
+    flowStageAriaLabel: string;
     demoZoomLabel: string;
     demoZoomCloseLabel: string;
     demoDialogTitle: string;
@@ -96,52 +115,39 @@ export interface LpContent {
     privacyLinkLabel: string;
     contactLinkLabel: string;
     contactPendingLabel: string;
-    stepPrefix: string;
     faqQPrefix: string;
     faqAPrefix: string;
   };
   hero: {
     catchLines: readonly string[];
-    subCopyLines: readonly string[];
-    badges: readonly RichText[];
+    subCopy: string;
     ctaNote: string;
+    refillModule: HeroRefillModule;
     demoMedia: DemoMediaConfig;
-    demoMock: {
-      eyebrow: string;
-      caption: string;
-      customerCard: DemoMockCard;
-      staffCard: DemoMockCard;
-    };
   };
   empathy: {
-    eyebrow: string;
     heading: string;
     checklist: readonly RichText[];
     bridge: RichText;
   };
   solution: {
-    eyebrow: string;
     heading: string;
+    lead: string;
     keepTitle: string;
     keepItems: readonly string[];
     needTitle: string;
     needItems: readonly RichText[];
   };
   howTo: {
-    eyebrow: string;
     heading: string;
-    customerTitle: string;
-    customerSteps: readonly StepItem[];
-    staffTitle: string;
-    staffSteps: readonly StepItem[];
+    defaultActiveIndex: number;
+    steps: readonly FlowStepItem[];
   };
   safety: {
-    eyebrow: string;
     heading: string;
     items: readonly FeatureItem[];
   };
   fit: {
-    eyebrow: string;
     heading: string;
     goodTitle: string;
     goodItems: readonly string[];
@@ -150,32 +156,32 @@ export interface LpContent {
     note: string;
   };
   monitor: {
-    eyebrow: string;
-    heading: RichText;
+    headingLine1: string;
+    headingLine2: RichText;
     detailsTitle: string;
     details: readonly MonitorDetailItem[];
     requestsTitle: string;
     requests: readonly RichText[];
     flowTitle: string;
-    flowSteps: readonly string[];
+    flowSteps: readonly RichText[];
   };
   faq: {
-    eyebrow: string;
     heading: string;
     items: readonly FaqItem[];
   };
   finalCta: {
     heading: string;
-    lead: string;
+    leadLines: readonly string[];
     ctaNote: string;
   };
   footer: {
     serviceName: string;
+    serviceSlug: string;
+    publicUrl: string;
     subText: string;
     copyright: string;
   };
   privacy: {
-    eyebrow: string;
     heading: string;
     lead: string;
     effectiveDateLabel: string;
@@ -194,20 +200,21 @@ export interface LpContent {
 export const DEFAULT_LP_CONTENT: LpContent = {
   brand: {
     name: 'アキウメ',
-    englishName: 'AkiUme',
-    fullName: 'アキウメ（AkiUme）',
-    tagline: '公式LINEに後付けできるキャンセル枠自動補充ツール',
+    slug: 'akiume',
+    publicDomain: 'akiume.sagaraka.jp',
+    publicUrl: 'https://akiume.sagaraka.jp',
+    tagline: '公式LINEに後付けできる美容室向けキャンセル枠自動補充ツール',
   },
   seo: {
-    lpTitle: 'アキウメ（AkiUme）｜URLを1つ置くだけで公式LINEからキャンセル枠を自動補充',
+    lpTitle: 'アキウメ｜URLを1つ置くだけで公式LINEから美容室のキャンセル枠を自動補充',
     lpDescription:
-      'ホットペッパーも紙の台帳も、Lステップや普段の1対1チャットも一切変えずに導入可能。URLを1つ置くだけで、今の公式LINEから自動でキャンセル枠を埋め戻す後付けツール「アキウメ（AkiUme）」。先着3店舗・3か月無料モニター募集中。',
-    privacyTitle: 'プライバシーポリシー｜アキウメ（AkiUme）',
+      'URLを1つ置くだけで、今の公式LINEからカット・カラーの空き枠を自動で埋め戻す美容室向け後付けツール「アキウメ」。ホットペッパー・サロンボードやLステップと100%共存。都内美容室・先着3店舗限定で3か月無料モニター募集中。',
+    privacyTitle: 'プライバシーポリシー｜アキウメ',
     privacyDescription:
-      'アキウメ（AkiUme）における個人情報の取り扱い方針（プライバシーポリシー）をご案内します。',
-    siteName: 'アキウメ（AkiUme）',
+      'アキウメにおける個人情報の取り扱い方針（プライバシーポリシー）をご案内します。',
+    siteName: 'アキウメ',
     ogImagePath: '/lp/assets/og-image.png',
-    ogImageAlt: 'アキウメ（AkiUme）｜URLを1つ置くだけで公式LINEからキャンセル枠を自動補充',
+    ogImageAlt: 'アキウメ｜URLを1つ置くだけで公式LINEから美容室のキャンセル枠を自動補充',
     ogImageWidth: 1200,
     ogImageHeight: 630,
     faviconPath: '/lp/assets/favicon.svg',
@@ -217,7 +224,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     // 外部相談フォーム（Google フォーム／Tally）を作成したら、ここか環境変数 LP_CONSULT_FORM_URL に設定します。
     defaultConsultFormUrl: '',
     headerLabel: '無料モニター相談',
-    mainLabel: '先着3店舗｜3か月無料モニターに相談する',
+    headerLabelMobile: '相談',
+    mainLabel: '先着3店舗・3か月無料モニターに相談する',
+    mainLabelMobile: '3か月無料モニターに相談',
     pendingLabel: '相談フォーム準備中',
     pendingNote: '相談フォームの公開準備を進めています。公開までしばらくお待ちください。',
     externalLinkAriaSuffix: '（新しいタブで開く）',
@@ -226,196 +235,177 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     skipToMain: '本文へ移動',
     headerNavAriaLabel: 'メインナビゲーション',
     footerNavAriaLabel: 'フッターナビゲーション',
-    heroDemoAriaLabel: 'アキウメの操作イメージ',
-    demoZoomLabel: '画面イメージを拡大する',
+    heroImageAlt: '白大理石と丸いLEDミラーのある明るい美容室空間',
+    flowStepsAriaLabel: '30秒で完結する3ステップ',
+    flowStageAriaLabel: 'アキウメの操作画面プレビュー',
+    demoZoomLabel: '画面を拡大して見る',
     demoZoomCloseLabel: '閉じる',
-    demoDialogTitle: 'アキウメ（AkiUme）画面イメージ',
+    demoDialogTitle: 'アキウメ 操作デモ',
     faqListAriaLabel: 'よくある質問一覧',
-    backToTopLabel: 'アキウメ（AkiUme）紹介ページへ戻る',
+    backToTopLabel: 'アキウメ紹介ページへ戻る',
     privacyLinkLabel: 'プライバシーポリシー',
     contactLinkLabel: 'お問い合わせ',
     contactPendingLabel: 'お問い合わせ（準備中）',
-    stepPrefix: 'STEP',
     faqQPrefix: 'Q.',
     faqAPrefix: 'A.',
   },
   hero: {
     catchLines: [
-      '急なキャンセル、泣き寝入りしていませんか？',
-      'URLを1つ置くだけで、今の公式LINEから自動で空き枠を埋め戻す。',
+      '急なキャンセル、',
+      '泣き寝入りしていませんか？',
     ],
-    subCopyLines: [
-      'ホットペッパーも紙の台帳も、Lステップや普段の1対1チャットも一切変えずに導入できます。',
-      'キャンセルが出たときだけスマホから募集を開始し、希望日登録中のお客さまへ少人数ずつ自動でLINE通知。',
-      'お店が「OK」を押した1名だけ確定するから、二重予約の心配もありません。',
-    ],
-    badges: [
-      [{ text: 'Lステップ・エルメ・手動チャットと ' }, { text: '100%共存', strong: true }],
-      [{ text: '既存の予約台帳は ' }, { text: '一切変更なし', strong: true }],
-      [{ text: '合わなければ ' }, { text: 'URLを消すだけで元通り', strong: true }],
-    ],
-    ctaNote: '入力1分の簡易フォーム／初期設定はすべて代行／自動課金なし',
+    subCopy: 'URLを1つ置くだけで、今の公式LINEからカット・カラーの空き枠を自動で埋め戻す。',
+    ctaNote: 'ホットペッパー・Lステップと100%共存 ／ 合わなければURLを消すだけ',
+    refillModule: {
+      ariaLabel: '空き枠自動補充とスタッフ承認のライブプレビュー',
+      timeline: [
+        { time: '14:00' },
+        { time: '15:00', status: '空き枠 → 補充完了', active: true },
+        { time: '16:00' },
+      ],
+      sourceLabel: '公式LINE 応募',
+      customerName: '山田 花子 様（再来）',
+      menuDetail: 'カット＋カラー（90分）・本日 15:00〜',
+      approveLabel: 'OK・確定',
+      passLabel: '見送り',
+    },
     demoMedia: {
       // 動画や GIF に差し替える場合は mode を 'video' または 'gif'、src を '/lp/assets/demo.mp4' 等へ変更します。
       mode: 'mock',
       src: '',
-      alt: 'アキウメ（AkiUme）のお客さま画面とスタッフ画面の操作デモ',
-      caption: '左：お客さまのLINE通知〜応募画面 ／ 右：スタッフの「OK／見送り」確認画面',
-    },
-    demoMock: {
-      eyebrow: 'スマホ操作イメージ（お客さま側 ／ スタッフ側）',
-      caption: '左：お客さまのLINE通知〜1タップ応募画面 ／ 右：スタッフの「OK／見送り」確認画面',
-      customerCard: {
-        badge: 'お客さま画面',
-        screenTitle: '公式LINE 通知',
-        subTitle: '空き枠のご案内',
-        messageTitle: '本日 14:00〜（60分）に空きが出ました',
-        messageLines: [
-          '希望日：本日（12/20）',
-          'メニュー：カット＋カラー',
-          '1タップで応募・お店確認後に確定',
-        ],
-        primaryAction: 'この枠に応募する',
-        statusNote: '少人数ずつ案内するため迷惑配信になりません',
-      },
-      staffCard: {
-        badge: 'スタッフ画面',
-        screenTitle: '応募の確認',
-        subTitle: 'スタッフ承認制',
-        messageTitle: '田中 花子さま（再来）から応募がありました',
-        messageLines: [
-          '対象枠：本日 14:00〜（60分）',
-          '希望：カット＋カラー',
-          'OKを押した1名だけ予約確定',
-        ],
-        primaryAction: 'OK（確定）',
-        secondaryAction: '見送り',
-        statusNote: '30分無反応・見送り時は自動で次の方へ繰り上げ',
-      },
+      alt: 'アキウメのお客さま画面とスタッフ承認画面の操作デモ',
+      caption: '15:00〜16:30 承認待ち → 1タップで確定',
     },
   },
   empathy: {
-    eyebrow: 'こんな「もったいない」起きていませんか？',
-    heading: 'せっかく予約が埋まっていたのに、当日のキャンセルで売上が消えていく。',
+    heading: 'せっかく埋まっていた予約が、当日のキャンセルでそのまま消えていく。',
     checklist: [
-      [{ text: '前日・当日のキャンセルで、数千円〜数万円の枠がぽっかり空いてしまう' }],
+      [{ text: '前日・当日のキャンセルで、カットやカラーの1〜2時間枠がぽっかり空いてしまう' }],
       [
-        { text: '公式LINEで一斉配信したいけど、' },
+        { text: '公式LINEで一斉配信したいけれど、' },
         { text: 'ブロックや配信通数の消費が怖くて送れない', strong: true },
       ],
-      [{ text: 'インスタのストーリー投稿や常連さんへの個別連絡は、接客・施術の合間に手が回らない' }],
-      [{ text: 'かといって、今の予約システムやLステップを丸ごと入れ替えるのは現実的じゃない' }],
+      [{ text: 'インスタのストーリー投稿や常連さまへの個別連絡は、施術の合間に手が回らない' }],
+      [{ text: 'かといって、今のホットペッパーやサロンボード、Lステップを入れ替えるのは現実的じゃない' }],
     ],
     bridge: [
       { text: '必要なのは「新しい予約システム」ではなく、' },
-      { text: '今ある公式LINEにポンと足せるキャンセル枠専用の仕組み', strong: true },
+      { text: '今の公式LINEにポンと足せるキャンセル枠専用の仕組み', strong: true },
       { text: 'だけです。' },
     ],
   },
   solution: {
-    eyebrow: 'アキウメの立ち位置',
-    heading: '普段の運用は何も変えない。「キャンセル枠を埋める」一点だけの後付けツール、アキウメ。',
+    heading: '今のサロン運用は、何ひとつ変えない。',
+    lead: '「キャンセル枠を埋める」一点だけに特化した、公式LINEの後付けツールです。',
     keepTitle: '一切変えなくていいもの',
     keepItems: [
-      '予約台帳（ホットペッパー、minimo、ビューティーメリット、食べログ、紙の手帳など）',
+      '予約台帳（ホットペッパービューティー／サロンボード、minimo、ビューティーメリット、紙の予約帳など）',
       '公式LINEの既存ツール（Lステップ、エルメ、自動応答、普段の1対1チャット）',
       '今のリッチメニューや友だちリスト',
     ],
     needTitle: '導入に必要なもの',
     needItems: [
       [
-        { text: 'リッチメニューの1枠・インスタ・店頭QRなどに ' },
+        { text: 'リッチメニューの1枠・Instagramプロフィール・店頭QRなどに ' },
         { text: '専用URLを1つ置くだけ', strong: true },
       ],
       [{ text: '公式LINEの通知権限（Webhookは一切使わないため、既存ツールと干渉しません）' }],
     ],
   },
   howTo: {
-    eyebrow: '使い方（お客さま側・お店側の3ステップ）',
     heading: '普段は放置。キャンセルが出たときだけ、スマホで30秒。',
-    customerTitle: 'お客さま側',
-    customerSteps: [
+    defaultActiveIndex: 1,
+    steps: [
       {
-        number: '1',
-        title: 'キャンセル待ちを登録',
-        body: 'リッチメニュー等のURLから希望日を選ぶだけ（初回のみ氏名・希望メニュー・新規/再来を入力。2回目以降は日付選択のみ。解除も同画面で完結）',
+        number: '01',
+        title: '希望日登録と自動通知',
+        body: 'お客さまはリッチメニュー等のURLから希望日を選ぶだけ（初回のみ氏名・希望メニュー・新規/再来を入力、2回目以降は日付選択のみ）。キャンセル枠が出たら、希望日が一致したお客さまへ少人数ずつ自動で公式LINE通知が届きます。',
+        screen: {
+          appHeader: 'アキウメ',
+          screenTitle: '空き枠のご案内',
+          rows: [
+            '本日 15:00〜（90分）に空きが出ました',
+            '希望メニュー：カット＋カラー',
+            '希望日登録中の方へ少人数ずつ通知',
+          ],
+          primaryAction: 'この枠に応募する',
+          stageCaption: '15:00〜16:30 空き枠発生 → 希望者へ自動通知',
+        },
       },
       {
-        number: '2',
-        title: '空きが出たらLINEで通知',
-        body: '希望日に一致したお客さまへ、お店の公式LINEから少人数ずつ通知が届きます',
+        number: '02',
+        title: 'スタッフが見て承認',
+        body: 'お客さまが1タップ応募すると、スタッフのLINEに氏名・希望メニュー（例：カット＋カラー 90分）・新規/再来が届きます。受けられるなら「OK・確定」、条件や時間枠が合わなければ「見送り」を押すだけ。見送りや30分無反応なら自動で次の方へ繰り上がります。',
+        screen: {
+          appHeader: 'アキウメ',
+          screenTitle: '新規応募の確認',
+          rows: [
+            '山田 花子 様（再来）',
+            'カット＋カラー（90分）',
+            '対象枠：本日 15:00〜',
+          ],
+          primaryAction: 'OK・確定',
+          secondaryAction: '見送り',
+          stageCaption: '15:00〜16:30 承認待ち → 1タップで確定',
+        },
       },
       {
-        number: '3',
-        title: '1タップで応募 → 確定通知',
-        body: '確認画面で応募し、お店がOKすると確定通知が届きます（他の方で決まった場合も「埋まりました」と1回だけ通知）',
-      },
-    ],
-    staffTitle: 'お店（スタッフ）側',
-    staffSteps: [
-      {
-        number: '1',
-        title: '空き枠を募集開始',
-        body: 'キャンセルが出たら普段の台帳でその枠を仮押さえし、スマホの管理画面で日時と枠長を選んで「募集開始」',
-      },
-      {
-        number: '2',
-        title: '応募をLINEで確認して「OK」or「見送り」',
-        body: '応募が来るとスタッフのLINEに氏名・希望メニュー・新規/再来が届きます。受けるなら「OK」、条件が合わなければ「見送り」をタップ',
-      },
-      {
-        number: '3',
-        title: '決まった1名だけ台帳に転記して完了',
-        body: '見送りや30分無反応なら自動で次の応募者へ繰り上げ。全員見送りなら次の少人数へ追加通知し、枠開始1時間前に自動で締め切ります',
+        number: '03',
+        title: '1名だけ確定・自動締切',
+        body: '「OK・確定」を押した1名だけに確定通知が届き、他の方へも自動で「埋まりました」と1回だけ案内。決まった1名だけ普段のサロンボードや台帳に転記すれば完了です（枠開始1時間前に自動締切）。',
+        screen: {
+          appHeader: 'アキウメ',
+          screenTitle: '予約枠が確定しました',
+          rows: [
+            '確定：山田 花子 様（再来）',
+            'カット＋カラー（90分）・本日 15:00〜',
+            '他の方へ「埋まりました」を自動案内済み',
+          ],
+          primaryAction: '確定通知を送信済み',
+          stageCaption: '15:00〜16:30 補充完了 → 台帳へ転記のみ',
+        },
       },
     ],
   },
   safety: {
-    eyebrow: '現場で安心して使える4つの仕組み',
-    heading: '現場の手間とリスクを増やさないための設計。',
+    heading: '施術中の手間も、二重予約のリスクも増やさない設計。',
     items: [
       {
-        number: '01',
         title: '勝手に予約が確定しない（スタッフ承認制）',
-        body: '応募者の氏名・希望メニュー・新規/再来を見てから「OK」を押した1名だけ確定します。対応できないメニューや時間帯のズレを防ぎ、30分反応がなければ自動で次の方へ繰り上がります。',
+        body: '応募者の氏名・希望メニュー・新規/再来を見てから「OK・確定」を押した1名だけ確定します。メニュー時間や担当スタイリストの空きと合わないミスマッチを防ぎます。',
       },
       {
-        number: '02',
         title: '一斉配信しないからブロックされにくい',
-        body: '「その日に空きが出たら行きたい」と登録した人にだけ、少人数ずつ通知します。無関係な友だちへの迷惑配信にならず、公式LINEの配信通数も最小限に抑えられます。',
+        body: '「その日に空きが出たら行きたい」と登録したお客さまにだけ少人数ずつ通知します。無関係な友だちへの迷惑配信にならず、公式LINEの配信通数も最小限で済みます。',
       },
       {
-        number: '03',
         title: 'Lステップ・エルメ・手動チャットと100%共存',
-        body: '公式LINEのWebhookを使わない構造のため、すでに組んでいるステップ配信やチャット運用を一切壊しません。',
+        body: '公式LINEのWebhookを使わない構造のため、すでに運用しているステップ配信や顧客との1対1チャットを一切壊しません。',
       },
       {
-        number: '04',
         title: '合わなければURLを消すだけで元通り',
-        body: '既存システムのデータ移行も、複雑な解約手続きもありません。試してみて合わなければリンクを外すだけで元の運用に戻せます。',
+        body: 'データ移行も複雑な解約手続きも不要です。試してみて合わなければリンクを外すだけで元の運用に戻せます。',
       },
     ],
   },
   fit: {
-    eyebrow: 'こんなお店に向いています（／正直に向かないお店）',
-    heading: '合うお店・合わないお店を正直にお伝えします。',
-    goodTitle: '相性がいいお店',
+    heading: '合うサロン・合わないサロンを正直にお伝えします。',
+    goodTitle: '相性がいい美容室',
     goodItems: [
-      '公式LINEにすでに友だちが100人以上いて、普段のやり取りに使っている',
-      '1枠あたりの単価が数千円〜数万円で、直前キャンセルの損失が大きい',
-      '予約制のお店全般（美容室、まつ毛・ネイルサロン、整体・ピラティス、パーソナルジム、完全予約制の飲食店、クリニックなど）',
+      '公式LINEにすでに友だちが100人以上いて、普段のリピーター連絡に使っている',
+      'カット・カラー・トリートメント等で1枠単価が数千円〜数万円あり、直前キャンセルの損失が大きい',
+      '少人数・個人経営〜中規模の美容室で、施術中にキャンセル埋め連絡へ手を割けない',
     ],
-    notGoodTitle: '正直にあまり向かないお店',
+    notGoodTitle: '正直にあまり向かないサロン',
     notGoodItems: [
       '公式LINEをまだ開設していない、または友だちがほとんどいない',
       'Instagramのストーリー投稿だけで毎回すぐに空き枠が埋まっている',
     ],
-    note: '※ 無理な営業はしません。「うちでも合いそうか？」の相談だけでも大歓迎です。',
+    note: '※ 美容室を優先してご案内していますが、まつ毛・ネイルサロン等の予約制サロンさまのご相談も歓迎しています。無理な営業は一切しません。',
   },
   monitor: {
-    eyebrow: '先着3店舗・3か月無料モニター募集',
-    heading: [
-      { text: 'まずは都内の先着3店舗限定。' },
+    headingLine1: '都内美容室・先着3店舗限定。',
+    headingLine2: [
       { text: '3か月無料＋初期設定まるごと代行', strong: true },
       { text: 'で試してみませんか？' },
     ],
@@ -426,7 +416,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
         value: [
           { text: '3か月間 ' },
           { text: '完全無料', strong: true },
-          { text: '（無料期間終了後の自動課金は一切なし・継続は任意）' },
+          { text: '（終了後の自動課金は一切なし・継続は任意）' },
         ],
       },
       {
@@ -439,7 +429,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
       },
       {
         label: '対象',
-        value: [{ text: '都内の予約制店舗さま（先着3店舗）' }],
+        value: [{ text: '都内の美容室さま（先着3店舗）' }],
       },
     ],
     requestsTitle: 'モニターにお願いしたいこと（2点だけ）',
@@ -447,20 +437,19 @@ export const DEFAULT_LP_CONTENT: LpContent = {
       [{ text: '導入後、月1回ほど簡単な使い心地のヒアリング（15分程度・オンラインまたはLINE）' }],
       [
         { text: '実際に埋まった件数・回復額などの導入事例へのご協力（' },
-        { text: '店名・個人名は匿名OK', strong: true },
+        { text: 'サロン名・個人名は匿名OK', strong: true },
         { text: '）' },
       ],
     ],
     flowTitle: '導入の流れ（最短当日〜3日）',
     flowSteps: [
-      '簡易フォームからご相談（1分で完了）',
-      'オンラインで15分ほど現状ヒアリング（公式LINEの運用状況を確認）',
-      'こちらで初期設定を代行 → URLを1つ置いてスタート',
+      [{ text: '簡易フォームからご相談', strong: true }, { text: '（1分で完了）' }],
+      [{ text: 'オンラインで15分ほど現状ヒアリング', strong: true }, { text: '（公式LINEの運用状況を確認）' }],
+      [{ text: 'こちらで初期設定を代行 → URLを1つ置いてスタート', strong: true }],
     ],
   },
   faq: {
-    eyebrow: 'よくある質問（FAQ）',
-    heading: '導入前によくいただくご質問',
+    heading: 'よくある質問',
     items: [
       {
         question: 'Lステップやエルメ、普段の1対1チャットを使っていても本当に大丈夫ですか？',
@@ -468,19 +457,24 @@ export const DEFAULT_LP_CONTENT: LpContent = {
           'はい、問題ありません。公式LINEのWebhookを一切使用しない仕組みのため、既存のツールやチャット運用と競合せずに併用できます。',
       },
       {
-        question: 'ホットペッパーなどの予約台帳と二重予約になりませんか？',
+        question: 'ホットペッパービューティー（サロンボード）と二重予約になりませんか？',
         answer:
-          '募集を開始する前に、普段の台帳でその枠を一度仮押さえしていただく運用です。また、お客さまの応募は自動で確定せず、スタッフが「OK」を押した1名だけ確定するため、二重予約を防げます。',
+          '募集を開始する前に、普段の台帳でその枠を一度仮押さえしていただく運用です。また、お客さまの応募は自動で確定せず、スタッフが「OK・確定」を押した1名だけ確定するため、二重予約を防げます。',
       },
       {
         question: '公式LINEの無料プラン（月200通）でも使えますか？',
         answer:
-          'はい、使えます。一斉配信ではなく希望日を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各店舗の公式LINEプラン枠を使用します）。',
+          'はい、使えます。一斉配信ではなく希望日を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各サロンの公式LINEプラン枠を使用します）。',
       },
       {
-        question: 'どんな業種でも導入できますか？',
+        question: 'カット＋カラーなど複数メニューや所要時間の違いにも対応できますか？',
         answer:
-          '美容サロンに限らず、整体・パーソナルジム・飲食店・クリニックなど、予約枠があるお店であれば業種を問わず利用できます。メニューはお店側で登録することも、お客さまに自由記入してもらうことも可能です。',
+          'はい。スタッフ側で空いた枠の時間（例：60分・90分など）を指定して募集でき、応募者の希望メニューを見てから「OK・確定」か「見送り」を選べるため、枠に収まるメニューだけを受けられます。',
+      },
+      {
+        question: '美容室以外のサロン（まつ毛・ネイル等）でも使えますか？',
+        answer:
+          'はい。現在は美容室向けに先行案内していますが、まつ毛・ネイルサロンや整体・ピラティスなど予約枠のある店舗であれば同じ仕組みで利用できます。',
       },
       {
         question: '試してみて合わなかったらすぐやめられますか？',
@@ -496,30 +490,34 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   },
   finalCta: {
     heading: '次のキャンセルから、アキウメで自動で埋め戻してみませんか？',
-    lead: '「うちの公式LINEでも本当に共存できる？」「どんな画面か少し見てみたい」といった段階でも大丈夫です。都内・先着3店舗限定で、初期設定まで丸ごとサポートします。',
+    leadLines: [
+      '「うちの公式LINEでも本当に共存できる？」「実際の画面を少し見てみたい」といった段階でも大丈夫です。',
+      '都内美容室・先着3店舗限定で、初期設定まで丸ごとサポートします。',
+    ],
     ctaNote: '入力1分の簡易フォーム／無理な営業なし／オンライン15分相談からOK',
   },
   footer: {
-    serviceName: 'アキウメ（AkiUme）',
-    subText: '公式LINEに後付けできるキャンセル枠自動補充ツール',
-    copyright: '© アキウメ（AkiUme）運営事務局',
+    serviceName: 'アキウメ',
+    serviceSlug: 'akiume',
+    publicUrl: 'https://akiume.sagaraka.jp',
+    subText: '公式LINEに後付けできる美容室向けキャンセル枠自動補充ツール',
+    copyright: '© アキウメ運営事務局',
   },
   privacy: {
-    eyebrow: 'PRIVACY POLICY',
     heading: 'プライバシーポリシー',
-    lead: 'アキウメ（AkiUme）運営事務局（以下「当事務局」といいます）は、本サービス「アキウメ（AkiUme）」および紹介ページにおいて取得する個人情報の保護を重要と考え、以下のとおりプライバシーポリシーを定めます。',
+    lead: 'アキウメ運営事務局（以下「当事務局」といいます）は、本サービス「アキウメ」および紹介ページ（akiume.sagaraka.jp）において取得する個人情報の保護を重要と考え、以下のとおりプライバシーポリシーを定めます。',
     effectiveDateLabel: '制定日',
     effectiveDate: '2026年12月13日',
     updatedDateLabel: '最終改定日',
-    updatedDate: '2026年12月13日',
+    updatedDate: '2026年12月14日',
     operatorLabel: '運営者',
-    operatorName: 'アキウメ（AkiUme）運営事務局',
+    operatorName: 'アキウメ運営事務局',
     operatorNote: '※ 本ポリシーはサービス正式公開に向けた仮表記を含みます。運営体制・法人情報等の変更に応じて随時更新します。',
     sections: [
       {
         heading: '1. 運営者',
         paragraphs: [
-          'アキウメ（AkiUme）運営事務局（仮表記）',
+          'アキウメ運営事務局（仮表記）',
         ],
       },
       {
@@ -528,7 +526,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
           '当事務局は、本サービスおよび導入相談の受付にあたり、以下の情報を取得することがあります。',
         ],
         bullets: [
-          '相談フォームの入力内容（外部フォームサービス経由：お名前、店舗名・屋号、業種、公式LINEの友だち数目安、ご利用中のLINEツール、ご連絡先、ご相談内容等）',
+          '相談フォームの入力内容（外部フォームサービス経由：お名前、サロン名・店舗名、業種、公式LINEの友だち数目安、ご利用中のLINEツール、ご連絡先、ご相談内容等）',
           'サービス利用時に店舗のお客さまから取得する情報（LINE ユーザー ID、表示名、氏名、希望メニュー、新規／再来区分、キャンセル待ち希望日等）',
           'アクセスログおよび技術情報（アクセス日時、閲覧ページ、IP アドレス、ユーザーエージェント等、システムの安定運用および不正利用防止に必要な範囲）',
         ],
