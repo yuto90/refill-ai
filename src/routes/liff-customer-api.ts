@@ -38,6 +38,11 @@ import {
   LineMessagingError,
   pushMessage as defaultPushMessage,
 } from '../services/line-messaging.js';
+import {
+  findOpenSlotsForDate,
+  findOpenSlotsForWaitlists,
+  type OpenSlotSummary,
+} from '../services/open-slot-finder.js';
 import { isStaffUser } from '../services/staff-auth.js';
 import type { StaffNotifier } from '../services/staff-notifier.js';
 
@@ -66,7 +71,7 @@ export type LiffCustomerApiRepository = Pick<
   | 'getApplication'
   | 'listApplicationsBySlot'
   | 'closeSlot'
->;
+> & Partial<Pick<FirestoreAdapter, 'listSlotsByDate' | 'listApplicationsByUser'>>;
 
 export interface SerializedPublicMenu {
   id: string;
@@ -92,6 +97,7 @@ export interface SerializedWaitlist {
   freeTextMenu?: string;
   status: 'waiting' | 'converted' | 'cancelled';
   createdAt?: string;
+  openSlots?: OpenSlotSummary[];
 }
 
 export interface SerializedCustomerSlot {
@@ -605,12 +611,30 @@ export function createLiffCustomerApi({
           )
         : null;
 
+      const openSlotsPerWaitlist = await findOpenSlotsForWaitlists({
+        store,
+        tenantId: auth.tenantId,
+        userId: auth.userId,
+        targets: waitlists.map((waitlist) => ({
+          ...(waitlist.targetDate !== undefined && { targetDate: waitlist.targetDate }),
+          ...(waitlist.menuId !== undefined && { menuId: waitlist.menuId }),
+          ...(waitlist.freeTextMenu !== undefined && { freeTextMenu: waitlist.freeTextMenu }),
+        })),
+        menus,
+        now: now(),
+        ...(leadMinutes !== undefined && { leadMinutes }),
+        logError,
+      });
+
       return jsonResponse(c, {
         tenantId: auth.tenantId,
         userId: auth.userId,
         isStaff: isStaffUser(auth.tenantId, auth.userId, env),
         profile: serializedProfile,
-        waitlists: waitlists.map((waitlist) => serializeWaitlist(waitlist, menuNameById)),
+        waitlists: waitlists.map((waitlist, index) => ({
+          ...serializeWaitlist(waitlist, menuNameById),
+          openSlots: openSlotsPerWaitlist[index] ?? [],
+        })),
       });
     } catch (error) {
       logSafeError('get_me', auth.tenantId, error);
@@ -730,7 +754,18 @@ export function createLiffCustomerApi({
         status: 'waiting',
         createdAt: currentTime.toISOString(),
       };
-      return jsonResponse(c, { waitlist }, 201);
+      const openSlots = await findOpenSlotsForDate({
+        store,
+        tenantId: auth.tenantId,
+        targetDate,
+        userId: auth.userId,
+        ...registerPayload,
+        menus: allMenus,
+        now: currentTime,
+        ...(leadMinutes !== undefined && { leadMinutes }),
+        logError,
+      });
+      return jsonResponse(c, { waitlist, openSlots }, 201);
     } catch (error) {
       logSafeError('post_waitlist', auth.tenantId, error);
       return jsonResponse(c, { error: 'internal_error' }, 500);

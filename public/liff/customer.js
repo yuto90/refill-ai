@@ -329,6 +329,73 @@ function buildDateSelector({ initialDate, bounds }) {
   };
 }
 
+function normalizeOpenSlots(rawSlots) {
+  if (!Array.isArray(rawSlots)) return [];
+  return rawSlots.filter((slot) => slot && typeof slot.slotId === 'string' && slot.slotId.trim().length > 0);
+}
+
+function buildApplyHref(slotId) {
+  return `?view=apply&slotId=${encodeURIComponent(slotId)}`;
+}
+
+function buildOpenSlotsGuidance(openSlots, { targetDate, navigate, compact = false } = {}) {
+  const validSlots = normalizeOpenSlots(openSlots);
+  if (validSlots.length === 0) return null;
+
+  const slotItems = validSlots.map((slot) => {
+    const slotId = slot.slotId.trim();
+    const durationMinutes = Number.isInteger(slot.durationMinutes) && slot.durationMinutes > 0
+      ? slot.durationMinutes
+      : 30;
+    const timeRange = formatSlotTimeRange(slot, durationMinutes);
+    const applyHref = buildApplyHref(slotId);
+
+    return el(
+      'div',
+      { className: 'open-slot-item', 'data-open-slot-id': slotId },
+      el(
+        'div',
+        { className: 'open-slot-meta' },
+        el('span', { className: 'open-slot-time', textContent: timeRange }),
+        el('span', { className: 'open-slot-duration', textContent: `${durationMinutes}分` }),
+      ),
+      el('a', {
+        className: 'btn btn-primary btn-sm btn-full open-slot-apply-btn',
+        href: applyHref,
+        textContent: 'この枠に応募する',
+        onClick: (e) => {
+          if (typeof navigate === 'function') {
+            e.preventDefault();
+            navigate({ mode: 'customer', view: 'apply', slotId });
+          }
+        },
+      }),
+    );
+  });
+
+  if (compact) {
+    return el(
+      'div',
+      { className: 'open-slots-panel', role: 'region', 'aria-label': 'この日に募集中の空き枠' },
+      el('p', { className: 'open-slots-heading', textContent: 'この日に募集中の空き枠があります' }),
+      el('div', { className: 'open-slots-list' }, ...slotItems),
+    );
+  }
+
+  return el(
+    'section',
+    { className: 'card open-slots-card', role: 'region', 'aria-label': 'この日に募集中の空き枠' },
+    el('h2', { className: 'card-title open-slots-title', textContent: 'この日に募集中の空き枠があります' }),
+    el('p', {
+      className: 'card-desc',
+      textContent: targetDate
+        ? `${formatDateJa(targetDate)} にすぐ応募できるキャンセル枠があります。`
+        : 'すぐ応募できるキャンセル枠があります。',
+    }),
+    el('div', { className: 'open-slots-list' }, ...slotItems),
+  );
+}
+
 function renderHeader(root, { title, subtitle }) {
   root.appendChild(
     el(
@@ -349,7 +416,7 @@ function renderHeader(root, { title, subtitle }) {
 }
 
 async function mountCustomerTabs(ctx, activeTab) {
-  const { root, api } = ctx;
+  const { root, api, navigate } = ctx;
   const [config, me] = await Promise.all([
     api.get('/config', { auth: false }),
     api.get('/me'),
@@ -363,6 +430,7 @@ async function mountCustomerTabs(ctx, activeTab) {
   let currentWaitlists = Array.isArray(me?.waitlists) ? me.waitlists : [];
   let editingProfile = false;
   let bannerState = null;
+  let recentRegistration = null;
 
   const refreshMe = async () => {
     const latest = await api.get('/me');
@@ -397,6 +465,7 @@ async function mountCustomerTabs(ctx, activeTab) {
         onClick: () => {
           currentTab = 'register';
           bannerState = null;
+          recentRegistration = null;
           editingProfile = false;
           if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
             history.replaceState(null, '', '?tab=register');
@@ -414,6 +483,7 @@ async function mountCustomerTabs(ctx, activeTab) {
           onClick: () => {
             currentTab = 'manage';
             bannerState = null;
+            recentRegistration = null;
             editingProfile = false;
             if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
               history.replaceState(null, '', '?tab=manage');
@@ -434,24 +504,32 @@ async function mountCustomerTabs(ctx, activeTab) {
     if (currentTab === 'register') {
       renderRegisterTab(main, {
         api,
+        navigate,
         activeMenus,
         storeHasMenus,
         currentProfile,
         editingProfile,
+        recentRegistration,
         setEditingProfile: (val) => {
           editingProfile = val;
+          if (val) recentRegistration = null;
           render();
         },
         setBanner: (next) => {
           bannerState = next;
+          recentRegistration = null;
           render();
         },
         onProfileSaved: (saved) => {
           currentProfile = saved;
           editingProfile = false;
         },
-        onWaitlistRegistered: async (targetDate) => {
+        onWaitlistRegistered: async (targetDate, registeredOpenSlots) => {
           await refreshMe();
+          const normalizedOpenSlots = normalizeOpenSlots(registeredOpenSlots);
+          recentRegistration = normalizedOpenSlots.length > 0
+            ? { targetDate, openSlots: normalizedOpenSlots }
+            : null;
           bannerState = {
             type: 'success',
             message: `${formatDateJa(targetDate)} のキャンセル待ちを登録しました。空きが出たら LINE でお知らせします。`,
@@ -461,6 +539,7 @@ async function mountCustomerTabs(ctx, activeTab) {
         onOpenManage: () => {
           currentTab = 'manage';
           bannerState = null;
+          recentRegistration = null;
           if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
             history.replaceState(null, '', '?tab=manage');
           }
@@ -470,6 +549,7 @@ async function mountCustomerTabs(ctx, activeTab) {
     } else {
       renderManageTab(main, {
         api,
+        navigate,
         activeMenus,
         storeHasMenus,
         currentProfile,
@@ -514,10 +594,12 @@ async function mountCustomerTabs(ctx, activeTab) {
 function renderRegisterTab(main, opts) {
   const {
     api,
+    navigate,
     activeMenus,
     storeHasMenus,
     currentProfile,
     editingProfile,
+    recentRegistration,
     setEditingProfile,
     setBanner,
     onProfileSaved,
@@ -588,8 +670,8 @@ function renderRegisterTab(main, opts) {
               onProfileSaved(savedProfile);
 
               if (isFirstTime && targetDate) {
-                await api.post('/waitlists', { targetDate });
-                await onWaitlistRegistered(targetDate);
+                const regRes = await api.post('/waitlists', { targetDate });
+                await onWaitlistRegistered(targetDate, regRes?.openSlots);
               } else {
                 setBanner({ type: 'success', message: 'プロフィールを保存しました。ご希望日を選択して登録できます。' });
               }
@@ -625,7 +707,17 @@ function renderRegisterTab(main, opts) {
     return;
   }
 
-  // Returning user with valid saved profile: show summary + quick date registration.
+  // Returning user with valid saved profile: show open slots card (if just registered), summary + quick date registration.
+  if (recentRegistration && recentRegistration.openSlots.length > 0) {
+    const openSlotsCard = buildOpenSlotsGuidance(recentRegistration.openSlots, {
+      targetDate: recentRegistration.targetDate,
+      navigate,
+    });
+    if (openSlotsCard) {
+      main.appendChild(openSlotsCard);
+    }
+  }
+
   main.appendChild(
     buildProfileSummaryCard(currentProfile, activeMenus, storeHasMenus, {
       title: 'ご登録プロフィール',
@@ -662,7 +754,7 @@ function renderRegisterTab(main, opts) {
                 setBanner({ type: 'info', message: `${formatDateJa(validated.targetDate)} はすでにキャンセル待ち登録済みです。` });
                 return;
               }
-              await onWaitlistRegistered(validated.targetDate);
+              await onWaitlistRegistered(validated.targetDate, res?.openSlots);
             } catch (err) {
               errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '登録に失敗しました。'));
             }
@@ -686,6 +778,7 @@ function renderRegisterTab(main, opts) {
 function renderManageTab(main, opts) {
   const {
     api,
+    navigate,
     activeMenus,
     storeHasMenus,
     currentProfile,
@@ -813,6 +906,12 @@ function renderManageTab(main, opts) {
       },
     });
 
+    const openSlotsPanel = buildOpenSlotsGuidance(entry.openSlots, {
+      targetDate: entry.targetDate,
+      navigate,
+      compact: true,
+    });
+
     listStack.appendChild(
       el(
         'article',
@@ -828,6 +927,7 @@ function renderManageTab(main, opts) {
           ),
           cancelTriggerBtn,
         ),
+        openSlotsPanel,
         errorSlot,
         confirmSlot,
       ),

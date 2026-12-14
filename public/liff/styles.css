@@ -607,6 +607,77 @@ body {
   font-size: 13px;
 }
 
+.open-slots-card {
+  border-color: #b7ebcb;
+  background: #f6fdf8;
+}
+
+.open-slots-title {
+  color: #0b5d2b;
+}
+
+.open-slots-panel {
+  background: var(--surface);
+  border: 1px solid #b7ebcb;
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.open-slots-heading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #0b5d2b;
+}
+
+.open-slots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.open-slot-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  border: 1px solid #cdeed9;
+}
+
+.open-slot-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.open-slot-time {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.open-slot-duration {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0b5d2b;
+  background: var(--surface);
+  border: 1px solid #b7ebcb;
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.open-slot-apply-btn {
+  min-height: 44px;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
