@@ -5,6 +5,7 @@ import { inspect } from 'node:util';
 
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
 import { createLiffCustomerApi } from '../dist/routes/liff-customer-api.js';
+import { findOpenSlotsForDate } from '../dist/services/open-slot-finder.js';
 
 const SHOP_A = 'shop-a';
 const SHOP_B = 'shop-b';
@@ -854,6 +855,12 @@ test('error logs and error responses never leak customerName, freeTextMenu, user
     async listApplicationsBySlot() {
       throw new Error(leakedErrorMessage);
     },
+    async listApplicationsByUser() {
+      throw new Error(leakedErrorMessage);
+    },
+    async listSlotsByDate() {
+      throw new Error(leakedErrorMessage);
+    },
     async closeSlot() {
       throw new Error(leakedErrorMessage);
     },
@@ -929,4 +936,398 @@ test('error logs and error responses never leak customerName, freeTextMenu, user
   for (const secret of [secretName, secretFreeText, secretUserId, secretToken]) {
     assert.equal(allApplyLogs.includes(secret), false, `Apply logs must not contain secret: ${secret}`);
   }
+});
+
+test('POST /waitlists and GET /me return eligible openSlots sorted by startAt without sending Push', async () => {
+  // 2026-12-14 10:00:00 JST
+  const nowDate = new Date('2026-12-14T01:00:00Z');
+  const h = createHarness({ nowDate });
+
+  await h.store.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await h.store.createMenu(SHOP_A, 'perm', { name: 'パーマ', durationMinutes: 90, active: true });
+
+  // Target date D1 = 2026-12-14 (JST)
+  // 1) Eligible open slot at 14:00 JST (90m >= 60m)
+  await h.store.createSlot(SHOP_A, 'slot-1400', {
+    startAt: new Date('2026-12-14T05:00:00Z'), // 14:00 JST
+    durationMinutes: 90,
+  });
+  // 2) Eligible open slot at 11:00 JST (exact 60m lead time boundary, 60m >= 60m)
+  await h.store.createSlot(SHOP_A, 'slot-1100-exact-lead', {
+    startAt: new Date('2026-12-14T02:00:00Z'), // 11:00 JST (now + 60m exactly)
+    durationMinutes: 60,
+  });
+  // 3) Excluded: 59m59s ahead (past lead time boundary)
+  await h.store.createSlot(SHOP_A, 'slot-1059-too-close', {
+    startAt: new Date('2026-12-14T01:59:59Z'), // 10:59:59 JST
+    durationMinutes: 60,
+  });
+  // 4) Excluded: shorter than menu duration (45m < 60m)
+  await h.store.createSlot(SHOP_A, 'slot-1200-too-short', {
+    startAt: new Date('2026-12-14T03:00:00Z'), // 12:00 JST
+    durationMinutes: 45,
+  });
+  // 5) Excluded: default duration (30m < 60m)
+  await h.store.createSlot(SHOP_A, 'slot-1230-default-30m', {
+    startAt: new Date('2026-12-14T03:30:00Z'), // 12:30 JST
+  });
+  // 6) Excluded: blocked slot
+  await h.store.createSlot(SHOP_A, 'slot-1300-blocked', {
+    startAt: new Date('2026-12-14T04:00:00Z'), // 13:00 JST
+    durationMinutes: 60,
+  });
+  await h.store.setSlotBlocked(SHOP_A, 'slot-1300-blocked', true);
+  // 7) Excluded: closed slot
+  await h.store.createSlot(SHOP_A, 'slot-1330-closed', {
+    startAt: new Date('2026-12-14T04:30:00Z'), // 13:30 JST
+    durationMinutes: 60,
+  });
+  await h.store.closeSlot(SHOP_A, { slotId: 'slot-1330-closed', reason: 'staff_cancelled' });
+  // 8) Excluded: reserved slot (approved another user's application)
+  await h.store.createSlot(SHOP_A, 'slot-1500-reserved', {
+    startAt: new Date('2026-12-14T06:00:00Z'), // 15:00 JST
+    durationMinutes: 60,
+  });
+  await h.store.submitApplication(SHOP_A, {
+    applicationId: 'app-reserved-other',
+    slotId: 'slot-1500-reserved',
+    userId: 'Uother-1',
+    customerName: '他顧客1',
+    visitType: 'returning',
+    menuId: 'cut',
+    menuName: 'カット',
+  });
+  await h.store.approveApplication(SHOP_A, {
+    slotId: 'slot-1500-reserved',
+    applicationId: 'app-reserved-other',
+  });
+  // 9) Included: open slot already notified via Push AND has another user's reviewing application
+  await h.store.createSlot(SHOP_A, 'slot-1600-push-and-reviewing', {
+    startAt: new Date('2026-12-14T07:00:00Z'), // 16:00 JST
+    durationMinutes: 60,
+  });
+  const acquired = await h.store.acquireRefillDispatch(SHOP_A, 'dispatch-1', {
+    slotId: 'slot-1600-push-and-reviewing',
+    recipients: [{ userId: 'Uother-2', menuId: 'cut', menuName: 'カット' }],
+    batchNumber: 1,
+  });
+  assert.notEqual(acquired, 'busy');
+  assert.notEqual(acquired, 'complete');
+  await h.store.updateRefillDispatch(SHOP_A, 'dispatch-1', acquired.leaseUntil, {
+    userId: 'Uother-2',
+    failed: false,
+  });
+  await h.store.updateRefillDispatch(SHOP_A, 'dispatch-1', acquired.leaseUntil, { complete: true });
+  await h.store.submitApplication(SHOP_A, {
+    applicationId: 'app-reviewing-other',
+    slotId: 'slot-1600-push-and-reviewing',
+    userId: 'Uother-2',
+    customerName: '他顧客2',
+    visitType: 'new',
+    menuId: 'cut',
+    menuName: 'カット',
+  });
+  // 10) Excluded: open slot on a DIFFERENT date (2026-12-15)
+  await h.store.createSlot(SHOP_A, 'slot-other-day', {
+    startAt: new Date('2026-12-15T05:00:00Z'), // 2026-12-15 14:00 JST
+    durationMinutes: 90,
+  });
+  // 11) Excluded: open slot on a DIFFERENT tenant (SHOP_B) on the same date
+  await h.store.createSlot(SHOP_B, 'slot-other-tenant', {
+    startAt: new Date('2026-12-14T05:00:00Z'),
+    durationMinutes: 90,
+  });
+
+  // Save profile for user1 (cut = 60m)
+  await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'returning', menuId: 'cut' },
+  });
+
+  // User1 already applied to slots in various statuses (reviewing, queued, rejected, timed_out) -> all excluded
+  await h.store.createSlot(SHOP_A, 'slot-1700-self-reviewing', {
+    startAt: new Date('2026-12-14T08:00:00Z'), // 17:00 JST
+    durationMinutes: 60,
+  });
+  await h.store.submitApplication(SHOP_A, {
+    applicationId: 'app-self-rev',
+    slotId: 'slot-1700-self-reviewing',
+    userId: 'Uuser-a1',
+    customerName: '山田花子',
+    visitType: 'returning',
+    menuId: 'cut',
+    menuName: 'カット',
+  });
+
+  await h.store.createSlot(SHOP_A, 'slot-1730-self-rejected', {
+    startAt: new Date('2026-12-14T08:30:00Z'), // 17:30 JST
+    durationMinutes: 60,
+  });
+  await h.store.submitApplication(SHOP_A, {
+    applicationId: 'app-self-rej',
+    slotId: 'slot-1730-self-rejected',
+    userId: 'Uuser-a1',
+    customerName: '山田花子',
+    visitType: 'returning',
+    menuId: 'cut',
+    menuName: 'カット',
+  });
+  await h.store.rejectApplication(SHOP_A, {
+    slotId: 'slot-1730-self-rejected',
+    applicationId: 'app-self-rej',
+  });
+
+  await h.store.createSlot(SHOP_A, 'slot-1800-self-timedout', {
+    startAt: new Date('2026-12-14T09:00:00Z'), // 18:00 JST
+    durationMinutes: 60,
+  });
+  await h.store.submitApplication(SHOP_A, {
+    applicationId: 'app-self-to',
+    slotId: 'slot-1800-self-timedout',
+    userId: 'Uuser-a1',
+    customerName: '山田花子',
+    visitType: 'returning',
+    menuId: 'cut',
+    menuName: 'カット',
+    reviewTimeoutMinutes: 1,
+  });
+  h.setNow(new Date('2026-12-14T01:02:00Z')); // advance 2 minutes to allow timeout
+  await h.store.timeoutApplication(SHOP_A, {
+    slotId: 'slot-1800-self-timedout',
+    applicationId: 'app-self-to',
+  });
+  // Restore clock to 10:00:00 JST so exact 60m lead boundary still holds
+  h.setNow(nowDate);
+
+  // Register waitlist for 2026-12-14
+  const regD1 = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-14' },
+  });
+  assert.equal(regD1.status, 201);
+  assert.equal(h.pushes.length, 0, 'Waitlist registration must never send Push notifications');
+  assert.deepEqual(
+    regD1.json.openSlots.map((s) => s.slotId),
+    ['slot-1100-exact-lead', 'slot-1400', 'slot-1600-push-and-reviewing'],
+  );
+  assert.deepEqual(regD1.json.openSlots[0], {
+    slotId: 'slot-1100-exact-lead',
+    startAt: '2026-12-14T02:00:00.000Z',
+    endAt: '2026-12-14T03:00:00.000Z',
+    durationMinutes: 60,
+    timeRange: '12/14 11:00〜12:00',
+  });
+  assert.equal(regD1.json.openSlots[1].durationMinutes, 90);
+  assert.equal(regD1.json.openSlots[1].timeRange, '12/14 14:00〜15:30');
+  assert.equal('reviewingApplicationId' in regD1.json.openSlots[2], false);
+
+  // Register waitlist for 2026-12-16 (no open slots)
+  const regD3 = await h.request('POST', `/api/liff/${SHOP_A}/waitlists`, {
+    token: 'tok-a-user1',
+    body: { targetDate: '2026-12-16' },
+  });
+  assert.equal(regD3.status, 201);
+  assert.deepEqual(regD3.json.openSlots, []);
+
+  // GET /me returns openSlots per waitlist entry
+  const meRes = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(meRes.status, 200);
+  assert.equal(h.pushes.length, 0, 'GET /me must never send Push notifications');
+  assert.equal(meRes.json.waitlists.length, 2);
+  assert.equal(meRes.json.waitlists[0].targetDate, '2026-12-14');
+  assert.deepEqual(
+    meRes.json.waitlists[0].openSlots.map((s) => s.slotId),
+    ['slot-1100-exact-lead', 'slot-1400', 'slot-1600-push-and-reviewing'],
+  );
+  assert.equal(meRes.json.waitlists[1].targetDate, '2026-12-16');
+  assert.deepEqual(meRes.json.waitlists[1].openSlots, []);
+
+  // Advance clock by 1 second -> slot-1100-exact-lead is now 59m59s away and disappears from GET /me
+  h.setNow(new Date('2026-12-14T01:00:01Z'));
+  const meAfter1s = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(meAfter1s.status, 200);
+  assert.deepEqual(
+    meAfter1s.json.waitlists[0].openSlots.map((s) => s.slotId),
+    ['slot-1400', 'slot-1600-push-and-reviewing'],
+  );
+});
+
+test('free-text menu customers receive openSlots regardless of slot duration', async () => {
+  const nowDate = new Date('2026-12-14T01:00:00Z'); // 10:00 JST
+  const h = createHarness({ nowDate });
+
+  await h.store.createSlot(SHOP_NO_MENU, 'slot-default-30m', {
+    startAt: new Date('2026-12-14T03:00:00Z'), // 12:00 JST (default 30m)
+  });
+  await h.store.createSlot(SHOP_NO_MENU, 'slot-15m', {
+    startAt: new Date('2026-12-14T02:30:00Z'), // 11:30 JST (15m)
+    durationMinutes: 15,
+  });
+  await h.store.createSlot(SHOP_NO_MENU, 'slot-120m', {
+    startAt: new Date('2026-12-14T05:00:00Z'), // 14:00 JST (120m)
+    durationMinutes: 120,
+  });
+  await h.store.createSlot(SHOP_NO_MENU, 'slot-blocked', {
+    startAt: new Date('2026-12-14T04:00:00Z'),
+    durationMinutes: 60,
+  });
+  await h.store.setSlotBlocked(SHOP_NO_MENU, 'slot-blocked', true);
+
+  await h.request('PUT', `/api/liff/${SHOP_NO_MENU}/profile`, {
+    token: 'tok-nomenu-user1',
+    body: { customerName: '田中一郎', visitType: 'new', freeTextMenu: 'フルコース希望' },
+  });
+
+  const reg = await h.request('POST', `/api/liff/${SHOP_NO_MENU}/waitlists`, {
+    token: 'tok-nomenu-user1',
+    body: { targetDate: '2026-12-14' },
+  });
+  assert.equal(reg.status, 201);
+  assert.deepEqual(
+    reg.json.openSlots.map((s) => [s.slotId, s.durationMinutes]),
+    [
+      ['slot-15m', 15],
+      ['slot-default-30m', 30],
+      ['slot-120m', 120],
+    ],
+  );
+
+  const me = await h.request('GET', `/api/liff/${SHOP_NO_MENU}/me`, { token: 'tok-nomenu-user1' });
+  assert.equal(me.status, 200);
+  assert.deepEqual(
+    me.json.waitlists[0].openSlots.map((s) => s.slotId),
+    ['slot-15m', 'slot-default-30m', 'slot-120m'],
+  );
+  assert.equal(h.pushes.length, 0);
+});
+
+test('openSlots extraction failures fall back to [] without failing POST /waitlists or GET /me and never log PII', async () => {
+  const nowDate = new Date('2026-12-14T01:00:00Z');
+  const secretName = `秘匿氏名-${randomUUID()}`;
+  const secretFreeText = `秘匿施術-${randomUUID()}`;
+  const secretUserId = `Usecret-${randomUUID().replaceAll('-', '')}`;
+  const secretToken = `tok-${randomUUID()}`;
+  const leakedMsg = `Store error for ${secretUserId} ${secretName} ${secretFreeText} ${secretToken}`;
+
+  const baseStore = createInMemoryFirestoreAdapter(() => nowDate);
+  await baseStore.createSlot(SHOP_NO_MENU, 'slot-1', {
+    startAt: new Date('2026-12-14T05:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Case 1: listSlotsByDate throws
+  let failSlots = true;
+  let failApps = false;
+  const wrappedStore = new Proxy(baseStore, {
+    get(target, prop, receiver) {
+      if (prop === 'listSlotsByDate') {
+        return async (...args) => {
+          if (failSlots) throw new Error(leakedMsg);
+          return target.listSlotsByDate(...args);
+        };
+      }
+      if (prop === 'listApplicationsByUser') {
+        return async (...args) => {
+          if (failApps) throw new Error(leakedMsg);
+          return target.listApplicationsByUser(...args);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  const h = createHarness({
+    nowDate,
+    store: wrappedStore,
+    tokenMap: {
+      [secretToken]: { userId: secretUserId, clientId: '2003333333' },
+    },
+  });
+
+  await h.request('PUT', `/api/liff/${SHOP_NO_MENU}/profile`, {
+    token: secretToken,
+    body: { customerName: secretName, visitType: 'new', freeTextMenu: secretFreeText },
+  });
+
+  const regWhenSlotsFail = await h.request('POST', `/api/liff/${SHOP_NO_MENU}/waitlists`, {
+    token: secretToken,
+    body: { targetDate: '2026-12-14' },
+  });
+  assert.equal(regWhenSlotsFail.status, 201);
+  assert.deepEqual(regWhenSlotsFail.json.openSlots, []);
+
+  const meWhenSlotsFail = await h.request('GET', `/api/liff/${SHOP_NO_MENU}/me`, {
+    token: secretToken,
+  });
+  assert.equal(meWhenSlotsFail.status, 200);
+  assert.equal(meWhenSlotsFail.json.waitlists.length, 1);
+  assert.deepEqual(meWhenSlotsFail.json.waitlists[0].openSlots, []);
+
+  // Case 2: listApplicationsByUser throws (slots exist, so app lookup runs and fails)
+  failSlots = false;
+  failApps = true;
+
+  const meWhenAppsFail = await h.request('GET', `/api/liff/${SHOP_NO_MENU}/me`, {
+    token: secretToken,
+  });
+  assert.equal(meWhenAppsFail.status, 200);
+  assert.deepEqual(meWhenAppsFail.json.waitlists[0].openSlots, []);
+
+  const regWhenAppsFail = await h.request('POST', `/api/liff/${SHOP_NO_MENU}/waitlists`, {
+    token: secretToken,
+    body: { targetDate: '2026-12-15' },
+  });
+  assert.equal(regWhenAppsFail.status, 201);
+  assert.deepEqual(regWhenAppsFail.json.openSlots, []);
+
+  assert.ok(h.errorLogs.length >= 3, 'Expected safe error logs when open-slot finder fails');
+  const allLogs = h.errorLogs.join('\n');
+  for (const secret of [secretName, secretFreeText, secretUserId, secretToken]) {
+    assert.equal(allLogs.includes(secret), false, `Logs must not contain secret: ${secret}`);
+  }
+  assert.equal(h.pushes.length, 0);
+});
+
+test('findOpenSlotsForDate supports listApplicationsBySlot fallback and direct getMenu resolution', async () => {
+  const nowDate = new Date('2026-12-14T01:00:00Z');
+  const baseStore = createInMemoryFirestoreAdapter(() => nowDate);
+  await baseStore.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await baseStore.createSlot(SHOP_A, 'slot-applied', {
+    startAt: new Date('2026-12-14T04:00:00Z'),
+    durationMinutes: 60,
+  });
+  await baseStore.createSlot(SHOP_A, 'slot-open', {
+    startAt: new Date('2026-12-14T05:00:00Z'),
+    durationMinutes: 60,
+  });
+  await baseStore.submitApplication(SHOP_A, {
+    applicationId: 'app-1',
+    slotId: 'slot-applied',
+    userId: 'Uuser-a1',
+    customerName: '山田花子',
+    visitType: 'new',
+    menuId: 'cut',
+    menuName: 'カット',
+  });
+
+  // Minimal repository without listApplicationsByUser -> falls back to listApplicationsBySlot
+  const slotOnlyRepo = {
+    listSlotsByDate: (tenantId, targetDate) => baseStore.listSlotsByDate(tenantId, targetDate),
+    getMenu: (tenantId, menuId) => baseStore.getMenu(tenantId, menuId),
+    listApplicationsBySlot: (tenantId, slotId) => baseStore.listApplicationsBySlot(tenantId, slotId),
+  };
+
+  const results = await findOpenSlotsForDate({
+    store: slotOnlyRepo,
+    tenantId: SHOP_A,
+    targetDate: '2026-12-14',
+    userId: 'Uuser-a1',
+    menuId: 'cut',
+    now: nowDate,
+  });
+  assert.deepEqual(
+    results.map((s) => s.slotId),
+    ['slot-open'],
+  );
 });
