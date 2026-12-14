@@ -15,6 +15,7 @@ import {
 import {
   OG_IMAGE_HEIGHT,
   OG_IMAGE_WIDTH,
+  buildOgImageSvg,
   generateOgImagePng,
 } from './lp/generate-og-image.mjs';
 
@@ -34,7 +35,7 @@ function cloneContent() {
   return structuredClone(DEFAULT_LP_CONTENT);
 }
 
-test('GET / returns 200 HTML with all finalized Akiume copy sections and zero refill-ai mentions', async () => {
+test('GET / returns 200 HTML with all finalized salon-edition Akiume copy sections, akiume.sagaraka.jp, and zero refill-ai', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
@@ -54,91 +55,97 @@ test('GET / returns 200 HTML with all finalized Akiume copy sections and zero re
   assert.ok(html.includes('<!DOCTYPE html>'));
   assert.ok(html.includes('<html lang="ja">'));
   assert.ok(
-    html.includes('<title>アキウメ（AkiUme）｜URLを1つ置くだけで公式LINEからキャンセル枠を自動補充</title>'),
+    html.includes('<title>アキウメ｜URLを1つ置くだけで公式LINEから美容室のキャンセル枠を自動補充</title>'),
   );
 
-  // Brand name check: must NEVER expose refill-ai on LP
+  // Brand name discipline: never expose refill-ai or PascalCase AkiUme
   assert.equal(/refill-ai/i.test(html), false, 'LP HTML must not contain refill-ai');
+  assert.equal(/AkiUme/.test(html), false, 'LP HTML must use katakana アキウメ and lowercase akiume only');
 
-  // Verify every section's finalized key copy from Issue #127
+  // Verify every section's finalized key copy from Issue #132 / lp-draft.md
   const requiredCopySnippets = [
     // 0. Header
     'アキウメ',
-    'AkiUme',
+    'akiume',
     '無料モニター相談',
+    '相談',
     // 1. FV
-    '急なキャンセル、泣き寝入りしていませんか？',
-    'URLを1つ置くだけで、今の公式LINEから自動で空き枠を埋め戻す。',
-    'ホットペッパーも紙の台帳も、Lステップや普段の1対1チャットも一切変えずに導入できます。',
-    'キャンセルが出たときだけスマホから募集を開始し、希望日登録中のお客さまへ少人数ずつ自動でLINE通知。',
-    'お店が「OK」を押した1名だけ確定するから、二重予約の心配もありません。',
-    'Lステップ・エルメ・手動チャットと',
-    '100%共存',
-    '既存の予約台帳は',
-    '一切変更なし',
-    '合わなければ',
-    'URLを消すだけで元通り',
-    '先着3店舗｜3か月無料モニターに相談する',
-    '入力1分の簡易フォーム／初期設定はすべて代行／自動課金なし',
+    '急なキャンセル、',
+    '泣き寝入りしていませんか？',
+    'URLを1つ置くだけで、今の公式LINEからカット・カラーの空き枠を自動で埋め戻す。',
+    '先着3店舗・3か月無料モニターに相談する',
+    '3か月無料モニターに相談',
+    'ホットペッパー・Lステップと100%共存 ／ 合わなければURLを消すだけ',
+    '14:00',
+    '15:00',
+    '空き枠 → 補充完了',
+    '16:00',
+    '公式LINE 応募',
+    '山田 花子 様（再来）',
+    'カット＋カラー（90分）・本日 15:00〜',
+    'OK・確定',
+    '見送り',
     // 2. Empathy
-    'こんな「もったいない」起きていませんか？',
-    'せっかく予約が埋まっていたのに、当日のキャンセルで売上が消えていく。',
-    '前日・当日のキャンセルで、数千円〜数万円の枠がぽっかり空いてしまう',
+    'せっかく埋まっていた予約が、当日のキャンセルでそのまま消えていく。',
+    '前日・当日のキャンセルで、カットやカラーの1〜2時間枠がぽっかり空いてしまう',
     'ブロックや配信通数の消費が怖くて送れない',
-    'インスタのストーリー投稿や常連さんへの個別連絡は、接客・施術の合間に手が回らない',
-    'かといって、今の予約システムやLステップを丸ごと入れ替えるのは現実的じゃない',
-    '今ある公式LINEにポンと足せるキャンセル枠専用の仕組み',
+    'インスタのストーリー投稿や常連さまへの個別連絡は、施術の合間に手が回らない',
+    'かといって、今のホットペッパーやサロンボード、Lステップを入れ替えるのは現実的じゃない',
+    '今の公式LINEにポンと足せるキャンセル枠専用の仕組み',
     // 3. Solution
-    '普段の運用は何も変えない。「キャンセル枠を埋める」一点だけの後付けツール、アキウメ。',
+    '今のサロン運用は、何ひとつ変えない。',
+    '「キャンセル枠を埋める」一点だけに特化した、公式LINEの後付けツールです。',
     '一切変えなくていいもの',
-    '予約台帳（ホットペッパー、minimo、ビューティーメリット、食べログ、紙の手帳など）',
+    '予約台帳（ホットペッパービューティー／サロンボード、minimo、ビューティーメリット、紙の予約帳など）',
     '公式LINEの既存ツール（Lステップ、エルメ、自動応答、普段の1対1チャット）',
     '今のリッチメニューや友だちリスト',
     '導入に必要なもの',
     '専用URLを1つ置くだけ',
     '公式LINEの通知権限（Webhookは一切使わないため、既存ツールと干渉しません）',
-    // 4. How-to
+    // 4. How-to (30s 3 steps)
     '普段は放置。キャンセルが出たときだけ、スマホで30秒。',
-    'キャンセル待ちを登録',
-    '空きが出たらLINEで通知',
-    '1タップで応募 → 確定通知',
-    '空き枠を募集開始',
-    '応募をLINEで確認して「OK」or「見送り」',
-    '決まった1名だけ台帳に転記して完了',
-    // 5. Safety
-    '現場の手間とリスクを増やさないための設計。',
+    '希望日登録と自動通知',
+    'スタッフが見て承認',
+    '1名だけ確定・自動締切',
+    '新規応募の確認',
+    '対象枠：本日 15:00〜',
+    // 5. Safety (4 mechanisms)
+    '施術中の手間も、二重予約のリスクも増やさない設計。',
     '勝手に予約が確定しない（スタッフ承認制）',
     '一斉配信しないからブロックされにくい',
     'Lステップ・エルメ・手動チャットと100%共存',
     '合わなければURLを消すだけで元通り',
     // 6. Fit
-    '合うお店・合わないお店を正直にお伝えします。',
-    '相性がいいお店',
-    '正直にあまり向かないお店',
-    '公式LINEにすでに友だちが100人以上いて、普段のやり取りに使っている',
+    '合うサロン・合わないサロンを正直にお伝えします。',
+    '相性がいい美容室',
+    '正直にあまり向かないサロン',
+    '公式LINEにすでに友だちが100人以上いて、普段のリピーター連絡に使っている',
+    'カット・カラー・トリートメント等で1枠単価が数千円〜数万円あり、直前キャンセルの損失が大きい',
+    '少人数・個人経営〜中規模の美容室で、施術中にキャンセル埋め連絡へ手を割けない',
     'Instagramのストーリー投稿だけで毎回すぐに空き枠が埋まっている',
-    '無理な営業はしません。「うちでも合いそうか？」の相談だけでも大歓迎です。',
+    '美容室を優先してご案内していますが、まつ毛・ネイルサロン等の予約制サロンさまのご相談も歓迎しています。無理な営業は一切しません。',
     // 7. Monitor
-    'まずは都内の先着3店舗限定。',
+    '都内美容室・先着3店舗限定。',
     '3か月無料＋初期設定まるごと代行',
     '完全無料',
-    '都内の予約制店舗さま（先着3店舗）',
-    '店名・個人名は匿名OK',
+    '都内の美容室さま（先着3店舗）',
+    'サロン名・個人名は匿名OK',
     '導入の流れ（最短当日〜3日）',
-    '簡易フォームからご相談（1分で完了）',
+    '簡易フォームからご相談',
     'こちらで初期設定を代行 → URLを1つ置いてスタート',
-    // 8. FAQ (all 6 Q&As)
+    // 8. FAQ (all 7 Q&As)
     'Lステップやエルメ、普段の1対1チャットを使っていても本当に大丈夫ですか？',
-    'ホットペッパーなどの予約台帳と二重予約になりませんか？',
+    'ホットペッパービューティー（サロンボード）と二重予約になりませんか？',
     '公式LINEの無料プラン（月200通）でも使えますか？',
-    'どんな業種でも導入できますか？',
+    'カット＋カラーなど複数メニューや所要時間の違いにも対応できますか？',
+    '美容室以外のサロン（まつ毛・ネイル等）でも使えますか？',
     '試してみて合わなかったらすぐやめられますか？',
     '3か月無料モニターが終わったら自動で課金されますか？',
     // 9. Final CTA & Footer
     '次のキャンセルから、アキウメで自動で埋め戻してみませんか？',
     '入力1分の簡易フォーム／無理な営業なし／オンライン15分相談からOK',
-    'アキウメ（AkiUme）',
-    '公式LINEに後付けできるキャンセル枠自動補充ツール',
+    'https://akiume.sagaraka.jp',
+    '公式LINEに後付けできる美容室向けキャンセル枠自動補充ツール',
     'プライバシーポリシー',
     'お問い合わせ',
   ];
@@ -158,7 +165,6 @@ test('src/lp/render.ts keeps all user-facing copy in src/lp/content.ts with zero
 });
 
 test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -> pending state across all 3 CTAs', async () => {
-  // 1. Valid env URL overrides content default
   const contentWithDefault = cloneContent();
   contentWithDefault.cta.defaultConsultFormUrl = 'https://default.example.com/form';
 
@@ -175,7 +181,6 @@ test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -
     assert.match(envHtml, pattern, `CTA slot "${slot}" must open env URL in new tab with rel=noopener`);
   }
 
-  // 2. Invalid env URLs (http, javascript, malformed) fall back to content default
   for (const badUrl of [
     'http://insecure.example.com/form',
     'javascript:alert(1)',
@@ -197,7 +202,6 @@ test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -
     }
   }
 
-  // 3. Both env and content default empty -> "相談フォーム準備中" disabled button, no broken links
   const pendingApp = createLpPagesApp({ env: {} });
   const pendingHtml = await (await pendingApp.request('https://staging.example.com/')).text();
   for (const slot of ['header', 'hero', 'final']) {
@@ -209,15 +213,17 @@ test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -
   assert.equal(/href=""|href="#"/.test(pendingHtml), false, 'Must not emit empty or # broken CTA links');
 });
 
-test('FV demo slot defaults to dual-screen mock UI and switches to video or GIF via content.ts or LP_DEMO_MEDIA_URL', async () => {
-  // 1. Default mock UI (customer + staff cards)
+test('30-second flow stage defaults to interactive live HTML/CSS phone UI and switches to video or GIF via content.ts or LP_DEMO_MEDIA_URL', async () => {
+  // 1. Default interactive mock UI
   const mockApp = createLpPagesApp({ env: {} });
   const mockRes = await mockApp.request('https://staging.example.com/');
   const mockHtml = await mockRes.text();
   assert.ok(mockHtml.includes('data-demo-mode="mock"'));
-  assert.ok(mockHtml.includes('お客さま画面'));
-  assert.ok(mockHtml.includes('スタッフ画面'));
-  assert.ok(mockHtml.includes('OK（確定）'));
+  assert.ok(mockHtml.includes('src="/lp/assets/hero-salon.jpg"'));
+  assert.ok(mockHtml.includes('src="/lp/assets/flow-salon-bg.jpg"'));
+  assert.ok(mockHtml.includes('新規応募の確認'));
+  assert.ok(mockHtml.includes('山田 花子 様（再来）'));
+  assert.ok(mockHtml.includes('OK・確定'));
   assert.ok(mockHtml.includes('見送り'));
   assert.equal(mockRes.headers.get('content-security-policy'), buildLpContentSecurityPolicy());
 
@@ -299,11 +305,11 @@ test('FV demo slot defaults to dual-screen mock UI and switches to video or GIF 
   }
 });
 
-test('SEO, OGP, Twitter card, favicon, and LP_SITE_URL absolute URLs are emitted properly', async () => {
+test('SEO, OGP, Twitter card, favicon, LP_SITE_URL, and LP_PUBLIC_BASE_URL absolute URLs are emitted properly', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'prod',
-      LP_SITE_URL: 'https://akiume.example.com/',
+      LP_SITE_URL: 'https://akiume.sagaraka.jp/',
     },
   });
 
@@ -311,18 +317,31 @@ test('SEO, OGP, Twitter card, favicon, and LP_SITE_URL absolute URLs are emitted
   const html = await res.text();
 
   assert.ok(html.includes('<meta name="description" content="'));
-  assert.ok(html.includes('<link rel="canonical" href="https://akiume.example.com/">'));
+  assert.ok(html.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/">'));
   assert.ok(html.includes('<link rel="icon" type="image/svg+xml" href="/lp/assets/favicon.svg">'));
-  assert.ok(html.includes('<meta property="og:title" content="アキウメ（AkiUme）｜URLを1つ置くだけで公式LINEからキャンセル枠を自動補充">'));
+  assert.ok(
+    html.includes('<meta property="og:title" content="アキウメ｜URLを1つ置くだけで公式LINEから美容室のキャンセル枠を自動補充">'),
+  );
   assert.ok(html.includes('<meta property="og:description" content="'));
   assert.ok(html.includes('<meta property="og:type" content="website">'));
-  assert.ok(html.includes('<meta property="og:url" content="https://akiume.example.com/">'));
-  assert.ok(html.includes('<meta property="og:image" content="https://akiume.example.com/lp/assets/og-image.png">'));
-  assert.ok(html.includes('<meta property="og:site_name" content="アキウメ（AkiUme）">'));
+  assert.ok(html.includes('<meta property="og:url" content="https://akiume.sagaraka.jp/">'));
+  assert.ok(html.includes('<meta property="og:image" content="https://akiume.sagaraka.jp/lp/assets/og-image.png">'));
+  assert.ok(html.includes('<meta property="og:site_name" content="アキウメ">'));
   assert.ok(html.includes('<meta name="twitter:card" content="summary_large_image">'));
-  assert.ok(html.includes('<meta name="twitter:image" content="https://akiume.example.com/lp/assets/og-image.png">'));
+  assert.ok(html.includes('<meta name="twitter:image" content="https://akiume.sagaraka.jp/lp/assets/og-image.png">'));
 
-  // Without LP_SITE_URL, falls back to request origin
+  // LP_PUBLIC_BASE_URL fallback when LP_SITE_URL is unset
+  const publicBaseApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'prod',
+      LP_PUBLIC_BASE_URL: 'https://akiume.sagaraka.jp/',
+    },
+  });
+  const publicBaseHtml = await (await publicBaseApp.request('http://127.0.0.1:8080/')).text();
+  assert.ok(publicBaseHtml.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/">'));
+  assert.ok(publicBaseHtml.includes('<meta property="og:image" content="https://akiume.sagaraka.jp/lp/assets/og-image.png">'));
+
+  // Without LP_SITE_URL / LP_PUBLIC_BASE_URL, falls back to request origin
   const fallbackApp = createLpPagesApp({ env: { APP_ENV: 'staging' } });
   const fallbackHtml = await (await fallbackApp.request('https://refill-staging.run.app/')).text();
   assert.ok(fallbackHtml.includes('<link rel="canonical" href="https://refill-staging.run.app/">'));
@@ -331,7 +350,6 @@ test('SEO, OGP, Twitter card, favicon, and LP_SITE_URL absolute URLs are emitted
 });
 
 test('APP_ENV controls noindex meta tag and /robots.txt Allow/Disallow', async () => {
-  // Non-prod (staging and unset)
   for (const env of [{ APP_ENV: 'staging' }, {}]) {
     const app = createLpPagesApp({ env });
 
@@ -350,7 +368,6 @@ test('APP_ENV controls noindex meta tag and /robots.txt Allow/Disallow', async (
     assert.equal(robotsTxt.includes('Allow: /'), false);
   }
 
-  // Prod
   const prodApp = createLpPagesApp({ env: { APP_ENV: 'prod' } });
 
   const prodLpHtml = await (await prodApp.request('https://prod.example.com/')).text();
@@ -367,11 +384,11 @@ test('APP_ENV controls noindex meta tag and /robots.txt Allow/Disallow', async (
   assert.equal(prodRobotsTxt.includes('Disallow: /'), false);
 });
 
-test('GET /privacy renders required privacy policy sections, effective date, zero refill-ai, and bidirectional links with LP', async () => {
+test('GET /privacy renders required privacy policy sections, akiume.sagaraka.jp, zero refill-ai, and bidirectional links with LP', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
-      LP_SITE_URL: 'https://akiume.example.com',
+      LP_SITE_URL: 'https://akiume.sagaraka.jp',
       LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume',
     },
   });
@@ -387,12 +404,14 @@ test('GET /privacy renders required privacy policy sections, effective date, zer
 
   const html = await res.text();
   assert.equal(/refill-ai/i.test(html), false, '/privacy must not contain refill-ai');
-  assert.ok(html.includes('<link rel="canonical" href="https://akiume.example.com/privacy">'));
+  assert.equal(/AkiUme/.test(html), false, '/privacy must not contain PascalCase AkiUme');
+  assert.ok(html.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/privacy">'));
   assert.ok(html.includes('href="/"'), '/privacy must link back to LP /');
 
   for (const required of [
     'プライバシーポリシー',
-    'アキウメ（AkiUme）運営事務局',
+    'アキウメ運営事務局',
+    'akiume.sagaraka.jp',
     '制定日',
     '取得する情報',
     'LINE ユーザー ID',
@@ -407,20 +426,18 @@ test('GET /privacy renders required privacy policy sections, effective date, zer
 });
 
 test('Footer contact link switches between mailto: (LP_CONTACT_EMAIL), consult form URL, and pending fallback', async () => {
-  // 1. LP_CONTACT_EMAIL set -> mailto:
   const mailApp = createLpPagesApp({
     env: {
-      LP_CONTACT_EMAIL: 'contact@akiume.example.com',
+      LP_CONTACT_EMAIL: 'contact@akiume.sagaraka.jp',
       LP_CONSULT_FORM_URL: 'https://forms.example.com/consult',
     },
   });
   const mailHtml = await (await mailApp.request('https://staging.example.com/')).text();
   assert.match(
     mailHtml,
-    /<a\b[^>]*href="mailto:contact@akiume\.example\.com"[^>]*data-contact-link="email"[^>]*>お問い合わせ<\/a>/,
+    /<a\b[^>]*href="mailto:contact@akiume\.sagaraka\.jp"[^>]*data-contact-link="email"[^>]*>お問い合わせ<\/a>/,
   );
 
-  // 2. LP_CONTACT_EMAIL unset, LP_CONSULT_FORM_URL set -> form URL
   const formApp = createLpPagesApp({
     env: {
       LP_CONSULT_FORM_URL: 'https://forms.example.com/consult',
@@ -432,7 +449,6 @@ test('Footer contact link switches between mailto: (LP_CONTACT_EMAIL), consult f
     /<a\b[^>]*href="https:\/\/forms\.example\.com\/consult"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ<\/a>/,
   );
 
-  // 3. Both unset -> pending non-link
   const noneApp = createLpPagesApp({ env: {} });
   const noneHtml = await (await noneApp.request('https://staging.example.com/')).text();
   assert.match(
@@ -441,13 +457,21 @@ test('Footer contact link switches between mailto: (LP_CONTACT_EMAIL), consult f
   );
 });
 
-test('GET /lp/assets/* serves allowlisted files and rejects traversal, encoded paths, subdirectories, and unknown names with 404', async () => {
+test('GET /lp/assets/* serves allowlisted files (including salon JPEGs) and rejects traversal, encoded paths, subdirectories, and unknown names with 404', async () => {
   const assetsDir = resolvePublicLpDir();
   assert.ok(assetsDir.endsWith('/public/lp'));
 
   const app = createLpPagesApp({ env: {} });
 
-  for (const filename of ['styles.css', 'lp.js', 'og-image.png', 'favicon.svg']) {
+  for (const filename of [
+    'styles.css',
+    'lp.js',
+    'og-image.png',
+    'favicon.svg',
+    'hero-salon.jpg',
+    'flow-salon-bg.jpg',
+    'rose-marble-bg.jpg',
+  ]) {
     const res = await app.request(`/lp/assets/${filename}`);
     assert.equal(res.status, 200, `Expected 200 for /lp/assets/${filename}`);
     assert.equal(res.headers.get('content-type'), ALLOWED_LP_ASSETS[filename]);
@@ -484,15 +508,17 @@ test('GET /lp/assets/* serves allowlisted files and rejects traversal, encoded p
   }
 });
 
-test('LP loads no external scripts/fonts/analytics, enforces strict CSP, and lp.js passes syntax & sink checks', async () => {
+test('LP enforces strict CSP (Google Fonts only, no external JS/analytics), design discipline, and safe lp.js', async () => {
   const app = createLpPagesApp({ env: { APP_ENV: 'prod' } });
-  const res = await app.request('https://akiume.example.com/');
+  const res = await app.request('https://akiume.sagaraka.jp/');
   const csp = res.headers.get('content-security-policy');
   assert.ok(csp);
   assert.ok(csp.includes("default-src 'self'"));
   assert.ok(csp.includes("script-src 'self'"));
-  assert.ok(csp.includes("style-src 'self'"));
-  assert.ok(csp.includes("font-src 'self'"));
+  assert.ok(csp.includes("style-src 'self' https://fonts.googleapis.com"));
+  assert.ok(csp.includes("font-src 'self' https://fonts.gstatic.com"));
+  assert.ok(csp.includes("connect-src 'none'"));
+  assert.ok(csp.includes("object-src 'none'"));
   assert.ok(csp.includes("frame-ancestors 'none'"));
   assert.equal(csp.includes("'unsafe-inline'"), false);
   assert.equal(csp.includes("'unsafe-eval'"), false);
@@ -504,12 +530,46 @@ test('LP loads no external scripts/fonts/analytics, enforces strict CSP, and lp.
   assert.ok(scriptTags[0][1].includes('src="/lp/assets/lp.js"'));
   assert.equal(scriptTags[0][2].trim(), '');
 
-  // Stylesheets: only local /lp/assets/styles.css
+  // Stylesheets: Google Fonts (Shippori Mincho + Noto Sans JP) and local /lp/assets/styles.css only
   const styleLinks = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/gi)];
-  assert.equal(styleLinks.length, 1);
-  assert.ok(styleLinks[0][0].includes('href="/lp/assets/styles.css"'));
+  assert.equal(styleLinks.length, 2);
+  assert.ok(
+    styleLinks.some((m) => m[0].includes('https://fonts.googleapis.com/css2?family=Noto+Sans+JP') && m[0].includes('Shippori+Mincho')),
+    'Must load Google Fonts for Shippori Mincho and Noto Sans JP',
+  );
+  assert.ok(
+    styleLinks.some((m) => m[0].includes('href="/lp/assets/styles.css"')),
+    'Must load local /lp/assets/styles.css',
+  );
+  assert.ok(html.includes('<link rel="preconnect" href="https://fonts.googleapis.com">'));
+  assert.ok(html.includes('<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'));
   assert.equal(/<style\b/i.test(html), false, 'Must not contain inline <style> tags');
-  assert.equal(/fonts\.googleapis\.com|googletagmanager|google-analytics|facebook\.net/i.test(html), false);
+  assert.equal(/googletagmanager|google-analytics|facebook\.net/i.test(html), false);
+
+  // Forbidden UI/copy patterns check on HTML
+  assert.equal(/\beyebrow\b|\bkicker\b|lp-eyebrow|lp-badge/i.test(html), false, 'HTML must not contain eyebrow/kicker/badge patterns');
+  assert.equal(/<br\s*\/?>\s*<em\b/i.test(html), false, 'HTML must not split headlines with <br><em>');
+  assert.equal(/—/.test(html), false, 'LP HTML must not contain em-dashes');
+
+  // CSS discipline checks
+  const cssSource = await readFile(resolve(resolvePublicLpDir(), 'styles.css'), 'utf8');
+  assert.equal(/transition\s*:\s*all\b/i.test(cssSource), false, 'CSS must not use transition: all');
+  assert.equal(/\.eyebrow\b|\.kicker\b|\.lp-eyebrow\b|\.lp-badge\b/i.test(cssSource), false, 'CSS must not define eyebrow/kicker/badge classes');
+  assert.equal(/\bmonospace\b/i.test(cssSource), false, 'CSS must not introduce a 3rd monospace font family');
+  assert.ok(cssSource.includes('font-variant-numeric: tabular-nums;'), 'CSS must use tabular-nums');
+  assert.ok(cssSource.includes('@media (prefers-reduced-motion: reduce)'), 'CSS must honor prefers-reduced-motion');
+  assert.ok(cssSource.includes('Shippori Mincho'), 'CSS must specify Shippori Mincho');
+  assert.ok(cssSource.includes('Noto Sans JP'), 'CSS must specify Noto Sans JP');
+
+  // No tiny < 13px font sizes anywhere in CSS
+  const pxSizes = [...cssSource.matchAll(/font-size\s*:\s*([0-9.]+)px/g)].map((m) => Number(m[1]));
+  for (const px of pxSizes) {
+    assert.ok(px >= 13, `CSS font-size must be >= 13px, found ${px}px`);
+  }
+  const remSizes = [...cssSource.matchAll(/font-size\s*:\s*([0-9.]+)rem/g)].map((m) => Number(m[1]));
+  for (const rem of remSizes) {
+    assert.ok(rem >= 0.8125, `CSS font-size must be >= 0.8125rem (13px), found ${rem}rem`);
+  }
 
   // lp.js syntax and unsafe sink checks
   const jsPath = resolve(resolvePublicLpDir(), 'lp.js');
@@ -523,16 +583,16 @@ test('LP loads no external scripts/fonts/analytics, enforces strict CSP, and lp.
   assert.equal(/\bconsole\.(log|info|debug|warn|error)\b/.test(jsSource), false);
 });
 
-test('Initial transfer size (HTML + CSS + JS + favicon, excluding demo media) is <= 200KB and mobile CSS meets >= 48px CTA height', async () => {
+test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CSS meets >= 48px CTA height', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'prod',
       LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-monitor',
-      LP_SITE_URL: 'https://akiume.example.com',
+      LP_SITE_URL: 'https://akiume.sagaraka.jp',
     },
   });
 
-  const htmlBytes = Buffer.byteLength(await (await app.request('https://akiume.example.com/')).text(), 'utf8');
+  const htmlBytes = Buffer.byteLength(await (await app.request('https://akiume.sagaraka.jp/')).text(), 'utf8');
   const cssBuf = Buffer.from(await (await app.request('/lp/assets/styles.css')).arrayBuffer());
   const jsBuf = Buffer.from(await (await app.request('/lp/assets/lp.js')).arrayBuffer());
   const faviconBuf = Buffer.from(await (await app.request('/lp/assets/favicon.svg')).arrayBuffer());
@@ -546,14 +606,20 @@ test('Initial transfer size (HTML + CSS + JS + favicon, excluding demo media) is
   const cssText = cssBuf.toString('utf8');
   assert.ok(cssText.includes('--tap-height: 48px;'), 'CSS must enforce >= 48px tap height');
   assert.ok(cssText.includes('overflow-x: clip;'), 'CSS must prevent horizontal scroll on mobile');
-  assert.ok(cssText.includes('min-height: 48px;'), 'Header CTA button must have min-height >= 48px');
+  assert.ok(cssText.includes('min-height: 48px;'), 'Header CTA link must have min-height >= 48px');
   assert.ok(cssText.includes('min-height: 54px;'), 'Primary CTA buttons must have min-height >= 48px');
 });
 
-test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs', async () => {
+test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs with updated branding', async () => {
   const committedPng = await readFile(resolve(resolvePublicLpDir(), 'og-image.png'));
   const committedDims = parsePngDimensions(committedPng);
   assert.deepEqual(committedDims, { width: 1200, height: 630 });
+
+  const svg = buildOgImageSvg();
+  assert.ok(svg.includes('アキウメ'));
+  assert.ok(svg.includes('akiume.sagaraka.jp'));
+  assert.ok(svg.includes('公式LINEから美容室の'));
+  assert.equal(/refill-ai|AkiUme/i.test(svg.replaceAll('akiume', '')), false);
 
   const generated = generateOgImagePng();
   assert.equal(generated.width, OG_IMAGE_WIDTH);
@@ -593,7 +659,15 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
   }
 
   // LP static assets must retain Cache-Control: no-cache
-  for (const filename of ['styles.css', 'lp.js', 'favicon.svg', 'og-image.png']) {
+  for (const filename of [
+    'styles.css',
+    'lp.js',
+    'favicon.svg',
+    'og-image.png',
+    'hero-salon.jpg',
+    'flow-salon-bg.jpg',
+    'rose-marble-bg.jpg',
+  ]) {
     const path = `/lp/assets/${filename}`;
     const res = await app.request(path);
     assert.equal(res.status, 200, `Expected 200 for GET ${path}`);

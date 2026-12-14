@@ -28,78 +28,88 @@ function escapeXml(value) {
 }
 
 export function buildOgImageSvg({
-  brandName = 'アキウメ（AkiUme）',
-  kicker = '公式LINEに後付けできるキャンセル枠自動補充ツール',
-  headlineLine1 = 'URLを1つ置くだけで',
-  headlineLine2 = '公式LINEからキャンセル枠を自動補充',
-  badges = [
-    'Lステップ等と100%共存',
-    '既存の予約台帳は変更なし',
-    '先着3店舗・3か月無料',
-  ],
+  brandName = 'アキウメ',
+  brandSlug = 'akiume',
+  domain = 'akiume.sagaraka.jp',
+  headlineLine1 = 'URLを1つ置くだけで、',
+  headlineLine2 = '公式LINEから美容室の',
+  headlineLine3 = 'キャンセル枠を自動補充',
+  subLine1 = '公式LINEに後付けできる美容室向けキャンセル枠自動補充ツール',
+  subLine2 = 'ホットペッパー・Lステップと100%共存 ／ 先着3店舗・3か月無料',
 } = {}) {
-  const badgeMarkup = badges
-    .slice(0, 3)
-    .map((label, idx) => {
-      const y = 414 + idx * 54;
-      return `
-  <rect x="72" y="${y}" width="440" height="42" rx="21" fill="#E8F8EE" stroke="#B7EBCB" stroke-width="2" />
-  <circle cx="98" cy="${y + 21}" r="11" fill="#06C755" />
-  <path d="M93 ${y + 21} L97 ${y + 25} L104 ${y + 17}" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
-  <text x="120" y="${y + 28}" fill="#046C2D" font-family="${OG_FONT_FAMILY}" font-size="21" font-weight="700">${escapeXml(label)}</text>`;
-    })
-    .join('');
-
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${OG_IMAGE_WIDTH}" height="${OG_IMAGE_HEIGHT}" viewBox="0 0 ${OG_IMAGE_WIDTH} ${OG_IMAGE_HEIGHT}">
   <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#EFFAF3" />
-      <stop offset="100%" stop-color="#FFFFFF" />
+    <linearGradient id="roseQuartzBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FAF4F6" />
+      <stop offset="55%" stop-color="#FAF3F5" />
+      <stop offset="100%" stop-color="#F4E7EB" />
     </linearGradient>
+    <radialGradient id="marbleGlowA" cx="0.18" cy="0.22" r="0.55">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="marbleGlowB" cx="0.86" cy="0.78" r="0.5">
+      <stop offset="0%" stop-color="#EEDBE2" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#EEDBE2" stop-opacity="0" />
+    </radialGradient>
+    <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="14" stdDeviation="20" flood-color="#3A3331" flood-opacity="0.08" />
+    </filter>
   </defs>
 
-  <rect x="0" y="0" width="${OG_IMAGE_WIDTH}" height="${OG_IMAGE_HEIGHT}" fill="url(#bgGrad)" />
-  <rect x="0" y="0" width="${OG_IMAGE_WIDTH}" height="14" fill="#06C755" />
-  <rect x="0" y="616" width="${OG_IMAGE_WIDTH}" height="14" fill="#103B25" />
+  <!-- Soft rose-quartz ivory marble backdrop -->
+  <rect x="0" y="0" width="${OG_IMAGE_WIDTH}" height="${OG_IMAGE_HEIGHT}" fill="url(#roseQuartzBg)" />
+  <rect x="0" y="0" width="${OG_IMAGE_WIDTH}" height="${OG_IMAGE_HEIGHT}" fill="url(#marbleGlowA)" />
+  <rect x="0" y="0" width="${OG_IMAGE_WIDTH}" height="${OG_IMAGE_HEIGHT}" fill="url(#marbleGlowB)" />
 
-  <!-- Brand Header -->
-  <rect x="72" y="62" width="54" height="54" rx="14" fill="#06C755" />
-  <text x="99" y="100" text-anchor="middle" fill="#FFFFFF" font-family="${OG_FONT_FAMILY}" font-size="32" font-weight="700">A</text>
-  <text x="144" y="99" fill="#1C2420" font-family="${OG_FONT_FAMILY}" font-size="34" font-weight="700">${escapeXml(brandName)}</text>
+  <!-- Subtle architectural frame hairlines -->
+  <line x1="72" y1="118" x2="1128" y2="118" stroke="#DFD1D4" stroke-width="1" />
+  <line x1="72" y1="564" x2="1128" y2="564" stroke="#DFD1D4" stroke-width="1" />
 
-  <!-- Kicker Pill -->
-  <rect x="72" y="140" width="548" height="44" rx="10" fill="#103B25" />
-  <text x="92" y="169" fill="#FFFFFF" font-family="${OG_FONT_FAMILY}" font-size="21" font-weight="700">${escapeXml(kicker)}</text>
+  <!-- Header Brand Wordmark -->
+  <text x="72" y="86" fill="#3A3331" font-family="${OG_FONT_FAMILY}" font-size="34" font-weight="700" letter-spacing="1.5">${escapeXml(brandName)}</text>
+  <text x="224" y="84" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="20" font-weight="400" letter-spacing="1">${escapeXml(brandSlug)}</text>
+  <text x="1128" y="84" text-anchor="end" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="400">${escapeXml(domain)}</text>
 
-  <!-- Main Headline -->
-  <text x="72" y="262" fill="#1C2420" font-family="${OG_FONT_FAMILY}" font-size="50" font-weight="700">${escapeXml(headlineLine1)}</text>
-  <text x="72" y="330" fill="#047A33" font-family="${OG_FONT_FAMILY}" font-size="38" font-weight="700">${escapeXml(headlineLine2)}</text>
+  <!-- Left Editorial Headline -->
+  <text x="72" y="222" fill="#3A3331" font-family="${OG_FONT_FAMILY}" font-size="44" font-weight="700">${escapeXml(headlineLine1)}</text>
+  <text x="72" y="286" fill="#3A3331" font-family="${OG_FONT_FAMILY}" font-size="44" font-weight="700">${escapeXml(headlineLine2)}</text>
+  <text x="72" y="350" fill="#3A3331" font-family="${OG_FONT_FAMILY}" font-size="44" font-weight="700">${escapeXml(headlineLine3)}</text>
 
-  <!-- Trust Badges -->${badgeMarkup}
+  <!-- Hairline divider & supporting summary -->
+  <line x1="72" y1="398" x2="640" y2="398" stroke="#DFD1D4" stroke-width="1" />
+  <text x="72" y="440" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="19" font-weight="400">${escapeXml(subLine1)}</text>
+  <text x="72" y="480" fill="#3A3331" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="700">${escapeXml(subLine2)}</text>
 
-  <!-- Right Phone Preview Card -->
-  <rect x="832" y="72" width="308" height="486" rx="30" fill="#FFFFFF" stroke="#CFD9D3" stroke-width="4" />
-  <rect x="832" y="72" width="308" height="68" rx="30" fill="#1D2D25" />
-  <rect x="832" y="110" width="308" height="30" fill="#1D2D25" />
-  <text x="862" y="116" fill="#FFFFFF" font-family="${OG_FONT_FAMILY}" font-size="22" font-weight="700">公式LINE 通知</text>
+  <!-- Right Frosted Glass Live Refill Preview Card -->
+  <g filter="url(#cardShadow)">
+    <rect x="698" y="164" width="430" height="352" rx="18" fill="#FFFFFF" fill-opacity="0.92" stroke="#DFD1D4" stroke-width="1.5" />
+  </g>
 
-  <!-- Customer Notification Bubble -->
-  <rect x="854" y="164" width="264" height="162" rx="16" fill="#F4F7F5" stroke="#DFE5E1" stroke-width="2" />
-  <text x="872" y="198" fill="#047A33" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="700">空き枠のご案内</text>
-  <text x="872" y="232" fill="#1C2420" font-family="${OG_FONT_FAMILY}" font-size="20" font-weight="700">本日 14:00〜 空きあり</text>
-  <text x="872" y="262" fill="#4B5952" font-family="${OG_FONT_FAMILY}" font-size="16" font-weight="400">希望日一致のお客さまへ通知</text>
-  <rect x="872" y="278" width="228" height="34" rx="8" fill="#06C755" />
-  <text x="986" y="301" text-anchor="middle" fill="#FFFFFF" font-family="${OG_FONT_FAMILY}" font-size="17" font-weight="700">1タップで応募する</text>
+  <!-- Timeline Header Inside Card -->
+  <line x1="734" y1="198" x2="734" y2="314" stroke="#DFD1D4" stroke-width="2" />
+  <rect x="731.5" y="232" width="5" height="44" rx="2.5" fill="#06C755" />
+  <text x="756" y="216" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="17" font-weight="400">14:00</text>
+  <text x="756" y="260" fill="#3A3331" font-family="${OG_FONT_FAMILY}" font-size="21" font-weight="700">15:00  空き枠 → 補充完了</text>
+  <text x="756" y="302" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="17" font-weight="400">16:00</text>
 
-  <!-- Staff Approval Bubble -->
-  <rect x="854" y="348" width="264" height="178" rx="16" fill="#FFFFFF" stroke="#B7EBCB" stroke-width="2" />
-  <text x="872" y="382" fill="#1E40AF" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="700">スタッフ承認制</text>
-  <text x="872" y="416" fill="#1C2420" font-family="${OG_FONT_FAMILY}" font-size="19" font-weight="700">応募を確認してOK</text>
-  <text x="872" y="446" fill="#4B5952" font-family="${OG_FONT_FAMILY}" font-size="15" font-weight="400">OKを押した1名だけ確定</text>
-  <rect x="872" y="468" width="108" height="38" rx="8" fill="#06C755" />
-  <text x="926" y="493" text-anchor="middle" fill="#FFFFFF" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="700">OK</text>
-  <rect x="990" y="468" width="108" height="38" rx="8" fill="#E9EFEC" />
-  <text x="1044" y="493" text-anchor="middle" fill="#1C2420" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="700">見送り</text>
+  <!-- Card Horizontal Hairline -->
+  <line x1="726" y1="336" x2="1100" y2="336" stroke="#DFD1D4" stroke-width="1" />
+
+  <!-- Approval Section -->
+  <text x="734" y="370" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="16" font-weight="400">公式LINE 応募</text>
+  <text x="734" y="404" fill="#3A3331" font-family="${OG_FONT_FAMILY}" font-size="23" font-weight="700">山田 花子 様（再来）</text>
+  <text x="734" y="434" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="17" font-weight="400">カット＋カラー（90分）・本日 15:00〜</text>
+
+  <!-- Single Emerald Accent Action + Secondary -->
+  <rect x="734" y="454" width="166" height="42" rx="8" fill="#06C755" />
+  <text x="817" y="481" text-anchor="middle" fill="#FFFFFF" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="700">OK・確定</text>
+  <rect x="916" y="454" width="112" height="42" rx="8" fill="#FAF4F6" stroke="#DFD1D4" stroke-width="1.5" />
+  <text x="972" y="481" text-anchor="middle" fill="#3A3331" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="400">見送り</text>
+
+  <!-- Bottom Footer Strip -->
+  <text x="72" y="596" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="16" font-weight="400">都内美容室・先着3店舗限定 3か月無料＋初期設定代行</text>
+  <text x="1128" y="596" text-anchor="end" fill="#665C59" font-family="${OG_FONT_FAMILY}" font-size="16" font-weight="400">合わなければURLを消すだけ</text>
 </svg>
 `;
 }
