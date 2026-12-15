@@ -8,10 +8,22 @@ export function assertTenantId(tenantId: unknown): asserts tenantId is string {
   }
 }
 
+export const MAX_AMOUNT_YEN = 1_000_000;
+
+export function isAmountYen(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_AMOUNT_YEN;
+}
+
 export interface Menu {
   name: string;
   durationMinutes: number;
   active?: boolean;
+  priceYen?: number;
+}
+
+export interface MenuUpdatePatch {
+  active?: boolean;
+  priceYen?: number | null;
 }
 
 export interface StoredMenu extends Menu {
@@ -81,6 +93,7 @@ export type SetSlotBlockedResult = { status: 'updated' | 'unchanged' | 'reserved
 export interface AdminRepository {
   createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu): Promise<{ status: 'created' | 'exists' }>;
   setMenuActive(tenantId: string, menuId: string, active: boolean): Promise<MenuActiveResult>;
+  updateMenu(tenantId: string, menuId: string, patch: MenuUpdatePatch): Promise<MenuActiveResult>;
   createSlotIfAbsent(tenantId: string, slotId: string, slot: Omit<Slot, 'status'>): Promise<CreateSlotResult>;
   setSlotBlocked(tenantId: string, slotId: string, blocked: boolean): Promise<SetSlotBlockedResult>;
   listSlotsByDate(tenantId: string, targetDate: string): Promise<ScheduledSlot[]>;
@@ -124,6 +137,86 @@ const targetDateFormat = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', 
 
 export function refillTargetDate(startAt: Date): string {
   return targetDateFormat.format(startAt);
+}
+
+export function isYearMonth(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-(0[1-9]|1[0-2])(?![\s\S])/.test(value);
+}
+
+export function jstYearMonth(date: Date): string {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) {
+    throw new TypeError('Invalid date');
+  }
+  return refillTargetDate(date).slice(0, 7);
+}
+
+export function shiftYearMonth(month: string, deltaMonths: number): string {
+  if (!isYearMonth(month)) {
+    throw new TypeError('Invalid month');
+  }
+  if (!Number.isInteger(deltaMonths)) {
+    throw new TypeError('deltaMonths must be an integer');
+  }
+  const year = Number(month.slice(0, 4));
+  const monthNumber = Number(month.slice(5, 7));
+  const total = year * 12 + (monthNumber - 1) + deltaMonths;
+  const nextYear = Math.floor(total / 12);
+  const nextMonth = ((total % 12) + 12) % 12 + 1;
+  if (nextYear < 0 || nextYear > 9999) {
+    throw new RangeError('Year out of range');
+  }
+  return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}`;
+}
+
+export type RecoveryAmountSource = 'menu' | 'manual' | null;
+
+export interface Recovery {
+  slotId: string;
+  startAt: Date;
+  month: string;
+  durationMinutes: number;
+  menuId?: string;
+  menuLabel: string;
+  visitType: CustomerVisitType;
+  amountYen: number | null;
+  amountSource: RecoveryAmountSource;
+  approvedAt: Date;
+  updatedAt: Date;
+}
+
+export type UpdateRecoveryAmountResult =
+  | { status: 'updated'; recovery: Recovery }
+  | { status: 'not_found' };
+
+export type MonthlyStatsCounterField = 'slotsPosted' | 'applications' | 'waitlistAdded';
+
+export interface MonthlyStats {
+  slotsPosted: number;
+  applications: number;
+  waitlistAdded: number;
+  updatedAt?: Date;
+}
+
+export interface MonthlyReport {
+  month: string;
+  slotsPosted: number;
+  applications: number;
+  filled: number;
+  fillRate: number | null;
+  amountTotalYen: number;
+  unpricedCount: number;
+  newCount: number;
+  returningCount: number;
+  waitlistAdded: number;
+}
+
+export interface ReportSettings {
+  monthlyPushEnabled: boolean;
+  updatedAt?: Date;
+}
+
+export interface ReportSettingsInput {
+  monthlyPushEnabled: boolean;
 }
 
 export interface RefillRecipient {

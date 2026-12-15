@@ -941,6 +941,147 @@ test('GET/POST/PATCH /admin/menus lists, adds, validates, and toggles menus', as
   assert.equal(listBody.menus[0].active, true);
 });
 
+test('POST and PATCH /admin/menus support optional priceYen create, update, clear, and return 400 for invalid prices', async () => {
+  const { app } = setupHarness();
+
+  // POST with priceYen = 8800
+  const createPricedRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ name: 'カット＋カラー', durationMinutes: 90, menuId: 'cut-color', priceYen: 8800 }),
+    }),
+  );
+  assert.equal(createPricedRes.status, 201);
+  assertSecurityHeaders(createPricedRes);
+  const createdPriced = await createPricedRes.json();
+  assert.deepEqual(createdPriced.menu, {
+    id: 'menu-cut-color',
+    name: 'カット＋カラー',
+    durationMinutes: 90,
+    active: true,
+    priceYen: 8800,
+  });
+
+  // POST with priceYen = 0 and priceYen = null
+  const createZeroRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ name: '相談', durationMinutes: 30, menuId: 'zero', priceYen: 0 }),
+    }),
+  );
+  assert.equal(createZeroRes.status, 201);
+  assert.equal((await createZeroRes.json()).menu.priceYen, 0);
+
+  const createNullRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ name: 'トリートメント', durationMinutes: 45, menuId: 'treat', priceYen: null }),
+    }),
+  );
+  assert.equal(createNullRes.status, 201);
+  assert.equal('priceYen' in (await createNullRes.json()).menu, false);
+
+  // POST invalid priceYen -> 400
+  for (const badPrice of [-1, 100.5, 1_000_001, '8800', true, {}]) {
+    const res = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/menus', {
+        method: 'POST',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify({ name: '不正単価', durationMinutes: 30, priceYen: badPrice }),
+      }),
+    );
+    assert.equal(res.status, 400, `Expected 400 for POST priceYen=${JSON.stringify(badPrice)}`);
+    assertSecurityHeaders(res);
+    assert.equal((await res.json()).error, 'invalid_price');
+  }
+
+  // PATCH update priceYen only
+  const updatePriceRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ priceYen: 11000 }),
+    }),
+  );
+  assert.equal(updatePriceRes.status, 200);
+  assertSecurityHeaders(updatePriceRes);
+  assert.deepEqual((await updatePriceRes.json()).menu, {
+    id: 'menu-cut-color',
+    name: 'カット＋カラー',
+    durationMinutes: 90,
+    active: true,
+    priceYen: 11000,
+  });
+
+  // PATCH active only preserves existing priceYen
+  const pauseRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ active: false }),
+    }),
+  );
+  assert.equal(pauseRes.status, 200);
+  assert.deepEqual((await pauseRes.json()).menu, {
+    id: 'menu-cut-color',
+    name: 'カット＋カラー',
+    durationMinutes: 90,
+    active: false,
+    priceYen: 11000,
+  });
+
+  // PATCH clear priceYen with null
+  const clearPriceRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ priceYen: null }),
+    }),
+  );
+  assert.equal(clearPriceRes.status, 200);
+  const clearedBody = await clearPriceRes.json();
+  assert.equal('priceYen' in clearedBody.menu, false);
+  assert.equal(clearedBody.menu.active, false);
+
+  // PATCH empty payload -> 400
+  const emptyPatchRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({}),
+    }),
+  );
+  assert.equal(emptyPatchRes.status, 400);
+
+  // PATCH invalid priceYen -> 400
+  for (const badPrice of [-10, 500.25, 1_000_001, '5000', false]) {
+    const res = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+        method: 'PATCH',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify({ priceYen: badPrice }),
+      }),
+    );
+    assert.equal(res.status, 400, `Expected 400 for PATCH priceYen=${JSON.stringify(badPrice)}`);
+    assertSecurityHeaders(res);
+    assert.equal((await res.json()).error, 'invalid_price');
+  }
+
+  // GET /admin/menus persists priceYen changes
+  const listRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(listRes.status, 200);
+  const menus = (await listRes.json()).menus;
+  assert.equal(menus.find((m) => m.id === 'menu-zero').priceYen, 0);
+  assert.equal('priceYen' in menus.find((m) => m.id === 'menu-cut-color'), false);
+});
+
 test('strict tenant isolation prevents accessing another tenant slots, applications, or menus', async () => {
   const { app, store, submitHelper } = setupHarness();
 

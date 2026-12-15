@@ -34,11 +34,13 @@ export type LiffConfigResolution =
   | { readonly ok: true; readonly config: LiffConfig }
   | { readonly ok: false; readonly kind: LiffConfigFailureKind; readonly message: string };
 
+export type LiffAdminSection = 'report';
+
 export type LiffUrlTarget =
   | { readonly view: 'register' }
   | { readonly view: 'manage' }
   | { readonly view: 'apply'; readonly slotId: string }
-  | { readonly view: 'admin' }
+  | { readonly view: 'admin'; readonly section?: LiffAdminSection }
   | { readonly view: 'admin-review'; readonly slotId: string; readonly applicationId: string };
 
 function tenantEnvSuffix(tenantId: string): string {
@@ -178,7 +180,16 @@ export function buildLiffApplyUrl(liffId: string, slotId: string): string {
   ]);
 }
 
-export function buildLiffAdminUrl(liffId: string): string {
+export function buildLiffAdminUrl(liffId: string, section?: LiffAdminSection): string {
+  if (section !== undefined) {
+    if (section !== 'report') {
+      throw new LiffConfigError('invalid_url_param');
+    }
+    return buildLiffUrlWithParams(liffId, [
+      ['view', 'admin'],
+      ['section', section],
+    ]);
+  }
   return buildLiffUrlWithParams(liffId, [['view', 'admin']]);
 }
 
@@ -203,7 +214,7 @@ export function buildLiffUrl(liffId: string, target: LiffUrlTarget): string {
     case 'apply':
       return buildLiffApplyUrl(liffId, target.slotId);
     case 'admin':
-      return buildLiffAdminUrl(liffId);
+      return buildLiffAdminUrl(liffId, target.section);
     case 'admin-review':
       return buildLiffAdminReviewUrl(liffId, target.slotId, target.applicationId);
   }
