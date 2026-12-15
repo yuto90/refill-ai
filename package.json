@@ -7,7 +7,8 @@
   },
   "scripts": {
     "build": "tsc",
-    "start": "node dist/start.js"
+    "start": "node dist/start.js",
+    "test:monthly-report": "node --test scripts/test-monthly-report.mjs"
   },
   "dependencies": {
     "@google-cloud/firestore": "^9.4.1",

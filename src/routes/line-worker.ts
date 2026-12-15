@@ -7,8 +7,13 @@ import {
 } from '../refill-task.js';
 import { createApplicationFlow } from '../services/application-flow.js';
 import { pushMessage } from '../services/line-messaging.js';
+import {
+  createMonthlyReportService,
+  type MonthlyReportDispatchStore,
+} from '../services/monthly-report.js';
 import { createStaffNotifier, type StaffNotifier } from '../services/staff-notifier.js';
 import { createNextRefillBatchTrigger, createWaitlistRefill } from '../services/waitlist-refill.js';
+import { createMonthlyReportWorkerHandler } from './monthly-report-worker.js';
 import {
   createApplicationTimeoutHandler,
   createRefillNotifyHandler,
@@ -24,6 +29,9 @@ export interface LineWorkerOptions {
   env?: NodeJS.ProcessEnv;
   staffNotifier?: StaffNotifier;
   refillNotifyLimit?: number;
+  monthlyReportDispatchStore?: MonthlyReportDispatchStore;
+  monthlyReportJobName?: string;
+  logInfo?: (message: string) => void;
   logError?: (message: string) => void;
 }
 
@@ -36,6 +44,9 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   env = process.env,
   staffNotifier,
   refillNotifyLimit,
+  monthlyReportDispatchStore,
+  monthlyReportJobName,
+  logInfo = console.log,
   logError = console.error,
 }: LineWorkerOptions = {}) {
   const notifier = staffNotifier ?? createStaffNotifier({ pushMessage: push, env, logError });
@@ -68,6 +79,15 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   const rawLimit = env.REFILL_NOTIFY_LIMIT?.trim();
   const limit = refillNotifyLimit ?? (rawLimit ? Number(rawLimit) : 3);
   const notify = createWaitlistRefill({ getStore, push, now, limit, env, logError });
+  const monthlyReport = createMonthlyReportService({
+    getStore,
+    ...(monthlyReportDispatchStore !== undefined && { dispatchStore: monthlyReportDispatchStore }),
+    pushMessage: push,
+    now,
+    env,
+    logInfo,
+    logError,
+  });
 
   const app = new Hono();
   app.get('/health', (c) => {
@@ -82,7 +102,13 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   app
     .route('/', createRefillNotifyHandler(queue, notify))
     .route('/', createApplicationTimeoutHandler(queue, (task) => applicationFlow.handleApplicationTimeout(task)))
-    .route('/', createSlotAutoCloseHandler(queue, (task) => applicationFlow.handleSlotAutoClose(task)));
+    .route('/', createSlotAutoCloseHandler(queue, (task) => applicationFlow.handleSlotAutoClose(task)))
+    .route('/', createMonthlyReportWorkerHandler({
+      expectedJobName: monthlyReportJobName,
+      runMonthlyReport: (options) => monthlyReport.run(options),
+      env,
+      logError,
+    }));
 
   app.notFound((c) => {
     c.header('Cache-Control', 'no-store');
