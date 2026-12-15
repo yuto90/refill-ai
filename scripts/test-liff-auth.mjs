@@ -228,8 +228,20 @@ test('liff-config builds all 5 LIFF URL patterns with proper URLSearchParams enc
   assert.equal(buildLiffUrl(DEFAULT_LIFF_ID, { view: 'register' }), `https://liff.line.me/${DEFAULT_LIFF_ID}?tab=register`);
   assert.equal(buildLiffUrl(DEFAULT_LIFF_ID, { view: 'manage' }), `https://liff.line.me/${DEFAULT_LIFF_ID}?tab=manage`);
   assert.equal(buildLiffUrl(DEFAULT_LIFF_ID, { view: 'admin' }), `https://liff.line.me/${DEFAULT_LIFF_ID}?view=admin`);
+  assert.equal(
+    buildLiffAdminUrl(SHOP_A_LIFF_ID, 'report'),
+    `https://liff.line.me/${SHOP_A_LIFF_ID}?view=admin&section=report`,
+  );
+  assert.equal(
+    buildLiffUrl(DEFAULT_LIFF_ID, { view: 'admin', section: 'report' }),
+    `https://liff.line.me/${DEFAULT_LIFF_ID}?view=admin&section=report`,
+  );
+  assert.equal(
+    buildTenantLiffUrl('shop-a', { view: 'admin', section: 'report' }, env),
+    `https://liff.line.me/${SHOP_A_LIFF_ID}?view=admin&section=report`,
+  );
 
-  // Rejects invalid LIFF ID and empty params.
+  // Rejects invalid LIFF ID and empty/invalid params.
   assert.throws(
     () => buildLiffCustomerRegisterUrl('invalid-liff-id'),
     (err) => err instanceof LiffConfigError && err.kind === 'invalid_liff_id',
@@ -240,6 +252,10 @@ test('liff-config builds all 5 LIFF URL patterns with proper URLSearchParams enc
   );
   assert.throws(
     () => buildLiffAdminReviewUrl(SHOP_A_LIFF_ID, 'slot-1', ''),
+    (err) => err instanceof LiffConfigError && err.kind === 'invalid_url_param',
+  );
+  assert.throws(
+    () => buildLiffAdminUrl(SHOP_A_LIFF_ID, 'unknown'),
     (err) => err instanceof LiffConfigError && err.kind === 'invalid_url_param',
   );
 });

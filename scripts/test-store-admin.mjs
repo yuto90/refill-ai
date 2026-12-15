@@ -236,3 +236,62 @@ test('adds retry-safe menus and builds daily slot/application/waitlist summary w
   assert.equal(summary.waitingCount, 1);
   assert.equal(summary.slotStatuses[0].activeApplicationCount, 2);
 });
+
+test('supports optional menu priceYen validation, update, clear, and idempotent monthlyStats slotsPosted counting', async () => {
+  const now = () => new Date('2026-04-01T00:00:00Z');
+  const repository = createInMemoryFirestoreAdapter(now);
+  const admin = createStoreAdmin({ getAdmin: () => repository, now });
+
+  // Add menu with priceYen, with 0 yen, and without priceYen
+  const priced = await admin.addMenu('salon-a', {
+    name: 'カット', durationMinutes: 60, menuId: 'cut', priceYen: 8800,
+  });
+  assert.deepEqual(priced.menu, { name: 'カット', durationMinutes: 60, active: true, priceYen: 8800 });
+
+  const zero = await admin.addMenu('salon-a', {
+    name: '相談', durationMinutes: 30, menuId: 'consult', priceYen: 0,
+  });
+  assert.deepEqual(zero.menu, { name: '相談', durationMinutes: 30, active: true, priceYen: 0 });
+
+  const unpriced = await admin.addMenu('salon-a', {
+    name: 'カラー', durationMinutes: 90, menuId: 'color', priceYen: null,
+  });
+  assert.deepEqual(unpriced.menu, { name: 'カラー', durationMinutes: 90, active: true });
+  assert.equal('priceYen' in unpriced.menu, false);
+
+  // Invalid priceYen rejected with StoreAdminError('invalid_price')
+  for (const badPrice of [-1, 100.5, 1_000_001, NaN, Infinity, '8800']) {
+    await assert.rejects(
+      admin.addMenu('salon-a', { name: '不正', durationMinutes: 30, priceYen: badPrice }),
+      (error) => error instanceof StoreAdminError && error.code === 'invalid_price',
+    );
+    await assert.rejects(
+      admin.updateMenu('salon-a', 'menu-cut', { priceYen: badPrice }),
+      (error) => error instanceof StoreAdminError && error.code === 'invalid_price',
+    );
+  }
+
+  // Update and clear priceYen while preserving active status
+  assert.deepEqual(await admin.updateMenu('salon-a', 'menu-cut', { priceYen: 9500 }), {
+    status: 'updated',
+    menu: { name: 'カット', durationMinutes: 60, active: true, priceYen: 9500 },
+  });
+  assert.deepEqual(await admin.updateMenu('salon-a', 'menu-cut', { active: false }), {
+    status: 'updated',
+    menu: { name: 'カット', durationMinutes: 60, active: false, priceYen: 9500 },
+  });
+  const cleared = await admin.updateMenu('salon-a', 'menu-cut', { priceYen: null });
+  assert.deepEqual(cleared, {
+    status: 'updated',
+    menu: { name: 'カット', durationMinutes: 60, active: false },
+  });
+  assert.equal('priceYen' in cleared.menu, false);
+  assert.deepEqual(await admin.updateMenu('salon-a', 'menu-missing', { priceYen: 5000 }), {
+    status: 'not_found',
+  });
+
+  // Slot registration increments monthlyStats.slotsPosted once even on duplicate registerSlot
+  assert.equal((await admin.registerSlot('salon-a', { date: '2026-04-02', time: '10:00', durationMinutes: 60 })).status, 'created');
+  assert.equal((await admin.registerSlot('salon-a', { date: '2026-04-02', time: '10:00', durationMinutes: 60 })).status, 'exists');
+  assert.equal((await repository.getMonthlyReport('salon-a', '2026-04')).slotsPosted, 1);
+});

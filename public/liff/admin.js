@@ -22,6 +22,22 @@ const SLOT_DURATION_OPTIONS = [30, 45, 60, 90, 120];
 const MIN_DURATION_MINUTES = 15;
 const MAX_DURATION_MINUTES = 480;
 const MAX_MENU_NAME_LENGTH = 40;
+const MAX_PRICE_YEN = 1_000_000;
+
+function parseOptionalPriceYen(rawValue) {
+  const trimmed = String(rawValue ?? '').trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!/^\d+$/.test(trimmed)) return { ok: false };
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_PRICE_YEN) {
+    return { ok: false };
+  }
+  return { ok: true, value: parsed };
+}
+
+function formatMenuPrice(priceYen) {
+  return typeof priceYen === 'number' ? `${priceYen.toLocaleString('ja-JP')}円（税込）` : '未設定';
+}
 
 function renderAdminHeader(root, { title, subtitle, rightAction } = {}) {
   root.appendChild(
@@ -156,6 +172,7 @@ async function mountAdminDashboard(ctx) {
   const menuFormState = {
     name: '',
     durationMinutes: 60,
+    priceYen: '',
   };
 
   const loadSummary = async (date) => {
@@ -731,6 +748,21 @@ function renderMenusSection(main, { api, menusData, menuFormState, onMenusChange
   }
   updatePills();
 
+  const priceInput = el('input', {
+    id: 'admin-menu-price',
+    className: 'input',
+    type: 'number',
+    inputMode: 'numeric',
+    min: 0,
+    max: MAX_PRICE_YEN,
+    step: 1,
+    placeholder: '例：8800（未入力可）',
+    value: menuFormState.priceYen,
+    onInput: (e) => {
+      menuFormState.priceYen = e.target.value;
+    },
+  });
+
   const addBtn = el('button', {
     type: 'submit',
     className: 'btn btn-primary btn-full',
@@ -757,9 +789,20 @@ function renderMenusSection(main, { api, menusData, menuFormState, onMenusChange
               errorBox.appendChild(renderBanner('error', '所要時間は 15〜480 分の整数で入力してください。'));
               return;
             }
+            const parsedPrice = parseOptionalPriceYen(menuFormState.priceYen);
+            if (!parsedPrice.ok) {
+              errorBox.appendChild(renderBanner('error', '単価は 0〜1,000,000 円の整数で入力してください。'));
+              return;
+            }
             try {
-              await api.post('/admin/menus', { name, durationMinutes });
+              const payload = {
+                name,
+                durationMinutes,
+                ...(parsedPrice.value !== null && { priceYen: parsedPrice.value }),
+              };
+              await api.post('/admin/menus', payload);
               menuFormState.name = '';
+              menuFormState.priceYen = '';
               await onMenusChanged(`メニュー「${name}」を追加しました。`);
             } catch (err) {
               errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : 'メニューの追加に失敗しました。'));
@@ -782,6 +825,13 @@ function renderMenusSection(main, { api, menusData, menuFormState, onMenusChange
         el('div', { className: 'pill-grid' }, ...pills),
         el('label', { className: 'sr-only', htmlFor: 'admin-menu-duration', textContent: '所要時間（分・直接入力）' }),
         durationInput,
+      ),
+      el(
+        'div',
+        { className: 'form-group' },
+        el('label', { className: 'form-label', htmlFor: 'admin-menu-price', textContent: '単価（円・任意）' }),
+        priceInput,
+        el('p', { className: 'form-help', textContent: '税込の金額を設定すると、予約確定時の回復売上に自動反映されます。' }),
       ),
       addBtn,
     ),
@@ -809,6 +859,68 @@ function renderMenusSection(main, { api, menusData, menuFormState, onMenusChange
   for (const menu of menusData) {
     const isActive = menu.active !== false;
     const itemError = el('div');
+    const editPriceInputId = `admin-menu-price-${menu.id}`;
+    const editPriceInput = el('input', {
+      id: editPriceInputId,
+      className: 'input',
+      type: 'number',
+      inputMode: 'numeric',
+      min: 0,
+      max: MAX_PRICE_YEN,
+      step: 1,
+      placeholder: '単価（円・未設定）',
+      value: typeof menu.priceYen === 'number' ? String(menu.priceYen) : '',
+    });
+
+    const savePriceBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-sm btn-secondary',
+      textContent: '単価を保存',
+      onClick: () => {
+        void withSubmitLock(savePriceBtn, async () => {
+          clearEl(itemError);
+          const parsedPrice = parseOptionalPriceYen(editPriceInput.value);
+          if (!parsedPrice.ok) {
+            itemError.appendChild(renderBanner('error', '単価は 0〜1,000,000 円の整数で入力してください。'));
+            return;
+          }
+          try {
+            await api.patch(`/admin/menus/${encodeURIComponent(menu.id)}`, {
+              priceYen: parsedPrice.value,
+            });
+            await onMenusChanged(
+              parsedPrice.value === null
+                ? `「${menu.name}」の単価をクリアしました。`
+                : `「${menu.name}」の単価を ${parsedPrice.value.toLocaleString('ja-JP')}円 に更新しました。`,
+            );
+          } catch (err) {
+            itemError.appendChild(renderBanner('error', err instanceof Error ? err.message : '単価の更新に失敗しました。'));
+          }
+        });
+      },
+    });
+
+    const clearPriceBtn = typeof menu.priceYen === 'number'
+      ? el('button', {
+          type: 'button',
+          className: 'btn btn-sm btn-secondary',
+          textContent: 'クリア',
+          onClick: () => {
+            void withSubmitLock(clearPriceBtn, async () => {
+              clearEl(itemError);
+              try {
+                await api.patch(`/admin/menus/${encodeURIComponent(menu.id)}`, {
+                  priceYen: null,
+                });
+                await onMenusChanged(`「${menu.name}」の単価をクリアしました。`);
+              } catch (err) {
+                itemError.appendChild(renderBanner('error', err instanceof Error ? err.message : '単価のクリアに失敗しました。'));
+              }
+            });
+          },
+        })
+      : null;
+
     const toggleBtn = el('button', {
       type: 'button',
       className: `btn btn-sm ${isActive ? 'btn-secondary' : 'btn-primary'}`,
@@ -841,12 +953,21 @@ function renderMenusSection(main, { api, menusData, menuFormState, onMenusChange
             'div',
             null,
             el('h3', { className: 'list-item-title', textContent: menu.name }),
-            el('p', { className: 'list-item-sub', textContent: `所要時間：${menu.durationMinutes}分` }),
+            el('p', {
+              className: 'list-item-sub',
+              textContent: `所要時間：${menu.durationMinutes}分 / 単価：${formatMenuPrice(menu.priceYen)}`,
+            }),
           ),
           el('span', {
             className: `badge ${isActive ? 'badge-active' : 'badge-inactive'}`,
             textContent: isActive ? '受付中' : '休止中',
           }),
+        ),
+        el(
+          'div',
+          { className: 'form-group' },
+          el('label', { className: 'form-label', htmlFor: editPriceInputId, textContent: '単価（円・任意）' }),
+          el('div', { className: 'date-nav' }, editPriceInput, savePriceBtn, clearPriceBtn),
         ),
         toggleBtn,
         itemError,

@@ -4,6 +4,7 @@ import {
   DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
   hasRefillLeadTime,
+  isAmountYen,
   isDuration,
   isScheduleDate,
   isScheduleDocumentId,
@@ -12,6 +13,7 @@ import {
   type CreateSlotResult,
   type Menu,
   type MenuActiveResult,
+  type MenuUpdatePatch,
   type ScheduledSlot,
   type SetSlotBlockedResult,
   type Slot,
@@ -23,7 +25,7 @@ export const AUTO_CLOSE_BEFORE_START_MINUTES = REFILL_LEAD_MINUTES;
 
 export type StoreAdminErrorCode =
   | 'invalid_date' | 'invalid_time' | 'invalid_range' | 'invalid_duration'
-  | 'too_many_slots' | 'invalid_menu_name' | 'invalid_menu_id' | 'slot_too_close';
+  | 'too_many_slots' | 'invalid_menu_name' | 'invalid_menu_id' | 'invalid_price' | 'slot_too_close';
 
 export class StoreAdminError extends Error {
   constructor(readonly code: StoreAdminErrorCode, message: string) {
@@ -35,6 +37,7 @@ export class StoreAdminError extends Error {
 export interface StoreAdminRepository {
   createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu): Promise<{ status: 'created' | 'exists' }>;
   setMenuActive(tenantId: string, menuId: string, active: boolean): Promise<MenuActiveResult>;
+  updateMenu?(tenantId: string, menuId: string, patch: MenuUpdatePatch): Promise<MenuActiveResult>;
   createSlotIfAbsent(tenantId: string, slotId: string, slot: Omit<Slot, 'status'>): Promise<CreateSlotResult>;
   setSlotBlocked(tenantId: string, slotId: string, blocked: boolean): Promise<SetSlotBlockedResult>;
   listSlotsByDate(tenantId: string, targetDate: string): Promise<ScheduledSlot[]>;
@@ -96,6 +99,7 @@ interface AddMenuInput {
   durationMinutes: number;
   /** Stable caller supplied key for safe retries. A `menu-` prefix is added when omitted. */
   menuId?: string;
+  priceYen?: number | null;
 }
 
 export interface DailySlotStatus {
@@ -317,13 +321,21 @@ export function createStoreAdmin({
       throw new StoreAdminError('invalid_menu_name', 'メニュー名は前後の空白を除いて 1〜40 文字で指定してください。');
     }
     validateDuration(input.durationMinutes, '所要時間は 15〜480 分の整数で指定してください。');
+    if (input.priceYen !== undefined && input.priceYen !== null && !isAmountYen(input.priceYen)) {
+      throw new StoreAdminError('invalid_price', '単価は 0〜1,000,000 円の整数で指定してください。');
+    }
     const key = input.menuId ?? randomUUID();
     const suffix = key.startsWith('menu-') ? key.slice(5) : key;
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(suffix)) {
       throw new StoreAdminError('invalid_menu_id', 'メニュー ID は安全な英数字・ハイフン・アンダースコアで指定してください。');
     }
     const menuId = `menu-${suffix}`;
-    const menu = { name, durationMinutes: input.durationMinutes, active: true };
+    const menu: Menu = {
+      name,
+      durationMinutes: input.durationMinutes,
+      active: true,
+      ...(typeof input.priceYen === 'number' && { priceYen: input.priceYen }),
+    };
     const result = await getAdmin().createMenuIfAbsent(tenantId, menuId, menu);
     return { status: result.status, menuId, menu };
   }
@@ -331,6 +343,21 @@ export function createStoreAdmin({
   async function setMenuActive(tenantId: string, menuId: string, active: boolean) {
     assertTenantId(tenantId);
     return getAdmin().setMenuActive(tenantId, menuId, active);
+  }
+
+  async function updateMenu(tenantId: string, menuId: string, patch: MenuUpdatePatch): Promise<MenuActiveResult> {
+    assertTenantId(tenantId);
+    if (patch.priceYen !== undefined && patch.priceYen !== null && !isAmountYen(patch.priceYen)) {
+      throw new StoreAdminError('invalid_price', '単価は 0〜1,000,000 円の整数で指定してください。');
+    }
+    const admin = getAdmin();
+    if (admin.updateMenu) {
+      return admin.updateMenu(tenantId, menuId, patch);
+    }
+    if (patch.priceYen === undefined && patch.active !== undefined) {
+      return admin.setMenuActive(tenantId, menuId, patch.active);
+    }
+    throw new Error('Repository does not support updateMenu');
   }
 
   async function setSlotBlocked(tenantId: string, id: string, blocked: boolean) {
@@ -398,6 +425,7 @@ export function createStoreAdmin({
     autoCloseSlot,
     addMenu,
     setMenuActive,
+    updateMenu,
     setSlotBlocked,
     getDailyScheduleSummary,
   };

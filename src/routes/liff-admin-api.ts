@@ -4,6 +4,7 @@ import { getRuntimeFirestoreAdapter, type FirestoreAdapter } from '../data/fires
 import {
   DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
+  isAmountYen,
   isScheduleDate,
   isScheduleDocumentId,
   isTenantId,
@@ -161,6 +162,7 @@ function serializeMenu(menu: StoredMenu) {
     name: menu.name,
     durationMinutes: menu.durationMinutes,
     active: menu.active !== false,
+    ...(menu.priceYen !== undefined && { priceYen: menu.priceYen }),
   };
 }
 
@@ -769,7 +771,7 @@ export function createLiffAdminApi({
       return jsonResponse(c, { error: 'invalid_json', message: 'JSON 形式で指定してください。' }, 400);
     }
 
-    const { name, durationMinutes, menuId } = parsed.body;
+    const { name, durationMinutes, menuId, priceYen } = parsed.body;
     if (typeof name !== 'string') {
       return jsonResponse(
         c,
@@ -797,12 +799,23 @@ export function createLiffAdminApi({
         400,
       );
     }
+    if (priceYen !== undefined && priceYen !== null && !isAmountYen(priceYen)) {
+      return jsonResponse(
+        c,
+        {
+          error: 'invalid_price',
+          message: '単価は 0〜1,000,000 円の整数で指定してください。',
+        },
+        400,
+      );
+    }
 
     try {
       const result = await storeAdmin.addMenu(auth.tenantId, {
         name,
         durationMinutes,
         ...(menuId !== undefined && { menuId }),
+        ...(typeof priceYen === 'number' && { priceYen }),
       });
 
       if (result.status === 'exists') {
@@ -836,7 +849,7 @@ export function createLiffAdminApi({
     }
   });
 
-  // 10. Toggle menu active / inactive
+  // 10. Update menu (active status and/or optional priceYen)
   app.patch('/api/liff/:tenantId/admin/menus/:menuId', jsonBodyLimit, async (c) => {
     const auth = c.get('liffAuth');
     const menuId = c.req.param('menuId');
@@ -849,25 +862,51 @@ export function createLiffAdminApi({
       return jsonResponse(c, { error: 'invalid_json', message: 'JSON 形式で指定してください。' }, 400);
     }
 
-    const { active } = parsed.body;
-    if (typeof active !== 'boolean') {
+    const { active, priceYen } = parsed.body;
+    const hasActive = Object.prototype.hasOwnProperty.call(parsed.body, 'active') && active !== undefined;
+    const hasPriceYen = Object.prototype.hasOwnProperty.call(parsed.body, 'priceYen') && priceYen !== undefined;
+    if (!hasActive && !hasPriceYen) {
+      return jsonResponse(
+        c,
+        { error: 'invalid_request', message: 'active または priceYen を指定してください。' },
+        400,
+      );
+    }
+    if (hasActive && typeof active !== 'boolean') {
       return jsonResponse(
         c,
         { error: 'invalid_request', message: 'active は真偽値で指定してください。' },
         400,
       );
     }
-
-    const result = await storeAdmin.setMenuActive(auth.tenantId, menuId, active);
-    if (result.status === 'not_found') {
-      return jsonResponse(c, { error: 'not_found', status: 'not_found' }, 404);
+    if (hasPriceYen && priceYen !== null && !isAmountYen(priceYen)) {
+      return jsonResponse(
+        c,
+        { error: 'invalid_price', message: '単価は 0〜1,000,000 円の整数で指定してください。' },
+        400,
+      );
     }
 
-    return jsonResponse(c, {
-      status: 'updated',
-      menuId,
-      menu: serializeMenu({ id: menuId, ...result.menu }),
-    });
+    try {
+      const result = await storeAdmin.updateMenu(auth.tenantId, menuId, {
+        ...(hasActive && { active: active as boolean }),
+        ...(hasPriceYen && { priceYen: priceYen as number | null }),
+      });
+      if (result.status === 'not_found') {
+        return jsonResponse(c, { error: 'not_found', status: 'not_found' }, 404);
+      }
+
+      return jsonResponse(c, {
+        status: 'updated',
+        menuId,
+        menu: serializeMenu({ id: menuId, ...result.menu }),
+      });
+    } catch (error) {
+      if (error instanceof StoreAdminError) {
+        return jsonResponse(c, { error: error.code, message: error.message }, 400);
+      }
+      throw error;
+    }
   });
 
   app.notFound((c) => jsonResponse(c, { error: 'not_found' }, 404));

@@ -983,3 +983,88 @@ test('direct methods never leak customerName, freeTextMenu, or userId in error l
     assert.equal(log.includes(secretLoserId), false, 'error log must never contain secretLoserId');
   }
 });
+
+test('approveApplication records recovery with menu price or null for free-text without PII and without duplicate counts on retry', async () => {
+  const f = createFixture({
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1' },
+  });
+
+  // 1. Store menu with priceYen
+  await f.store.createMenu('salon-a', 'menu-cut', {
+    name: 'カット', durationMinutes: 60, active: true, priceYen: 8800,
+  });
+  const slot1Start = new Date('2026-12-15T05:00:00Z'); // 14:00 JST -> 2026-12
+  await f.store.createSlot('salon-a', 'slot-priced', { startAt: slot1Start, durationMinutes: 60 });
+
+  const sub1 = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-priced',
+    userId: 'U_RECOVERY_C1',
+    profile: { customerName: '確定テスト花子', visitType: 'returning', menuId: 'menu-cut' },
+  });
+  assert.equal(sub1.status, 'submitted');
+
+  const approved1 = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-priced',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(approved1.status, 'approved');
+
+  // Re-approving does not duplicate recovery or counters
+  const repeat1 = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-priced',
+    applicationId: sub1.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(repeat1.status, 'already_approved');
+
+  const rec1 = await f.store.getRecovery('salon-a', 'slot-priced');
+  assert.equal(rec1.amountYen, 8800);
+  assert.equal(rec1.amountSource, 'menu');
+  assert.equal(rec1.menuId, 'menu-cut');
+  assert.equal(rec1.menuLabel, 'カット');
+  assert.equal(rec1.visitType, 'returning');
+  assert.equal(rec1.month, '2026-12');
+  assert.equal('customerName' in rec1, false);
+  assert.equal('userId' in rec1, false);
+  assert.equal('expiresAt' in rec1, false);
+
+  // 2. Tenant with no menus -> free-text menu -> amountYen: null, still counted
+  const fFree = createFixture({
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1' },
+  });
+  await fFree.store.createSlot('salon-a', 'slot-free', { startAt: slot1Start, durationMinutes: 45 });
+  const subFree = await fFree.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-free',
+    userId: 'U_RECOVERY_FREE',
+    profile: { customerName: '自由メニュー太郎', visitType: 'new', freeTextMenu: 'ヘッドスパ＋カット' },
+  });
+  assert.equal(subFree.status, 'submitted');
+  assert.equal((await fFree.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-free',
+    applicationId: subFree.application.id,
+    staffUserId: 'U_STAFF_1',
+  })).status, 'approved');
+
+  const recFree = await fFree.store.getRecovery('salon-a', 'slot-free');
+  assert.equal(recFree.amountYen, null);
+  assert.equal(recFree.amountSource, null);
+  assert.equal(recFree.menuLabel, 'ヘッドスパ＋カット');
+  assert.equal('menuId' in recFree, false);
+  assert.equal('customerName' in recFree, false);
+  assert.equal('userId' in recFree, false);
+
+  const reportFree = await fFree.store.getMonthlyReport('salon-a', '2026-12');
+  assert.equal(reportFree.filled, 1);
+  assert.equal(reportFree.unpricedCount, 1);
+  assert.equal(reportFree.amountTotalYen, 0);
+  assert.equal(reportFree.newCount, 1);
+  assert.equal(reportFree.slotsPosted, 1);
+  assert.equal(reportFree.applications, 1);
+  assert.equal(reportFree.fillRate, 1);
+});
