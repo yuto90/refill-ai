@@ -8,7 +8,12 @@ import {
   isScheduleDate,
   isScheduleDocumentId,
   isTenantId,
+  isYearMonth,
+  jstYearMonth,
   refillTargetDate,
+  shiftYearMonth,
+  type Recovery,
+  type ReportSettings,
   type Slot,
   type StoredApplication,
   type StoredMenu,
@@ -163,6 +168,32 @@ function serializeMenu(menu: StoredMenu) {
     durationMinutes: menu.durationMinutes,
     active: menu.active !== false,
     ...(menu.priceYen !== undefined && { priceYen: menu.priceYen }),
+  };
+}
+
+function serializeRecovery(recovery: Recovery) {
+  return {
+    slotId: recovery.slotId,
+    startAt: recovery.startAt.toISOString(),
+    date: refillTargetDate(recovery.startAt),
+    timeRange: formatSlotTimeRange(recovery.startAt, recovery.durationMinutes),
+    month: recovery.month,
+    durationMinutes: recovery.durationMinutes,
+    ...(recovery.menuId !== undefined && { menuId: recovery.menuId }),
+    menuLabel: recovery.menuLabel,
+    visitType: recovery.visitType,
+    visitTypeLabel: formatVisitTypeLabel(recovery.visitType),
+    amountYen: recovery.amountYen,
+    amountSource: recovery.amountSource,
+    approvedAt: recovery.approvedAt.toISOString(),
+    updatedAt: recovery.updatedAt.toISOString(),
+  };
+}
+
+function serializeReportSettings(settings: ReportSettings) {
+  return {
+    monthlyPushEnabled: settings.monthlyPushEnabled,
+    ...(settings.updatedAt !== undefined && { updatedAt: settings.updatedAt.toISOString() }),
   };
 }
 
@@ -907,6 +938,147 @@ export function createLiffAdminApi({
       }
       throw error;
     }
+  });
+
+  // 11. Monthly recovery report + 6-month trend + report settings
+  app.get('/api/liff/:tenantId/admin/report', async (c) => {
+    const auth = c.get('liffAuth');
+    const currentMonth = jstYearMonth(now());
+    const rawMonth = c.req.query('month');
+    const month = rawMonth === undefined ? currentMonth : rawMonth;
+    if (!isYearMonth(month)) {
+      return jsonResponse(
+        c,
+        {
+          error: 'invalid_month',
+          message: '月は YYYY-MM 形式で指定してください。',
+        },
+        400,
+      );
+    }
+
+    let fromMonth: string;
+    try {
+      fromMonth = shiftYearMonth(month, -5);
+    } catch {
+      return jsonResponse(
+        c,
+        {
+          error: 'invalid_month',
+          message: '月は YYYY-MM 形式で指定してください。',
+        },
+        400,
+      );
+    }
+
+    const store = getStore();
+    const [history, settings] = await Promise.all([
+      store.listMonthlyReports(auth.tenantId, fromMonth, month),
+      store.getReportSettings(auth.tenantId),
+    ]);
+    const report = history.find((item) => item.month === month)
+      ?? await store.getMonthlyReport(auth.tenantId, month);
+
+    return jsonResponse(c, {
+      month,
+      currentMonth,
+      report,
+      history,
+      settings: serializeReportSettings(settings),
+    });
+  });
+
+  // 12. List confirmed recoveries for a month (no customerName or userId)
+  app.get('/api/liff/:tenantId/admin/recoveries', async (c) => {
+    const auth = c.get('liffAuth');
+    const rawMonth = c.req.query('month');
+    const month = rawMonth === undefined ? jstYearMonth(now()) : rawMonth;
+    if (!isYearMonth(month)) {
+      return jsonResponse(
+        c,
+        {
+          error: 'invalid_month',
+          message: '月は YYYY-MM 形式で指定してください。',
+        },
+        400,
+      );
+    }
+
+    const recoveries = await getStore().listRecoveries(auth.tenantId, month);
+    return jsonResponse(c, {
+      month,
+      recoveries: recoveries.map(serializeRecovery),
+    });
+  });
+
+  // 13. Update or clear recovery amount for a confirmed slot
+  app.patch('/api/liff/:tenantId/admin/recoveries/:slotId', jsonBodyLimit, async (c) => {
+    const auth = c.get('liffAuth');
+    const slotId = c.req.param('slotId');
+    if (!isScheduleDocumentId(slotId)) {
+      return jsonResponse(c, { error: 'not_found', status: 'not_found' }, 404);
+    }
+
+    const parsed = await readJsonObject(c);
+    if (!parsed.ok) {
+      return jsonResponse(c, { error: 'invalid_json', message: 'JSON 形式で指定してください。' }, 400);
+    }
+
+    const hasAmountYen = Object.prototype.hasOwnProperty.call(parsed.body, 'amountYen')
+      && parsed.body.amountYen !== undefined;
+    const amountYen = parsed.body.amountYen;
+    if (!hasAmountYen || (amountYen !== null && !isAmountYen(amountYen))) {
+      return jsonResponse(
+        c,
+        {
+          error: 'invalid_amount',
+          message: '金額は 0〜1,000,000 円の整数または null で指定してください。',
+        },
+        400,
+      );
+    }
+
+    const result = await getStore().updateRecoveryAmount(
+      auth.tenantId,
+      slotId,
+      amountYen as number | null,
+    );
+    if (result.status === 'not_found') {
+      return jsonResponse(c, { error: 'not_found', status: 'not_found' }, 404);
+    }
+
+    return jsonResponse(c, {
+      status: 'updated',
+      slotId,
+      recovery: serializeRecovery(result.recovery),
+    });
+  });
+
+  // 14. Update monthly report push setting
+  app.put('/api/liff/:tenantId/admin/report-settings', jsonBodyLimit, async (c) => {
+    const auth = c.get('liffAuth');
+    const parsed = await readJsonObject(c);
+    if (!parsed.ok) {
+      return jsonResponse(c, { error: 'invalid_json', message: 'JSON 形式で指定してください。' }, 400);
+    }
+
+    const { monthlyPushEnabled } = parsed.body;
+    if (typeof monthlyPushEnabled !== 'boolean') {
+      return jsonResponse(
+        c,
+        {
+          error: 'invalid_request',
+          message: 'monthlyPushEnabled は真偽値で指定してください。',
+        },
+        400,
+      );
+    }
+
+    const updated = await getStore().setReportSettings(auth.tenantId, { monthlyPushEnabled });
+    return jsonResponse(c, {
+      status: 'updated',
+      settings: serializeReportSettings(updated),
+    });
   });
 
   app.notFound((c) => jsonResponse(c, { error: 'not_found' }, 404));

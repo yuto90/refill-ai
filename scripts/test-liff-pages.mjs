@@ -21,6 +21,7 @@ import {
   parseRoute,
 } from '../public/liff/common.js';
 import { mountCustomerView } from '../public/liff/customer.js';
+import { mountAdminView, resolveAdminSection } from '../public/liff/admin.js';
 
 const DEFAULT_LIFF_ID = '1657000001-DefAult1';
 const SHOP_A_LIFF_ID = '2001234567-ShopALiff';
@@ -300,6 +301,11 @@ test('customer.js and admin.js cover all #102 customer and #103 staff API endpoi
     '/reject',
     "'/admin/menus'",
     '/admin/menus/${encodeURIComponent(menu.id)}',
+    '/admin/report?month=',
+    '/admin/recoveries?month=',
+    '/admin/recoveries/${encodeURIComponent(rec.slotId)}',
+    "'/admin/report-settings'",
+    'レポート',
     'copyTextToClipboard',
     'my-staff-id-input',
   ]) {
@@ -746,4 +752,317 @@ test('Customer register completion and manage tab render openSlots cards with ?v
     'Register completion must omit openSlots card when no open slots match',
   );
   assert.equal(afterEmptyRegNodes.some((n) => String(n.textContent || '').includes('スタッフ管理')), false);
+});
+
+test('Admin report tab supports ?view=admin&section=report, KPI & 6-month trend rendering, inline amount save, push switch, zero-count copy, and non-staff isolation', async (t) => {
+  function createFakeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const dataset = {};
+    const classSet = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      children: [],
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      readOnly: false,
+      required: false,
+      style: {},
+      dataset,
+      classList: {
+        toggle(name, force) {
+          if (force) classSet.add(name);
+          else classSet.delete(name);
+        },
+        contains(name) {
+          return classSet.has(name);
+        },
+      },
+      get className() {
+        return [...classSet].join(' ');
+      },
+      set className(val) {
+        classSet.clear();
+        for (const token of String(val || '').split(/\s+/).filter(Boolean)) {
+          classSet.add(token);
+        }
+      },
+      get firstChild() {
+        return this.children[0] ?? null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        return child;
+      },
+      setAttribute(name, val) {
+        attrs.set(name, String(val));
+        if (name.startsWith('data-')) {
+          const camel = name
+            .slice(5)
+            .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          dataset[camel] = String(val);
+        }
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      addEventListener(event, fn) {
+        listeners.set(event, fn);
+      },
+      _attrs: attrs,
+      _listeners: listeners,
+    };
+  }
+
+  function collectNodes(rootNode) {
+    const out = [];
+    const visit = (n) => {
+      if (!n) return;
+      out.push(n);
+      if (Array.isArray(n.children)) {
+        for (const child of n.children) visit(child);
+      }
+    };
+    visit(rootNode);
+    return out;
+  }
+
+  // resolveAdminSection handles direct section=report and liff.state fallback
+  assert.equal(resolveAdminSection({ mode: 'admin', view: 'admin', section: 'report' }), 'report');
+  assert.equal(
+    resolveAdminSection(parseRoute('?view=admin&section=report'), '?view=admin&section=report'),
+    'report',
+  );
+  assert.equal(
+    resolveAdminSection(
+      parseRoute('?liff.state=%3Fview%3Dadmin%26section%3Dreport'),
+      '?liff.state=%3Fview%3Dadmin%26section%3Dreport',
+    ),
+    'report',
+  );
+  assert.equal(resolveAdminSection({ mode: 'admin', view: 'admin', section: 'summary' }), 'summary');
+  assert.equal(resolveAdminSection({ mode: 'admin', view: 'admin', section: 'menus' }), 'menus');
+  assert.equal(resolveAdminSection(parseRoute('?view=admin'), '?view=admin'), 'register');
+
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  globalThis.document = {
+    createElement: (tag) => createFakeNode(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text), children: [] }),
+  };
+  globalThis.window = {
+    location: { search: '?view=admin&section=report' },
+  };
+  t.after(() => {
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  // 1) Staff opens ?view=admin&section=report -> report tab loads, saves recovery amount, toggles push setting
+  let amountForSlot2 = null;
+  let pushEnabled = true;
+  const apiCalls = [];
+
+  const staffApi = {
+    async get(path) {
+      apiCalls.push({ method: 'GET', path });
+      if (path === '/me') {
+        return { userId: 'U_STAFF_001', isStaff: true };
+      }
+      if (path.startsWith('/admin/report?month=')) {
+        const month = decodeURIComponent(path.split('month=')[1]);
+        const amountTotalYen = 6600 + (typeof amountForSlot2 === 'number' ? amountForSlot2 : 0);
+        const unpricedCount = typeof amountForSlot2 === 'number' ? 0 : 1;
+        const currentReport = {
+          month,
+          slotsPosted: 4,
+          applications: 5,
+          filled: 2,
+          fillRate: 0.5,
+          amountTotalYen,
+          unpricedCount,
+          newCount: 1,
+          returningCount: 1,
+          waitlistAdded: 3,
+        };
+        return {
+          month,
+          currentMonth: month,
+          report: currentReport,
+          history: [
+            { month: '2026-07', slotsPosted: 0, applications: 0, filled: 0, fillRate: null, amountTotalYen: 0, unpricedCount: 0, newCount: 0, returningCount: 0, waitlistAdded: 0 },
+            { month: '2026-08', slotsPosted: 1, applications: 1, filled: 1, fillRate: 1, amountTotalYen: 5500, unpricedCount: 0, newCount: 0, returningCount: 1, waitlistAdded: 1 },
+            { month: '2026-09', slotsPosted: 0, applications: 0, filled: 0, fillRate: null, amountTotalYen: 0, unpricedCount: 0, newCount: 0, returningCount: 0, waitlistAdded: 0 },
+            { month: '2026-10', slotsPosted: 2, applications: 2, filled: 1, fillRate: 0.5, amountTotalYen: 8800, unpricedCount: 0, newCount: 1, returningCount: 0, waitlistAdded: 2 },
+            { month: '2026-11', slotsPosted: 2, applications: 3, filled: 2, fillRate: 1, amountTotalYen: 13200, unpricedCount: 0, newCount: 1, returningCount: 1, waitlistAdded: 2 },
+            currentReport,
+          ],
+          settings: { monthlyPushEnabled: pushEnabled },
+        };
+      }
+      if (path.startsWith('/admin/recoveries?month=')) {
+        const month = decodeURIComponent(path.split('month=')[1]);
+        return {
+          month,
+          recoveries: [
+            {
+              slotId: 'slot-1',
+              startAt: '2026-12-10T05:00:00.000Z',
+              timeRange: '12/10 14:00〜15:00',
+              month,
+              durationMinutes: 60,
+              menuLabel: 'カット',
+              visitType: 'returning',
+              visitTypeLabel: '再来',
+              amountYen: 6600,
+              amountSource: 'menu',
+            },
+            {
+              slotId: 'slot-2',
+              startAt: '2026-12-12T07:00:00.000Z',
+              timeRange: '12/12 16:00〜17:00',
+              month,
+              durationMinutes: 60,
+              menuLabel: '自由記入カラー',
+              visitType: 'new',
+              visitTypeLabel: '新規',
+              amountYen: amountForSlot2,
+              amountSource: amountForSlot2 === null ? null : 'manual',
+            },
+          ],
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    },
+    async patch(path, body) {
+      apiCalls.push({ method: 'PATCH', path, body });
+      if (path === '/admin/recoveries/slot-2') {
+        amountForSlot2 = body.amountYen;
+        return { status: 'updated', slotId: 'slot-2', recovery: { slotId: 'slot-2', amountYen: amountForSlot2 } };
+      }
+      throw new Error(`Unexpected PATCH ${path}`);
+    },
+    async put(path, body) {
+      apiCalls.push({ method: 'PUT', path, body });
+      if (path === '/admin/report-settings') {
+        pushEnabled = body.monthlyPushEnabled;
+        return { status: 'updated', settings: { monthlyPushEnabled: pushEnabled } };
+      }
+      throw new Error(`Unexpected PUT ${path}`);
+    },
+  };
+
+  const staffRoot = createFakeNode('div');
+  await mountAdminView({
+    root: staffRoot,
+    api: staffApi,
+    route: parseRoute('?view=admin&section=report'),
+    navigate: () => {},
+  });
+
+  const nodes = collectNodes(staffRoot);
+  const tabButtons = nodes.filter((n) => n.getAttribute?.('role') === 'tab');
+  assert.deepEqual(tabButtons.map((b) => b.textContent), ['枠登録', '日別状況', 'メニュー管理', 'レポート']);
+  const reportTab = tabButtons.find((b) => b.textContent === 'レポート');
+  assert.equal(reportTab.getAttribute('aria-selected'), 'true');
+
+  // Verify KPI figures, unpriced count, and 6-month trend rows
+  assert.ok(nodes.some((n) => n.textContent === '¥6,600'));
+  assert.ok(nodes.some((n) => n.textContent === '2件'));
+  assert.ok(nodes.some((n) => n.textContent === '埋まり率 50%'));
+  assert.ok(nodes.some((n) => n.textContent === '金額未入力：1件'));
+  const trendRows = nodes.filter((n) => n.classList?.contains('report-trend-row'));
+  assert.equal(trendRows.length, 6);
+
+  // Enter amount on slot-2 and save -> PATCH fires and KPI totals update immediately
+  const slot2Article = nodes.find((n) => n.dataset?.slotId === 'slot-2');
+  assert.ok(slot2Article);
+  const slot2Nodes = collectNodes(slot2Article);
+  const slot2Input = slot2Nodes.find((n) => n.tagName === 'INPUT');
+  const slot2SaveBtn = slot2Nodes.find((n) => n.tagName === 'BUTTON' && n.textContent === '保存');
+  slot2Input.value = '8800';
+  slot2SaveBtn._listeners.get('click')();
+  await new Promise((resolveFn) => setTimeout(resolveFn, 15));
+
+  assert.ok(apiCalls.some((c) => c.method === 'PATCH' && c.path === '/admin/recoveries/slot-2' && c.body.amountYen === 8800));
+  const updatedNodes = collectNodes(staffRoot);
+  assert.ok(updatedNodes.some((n) => n.textContent === '¥15,400'), 'Total amount should update immediately after save');
+  assert.ok(updatedNodes.some((n) => n.textContent === '金額未入力：0件'), 'Unpriced count should drop to 0');
+
+  // Toggle monthly push switch OFF -> PUT /admin/report-settings fires
+  const pushToggle = updatedNodes.find((n) => n.getAttribute?.('id') === 'admin-report-push-toggle');
+  assert.ok(pushToggle);
+  pushToggle.checked = false;
+  await pushToggle._listeners.get('change')({ target: pushToggle });
+  assert.ok(apiCalls.some((c) => c.method === 'PUT' && c.path === '/admin/report-settings' && c.body.monthlyPushEnabled === false));
+
+  // 2) Zero-count month renders positive message instead of error
+  const zeroRoot = createFakeNode('div');
+  await mountAdminView({
+    root: zeroRoot,
+    api: {
+      async get(path) {
+        if (path === '/me') return { userId: 'U_STAFF_001', isStaff: true };
+        if (path.startsWith('/admin/report?month=')) {
+          const month = decodeURIComponent(path.split('month=')[1]);
+          const empty = {
+            month,
+            slotsPosted: 0,
+            applications: 0,
+            filled: 0,
+            fillRate: null,
+            amountTotalYen: 0,
+            unpricedCount: 0,
+            newCount: 0,
+            returningCount: 0,
+            waitlistAdded: 4,
+          };
+          return { month, currentMonth: month, report: empty, history: [empty], settings: { monthlyPushEnabled: true } };
+        }
+        if (path.startsWith('/admin/recoveries?month=')) {
+          return { month: '2026-12', recoveries: [] };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+    },
+    route: { mode: 'admin', view: 'admin', section: 'report' },
+    navigate: () => {},
+  });
+  const zeroNodes = collectNodes(zeroRoot);
+  assert.ok(zeroNodes.some((n) => String(n.textContent).includes('キャンセル待ち登録が＋4人増えました')));
+  assert.ok(zeroNodes.some((n) => n.textContent === '埋まり率 −'));
+  assert.equal(zeroNodes.some((n) => n.classList?.contains('banner-error')), false);
+
+  // 3) Non-staff user opening ?view=admin&section=report sees staff ID copy screen and never calls report APIs
+  const nonStaffCalls = [];
+  const nonStaffRoot = createFakeNode('div');
+  await mountAdminView({
+    root: nonStaffRoot,
+    api: {
+      async get(path) {
+        nonStaffCalls.push(path);
+        if (path === '/me') return { userId: 'U_NON_STAFF', isStaff: false };
+        throw new Error(`Non-staff should never call ${path}`);
+      },
+    },
+    route: { mode: 'admin', view: 'admin', section: 'report' },
+    navigate: () => {},
+  });
+  assert.deepEqual(nonStaffCalls, ['/me']);
+  const nonStaffNodes = collectNodes(nonStaffRoot);
+  assert.ok(nonStaffNodes.some((n) => n.textContent === 'スタッフ権限が未登録です'));
+  assert.ok(nonStaffNodes.some((n) => n.getAttribute?.('id') === 'my-staff-id-input'));
+  assert.equal(nonStaffNodes.some((n) => String(n.textContent).includes('回復金額の合計')), false);
 });

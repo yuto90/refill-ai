@@ -23,6 +23,85 @@ const MIN_DURATION_MINUTES = 15;
 const MAX_DURATION_MINUTES = 480;
 const MAX_MENU_NAME_LENGTH = 40;
 const MAX_PRICE_YEN = 1_000_000;
+const VALID_ADMIN_SECTIONS = new Set(['register', 'summary', 'menus', 'report']);
+
+export function resolveAdminSection(route, search = '') {
+  if (route && typeof route.section === 'string' && VALID_ADMIN_SECTIONS.has(route.section)) {
+    if (route.section !== 'register') {
+      return route.section;
+    }
+  }
+  const rawSearch = search || (typeof window !== 'undefined' && window.location ? window.location.search : '');
+  if (rawSearch) {
+    const params = new URLSearchParams(rawSearch);
+    let section = params.get('section') || '';
+    if (!section && params.has('liff.state')) {
+      const rawState = params.get('liff.state') || '';
+      const queryPart = rawState.includes('?') ? rawState.slice(rawState.indexOf('?') + 1) : rawState.replace(/^\/+/, '');
+      const stateParams = new URLSearchParams(queryPart);
+      section = stateParams.get('section') || '';
+    }
+    if (VALID_ADMIN_SECTIONS.has(section)) {
+      return section;
+    }
+  }
+  return 'register';
+}
+
+function shiftYearMonthStr(monthStr, deltaMonths) {
+  if (typeof monthStr !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(monthStr)) {
+    return monthStr;
+  }
+  const year = Number(monthStr.slice(0, 4));
+  const month = Number(monthStr.slice(5, 7));
+  const total = year * 12 + (month - 1) + deltaMonths;
+  const nextYear = Math.floor(total / 12);
+  const nextMonth = ((total % 12) + 12) % 12 + 1;
+  return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}`;
+}
+
+function formatMonthJa(monthStr) {
+  if (typeof monthStr !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(monthStr)) {
+    return monthStr || '';
+  }
+  return `${Number(monthStr.slice(0, 4))}年${Number(monthStr.slice(5, 7))}月`;
+}
+
+function formatYen(amount) {
+  const safe = typeof amount === 'number' && Number.isFinite(amount) ? amount : 0;
+  return `¥${safe.toLocaleString('ja-JP')}`;
+}
+
+function formatFillRate(fillRate) {
+  if (typeof fillRate !== 'number' || !Number.isFinite(fillRate)) {
+    return '−';
+  }
+  return `${Math.round(fillRate * 100)}%`;
+}
+
+function shortVisitTypeLabel(visitType) {
+  if (visitType === 'new') return '新規';
+  if (visitType === 'returning') return '再来';
+  return '未設定';
+}
+
+function formatAmountSourceLabel(source) {
+  if (source === 'menu') return 'メニュー単価';
+  if (source === 'manual') return '手動入力';
+  return '';
+}
+
+function buildPositiveZeroMessage(report) {
+  const waitlistAdded = Number(report?.waitlistAdded ?? 0);
+  const slotsPosted = Number(report?.slotsPosted ?? 0);
+  if (waitlistAdded > 0) {
+    return `この月はまだ埋まった枠はありませんが、キャンセル待ち登録が＋${waitlistAdded}人増えました。空き枠が出たら登録するだけで、すぐ募集できます。`;
+  }
+  if (slotsPosted > 0) {
+    return `この月は${slotsPosted}枠を募集しました。空き枠が出たタイミングで登録を続けると、待機中のお客さまへすぐ募集できます。`;
+  }
+  return 'この月はまだ埋まった枠はありません。空き枠が出たら「枠登録」から登録するだけで、待機中のお客さまへすぐ募集できます。';
+}
 
 function parseOptionalPriceYen(rawValue) {
   const trimmed = String(rawValue ?? '').trim();
@@ -156,11 +235,17 @@ function normalizeMenusList(data) {
 
 async function mountAdminDashboard(ctx) {
   const { root, api, route, navigate } = ctx;
-  let activeSection = route.section === 'summary' || route.section === 'menus' ? route.section : 'register';
+  let activeSection = resolveAdminSection(route);
   const defaultTiming = defaultAdminTimeJst();
+  const initialCurrentMonth = todayJst().slice(0, 7);
   let summaryDate = todayJst();
   let summaryData = null;
   let menusData = null;
+  let reportMonth = initialCurrentMonth;
+  let reportCurrentMonth = initialCurrentMonth;
+  let reportData = null;
+  let recoveriesData = [];
+  let reportSettings = { monthlyPushEnabled: true };
   let bannerState = null;
 
   const slotFormState = {
@@ -185,6 +270,22 @@ async function mountAdminDashboard(ctx) {
     menusData = normalizeMenusList(res);
   };
 
+  const loadReport = async (month) => {
+    reportMonth = month;
+    const [reportRes, recoveriesRes] = await Promise.all([
+      api.get(`/admin/report?month=${encodeURIComponent(month)}`),
+      api.get(`/admin/recoveries?month=${encodeURIComponent(month)}`),
+    ]);
+    reportData = reportRes;
+    if (typeof reportRes?.currentMonth === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(reportRes.currentMonth)) {
+      reportCurrentMonth = reportRes.currentMonth;
+    }
+    recoveriesData = Array.isArray(recoveriesRes?.recoveries) ? recoveriesRes.recoveries : [];
+    if (reportRes?.settings && typeof reportRes.settings.monthlyPushEnabled === 'boolean') {
+      reportSettings = { ...reportRes.settings };
+    }
+  };
+
   const switchSection = async (nextSection, { preserveBanner = false } = {}) => {
     activeSection = nextSection;
     if (!preserveBanner) bannerState = null;
@@ -197,6 +298,8 @@ async function mountAdminDashboard(ctx) {
         await loadSummary(summaryDate);
       } else if (nextSection === 'menus') {
         await loadMenus();
+      } else if (nextSection === 'report') {
+        await loadReport(reportMonth);
       }
     } catch (err) {
       bannerState = { type: 'error', message: err instanceof Error ? err.message : 'データの読み込みに失敗しました。' };
@@ -208,7 +311,7 @@ async function mountAdminDashboard(ctx) {
     clearEl(root);
     renderAdminHeader(root, {
       title: 'スタッフ管理メニュー',
-      subtitle: 'キャンセル枠の登録・状況確認・メニュー管理',
+      subtitle: 'キャンセル枠の登録・状況確認・メニュー管理・レポート',
       rightAction: el('button', {
         type: 'button',
         className: 'btn btn-link',
@@ -221,11 +324,12 @@ async function mountAdminDashboard(ctx) {
 
     const tabs = el(
       'nav',
-      { className: 'tabs tabs-3', role: 'tablist', 'aria-label': 'スタッフ管理メニュー' },
+      { className: 'tabs tabs-4', role: 'tablist', 'aria-label': 'スタッフ管理メニュー' },
       ...[
         ['register', '枠登録'],
         ['summary', '日別状況'],
         ['menus', 'メニュー管理'],
+        ['report', 'レポート'],
       ].map(([key, label]) =>
         el('button', {
           type: 'button',
@@ -293,6 +397,40 @@ async function mountAdminDashboard(ctx) {
           void switchSection('register');
         },
       });
+    } else if (activeSection === 'report') {
+      renderReportSection(main, {
+        api,
+        reportMonth,
+        currentMonth: reportCurrentMonth,
+        reportData,
+        recoveriesData,
+        reportSettings,
+        onSelectMonth: async (nextMonth) => {
+          bannerState = null;
+          try {
+            await loadReport(nextMonth);
+          } catch (err) {
+            bannerState = { type: 'error', message: err instanceof Error ? err.message : 'レポートの取得に失敗しました。' };
+          }
+          render();
+        },
+        onRecoveryUpdated: async (message) => {
+          bannerState = { type: 'success', message };
+          await loadReport(reportMonth);
+          render();
+        },
+        onSettingsUpdated: (nextSettings, message) => {
+          reportSettings = { ...nextSettings };
+          if (reportData) {
+            reportData = { ...reportData, settings: { ...nextSettings } };
+          }
+          bannerState = { type: 'success', message };
+          render();
+        },
+        onGoRegister: () => {
+          void switchSection('register');
+        },
+      });
     } else {
       renderMenusSection(main, {
         api,
@@ -313,6 +451,8 @@ async function mountAdminDashboard(ctx) {
     await loadSummary(summaryDate);
   } else if (activeSection === 'menus') {
     await loadMenus();
+  } else if (activeSection === 'report') {
+    await loadReport(reportMonth);
   }
   render();
 }
@@ -977,6 +1117,472 @@ function renderMenusSection(main, { api, menusData, menuFormState, onMenusChange
 
   listCard.appendChild(stack);
   main.appendChild(listCard);
+}
+
+function renderReportSection(main, opts) {
+  const {
+    api,
+    reportMonth,
+    currentMonth,
+    reportData,
+    recoveriesData,
+    reportSettings,
+    onSelectMonth,
+    onRecoveryUpdated,
+    onSettingsUpdated,
+    onGoRegister,
+  } = opts;
+
+  const report = reportData?.report || {
+    month: reportMonth,
+    slotsPosted: 0,
+    applications: 0,
+    filled: 0,
+    fillRate: null,
+    amountTotalYen: 0,
+    unpricedCount: 0,
+    newCount: 0,
+    returningCount: 0,
+    waitlistAdded: 0,
+  };
+  const history = Array.isArray(reportData?.history) ? reportData.history : [];
+  const recoveries = Array.isArray(recoveriesData) ? recoveriesData : [];
+  const isCurrentMonth = reportMonth === currentMonth;
+  const prevMonth = shiftYearMonthStr(reportMonth, -1);
+  const nextMonth = shiftYearMonthStr(reportMonth, 1);
+  const canGoNext = reportMonth < currentMonth;
+
+  // 1. Monthly KPI summary card
+  const summaryCard = el(
+    'section',
+    { className: 'card report-summary-card' },
+    el(
+      'div',
+      { className: 'report-section-head' },
+      el('h2', {
+        className: 'card-title',
+        textContent: isCurrentMonth
+          ? `今月の回復実績（${formatMonthJa(reportMonth)}）`
+          : `${formatMonthJa(reportMonth)}の回復実績`,
+      }),
+      !isCurrentMonth
+        ? el('button', {
+            type: 'button',
+            className: 'btn btn-link report-reset-btn',
+            textContent: '今月へ戻る',
+            onClick: () => void onSelectMonth(currentMonth),
+          })
+        : null,
+    ),
+    el(
+      'div',
+      { className: 'report-month-nav', role: 'group', 'aria-label': '表示月の切り替え' },
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary report-month-btn',
+        textContent: '前月',
+        onClick: () => void onSelectMonth(prevMonth),
+      }),
+      el('div', {
+        className: 'report-month-label',
+        textContent: formatMonthJa(reportMonth),
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary report-month-btn',
+        textContent: '翌月',
+        disabled: !canGoNext,
+        onClick: () => {
+          if (canGoNext) void onSelectMonth(nextMonth);
+        },
+      }),
+    ),
+    el(
+      'div',
+      { className: 'report-hero' },
+      el(
+        'div',
+        { className: 'report-kpi' },
+        el('div', { className: 'report-kpi-label', textContent: '回復金額の合計' }),
+        el('div', {
+          className: 'report-kpi-value report-kpi-amount',
+          textContent: formatYen(report.amountTotalYen),
+        }),
+      ),
+      el(
+        'div',
+        { className: 'report-kpi' },
+        el('div', { className: 'report-kpi-label', textContent: '埋まった枠' }),
+        el('div', {
+          className: 'report-kpi-value',
+          textContent: `${Number(report.filled || 0)}件`,
+        }),
+      ),
+    ),
+  );
+
+  if (Number(report.unpricedCount || 0) > 0) {
+    summaryCard.appendChild(
+      el('p', {
+        className: 'report-unpriced-note is-warning',
+        textContent: `金額未入力：${report.unpricedCount}件（金額未入力の枠も埋まった枠の件数に含まれます）`,
+      }),
+    );
+  }
+
+  if (Number(report.filled || 0) === 0) {
+    summaryCard.appendChild(
+      el(
+        'div',
+        { className: 'report-positive-box' },
+        el('p', {
+          className: 'report-positive-text',
+          textContent: buildPositiveZeroMessage(report),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary btn-full',
+          textContent: '空き枠を登録する',
+          onClick: onGoRegister,
+        }),
+      ),
+    );
+  }
+
+  summaryCard.appendChild(
+    el(
+      'dl',
+      { className: 'report-stats-grid' },
+      el(
+        'div',
+        { className: 'report-stat-cell' },
+        el('dt', { className: 'report-stat-label', textContent: '募集した枠' }),
+        el('dd', { className: 'report-stat-value', textContent: `${Number(report.slotsPosted || 0)}枠` }),
+        el('dd', {
+          className: 'report-stat-sub',
+          textContent: `埋まり率 ${formatFillRate(report.fillRate)}`,
+        }),
+      ),
+      el(
+        'div',
+        { className: 'report-stat-cell' },
+        el('dt', { className: 'report-stat-label', textContent: '応募数' }),
+        el('dd', { className: 'report-stat-value', textContent: `${Number(report.applications || 0)}件` }),
+      ),
+      el(
+        'div',
+        { className: 'report-stat-cell' },
+        el('dt', { className: 'report-stat-label', textContent: '新規 / 再来' }),
+        el('dd', {
+          className: 'report-stat-value',
+          textContent: `新規 ${Number(report.newCount || 0)}人 / 再来 ${Number(report.returningCount || 0)}人`,
+        }),
+      ),
+      el(
+        'div',
+        { className: 'report-stat-cell' },
+        el('dt', { className: 'report-stat-label', textContent: 'キャンセル待ち登録' }),
+        el('dd', {
+          className: 'report-stat-value',
+          textContent: `＋${Number(report.waitlistAdded || 0)}人`,
+        }),
+      ),
+    ),
+  );
+
+  main.appendChild(summaryCard);
+
+  // 2. 6-month trend card (no external chart library)
+  const trendCard = el(
+    'section',
+    { className: 'card' },
+    el('h2', { className: 'card-title', textContent: '月別の推移（直近6か月）' }),
+    el('p', {
+      className: 'card-desc',
+      textContent: '月をタップすると、その月の実績と金額を確認・修正できます。',
+    }),
+  );
+
+  const maxAmount = history.reduce((max, item) => Math.max(max, Number(item?.amountTotalYen || 0)), 0);
+  const maxFilled = history.reduce((max, item) => Math.max(max, Number(item?.filled || 0)), 0);
+  const trendList = el('div', { className: 'report-trend-list', role: 'list' });
+
+  for (const item of history) {
+    const itemMonth = item.month;
+    const itemAmount = Number(item.amountTotalYen || 0);
+    const itemFilled = Number(item.filled || 0);
+    const isSelected = itemMonth === reportMonth;
+    const ratio = maxAmount > 0
+      ? itemAmount / maxAmount
+      : (maxFilled > 0 ? itemFilled / maxFilled : 0);
+    const pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+
+    const fillBar = el('div', {
+      className: `report-bar-fill${pct > 0 ? ' has-value' : ''}`,
+    });
+    if (fillBar.style) {
+      fillBar.style.width = `${pct}%`;
+    }
+
+    trendList.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          role: 'listitem',
+          className: `report-trend-row${isSelected ? ' active' : ''}`,
+          'data-month': itemMonth,
+          'aria-current': isSelected ? 'true' : undefined,
+          onClick: () => {
+            if (!isSelected) void onSelectMonth(itemMonth);
+          },
+        },
+        el(
+          'div',
+          { className: 'report-trend-top' },
+          el('span', { className: 'report-trend-month', textContent: formatMonthJa(itemMonth) }),
+          el(
+            'span',
+            { className: 'report-trend-metrics' },
+            `${itemFilled}件 / ${formatYen(itemAmount)}`,
+          ),
+        ),
+        el('div', { className: 'report-bar-track', 'aria-hidden': 'true' }, fillBar),
+      ),
+    );
+  }
+
+  trendCard.appendChild(trendList);
+  main.appendChild(trendCard);
+
+  // 3. Confirmed recoveries list with inline amount entry / update / clear
+  const recoveriesCard = el(
+    'section',
+    { className: 'card' },
+    el('h2', {
+      className: 'card-title',
+      textContent: `${formatMonthJa(reportMonth)}の確定済み実績（${recoveries.length}件）`,
+    }),
+    el(
+      'div',
+      { className: 'report-unpriced-summary' },
+      el('p', {
+        className: `report-unpriced-count${Number(report.unpricedCount || 0) > 0 ? ' is-warning' : ''}`,
+        textContent: `金額未入力：${Number(report.unpricedCount || 0)}件`,
+      }),
+      el('p', {
+        className: 'card-desc',
+        textContent: '金額未入力でも埋まった枠の件数には含まれます。あとから金額を入力・修正できます。',
+      }),
+    ),
+  );
+
+  if (recoveries.length === 0) {
+    recoveriesCard.appendChild(
+      el('p', {
+        className: 'report-empty-inline',
+        textContent: `${formatMonthJa(reportMonth)}に確定した予約枠はありません。`,
+      }),
+    );
+  } else {
+    const list = el('div', { className: 'report-recovery-list' });
+    for (const rec of recoveries) {
+      const itemError = el('div');
+      const timeRange = rec.timeRange || formatSlotTimeRange(rec, rec.durationMinutes);
+      const visitText = rec.visitTypeLabel || shortVisitTypeLabel(rec.visitType);
+      const hasAmount = typeof rec.amountYen === 'number';
+      const sourceText = formatAmountSourceLabel(rec.amountSource);
+      const amountInputId = `report-recovery-amount-${rec.slotId}`;
+
+      const amountInput = el('input', {
+        id: amountInputId,
+        className: 'input report-amount-input',
+        type: 'number',
+        inputMode: 'numeric',
+        min: 0,
+        max: MAX_PRICE_YEN,
+        step: 1,
+        placeholder: '金額（円）',
+        value: hasAmount ? String(rec.amountYen) : '',
+      });
+
+      const saveBtn = el('button', {
+        type: 'button',
+        className: `btn btn-sm report-amount-btn ${hasAmount ? 'btn-secondary' : 'btn-primary'}`,
+        textContent: '保存',
+        onClick: () => {
+          void withSubmitLock(saveBtn, async () => {
+            clearEl(itemError);
+            const parsed = parseOptionalPriceYen(amountInput.value);
+            if (!parsed.ok) {
+              itemError.appendChild(renderBanner('error', '金額は 0〜1,000,000 円の整数で入力してください。'));
+              return;
+            }
+            try {
+              await api.patch(`/admin/recoveries/${encodeURIComponent(rec.slotId)}`, {
+                amountYen: parsed.value,
+              });
+              await onRecoveryUpdated(
+                parsed.value === null
+                  ? `${timeRange} の金額をクリアしました。`
+                  : `${timeRange} の金額を ${formatYen(parsed.value)} に保存しました。`,
+              );
+            } catch (err) {
+              itemError.appendChild(
+                renderBanner('error', err instanceof Error ? err.message : '金額の保存に失敗しました。'),
+              );
+            }
+          });
+        },
+      });
+
+      const clearBtn = hasAmount
+        ? el('button', {
+            type: 'button',
+            className: 'btn btn-sm btn-secondary report-amount-btn',
+            textContent: 'クリア',
+            onClick: () => {
+              void withSubmitLock(clearBtn, async () => {
+                clearEl(itemError);
+                try {
+                  await api.patch(`/admin/recoveries/${encodeURIComponent(rec.slotId)}`, {
+                    amountYen: null,
+                  });
+                  await onRecoveryUpdated(`${timeRange} の金額をクリアしました。`);
+                } catch (err) {
+                  itemError.appendChild(
+                    renderBanner('error', err instanceof Error ? err.message : '金額のクリアに失敗しました。'),
+                  );
+                }
+              });
+            },
+          })
+        : null;
+
+      list.appendChild(
+        el(
+          'article',
+          { className: 'report-recovery-item', 'data-slot-id': rec.slotId },
+          el(
+            'div',
+            { className: 'report-recovery-head' },
+            el(
+              'div',
+              { className: 'report-recovery-info' },
+              el('h3', { className: 'report-recovery-time', textContent: timeRange }),
+              el('p', {
+                className: 'report-recovery-meta',
+                textContent: `${rec.menuLabel || 'メニュー未設定'} ・ ${visitText}`,
+              }),
+            ),
+            el(
+              'div',
+              { className: 'report-recovery-price' },
+              el('div', {
+                className: `report-recovery-amount${hasAmount ? '' : ' is-unpriced'}`,
+                textContent: hasAmount ? formatYen(rec.amountYen) : '金額未入力',
+              }),
+              sourceText
+                ? el('div', { className: 'report-recovery-source', textContent: sourceText })
+                : null,
+            ),
+          ),
+          el(
+            'div',
+            { className: 'report-amount-row' },
+            el('label', { className: 'sr-only', htmlFor: amountInputId, textContent: `${timeRange}の金額（円）` }),
+            amountInput,
+            saveBtn,
+            clearBtn,
+          ),
+          itemError,
+        ),
+      );
+    }
+    recoveriesCard.appendChild(list);
+  }
+
+  main.appendChild(recoveriesCard);
+
+  // 4. Monthly report Push setting card (ON/OFF switch)
+  const settingsError = el('div');
+  const isPushEnabled = reportSettings?.monthlyPushEnabled !== false;
+  let savingSetting = false;
+
+  const pushCheckbox = el('input', {
+    id: 'admin-report-push-toggle',
+    className: 'report-switch-input',
+    type: 'checkbox',
+    role: 'switch',
+    checked: isPushEnabled,
+    'aria-checked': String(isPushEnabled),
+    onChange: async (e) => {
+      if (savingSetting) return;
+      savingSetting = true;
+      clearEl(settingsError);
+      const nextEnabled = Boolean(e.target.checked);
+      pushCheckbox.disabled = true;
+      pushCheckbox.setAttribute('aria-busy', 'true');
+      try {
+        const res = await api.put('/admin/report-settings', {
+          monthlyPushEnabled: nextEnabled,
+        });
+        const saved = res?.settings || { monthlyPushEnabled: nextEnabled };
+        onSettingsUpdated(
+          saved,
+          nextEnabled
+            ? '毎月1日の月次レポート通知を ON にしました。'
+            : '毎月1日の月次レポート通知を OFF にしました。',
+        );
+      } catch (err) {
+        pushCheckbox.checked = !nextEnabled;
+        pushCheckbox.setAttribute('aria-checked', String(!nextEnabled));
+        settingsError.appendChild(
+          renderBanner('error', err instanceof Error ? err.message : '通知設定の保存に失敗しました。'),
+        );
+      } finally {
+        savingSetting = false;
+        pushCheckbox.disabled = false;
+        pushCheckbox.removeAttribute('aria-busy');
+      }
+    },
+  });
+
+  main.appendChild(
+    el(
+      'section',
+      { className: 'card' },
+      el('h2', { className: 'card-title', textContent: '月次レポート通知の設定' }),
+      el(
+        'div',
+        { className: 'report-switch-row' },
+        el(
+          'div',
+          { className: 'report-switch-copy' },
+          el('label', {
+            className: 'report-switch-label',
+            htmlFor: 'admin-report-push-toggle',
+            textContent: '毎月1日のレポート通知',
+          }),
+          el('p', {
+            className: 'card-desc',
+            textContent: 'OFF にすると毎月1日のレポート通知が届かなくなります。レポート画面はいつでも見られます。',
+          }),
+        ),
+        el(
+          'label',
+          { className: 'report-switch', htmlFor: 'admin-report-push-toggle' },
+          pushCheckbox,
+          el('span', { className: 'report-switch-track', 'aria-hidden': 'true' }),
+          el('span', {
+            className: 'report-switch-state',
+            textContent: isPushEnabled ? 'ON' : 'OFF',
+          }),
+        ),
+      ),
+      settingsError,
+    ),
+  );
 }
 
 async function mountAdminReviewView(ctx) {
