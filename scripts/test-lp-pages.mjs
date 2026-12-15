@@ -608,6 +608,14 @@ test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CS
   assert.ok(cssText.includes('overflow-x: clip;'), 'CSS must prevent horizontal scroll on mobile');
   assert.ok(cssText.includes('min-height: 48px;'), 'Header CTA link must have min-height >= 48px');
   assert.ok(cssText.includes('min-height: 54px;'), 'Primary CTA buttons must have min-height >= 48px');
+  assert.ok(cssText.includes('word-break: auto-phrase;'), 'CSS must enforce phrase-aware Japanese line breaking');
+  assert.ok(cssText.includes('@media (min-width: 768px)'), 'CSS must define dedicated tablet breakpoint');
+  assert.ok(cssText.includes('@media (min-width: 1024px)'), 'CSS must define dedicated desktop breakpoint');
+  assert.match(
+    cssText,
+    /\.lp-phone-notch\s*\{[^}]*display:\s*none;/,
+    'Mobile CSS must hide phone bezel notch to avoid phone-in-phone clutter',
+  );
 });
 
 test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs with updated branding', async () => {

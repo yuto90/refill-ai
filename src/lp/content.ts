@@ -224,7 +224,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     // 外部相談フォーム（Google フォーム／Tally）を作成したら、ここか環境変数 LP_CONSULT_FORM_URL に設定します。
     defaultConsultFormUrl: '',
     headerLabel: '無料モニター相談',
-    headerLabelMobile: '相談',
+    headerLabelMobile: '無料モニター相談',
     mainLabel: '先着3店舗・3か月無料モニターに相談する',
     mainLabelMobile: '3か月無料モニターに相談',
     pendingLabel: '相談フォーム準備中',
