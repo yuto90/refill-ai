@@ -35,7 +35,7 @@ function cloneContent() {
   return structuredClone(DEFAULT_LP_CONTENT);
 }
 
-test('GET / returns 200 HTML with all finalized salon-edition Akiume copy sections, akiume.sagaraka.jp, and zero refill-ai', async () => {
+test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 9 FAQs), pricing, akiume.sagaraka.jp, zero refill-ai, and zero competitor names', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
@@ -55,97 +55,131 @@ test('GET / returns 200 HTML with all finalized salon-edition Akiume copy sectio
   assert.ok(html.includes('<!DOCTYPE html>'));
   assert.ok(html.includes('<html lang="ja">'));
   assert.ok(
-    html.includes('<title>アキウメ｜URLを1つ置くだけで公式LINEから美容室のキャンセル枠を自動補充</title>'),
+    html.includes('<title>アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。</title>'),
   );
 
   // Brand name discipline: never expose refill-ai or PascalCase AkiUme
   assert.equal(/refill-ai/i.test(html), false, 'LP HTML must not contain refill-ai');
   assert.equal(/AkiUme/.test(html), false, 'LP HTML must use katakana アキウメ and lowercase akiume only');
 
-  // Verify every section's finalized key copy from Issue #132 / lp-draft.md
+  // Zero competitor product names anywhere in LP HTML
+  for (const forbidden of [
+    'Lステップ',
+    'エルメ',
+    'ホットペッパー',
+    'サロンボード',
+    'minimo',
+    'ビューティーメリット',
+    '予約魔人',
+    'Airリザーブ',
+    'STORES',
+  ]) {
+    assert.equal(html.includes(forbidden), false, `LP HTML must not contain competitor name: ${forbidden}`);
+  }
+
+  // Mock 5 fixes verification
+  assert.equal(html.includes('募集の時'), false, 'Step 01 must not contain typo 募集の時');
+  assert.equal(html.includes('初期費用130円'), false, 'Pricing section must not contain typo 初期費用130円');
+  assert.equal(html.includes('カット＋カラー'), false, 'Menu label must be industry-generic 90分コース');
+
+  // Verify Step 03 timeline is strictly in ascending order: 11:00 -> 13:00 -> 15:00 予約確定・満席 -> 17:00
+  const step3Start = html.indexOf('data-step-index="2"');
+  assert.ok(step3Start !== -1, 'Step 03 card must exist');
+  const step3Slice = html.slice(step3Start, step3Start + 1800);
+  const idx11 = step3Slice.indexOf('11:00');
+  const idx13 = step3Slice.indexOf('13:00');
+  const idx15 = step3Slice.indexOf('15:00');
+  const idx15Status = step3Slice.indexOf('予約確定・満席');
+  const idx17 = step3Slice.indexOf('17:00');
+  assert.ok(
+    idx11 > 0 && idx13 > idx11 && idx15 > idx13 && idx15Status > idx15 && idx17 > idx15Status,
+    'Step 03 timeline must be strictly ascending: 11:00 -> 13:00 -> 15:00 予約確定・満席 -> 17:00',
+  );
+
+  // Verify exactly 9 FAQ accordion items
+  const faqMatches = [...html.matchAll(/<details class="lp-faq-item">/g)];
+  assert.equal(faqMatches.length, 9, 'LP must render all 9 FAQ accordion items');
+
+  // Verify finalized copy across all 7 sections + header + footer
   const requiredCopySnippets = [
     // 0. Header
     'アキウメ',
     'akiume',
     '無料モニター相談',
-    '相談',
     // 1. FV
-    '急なキャンセル、',
-    '泣き寝入りしていませんか？',
-    'URLを1つ置くだけで、今の公式LINEからカット・カラーの空き枠を自動で埋め戻す。',
+    '今の公式LINEはそのまま。',
+    'キャンセル枠だけ、自動で埋める。',
+    '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム。',
+    '急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。',
     '先着3店舗・3か月無料モニターに相談する',
-    '3か月無料モニターに相談',
-    'ホットペッパー・Lステップと100%共存 ／ 合わなければURLを消すだけ',
-    '14:00',
-    '15:00',
-    '空き枠 → 補充完了',
-    '16:00',
-    '公式LINE 応募',
-    '山田 花子 様（再来）',
-    'カット＋カラー（90分）・本日 15:00〜',
+    '既存の予約台帳・配信ツールと100%共存 ／ 合わなければURLを消すだけ',
+    '本日 15:00〜（90分）に',
+    '空き枠が出ました！',
+    '1タップで応募する',
+    '山田 花子 様（再来）・90分コース',
     'OK・確定',
     '見送り',
+    '補充完了・満席',
     // 2. Empathy
-    'せっかく埋まっていた予約が、当日のキャンセルでそのまま消えていく。',
-    '前日・当日のキャンセルで、カットやカラーの1〜2時間枠がぽっかり空いてしまう',
-    'ブロックや配信通数の消費が怖くて送れない',
-    'インスタのストーリー投稿や常連さまへの個別連絡は、施術の合間に手が回らない',
-    'かといって、今のホットペッパーやサロンボード、Lステップを入れ替えるのは現実的じゃない',
-    '今の公式LINEにポンと足せるキャンセル枠専用の仕組み',
-    // 3. Solution
-    '今のサロン運用は、何ひとつ変えない。',
-    '「キャンセル枠を埋める」一点だけに特化した、公式LINEの後付けツールです。',
-    '一切変えなくていいもの',
-    '予約台帳（ホットペッパービューティー／サロンボード、minimo、ビューティーメリット、紙の予約帳など）',
-    '公式LINEの既存ツール（Lステップ、エルメ、自動応答、普段の1対1チャット）',
-    '今のリッチメニューや友だちリスト',
-    '導入に必要なもの',
-    '専用URLを1つ置くだけ',
-    '公式LINEの通知権限（Webhookは一切使わないため、既存ツールと干渉しません）',
-    // 4. How-to (30s 3 steps)
+    'せっかく埋まっていた予約枠、当日キャンセルで空いたままにしていませんか？',
+    '/lp/assets/illust-worry.jpg',
+    '接客の合間に個別連絡やSNS投稿は大変。必要なのは新しい予約システムではなく、',
+    '今の公式LINEにポンと足せる後付けの仕組みだけです。',
+    // 3. How-to (30s 3 steps)
     '普段は放置。キャンセルが出たときだけ、スマホで30秒。',
-    '希望日登録と自動通知',
-    'スタッフが見て承認',
+    '自動通知',
+    '本日 15:00〜',
+    '枠の長さ',
+    '90分',
+    '募集開始',
+    '空いた時間に入るメニュー希望者へ、少人数ずつ自動でLINE通知。',
+    'LINEを見てOKを押すだけ',
+    '山田 花子 様（再来）｜90分コース',
+    '内容を確認してOKを押した1名だけ確定。見送りなら自動で次の方へ。',
     '1名だけ確定・自動締切',
-    '新規応募の確認',
-    '対象枠：本日 15:00〜',
-    // 5. Safety (4 mechanisms)
-    '施術中の手間も、二重予約のリスクも増やさない設計。',
-    '勝手に予約が確定しない（スタッフ承認制）',
-    '一斉配信しないからブロックされにくい',
-    'Lステップ・エルメ・手動チャットと100%共存',
-    '合わなければURLを消すだけで元通り',
-    // 6. Fit
-    '合うサロン・合わないサロンを正直にお伝えします。',
-    '相性がいい美容室',
-    '正直にあまり向かないサロン',
-    '公式LINEにすでに友だちが100人以上いて、普段のリピーター連絡に使っている',
-    'カット・カラー・トリートメント等で1枠単価が数千円〜数万円あり、直前キャンセルの損失が大きい',
-    '少人数・個人経営〜中規模の美容室で、施術中にキャンセル埋め連絡へ手を割けない',
-    'Instagramのストーリー投稿だけで毎回すぐに空き枠が埋まっている',
-    '美容室を優先してご案内していますが、まつ毛・ネイルサロン等の予約制サロンさまのご相談も歓迎しています。無理な営業は一切しません。',
-    // 7. Monitor
-    '都内美容室・先着3店舗限定。',
-    '3か月無料＋初期設定まるごと代行',
-    '完全無料',
-    '都内の美容室さま（先着3店舗）',
-    'サロン名・個人名は匿名OK',
-    '導入の流れ（最短当日〜3日）',
-    '簡易フォームからご相談',
-    'こちらで初期設定を代行 → URLを1つ置いてスタート',
-    // 8. FAQ (all 7 Q&As)
-    'Lステップやエルメ、普段の1対1チャットを使っていても本当に大丈夫ですか？',
-    'ホットペッパービューティー（サロンボード）と二重予約になりませんか？',
+    '予約確定・満席',
+    '決まった1名だけ普段の台帳に転記して完了。枠開始1時間前に自動締切。',
+    // 4. Monthly recovery report & 4 assurances
+    '戻ってきた売上が、毎月LINEで見える。',
+    '今月のアキウメ',
+    '埋め戻し',
+    '4件',
+    '回復した売上',
+    '¥48,000',
+    '/lp/assets/illust-happy.jpg',
+    '空いた時間に合う人だけに案内',
+    '無駄な通知を送らずブロック防止',
+    'スタッフ承認制で二重予約なし',
+    'OKを押した1名だけ確定',
+    '既存ツールと100%共存',
+    '今の台帳もLINE配信もそのまま使える',
+    '合わなければURLを消すだけ',
+    'データ移行も解約の縛りもなし',
+    // 5. Pricing & Monitor
+    '空き枠1つで、数か月分をまかなえる料金。',
+    '初期費用は0円。まずは無料モニターで、実際に空き枠が埋まる手応えを試せます。',
+    '通常プラン',
+    '2,980円',
+    '初期費用 0円・年払い 29,800円（税込）・いつでも解約OK',
+    '先着3店舗モニター',
+    '3か月無料 ＋ 初期設定代行',
+    'カード登録なし・自動課金なし',
+    'ずっと月額 1,980円（税込）',
+    // 6. FAQ (all 9 Q&As)
+    '既存のLINE配信ツールや普段の1対1チャットを使っていても大丈夫ですか？',
+    '普段の予約台帳と二重予約になりませんか？',
     '公式LINEの無料プラン（月200通）でも使えますか？',
-    'カット＋カラーなど複数メニューや所要時間の違いにも対応できますか？',
-    '美容室以外のサロン（まつ毛・ネイル等）でも使えますか？',
+    '複数メニューや所要時間の違いにも対応できますか？',
+    '実際にどれくらい効果があったか分かりますか？',
+    'どんな業種でも導入できますか？',
     '試してみて合わなかったらすぐやめられますか？',
     '3か月無料モニターが終わったら自動で課金されますか？',
-    // 9. Final CTA & Footer
-    '次のキャンセルから、アキウメで自動で埋め戻してみませんか？',
-    '入力1分の簡易フォーム／無理な営業なし／オンライン15分相談からOK',
-    'https://akiume.sagaraka.jp',
-    '公式LINEに後付けできる美容室向けキャンセル枠自動補充ツール',
+    '料金はいくらですか？',
+    // 7. Final CTA & Footer
+    '次のキャンセルから、自動で埋め戻してみませんか？',
+    '入力1分の簡易フォーム。無理な営業はなく、オンライン15分相談から始められます。',
+    '1分フォームで無料モニターに相談する',
+    'akiume.sagaraka.jp',
     'プライバシーポリシー',
     'お問い合わせ',
   ];
@@ -213,18 +247,17 @@ test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -
   assert.equal(/href=""|href="#"/.test(pendingHtml), false, 'Must not emit empty or # broken CTA links');
 });
 
-test('30-second flow stage defaults to interactive live HTML/CSS phone UI and switches to video or GIF via content.ts or LP_DEMO_MEDIA_URL', async () => {
-  // 1. Default interactive mock UI
+test('30-second flow stage defaults to live HTML/CSS 3-step phones and supports video/GIF demo media via content.ts or LP_DEMO_MEDIA_URL', async () => {
+  // 1. Default live HTML/CSS mock UI + clean illustrations
   const mockApp = createLpPagesApp({ env: {} });
   const mockRes = await mockApp.request('https://staging.example.com/');
   const mockHtml = await mockRes.text();
   assert.ok(mockHtml.includes('data-demo-mode="mock"'));
-  assert.ok(mockHtml.includes('src="/lp/assets/hero-salon.jpg"'));
-  assert.ok(mockHtml.includes('src="/lp/assets/flow-salon-bg.jpg"'));
-  assert.ok(mockHtml.includes('新規応募の確認'));
-  assert.ok(mockHtml.includes('山田 花子 様（再来）'));
-  assert.ok(mockHtml.includes('OK・確定'));
-  assert.ok(mockHtml.includes('見送り'));
+  assert.ok(mockHtml.includes('src="/lp/assets/illust-worry.jpg"'));
+  assert.ok(mockHtml.includes('src="/lp/assets/illust-happy.jpg"'));
+  assert.equal(mockHtml.includes('hero-salon.jpg'), false, 'Legacy GALN asset must not be referenced');
+  assert.equal(mockHtml.includes('flow-salon-bg.jpg'), false, 'Legacy GALN asset must not be referenced');
+  assert.equal(mockHtml.includes('rose-marble-bg.jpg'), false, 'Legacy GALN asset must not be referenced');
   assert.equal(mockRes.headers.get('content-security-policy'), buildLpContentSecurityPolicy());
 
   // 2. content.ts demoMedia = video (/lp/assets/demo.mp4)
@@ -320,7 +353,7 @@ test('SEO, OGP, Twitter card, favicon, LP_SITE_URL, and LP_PUBLIC_BASE_URL absol
   assert.ok(html.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/">'));
   assert.ok(html.includes('<link rel="icon" type="image/svg+xml" href="/lp/assets/favicon.svg">'));
   assert.ok(
-    html.includes('<meta property="og:title" content="アキウメ｜URLを1つ置くだけで公式LINEから美容室のキャンセル枠を自動補充">'),
+    html.includes('<meta property="og:title" content="アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。">'),
   );
   assert.ok(html.includes('<meta property="og:description" content="'));
   assert.ok(html.includes('<meta property="og:type" content="website">'));
@@ -457,7 +490,7 @@ test('Footer contact link switches between mailto: (LP_CONTACT_EMAIL), consult f
   );
 });
 
-test('GET /lp/assets/* serves allowlisted files (including salon JPEGs) and rejects traversal, encoded paths, subdirectories, and unknown names with 404', async () => {
+test('GET /lp/assets/* serves allowlisted files (including line-art illustrations) and rejects legacy/traversal/unknown names with 404', async () => {
   const assetsDir = resolvePublicLpDir();
   assert.ok(assetsDir.endsWith('/public/lp'));
 
@@ -468,9 +501,8 @@ test('GET /lp/assets/* serves allowlisted files (including salon JPEGs) and reje
     'lp.js',
     'og-image.png',
     'favicon.svg',
-    'hero-salon.jpg',
-    'flow-salon-bg.jpg',
-    'rose-marble-bg.jpg',
+    'illust-worry.jpg',
+    'illust-happy.jpg',
   ]) {
     const res = await app.request(`/lp/assets/${filename}`);
     assert.equal(res.status, 200, `Expected 200 for /lp/assets/${filename}`);
@@ -485,6 +517,9 @@ test('GET /lp/assets/* serves allowlisted files (including salon JPEGs) and reje
   const blockedPaths = [
     '/lp/assets',
     '/lp/assets/',
+    '/lp/assets/hero-salon.jpg',
+    '/lp/assets/flow-salon-bg.jpg',
+    '/lp/assets/rose-marble-bg.jpg',
     '/lp/assets/../package.json',
     '/lp/assets/../../package.json',
     '/lp/assets/%2e%2e/package.json',
@@ -508,7 +543,7 @@ test('GET /lp/assets/* serves allowlisted files (including salon JPEGs) and reje
   }
 });
 
-test('LP enforces strict CSP (Google Fonts only, no external JS/analytics), design discipline, and safe lp.js', async () => {
+test('LP enforces strict CSP (Noto Sans JP only, no external JS/analytics), design discipline, and safe lp.js', async () => {
   const app = createLpPagesApp({ env: { APP_ENV: 'prod' } });
   const res = await app.request('https://akiume.sagaraka.jp/');
   const csp = res.headers.get('content-security-policy');
@@ -530,12 +565,14 @@ test('LP enforces strict CSP (Google Fonts only, no external JS/analytics), desi
   assert.ok(scriptTags[0][1].includes('src="/lp/assets/lp.js"'));
   assert.equal(scriptTags[0][2].trim(), '');
 
-  // Stylesheets: Google Fonts (Shippori Mincho + Noto Sans JP) and local /lp/assets/styles.css only
+  // Stylesheets: Google Fonts (Noto Sans JP only) and local /lp/assets/styles.css only
   const styleLinks = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/gi)];
   assert.equal(styleLinks.length, 2);
   assert.ok(
-    styleLinks.some((m) => m[0].includes('https://fonts.googleapis.com/css2?family=Noto+Sans+JP') && m[0].includes('Shippori+Mincho')),
-    'Must load Google Fonts for Shippori Mincho and Noto Sans JP',
+    styleLinks.some(
+      (m) => m[0].includes('https://fonts.googleapis.com/css2?family=Noto+Sans+JP') && !m[0].includes('Shippori'),
+    ),
+    'Must load Google Fonts for Noto Sans JP only',
   );
   assert.ok(
     styleLinks.some((m) => m[0].includes('href="/lp/assets/styles.css"')),
@@ -555,11 +592,11 @@ test('LP enforces strict CSP (Google Fonts only, no external JS/analytics), desi
   const cssSource = await readFile(resolve(resolvePublicLpDir(), 'styles.css'), 'utf8');
   assert.equal(/transition\s*:\s*all\b/i.test(cssSource), false, 'CSS must not use transition: all');
   assert.equal(/\.eyebrow\b|\.kicker\b|\.lp-eyebrow\b|\.lp-badge\b/i.test(cssSource), false, 'CSS must not define eyebrow/kicker/badge classes');
-  assert.equal(/\bmonospace\b/i.test(cssSource), false, 'CSS must not introduce a 3rd monospace font family');
+  assert.equal(/\bmonospace\b/i.test(cssSource), false, 'CSS must not introduce a monospace font family');
   assert.ok(cssSource.includes('font-variant-numeric: tabular-nums;'), 'CSS must use tabular-nums');
   assert.ok(cssSource.includes('@media (prefers-reduced-motion: reduce)'), 'CSS must honor prefers-reduced-motion');
-  assert.ok(cssSource.includes('Shippori Mincho'), 'CSS must specify Shippori Mincho');
   assert.ok(cssSource.includes('Noto Sans JP'), 'CSS must specify Noto Sans JP');
+  assert.equal(cssSource.includes('Shippori Mincho'), false, 'CSS must not retain legacy Shippori Mincho');
 
   // No tiny < 13px font sizes anywhere in CSS
   const pxSizes = [...cssSource.matchAll(/font-size\s*:\s*([0-9.]+)px/g)].map((m) => Number(m[1]));
@@ -583,7 +620,7 @@ test('LP enforces strict CSP (Google Fonts only, no external JS/analytics), desi
   assert.equal(/\bconsole\.(log|info|debug|warn|error)\b/.test(jsSource), false);
 });
 
-test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CSS meets >= 48px CTA height', async () => {
+test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CSS meets tap target and responsive rules', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'prod',
@@ -611,14 +648,9 @@ test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CS
   assert.ok(cssText.includes('word-break: auto-phrase;'), 'CSS must enforce phrase-aware Japanese line breaking');
   assert.ok(cssText.includes('@media (min-width: 768px)'), 'CSS must define dedicated tablet breakpoint');
   assert.ok(cssText.includes('@media (min-width: 1024px)'), 'CSS must define dedicated desktop breakpoint');
-  assert.match(
-    cssText,
-    /\.lp-phone-notch\s*\{[^}]*display:\s*none;/,
-    'Mobile CSS must hide phone bezel notch to avoid phone-in-phone clutter',
-  );
 });
 
-test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs with updated branding', async () => {
+test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs with updated WhatYa-style branding', async () => {
   const committedPng = await readFile(resolve(resolvePublicLpDir(), 'og-image.png'));
   const committedDims = parsePngDimensions(committedPng);
   assert.deepEqual(committedDims, { width: 1200, height: 630 });
@@ -626,8 +658,11 @@ test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs
   const svg = buildOgImageSvg();
   assert.ok(svg.includes('アキウメ'));
   assert.ok(svg.includes('akiume.sagaraka.jp'));
-  assert.ok(svg.includes('公式LINEから美容室の'));
+  assert.ok(svg.includes('今の公式LINEはそのまま。'));
+  assert.ok(svg.includes('キャンセル枠だけ、'));
+  assert.ok(svg.includes('90分コース'));
   assert.equal(/refill-ai|AkiUme/i.test(svg.replaceAll('akiume', '')), false);
+  assert.equal(/Lステップ|ホットペッパー|サロンボード|カット＋カラー/.test(svg), false);
 
   const generated = generateOgImagePng();
   assert.equal(generated.width, OG_IMAGE_WIDTH);
@@ -672,9 +707,8 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
     'lp.js',
     'favicon.svg',
     'og-image.png',
-    'hero-salon.jpg',
-    'flow-salon-bg.jpg',
-    'rose-marble-bg.jpg',
+    'illust-worry.jpg',
+    'illust-happy.jpg',
   ]) {
     const path = `/lp/assets/${filename}`;
     const res = await app.request(path);
