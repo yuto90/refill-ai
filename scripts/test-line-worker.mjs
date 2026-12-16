@@ -364,6 +364,7 @@ test('enforces public/worker route boundaries, serves LIFF pages/assets, and han
     '/internal/refill-notify',
     '/internal/application-timeout',
     '/internal/slot-auto-close',
+    '/internal/monthly-report',
   ]) {
     assert.equal(
       (await f.publicApp.request(blockedPath, { method: 'POST' })).status,
@@ -384,6 +385,16 @@ test('enforces public/worker route boundaries, serves LIFF pages/assets, and han
   assert.equal((await f.worker.request('/internal/line-receipt', { method: 'POST' })).status, 404);
   assert.equal((await f.worker.request('/webhook/line', { method: 'POST' })).status, 404);
   assert.equal((await f.worker.request('/liff/salon-a')).status, 404);
+
+  // Worker mounts /internal/monthly-report and rejects missing/unexpected Cloud Scheduler job header with 400
+  assert.equal((await f.worker.request('/internal/monthly-report', { method: 'POST' })).status, 400);
+  assert.equal(
+    (await f.worker.request('/internal/monthly-report', {
+      method: 'POST',
+      headers: { 'X-CloudScheduler-JobName': 'wrong-job' },
+    })).status,
+    400,
+  );
 
   // Free-text store mode: customer applies to 2 slots; staff cancels 1 via LIFF Admin API, worker auto-closes the other
   await f.store.createSlot('salon-a', 'slot-manual-cancel', {

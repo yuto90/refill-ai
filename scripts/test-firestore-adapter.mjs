@@ -10,7 +10,31 @@ import {
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
   DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
+  isAmountYen,
+  isYearMonth,
+  jstYearMonth,
+  MAX_AMOUNT_YEN,
+  shiftYearMonth,
 } from '../dist/data/types.js';
+
+function applyFieldTransforms(base, data) {
+  const updated = { ...base };
+  for (const [key, value] of Object.entries(data)) {
+    if (value instanceof FieldValue) {
+      if (value.isEqual(FieldValue.delete())) {
+        delete updated[key];
+      } else if (typeof value.operand === 'number') {
+        const prev = typeof updated[key] === 'number' && Number.isFinite(updated[key]) ? updated[key] : 0;
+        updated[key] = prev + value.operand;
+      } else {
+        updated[key] = value;
+      }
+    } else {
+      updated[key] = value;
+    }
+  }
+  return updated;
+}
 
 function mockFirestore() {
   let records = new Map();
@@ -30,12 +54,24 @@ function mockFirestore() {
 
   return {
     paths,
+    records: () => records,
     collection(path) {
       const docs = () => [...records].flatMap(([key, data]) => key.startsWith(path + '/')
         ? [{ id: key.slice(path.length + 1), ...snapshot(data) }]
         : []);
       return {
         async get() { return { docs: docs() }; },
+        async listDocuments() {
+          const prefix = path + '/';
+          const ids = new Set();
+          for (const key of records.keys()) {
+            if (!key.startsWith(prefix)) continue;
+            const rest = key.slice(prefix.length);
+            const slash = rest.indexOf('/');
+            ids.add(slash === -1 ? rest : rest.slice(0, slash));
+          }
+          return [...ids].map((id) => ({ id, path: `${path}/${id}` }));
+        },
         where(field, operator, value) {
           assert.equal(operator, '==');
           return {
@@ -75,17 +111,17 @@ function mockFirestore() {
             create(staged, path, data);
             hasWrites = true;
           },
-          set({ path }, data) {
-            staged.set(path, data);
+          set({ path }, data, options) {
+            if (options?.merge) {
+              staged.set(path, applyFieldTransforms(staged.get(path) ?? {}, data));
+            } else {
+              staged.set(path, applyFieldTransforms({}, data));
+            }
             hasWrites = true;
           },
           update({ path }, data) {
             assert.ok(staged.has(path));
-            const updated = { ...staged.get(path), ...data };
-            for (const [key, value] of Object.entries(data)) {
-              if (value instanceof FieldValue && value.isEqual(FieldValue.delete())) delete updated[key];
-            }
-            staged.set(path, updated);
+            staged.set(path, applyFieldTransforms(staged.get(path), data));
             hasWrites = true;
           },
           delete({ path }) {
@@ -162,6 +198,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createMenu: ['menu', { name: 'Cut', durationMinutes: 30 }],
         createMenuIfAbsent: ['menu', { name: 'Cut', durationMinutes: 30 }],
         setMenuActive: ['menu', true],
+        updateMenu: ['menu', { priceYen: 5000 }],
         createSlotIfAbsent: ['slot', {}],
         setSlotBlocked: ['slot', true],
         listSlotsByDate: ['2026-01-02'],
@@ -187,6 +224,14 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         listApplicationsBySlot: ['slot'],
         listApplicationsByUser: ['user'],
         closeSlot: [{ slotId: 'slot', reason: 'staff_cancelled' }],
+        getRecovery: ['slot'],
+        listRecoveries: ['2026-01'],
+        updateRecoveryAmount: ['slot', 5000],
+        getMonthlyStats: ['2026-01'],
+        getMonthlyReport: ['2026-01'],
+        listMonthlyReports: ['2026-01', '2026-02'],
+        getReportSettings: [],
+        setReportSettings: [{ monthlyPushEnabled: false }],
       };
       for (const tenant of [
         undefined, null, 42, {}, ['salon-a'], '', 'A', 'a/b', '..', 'a'.repeat(49), 'salon-a\n',
@@ -257,7 +302,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         for (const path of firestore.paths) {
-          assert.match(path, /^tenants\/(?:salon-[ab]|other-store|admin-store)\/(slots|waitlists|menus|applications|waitlistGuards)\/[^/]+$/);
+          assert.match(path, /^tenants\/(?:salon-[ab]|other-store|admin-store)\/(slots|waitlists|menus|applications|waitlistGuards|recoveries|monthlyStats|settings)\/[^/]+$/);
         }
         for (const collection of ['slots', 'waitlists']) {
           assert.ok([...firestore.paths].some((path) => path.startsWith(`tenants/salon-a/${collection}/`)));
@@ -637,6 +682,364 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       if (storage === 'Firestore SDK mock') {
         assert.ok(freshFirestore.paths.has('tenants/salon-a/applications/app-1'));
       }
+    });
+
+    await t.test('supports optional menu priceYen creation, update, clear, and strict validation', async () => {
+      const freshFirestore = mockFirestore();
+      const isolated = storage === 'in-memory'
+        ? createInMemoryFirestoreAdapter(() => new Date('2026-04-01T00:00:00Z'))
+        : createFirestoreAdapter(freshFirestore, () => new Date('2026-04-01T00:00:00Z'));
+      const tenant = 'price-salon';
+
+      assert.equal(isAmountYen(0), true);
+      assert.equal(isAmountYen(MAX_AMOUNT_YEN), true);
+      for (const bad of [-1, 1.5, MAX_AMOUNT_YEN + 1, NaN, Infinity, -Infinity, '5000', null, undefined, {}]) {
+        assert.equal(isAmountYen(bad), false);
+      }
+
+      // Create menu with priceYen, with 0 yen, and without priceYen
+      await isolated.createMenu(tenant, 'menu-priced', { name: 'カット', durationMinutes: 60, priceYen: 8800 });
+      await isolated.createMenuIfAbsent(tenant, 'menu-zero', { name: '無料相談', durationMinutes: 30, priceYen: 0 });
+      await isolated.createMenuIfAbsent(tenant, 'menu-unpriced', { name: 'カラー', durationMinutes: 90 });
+
+      assert.deepEqual(await isolated.getMenu(tenant, 'menu-priced'), {
+        name: 'カット', durationMinutes: 60, priceYen: 8800,
+      });
+      assert.deepEqual(await isolated.getMenu(tenant, 'menu-zero'), {
+        name: '無料相談', durationMinutes: 30, priceYen: 0,
+      });
+      const unpriced = await isolated.getMenu(tenant, 'menu-unpriced');
+      assert.deepEqual(unpriced, { name: 'カラー', durationMinutes: 90 });
+      assert.equal('priceYen' in unpriced, false);
+
+      // Update priceYen, preserve on active toggle, and clear with null
+      assert.deepEqual(await isolated.updateMenu(tenant, 'menu-unpriced', { priceYen: 12000 }), {
+        status: 'updated',
+        menu: { name: 'カラー', durationMinutes: 90, priceYen: 12000 },
+      });
+      assert.deepEqual(await isolated.updateMenu(tenant, 'menu-unpriced', { active: false }), {
+        status: 'updated',
+        menu: { name: 'カラー', durationMinutes: 90, priceYen: 12000, active: false },
+      });
+      const cleared = await isolated.updateMenu(tenant, 'menu-unpriced', { priceYen: null });
+      assert.deepEqual(cleared, {
+        status: 'updated',
+        menu: { name: 'カラー', durationMinutes: 90, active: false },
+      });
+      assert.equal('priceYen' in cleared.menu, false);
+      assert.equal('priceYen' in (await isolated.getMenu(tenant, 'menu-unpriced')), false);
+      assert.deepEqual(await isolated.updateMenu(tenant, 'missing', { priceYen: 5000 }), { status: 'not_found' });
+
+      // Invalid prices rejected
+      for (const badPrice of [-1, 12.5, MAX_AMOUNT_YEN + 1, NaN, Infinity, '8800']) {
+        await assert.rejects(
+          isolated.createMenu(tenant, 'bad-1', { name: 'Bad', durationMinutes: 30, priceYen: badPrice }),
+          /priceYen/,
+        );
+        await assert.rejects(
+          isolated.createMenuIfAbsent(tenant, 'bad-2', { name: 'Bad', durationMinutes: 30, priceYen: badPrice }),
+          /priceYen/,
+        );
+        await assert.rejects(
+          isolated.updateMenu(tenant, 'menu-priced', { priceYen: badPrice }),
+          /priceYen/,
+        );
+      }
+      await assert.rejects(isolated.updateMenu(tenant, 'menu-priced', {}), /At least one menu field/);
+    });
+
+    await t.test('records recoveries on approval without PII or TTL, handles idempotency, and supports manual amount updates', async () => {
+      let clock = new Date('2026-04-10T01:00:00Z');
+      const freshFirestore = mockFirestore();
+      const isolated = storage === 'in-memory'
+        ? createInMemoryFirestoreAdapter(() => clock)
+        : createFirestoreAdapter(freshFirestore, () => clock);
+      const tenant = 'recovery-salon';
+
+      await isolated.createMenu(tenant, 'menu-cut', { name: 'カット', durationMinutes: 60, priceYen: 8800 });
+      await isolated.createMenu(tenant, 'menu-zero', { name: 'メンテ無料', durationMinutes: 30, priceYen: 0 });
+      await isolated.createMenu(tenant, 'menu-noprice', { name: 'トリートメント', durationMinutes: 45 });
+
+      const slot1Start = new Date('2026-04-10T05:00:00Z'); // 14:00 JST
+      const slot2Start = new Date('2026-04-10T06:00:00Z'); // 15:00 JST
+      const slot3Start = new Date('2026-04-10T07:00:00Z'); // 16:00 JST
+      const slot4Start = new Date('2026-04-10T08:00:00Z'); // 17:00 JST
+      await isolated.createSlotIfAbsent(tenant, 'slot-1', { startAt: slot1Start, durationMinutes: 60 });
+      await isolated.createSlotIfAbsent(tenant, 'slot-2', { startAt: slot2Start, durationMinutes: 45 });
+      await isolated.createSlotIfAbsent(tenant, 'slot-3', { startAt: slot3Start, durationMinutes: 30 });
+      await isolated.createSlotIfAbsent(tenant, 'slot-4', { startAt: slot4Start, durationMinutes: 30 });
+      // Duplicate createSlotIfAbsent does not double-increment slotsPosted
+      assert.deepEqual(await isolated.createSlotIfAbsent(tenant, 'slot-1', { startAt: slot1Start, durationMinutes: 60 }), {
+        status: 'exists',
+      });
+
+      const secretCustomerName = '秘匿顧客山田花子';
+      const secretUserId = 'U_SECRET_RECOVERY_USER_1';
+
+      // 1. Priced menu -> amountYen = 8800, amountSource = 'menu'
+      await isolated.submitApplication(tenant, {
+        applicationId: 'app-1', slotId: 'slot-1', userId: secretUserId,
+        customerName: secretCustomerName, visitType: 'returning', menuId: 'menu-cut', menuName: 'カット',
+      });
+      // Duplicate submitApplication does not double-increment applications
+      assert.equal((await isolated.submitApplication(tenant, {
+        applicationId: 'app-1-dup', slotId: 'slot-1', userId: secretUserId,
+        customerName: secretCustomerName, visitType: 'returning', menuId: 'menu-cut', menuName: 'カット',
+      })).status, 'already_applied');
+
+      clock = new Date('2026-04-10T01:10:00Z');
+      assert.equal((await isolated.approveApplication(tenant, { slotId: 'slot-1', applicationId: 'app-1' })).status, 'approved');
+      // Re-approving returns already_approved and does not overwrite/double-create recovery
+      clock = new Date('2026-04-10T01:15:00Z');
+      assert.equal((await isolated.approveApplication(tenant, { slotId: 'slot-1', applicationId: 'app-1' })).status, 'already_approved');
+
+      const rec1 = await isolated.getRecovery(tenant, 'slot-1');
+      assert.deepEqual(rec1, {
+        slotId: 'slot-1',
+        startAt: slot1Start,
+        month: '2026-04',
+        durationMinutes: 60,
+        menuId: 'menu-cut',
+        menuLabel: 'カット',
+        visitType: 'returning',
+        amountYen: 8800,
+        amountSource: 'menu',
+        approvedAt: new Date('2026-04-10T01:10:00Z'),
+        updatedAt: new Date('2026-04-10T01:10:00Z'),
+      });
+      assert.equal('expiresAt' in rec1, false);
+      assert.equal('customerName' in rec1, false);
+      assert.equal('userId' in rec1, false);
+      assert.equal(JSON.stringify(rec1).includes(secretCustomerName), false);
+      assert.equal(JSON.stringify(rec1).includes(secretUserId), false);
+
+      // 2. Unpriced store menu -> amountYen: null, amountSource: null
+      await isolated.submitApplication(tenant, {
+        applicationId: 'app-2', slotId: 'slot-2', userId: 'U_CUSTOMER_2',
+        customerName: '新規太郎', visitType: 'new', menuId: 'menu-noprice', menuName: 'トリートメント',
+      });
+      clock = new Date('2026-04-10T01:20:00Z');
+      assert.equal((await isolated.approveApplication(tenant, { slotId: 'slot-2', applicationId: 'app-2' })).status, 'approved');
+      const rec2 = await isolated.getRecovery(tenant, 'slot-2');
+      assert.equal(rec2.amountYen, null);
+      assert.equal(rec2.amountSource, null);
+      assert.equal(rec2.menuId, 'menu-noprice');
+      assert.equal(rec2.menuLabel, 'トリートメント');
+      assert.equal(rec2.visitType, 'new');
+
+      // 3. Free-text menu -> amountYen: null, amountSource: null, no menuId
+      await isolated.submitApplication(tenant, {
+        applicationId: 'app-3', slotId: 'slot-3', userId: 'U_CUSTOMER_3',
+        customerName: '自由次郎', visitType: 'new', freeTextMenu: 'ヘッドスパ希望',
+      });
+      clock = new Date('2026-04-10T01:25:00Z');
+      assert.equal((await isolated.approveApplication(tenant, { slotId: 'slot-3', applicationId: 'app-3' })).status, 'approved');
+      const rec3 = await isolated.getRecovery(tenant, 'slot-3');
+      assert.equal('menuId' in rec3, false);
+      assert.equal(rec3.menuLabel, 'ヘッドスパ希望');
+      assert.equal(rec3.amountYen, null);
+      assert.equal(rec3.amountSource, null);
+
+      // 4. Zero-yen priced menu -> amountYen: 0, amountSource: 'menu' (NOT unpriced)
+      await isolated.submitApplication(tenant, {
+        applicationId: 'app-4', slotId: 'slot-4', userId: 'U_CUSTOMER_4',
+        customerName: '無料三郎', visitType: 'returning', menuId: 'menu-zero',
+      });
+      clock = new Date('2026-04-10T01:30:00Z');
+      assert.equal((await isolated.approveApplication(tenant, { slotId: 'slot-4', applicationId: 'app-4' })).status, 'approved');
+      const rec4 = await isolated.getRecovery(tenant, 'slot-4');
+      assert.equal(rec4.amountYen, 0);
+      assert.equal(rec4.amountSource, 'menu');
+
+      // Monthly report before manual updates
+      assert.deepEqual(await isolated.getMonthlyReport(tenant, '2026-04'), {
+        month: '2026-04',
+        slotsPosted: 4,
+        applications: 4,
+        filled: 4,
+        fillRate: 1,
+        amountTotalYen: 8800,
+        unpricedCount: 2,
+        newCount: 2,
+        returningCount: 2,
+        waitlistAdded: 0,
+      });
+
+      // Manual amount input on unpriced recovery -> immediately reflected in getMonthlyReport
+      clock = new Date('2026-04-11T00:00:00Z');
+      const updated2 = await isolated.updateRecoveryAmount(tenant, 'slot-2', 6500);
+      assert.equal(updated2.status, 'updated');
+      assert.equal(updated2.recovery.amountYen, 6500);
+      assert.equal(updated2.recovery.amountSource, 'manual');
+      assert.deepEqual(updated2.recovery.updatedAt, clock);
+
+      // Modify menu-priced recovery -> amountSource becomes 'manual'
+      clock = new Date('2026-04-11T01:00:00Z');
+      const updated1 = await isolated.updateRecoveryAmount(tenant, 'slot-1', 9900);
+      assert.equal(updated1.status, 'updated');
+      assert.equal(updated1.recovery.amountYen, 9900);
+      assert.equal(updated1.recovery.amountSource, 'manual');
+
+      let report = await isolated.getMonthlyReport(tenant, '2026-04');
+      assert.equal(report.amountTotalYen, 16400);
+      assert.equal(report.unpricedCount, 1);
+
+      // Clear amount with null -> amountYen: null, amountSource: null, reflected in report
+      clock = new Date('2026-04-11T02:00:00Z');
+      const cleared2 = await isolated.updateRecoveryAmount(tenant, 'slot-2', null);
+      assert.equal(cleared2.status, 'updated');
+      assert.equal(cleared2.recovery.amountYen, null);
+      assert.equal(cleared2.recovery.amountSource, null);
+      report = await isolated.getMonthlyReport(tenant, '2026-04');
+      assert.equal(report.amountTotalYen, 9900);
+      assert.equal(report.unpricedCount, 2);
+
+      // Missing slotId -> not_found; invalid values -> TypeError
+      assert.deepEqual(await isolated.updateRecoveryAmount(tenant, 'slot-missing', 5000), { status: 'not_found' });
+      for (const bad of [-1, 100.5, MAX_AMOUNT_YEN + 1, '5000', NaN, Infinity, undefined]) {
+        await assert.rejects(isolated.updateRecoveryAmount(tenant, 'slot-1', bad), /amountYen/);
+      }
+
+      // listRecoveries returns stably sorted list, tenant-isolated, zero PII
+      const list = await isolated.listRecoveries(tenant, '2026-04');
+      assert.deepEqual(list.map((r) => r.slotId), ['slot-1', 'slot-2', 'slot-3', 'slot-4']);
+      assert.deepEqual(await isolated.listRecoveries('other-salon', '2026-04'), []);
+      assert.equal(JSON.stringify(list).includes(secretCustomerName), false);
+      assert.equal(JSON.stringify(list).includes(secretUserId), false);
+
+      // Raw Firestore records check (no PII, no expiresAt on recoveries or monthlyStats)
+      if (storage === 'Firestore SDK mock') {
+        const rawRec = freshFirestore.records().get(`tenants/${tenant}/recoveries/slot-1`);
+        const rawStats = freshFirestore.records().get(`tenants/${tenant}/monthlyStats/2026-04`);
+        assert.ok(rawRec && rawStats);
+        assert.equal('expiresAt' in rawRec, false);
+        assert.equal('expiresAt' in rawStats, false);
+        assert.equal(JSON.stringify(rawRec).includes(secretCustomerName), false);
+        assert.equal(JSON.stringify(rawRec).includes(secretUserId), false);
+        assert.equal(JSON.stringify(rawStats).includes(secretCustomerName), false);
+        assert.equal(JSON.stringify(rawStats).includes(secretUserId), false);
+      }
+    });
+
+    await t.test('tracks monthlyStats across JST month-end midnight boundaries, lists report ranges, settings, and tenants', async () => {
+      // JST helper boundary tests
+      assert.equal(isYearMonth('2026-03'), true);
+      assert.equal(isYearMonth('2026-00'), false);
+      assert.equal(isYearMonth('2026-13'), false);
+      assert.equal(isYearMonth('2026-3'), false);
+      assert.equal(isYearMonth('2026-03\n'), false);
+      assert.equal(jstYearMonth(new Date('2026-03-31T14:59:59Z')), '2026-03'); // JST 2026-03-31 23:59:59
+      assert.equal(jstYearMonth(new Date('2026-03-31T15:00:00Z')), '2026-04'); // JST 2026-04-01 00:00:00
+      assert.equal(jstYearMonth(new Date('2025-12-31T14:59:59Z')), '2025-12'); // JST 2025-12-31 23:59:59
+      assert.equal(jstYearMonth(new Date('2025-12-31T15:00:00Z')), '2026-01'); // JST 2026-01-01 00:00:00
+      assert.equal(shiftYearMonth('2026-01', -1), '2025-12');
+      assert.equal(shiftYearMonth('2025-12', 1), '2026-01');
+      assert.equal(shiftYearMonth('2026-04', -5), '2025-11');
+
+      let clock = new Date('2026-03-31T13:00:00Z'); // JST 2026-03-31 22:00:00
+      const freshFirestore = mockFirestore();
+      const isolated = storage === 'in-memory'
+        ? createInMemoryFirestoreAdapter(() => clock)
+        : createFirestoreAdapter(freshFirestore, () => clock);
+
+      await isolated.createMenu('salon-z', 'cut', { name: 'カット', durationMinutes: 30, priceYen: 5000 });
+      await isolated.createMenu('salon-a', 'cut', { name: 'カット', durationMinutes: 30, priceYen: 4000 });
+
+      // Slot at 2026-03-31 23:59:59 JST -> 2026-03
+      const marchEnd = new Date('2026-03-31T14:59:59Z');
+      // Slot at 2026-04-01 00:00:00 JST -> 2026-04
+      const aprilStart = new Date('2026-03-31T15:00:00Z');
+
+      await isolated.createSlotIfAbsent('salon-z', 'slot-mar', { startAt: marchEnd, durationMinutes: 30 });
+      await isolated.createSlotIfAbsent('salon-z', 'slot-apr', { startAt: aprilStart, durationMinutes: 30 });
+
+      // Submit applications (counted in the slot's JST month, NOT the submission timestamp's month)
+      await isolated.submitApplication('salon-z', {
+        applicationId: 'app-mar', slotId: 'slot-mar', userId: 'u1',
+        customerName: '三月客', visitType: 'new', menuId: 'cut',
+      });
+      await isolated.submitApplication('salon-z', {
+        applicationId: 'app-apr', slotId: 'slot-apr', userId: 'u2',
+        customerName: '四月客', visitType: 'returning', menuId: 'cut',
+      });
+      await isolated.approveApplication('salon-z', { slotId: 'slot-apr', applicationId: 'app-apr' });
+
+      // Waitlist registered at JST 2026-03-31 23:59:59 -> counted in 2026-03
+      clock = new Date('2026-03-31T14:59:59Z');
+      assert.deepEqual(await isolated.registerWaitlist('salon-z', {
+        waitlistId: 'wl-mar-1', targetDate: '2026-04-05', userId: 'u-wl-1', menuId: 'cut',
+      }), { status: 'registered' });
+      // Duplicate waitlist -> already_waiting, NOT counted
+      assert.deepEqual(await isolated.registerWaitlist('salon-z', {
+        waitlistId: 'wl-mar-dup', targetDate: '2026-04-05', userId: 'u-wl-1', menuId: 'cut',
+      }), { status: 'already_waiting' });
+
+      // Waitlist registered 1 second later at JST 2026-04-01 00:00:00 -> counted in 2026-04
+      clock = new Date('2026-03-31T15:00:00Z');
+      assert.deepEqual(await isolated.registerWaitlist('salon-z', {
+        waitlistId: 'wl-apr-1', targetDate: '2026-04-05', userId: 'u-wl-2', menuId: 'cut',
+      }), { status: 'registered' });
+
+      assert.deepEqual(await isolated.getMonthlyReport('salon-z', '2026-03'), {
+        month: '2026-03',
+        slotsPosted: 1,
+        applications: 1,
+        filled: 0,
+        fillRate: 0,
+        amountTotalYen: 0,
+        unpricedCount: 0,
+        newCount: 0,
+        returningCount: 0,
+        waitlistAdded: 1,
+      });
+      assert.deepEqual(await isolated.getMonthlyReport('salon-z', '2026-04'), {
+        month: '2026-04',
+        slotsPosted: 1,
+        applications: 1,
+        filled: 1,
+        fillRate: 1,
+        amountTotalYen: 5000,
+        unpricedCount: 0,
+        newCount: 0,
+        returningCount: 1,
+        waitlistAdded: 1,
+      });
+      // Empty month -> fillRate is null
+      assert.deepEqual(await isolated.getMonthlyReport('salon-z', '2026-02'), {
+        month: '2026-02',
+        slotsPosted: 0,
+        applications: 0,
+        filled: 0,
+        fillRate: null,
+        amountTotalYen: 0,
+        unpricedCount: 0,
+        newCount: 0,
+        returningCount: 0,
+        waitlistAdded: 0,
+      });
+
+      // listMonthlyReports spans year boundaries and fills missing months with zeros
+      const range = await isolated.listMonthlyReports('salon-z', '2025-12', '2026-04');
+      assert.deepEqual(range.map((r) => r.month), ['2025-12', '2026-01', '2026-02', '2026-03', '2026-04']);
+      assert.equal(range[0].fillRate, null);
+      assert.equal(range[3].waitlistAdded, 1);
+      assert.equal(range[4].amountTotalYen, 5000);
+      await assert.rejects(isolated.listMonthlyReports('salon-z', '2026-05', '2026-04'), RangeError);
+      await assert.rejects(isolated.listMonthlyReports('salon-z', 'bad', '2026-04'), TypeError);
+
+      // Report settings default ON, persist OFF/ON per tenant
+      assert.deepEqual(await isolated.getReportSettings('salon-z'), { monthlyPushEnabled: true });
+      const off = await isolated.setReportSettings('salon-z', { monthlyPushEnabled: false });
+      assert.equal(off.monthlyPushEnabled, false);
+      assert.deepEqual(off.updatedAt, clock);
+      assert.equal((await isolated.getReportSettings('salon-z')).monthlyPushEnabled, false);
+      assert.equal((await isolated.getReportSettings('salon-a')).monthlyPushEnabled, true);
+      await isolated.setReportSettings('salon-z', { monthlyPushEnabled: true });
+      assert.equal((await isolated.getReportSettings('salon-z')).monthlyPushEnabled, true);
+      await assert.rejects(isolated.setReportSettings('salon-z', { monthlyPushEnabled: 'no' }), /boolean/);
+
+      // listTenantIds returns unique sorted tenant IDs
+      assert.deepEqual(await isolated.listTenantIds(), ['salon-a', 'salon-z']);
     });
   });
 }

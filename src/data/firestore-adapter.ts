@@ -4,14 +4,21 @@ import {
   APPLICATION_TTL_DAYS,
   assertTenantId,
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
+  DEFAULT_SLOT_DURATION_MINUTES,
+  effectiveSlotDuration,
   hasRefillLeadTime,
+  isAmountYen,
   isBookableMenu,
   isCustomerVisitType,
   isDuration,
   isScheduleDate,
   isScheduleDocumentId,
+  isTenantId,
+  isYearMonth,
+  jstYearMonth,
   REFILL_LEAD_MINUTES,
   refillTargetDate,
+  shiftYearMonth,
   type AdminRepository,
   type AdvanceApplicationResult,
   type Application,
@@ -20,8 +27,16 @@ import {
   type CloseSlotResult,
   type DailyScheduleSummary,
   type Menu,
+  type MenuUpdatePatch,
+  type MonthlyReport,
+  type MonthlyStats,
+  type MonthlyStatsCounterField,
+  type Recovery,
+  type RecoveryAmountSource,
   type RefillDispatch,
   type RegisterWaitlistResult,
+  type ReportSettings,
+  type ReportSettingsInput,
   type Slot,
   type SlotCloseReason,
   type StoredApplication,
@@ -30,6 +45,7 @@ import {
   type StoredWaitlist,
   type SubmitApplicationInput,
   type SubmitApplicationResult,
+  type UpdateRecoveryAmountResult,
   type Waitlist,
   type WaitlistMatchOptions,
   type WaitlistProfile,
@@ -45,6 +61,9 @@ interface Collections {
   waitlistGuards: { operationId: string };
   waitlistProfiles: WaitlistProfile;
   applications: Application;
+  recoveries: Recovery;
+  monthlyStats: MonthlyStats;
+  settings: ReportSettings;
 }
 
 type RecordData = Collections[keyof Collections];
@@ -61,15 +80,18 @@ interface Transaction extends Reader {
   set(path: string, data: RecordData): void;
   create(path: string, data: RecordData): void;
   update(path: string, data: Partial<RecordData>, deleteFields?: string[]): void;
+  increment(path: string, field: MonthlyStatsCounterField, by: number, updatedAt: Date): void;
   delete(path: string): void;
 }
 
 interface Store extends Reader {
   create(path: string, data: RecordData): Promise<void>;
   runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T>;
+  listTenantIds(): Promise<string[]>;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_MONTHLY_REPORT_RANGE_MONTHS = 60;
 
 function collectionPath(tenantId: string, collection: Collection): string {
   assertTenantId(tenantId);
@@ -160,6 +182,69 @@ function readWaitlist(value: unknown): Waitlist | undefined {
   return createdAt === undefined ? data : { ...data, createdAt: asDate(createdAt) };
 }
 
+function readRecovery(value: unknown): Recovery | undefined {
+  const record = value as (Omit<Recovery, 'startAt' | 'approvedAt' | 'updatedAt'> & {
+    startAt: Date | Timestamp;
+    approvedAt: Date | Timestamp;
+    updatedAt: Date | Timestamp;
+  }) | undefined;
+  if (!record) return undefined;
+  const amountYen = typeof record.amountYen === 'number' && Number.isFinite(record.amountYen)
+    ? record.amountYen
+    : null;
+  const amountSource: RecoveryAmountSource =
+    record.amountSource === 'menu' || record.amountSource === 'manual' ? record.amountSource : null;
+  return {
+    slotId: record.slotId,
+    startAt: asDate(record.startAt),
+    month: record.month,
+    durationMinutes: record.durationMinutes,
+    ...(record.menuId !== undefined && { menuId: record.menuId }),
+    menuLabel: record.menuLabel,
+    visitType: record.visitType,
+    amountYen,
+    amountSource,
+    approvedAt: asDate(record.approvedAt),
+    updatedAt: asDate(record.updatedAt),
+  };
+}
+
+function readMonthlyStats(value: unknown): MonthlyStats | undefined {
+  const record = value as (Partial<Omit<MonthlyStats, 'updatedAt'>> & {
+    updatedAt?: Date | Timestamp;
+  }) | undefined;
+  if (!record) return undefined;
+  return {
+    slotsPosted: typeof record.slotsPosted === 'number' && Number.isFinite(record.slotsPosted)
+      ? record.slotsPosted
+      : 0,
+    applications: typeof record.applications === 'number' && Number.isFinite(record.applications)
+      ? record.applications
+      : 0,
+    waitlistAdded: typeof record.waitlistAdded === 'number' && Number.isFinite(record.waitlistAdded)
+      ? record.waitlistAdded
+      : 0,
+    ...(record.updatedAt !== undefined && { updatedAt: asDate(record.updatedAt) }),
+  };
+}
+
+function readReportSettings(value: unknown): ReportSettings | undefined {
+  const record = value as (Partial<Omit<ReportSettings, 'updatedAt'>> & {
+    updatedAt?: Date | Timestamp;
+  }) | undefined;
+  if (!record) return undefined;
+  return {
+    monthlyPushEnabled: typeof record.monthlyPushEnabled === 'boolean' ? record.monthlyPushEnabled : true,
+    ...(record.updatedAt !== undefined && { updatedAt: asDate(record.updatedAt) }),
+  };
+}
+
+function sortRecoveries(a: Recovery, b: Recovery): number {
+  return a.startAt.getTime() - b.startAt.getTime()
+    || a.approvedAt.getTime() - b.approvedAt.getTime()
+    || a.slotId.localeCompare(b.slotId);
+}
+
 class TenantAdapter implements AdminRepository {
   constructor(private readonly store: Store, private readonly now: () => Date) {}
 
@@ -237,11 +322,19 @@ class TenantAdapter implements AdminRepository {
     });
   }
 
-  async createMenu(tenantId: string, menuId: string, { name, durationMinutes, active }: Menu): Promise<void> {
+  async createMenu(tenantId: string, menuId: string, { name, durationMinutes, active, priceYen }: Menu): Promise<void> {
     const path = documentPath(tenantId, 'menus', menuId);
     if (typeof name !== 'string' || !name.trim()) throw new TypeError('Menu name must not be empty');
     if (!isDuration(durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
-    await this.store.create(path, { name, durationMinutes, ...(active !== undefined && { active }) });
+    if (priceYen !== undefined && !isAmountYen(priceYen)) {
+      throw new TypeError('priceYen must be an integer between 0 and 1000000');
+    }
+    await this.store.create(path, {
+      name,
+      durationMinutes,
+      ...(active !== undefined && { active }),
+      ...(priceYen !== undefined && { priceYen }),
+    });
   }
 
   async setMenuActive(tenantId: string, menuId: string, active: boolean) {
@@ -255,13 +348,59 @@ class TenantAdapter implements AdminRepository {
     });
   }
 
+  async updateMenu(tenantId: string, menuId: string, patch: MenuUpdatePatch) {
+    const path = documentPath(tenantId, 'menus', menuId);
+    const hasActive = patch.active !== undefined;
+    const hasPriceYen = patch.priceYen !== undefined;
+    if (!hasActive && !hasPriceYen) {
+      throw new TypeError('At least one menu field must be provided');
+    }
+    if (hasActive && typeof patch.active !== 'boolean') {
+      throw new TypeError('active must be a boolean');
+    }
+    if (hasPriceYen && patch.priceYen !== null && !isAmountYen(patch.priceYen)) {
+      throw new TypeError('priceYen must be null or an integer between 0 and 1000000');
+    }
+    return this.store.runTransaction(async (transaction) => {
+      const menu = await transaction.get(path) as Menu | undefined;
+      if (!menu) return { status: 'not_found' as const };
+      const updateData: Partial<Menu> = {};
+      const deleteFields: string[] = [];
+      const updated: Menu = { ...menu };
+      if (hasActive) {
+        updateData.active = patch.active;
+        updated.active = patch.active;
+      }
+      if (hasPriceYen) {
+        if (patch.priceYen === null) {
+          deleteFields.push('priceYen');
+          delete updated.priceYen;
+        } else {
+          updateData.priceYen = patch.priceYen;
+          updated.priceYen = patch.priceYen;
+        }
+      }
+      transaction.update(path, updateData, deleteFields);
+      return { status: 'updated' as const, menu: updated };
+    });
+  }
+
   async createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu) {
     const path = documentPath(tenantId, 'menus', menuId);
     if (typeof menu.name !== 'string' || !menu.name.trim()) throw new TypeError('Menu name must not be empty');
     if (!isDuration(menu.durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
+    if (menu.priceYen !== undefined && !isAmountYen(menu.priceYen)) {
+      throw new TypeError('priceYen must be an integer between 0 and 1000000');
+    }
+    const sanitized: Menu = {
+      name: menu.name,
+      durationMinutes: menu.durationMinutes,
+      ...(menu.active !== undefined && { active: menu.active }),
+      ...(menu.priceYen !== undefined && { priceYen: menu.priceYen }),
+    };
     return this.store.runTransaction(async (transaction) => {
       if (await transaction.get(path) !== undefined) return { status: 'exists' as const };
-      transaction.create(path, menu);
+      transaction.create(path, sanitized);
       return { status: 'created' as const };
     });
   }
@@ -277,6 +416,10 @@ class TenantAdapter implements AdminRepository {
     return this.store.runTransaction(async (transaction) => {
       if (await transaction.get(path) !== undefined) return { status: 'exists' as const };
       transaction.create(path, { status: 'open', ...slot });
+      if (slot.startAt !== undefined) {
+        const statsPath = documentPath(tenantId, 'monthlyStats', jstYearMonth(slot.startAt));
+        transaction.increment(statsPath, 'slotsPosted', 1, this.now());
+      }
       return { status: 'created' as const };
     });
   }
@@ -334,9 +477,26 @@ class TenantAdapter implements AdminRepository {
     if (durationMinutes !== undefined && !isDuration(durationMinutes)) {
       throw new TypeError('durationMinutes must be a positive integer');
     }
-    await this.store.create(path, {
-      status: 'open', ...(startAt && { startAt }), ...(label !== undefined && { label }),
+    if (startAt !== undefined && !(startAt instanceof Date && Number.isFinite(startAt.getTime()))) {
+      throw new TypeError('startAt must be a valid Date');
+    }
+    const data: Slot = {
+      status: 'open',
+      ...(startAt && { startAt }),
+      ...(label !== undefined && { label }),
       ...(durationMinutes !== undefined && { durationMinutes }),
+    };
+    if (!startAt) {
+      await this.store.create(path, data);
+      return;
+    }
+    const statsPath = documentPath(tenantId, 'monthlyStats', jstYearMonth(startAt));
+    await this.store.runTransaction(async (transaction) => {
+      if (await transaction.get(path) !== undefined) {
+        throw new Error('Document already exists');
+      }
+      transaction.create(path, data);
+      transaction.increment(statsPath, 'slotsPosted', 1, this.now());
     });
   }
 
@@ -380,6 +540,8 @@ class TenantAdapter implements AdminRepository {
         targetDate, userId, status: 'waiting', createdAt,
         ...(menuId !== undefined ? { menuId } : { freeTextMenu: normalizedFreeText }),
       });
+      const statsPath = documentPath(tenantId, 'monthlyStats', jstYearMonth(createdAt));
+      transaction.increment(statsPath, 'waitlistAdded', 1, createdAt);
       return { status: 'registered' };
     });
   }
@@ -588,6 +750,8 @@ class TenantAdapter implements AdminRepository {
         applicationSequence: queueOrder,
         ...(promotedToReview && { reviewingApplicationId: input.applicationId }),
       });
+      const statsMonth = jstYearMonth(slot.startAt ?? now);
+      transaction.increment(documentPath(tenantId, 'monthlyStats', statsMonth), 'applications', 1, now);
       return {
         status: 'submitted',
         application: { ...application, id: input.applicationId },
@@ -619,17 +783,52 @@ class TenantAdapter implements AdminRepository {
         return { status: 'not_reviewing', currentStatus: target.status };
       }
 
-      const [slotRows, userWaitlists] = await Promise.all([
+      const menuPromise = target.menuId !== undefined && isScheduleDocumentId(target.menuId)
+        ? transaction.get(documentPath(tenantId, 'menus', target.menuId))
+        : Promise.resolve(undefined);
+
+      const [slotRows, userWaitlists, rawMenu] = await Promise.all([
         transaction.query<'applications'>(appsPath, 'slotId', slotId),
         transaction.query<'waitlists'>(waitlistsPath, 'userId', target.userId),
+        menuPromise,
       ]);
       const now = this.now();
       const updatedTarget: StoredApplication = { ...target, id: applicationId, status: 'approved', decidedAt: now };
       const { reviewingApplicationId: _cleared, ...slotRest } = slot;
       const updatedSlot: Slot = { ...slotRest, status: 'reserved', approvedApplicationId: applicationId };
 
+      const menu = rawMenu as Menu | undefined;
+      const recoveryStartAt = slot.startAt ?? now;
+      const recoveryDurationMinutes = effectiveSlotDuration(slot) ?? DEFAULT_SLOT_DURATION_MINUTES;
+      let menuLabel: string;
+      let amountYen: number | null = null;
+      let amountSource: RecoveryAmountSource = null;
+      if (target.menuId !== undefined) {
+        menuLabel = menu?.name?.trim() || target.menuName?.trim() || target.menuId;
+        if (isAmountYen(menu?.priceYen)) {
+          amountYen = menu.priceYen;
+          amountSource = 'menu';
+        }
+      } else {
+        menuLabel = target.freeTextMenu?.trim() || target.menuName?.trim() || '自由記入メニュー';
+      }
+      const recovery: Recovery = {
+        slotId,
+        startAt: recoveryStartAt,
+        month: jstYearMonth(recoveryStartAt),
+        durationMinutes: recoveryDurationMinutes,
+        ...(target.menuId !== undefined && { menuId: target.menuId }),
+        menuLabel,
+        visitType: target.visitType,
+        amountYen,
+        amountSource,
+        approvedAt: now,
+        updatedAt: now,
+      };
+
       transaction.update(appPath, { status: 'approved', decidedAt: now });
       transaction.update(slotPath, { status: 'reserved', approvedApplicationId: applicationId }, ['reviewingApplicationId']);
+      transaction.create(documentPath(tenantId, 'recoveries', slotId), recovery);
 
       const otherApplications: StoredApplication[] = [];
       for (const { id, data } of slotRows) {
@@ -816,6 +1015,138 @@ class TenantAdapter implements AdminRepository {
   async getWaitlist(tenantId: string, waitlistId: string): Promise<Waitlist | undefined> {
     return readWaitlist(await this.store.get(documentPath(tenantId, 'waitlists', waitlistId)));
   }
+
+  async getRecovery(tenantId: string, slotId: string): Promise<Recovery | undefined> {
+    return readRecovery(await this.store.get(documentPath(tenantId, 'recoveries', slotId)));
+  }
+
+  async listRecoveries(tenantId: string, month: string): Promise<Recovery[]> {
+    assertTenantId(tenantId);
+    if (!isYearMonth(month)) throw new TypeError('Invalid month');
+    const rows = await this.store.query<'recoveries'>(collectionPath(tenantId, 'recoveries'), 'month', month);
+    return rows
+      .flatMap(({ data }) => {
+        const record = readRecovery(data);
+        return record ? [record] : [];
+      })
+      .sort(sortRecoveries);
+  }
+
+  async updateRecoveryAmount(
+    tenantId: string,
+    slotId: string,
+    amountYen: number | null,
+  ): Promise<UpdateRecoveryAmountResult> {
+    const path = documentPath(tenantId, 'recoveries', slotId);
+    if (amountYen !== null && !isAmountYen(amountYen)) {
+      throw new TypeError('amountYen must be null or an integer between 0 and 1000000');
+    }
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readRecovery(await transaction.get(path));
+      if (!existing) return { status: 'not_found' };
+      const now = this.now();
+      const amountSource: RecoveryAmountSource = amountYen === null ? null : 'manual';
+      transaction.update(path, { amountYen, amountSource, updatedAt: now });
+      return {
+        status: 'updated',
+        recovery: {
+          ...existing,
+          amountYen,
+          amountSource,
+          updatedAt: now,
+        },
+      };
+    });
+  }
+
+  async getMonthlyStats(tenantId: string, month: string): Promise<MonthlyStats> {
+    assertTenantId(tenantId);
+    if (!isYearMonth(month)) throw new TypeError('Invalid month');
+    const stats = readMonthlyStats(await this.store.get(documentPath(tenantId, 'monthlyStats', month)));
+    return stats ?? { slotsPosted: 0, applications: 0, waitlistAdded: 0 };
+  }
+
+  async getMonthlyReport(tenantId: string, month: string): Promise<MonthlyReport> {
+    assertTenantId(tenantId);
+    if (!isYearMonth(month)) throw new TypeError('Invalid month');
+    const [stats, recoveries] = await Promise.all([
+      this.getMonthlyStats(tenantId, month),
+      this.listRecoveries(tenantId, month),
+    ]);
+    const filled = recoveries.length;
+    const fillRate = stats.slotsPosted === 0 ? null : filled / stats.slotsPosted;
+    let amountTotalYen = 0;
+    let unpricedCount = 0;
+    let newCount = 0;
+    let returningCount = 0;
+    for (const recovery of recoveries) {
+      if (typeof recovery.amountYen === 'number') {
+        amountTotalYen += recovery.amountYen;
+      } else {
+        unpricedCount++;
+      }
+      if (recovery.visitType === 'new') newCount++;
+      else if (recovery.visitType === 'returning') returningCount++;
+    }
+    return {
+      month,
+      slotsPosted: stats.slotsPosted,
+      applications: stats.applications,
+      filled,
+      fillRate,
+      amountTotalYen,
+      unpricedCount,
+      newCount,
+      returningCount,
+      waitlistAdded: stats.waitlistAdded,
+    };
+  }
+
+  async listMonthlyReports(tenantId: string, fromMonth: string, toMonth: string): Promise<MonthlyReport[]> {
+    assertTenantId(tenantId);
+    if (!isYearMonth(fromMonth) || !isYearMonth(toMonth)) {
+      throw new TypeError('Invalid month');
+    }
+    if (fromMonth > toMonth) {
+      throw new RangeError('fromMonth must be less than or equal to toMonth');
+    }
+    const months: string[] = [];
+    let current = fromMonth;
+    while (current <= toMonth) {
+      months.push(current);
+      if (months.length > MAX_MONTHLY_REPORT_RANGE_MONTHS) {
+        throw new RangeError(`Month range exceeds maximum of ${MAX_MONTHLY_REPORT_RANGE_MONTHS} months`);
+      }
+      if (current === toMonth) break;
+      current = shiftYearMonth(current, 1);
+    }
+    return Promise.all(months.map((month) => this.getMonthlyReport(tenantId, month)));
+  }
+
+  async getReportSettings(tenantId: string): Promise<ReportSettings> {
+    const path = documentPath(tenantId, 'settings', 'report');
+    const settings = readReportSettings(await this.store.get(path));
+    return settings ?? { monthlyPushEnabled: true };
+  }
+
+  async setReportSettings(tenantId: string, settings: ReportSettingsInput): Promise<ReportSettings> {
+    const path = documentPath(tenantId, 'settings', 'report');
+    if (typeof settings?.monthlyPushEnabled !== 'boolean') {
+      throw new TypeError('monthlyPushEnabled must be a boolean');
+    }
+    const updated: ReportSettings = {
+      monthlyPushEnabled: settings.monthlyPushEnabled,
+      updatedAt: this.now(),
+    };
+    await this.store.runTransaction(async (transaction) => {
+      transaction.set(path, updated);
+    });
+    return updated;
+  }
+
+  async listTenantIds(): Promise<string[]> {
+    return this.store.listTenantIds();
+  }
 }
 
 export type FirestoreAdapter = Pick<TenantAdapter, keyof TenantAdapter>;
@@ -838,6 +1169,13 @@ export function createFirestoreAdapter(
     },
     async create(path, data) {
       await firestore.doc(path).create(data);
+    },
+    async listTenantIds() {
+      const refs = await firestore.collection('tenants').listDocuments();
+      return refs
+        .map((ref) => ref.id)
+        .filter((id) => isTenantId(id))
+        .sort((a, b) => a.localeCompare(b));
     },
     runTransaction(operation) {
       return firestore.runTransaction((transaction) => operation({
@@ -863,6 +1201,13 @@ export function createFirestoreAdapter(
           const patch: Record<string, unknown> = { ...data };
           for (const field of deleteFields) patch[field] = FieldValue.delete();
           transaction.update(firestore.doc(path), patch);
+        },
+        increment(path, field, by, updatedAt) {
+          transaction.set(
+            firestore.doc(path),
+            { [field]: FieldValue.increment(by), updatedAt },
+            { merge: true },
+          );
         },
         delete(path) {
           transaction.delete(firestore.doc(path));
@@ -893,6 +1238,18 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
     });
   }
 
+  async function listTenantIds(): Promise<string[]> {
+    const ids = new Set<string>();
+    for (const key of records.keys()) {
+      if (!key.startsWith('tenants/')) continue;
+      const rest = key.slice('tenants/'.length);
+      const slash = rest.indexOf('/');
+      const id = slash === -1 ? rest : rest.slice(0, slash);
+      if (isTenantId(id)) ids.add(id);
+    }
+    return [...ids].sort((a, b) => a.localeCompare(b));
+  }
+
   const DELETED = Symbol('deleted');
 
   function runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T> {
@@ -921,6 +1278,14 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
           for (const field of deleteFields) delete updated[field];
           pending.set(path, updated as RecordData);
         },
+        increment(path, field, by, updatedAt) {
+          const base = pending.has(path) ? pending.get(path) : records.get(path);
+          const current = (base && base !== DELETED ? structuredClone(base) : {}) as Record<string, unknown>;
+          const prev = typeof current[field] === 'number' && Number.isFinite(current[field]) ? current[field] : 0;
+          current[field] = prev + by;
+          current.updatedAt = new Date(updatedAt.getTime());
+          pending.set(path, current as RecordData);
+        },
         delete(path) {
           pending.set(path, DELETED);
         },
@@ -938,6 +1303,7 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
   return new TenantAdapter({
     listMenus,
     query,
+    listTenantIds,
     async get(path) {
       return structuredClone(records.get(path));
     },

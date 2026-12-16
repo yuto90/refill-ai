@@ -130,7 +130,7 @@ function setupHarness(options = {}) {
   };
 }
 
-test('staff auth guard protects all 10 admin endpoints with 401/403/404/400 and security headers', async () => {
+test('staff auth guard protects all 14 admin endpoints with 401/403/404/400 and security headers', async () => {
   const { app, store } = setupHarness();
   await store.createMenu('shop-a', 'menu-cut', { name: 'カット', durationMinutes: 45, active: true });
   await store.createSlot('shop-a', 'slot-20261220-1500', {
@@ -170,6 +170,18 @@ test('staff auth guard protects all 10 admin endpoints with 401/403/404/400 and 
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ active: false }),
+    }),
+    () => new Request('http://localhost/api/liff/shop-a/admin/report'),
+    () => new Request('http://localhost/api/liff/shop-a/admin/recoveries'),
+    () => new Request('http://localhost/api/liff/shop-a/admin/recoveries/slot-20261220-1500', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amountYen: 8000 }),
+    }),
+    () => new Request('http://localhost/api/liff/shop-a/admin/report-settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ monthlyPushEnabled: false }),
     }),
   ];
 
@@ -941,6 +953,147 @@ test('GET/POST/PATCH /admin/menus lists, adds, validates, and toggles menus', as
   assert.equal(listBody.menus[0].active, true);
 });
 
+test('POST and PATCH /admin/menus support optional priceYen create, update, clear, and return 400 for invalid prices', async () => {
+  const { app } = setupHarness();
+
+  // POST with priceYen = 8800
+  const createPricedRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ name: 'カット＋カラー', durationMinutes: 90, menuId: 'cut-color', priceYen: 8800 }),
+    }),
+  );
+  assert.equal(createPricedRes.status, 201);
+  assertSecurityHeaders(createPricedRes);
+  const createdPriced = await createPricedRes.json();
+  assert.deepEqual(createdPriced.menu, {
+    id: 'menu-cut-color',
+    name: 'カット＋カラー',
+    durationMinutes: 90,
+    active: true,
+    priceYen: 8800,
+  });
+
+  // POST with priceYen = 0 and priceYen = null
+  const createZeroRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ name: '相談', durationMinutes: 30, menuId: 'zero', priceYen: 0 }),
+    }),
+  );
+  assert.equal(createZeroRes.status, 201);
+  assert.equal((await createZeroRes.json()).menu.priceYen, 0);
+
+  const createNullRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ name: 'トリートメント', durationMinutes: 45, menuId: 'treat', priceYen: null }),
+    }),
+  );
+  assert.equal(createNullRes.status, 201);
+  assert.equal('priceYen' in (await createNullRes.json()).menu, false);
+
+  // POST invalid priceYen -> 400
+  for (const badPrice of [-1, 100.5, 1_000_001, '8800', true, {}]) {
+    const res = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/menus', {
+        method: 'POST',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify({ name: '不正単価', durationMinutes: 30, priceYen: badPrice }),
+      }),
+    );
+    assert.equal(res.status, 400, `Expected 400 for POST priceYen=${JSON.stringify(badPrice)}`);
+    assertSecurityHeaders(res);
+    assert.equal((await res.json()).error, 'invalid_price');
+  }
+
+  // PATCH update priceYen only
+  const updatePriceRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ priceYen: 11000 }),
+    }),
+  );
+  assert.equal(updatePriceRes.status, 200);
+  assertSecurityHeaders(updatePriceRes);
+  assert.deepEqual((await updatePriceRes.json()).menu, {
+    id: 'menu-cut-color',
+    name: 'カット＋カラー',
+    durationMinutes: 90,
+    active: true,
+    priceYen: 11000,
+  });
+
+  // PATCH active only preserves existing priceYen
+  const pauseRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ active: false }),
+    }),
+  );
+  assert.equal(pauseRes.status, 200);
+  assert.deepEqual((await pauseRes.json()).menu, {
+    id: 'menu-cut-color',
+    name: 'カット＋カラー',
+    durationMinutes: 90,
+    active: false,
+    priceYen: 11000,
+  });
+
+  // PATCH clear priceYen with null
+  const clearPriceRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ priceYen: null }),
+    }),
+  );
+  assert.equal(clearPriceRes.status, 200);
+  const clearedBody = await clearPriceRes.json();
+  assert.equal('priceYen' in clearedBody.menu, false);
+  assert.equal(clearedBody.menu.active, false);
+
+  // PATCH empty payload -> 400
+  const emptyPatchRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({}),
+    }),
+  );
+  assert.equal(emptyPatchRes.status, 400);
+
+  // PATCH invalid priceYen -> 400
+  for (const badPrice of [-10, 500.25, 1_000_001, '5000', false]) {
+    const res = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/menus/menu-cut-color', {
+        method: 'PATCH',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify({ priceYen: badPrice }),
+      }),
+    );
+    assert.equal(res.status, 400, `Expected 400 for PATCH priceYen=${JSON.stringify(badPrice)}`);
+    assertSecurityHeaders(res);
+    assert.equal((await res.json()).error, 'invalid_price');
+  }
+
+  // GET /admin/menus persists priceYen changes
+  const listRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/menus', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(listRes.status, 200);
+  const menus = (await listRes.json()).menus;
+  assert.equal(menus.find((m) => m.id === 'menu-zero').priceYen, 0);
+  assert.equal('priceYen' in menus.find((m) => m.id === 'menu-cut-color'), false);
+});
+
 test('strict tenant isolation prevents accessing another tenant slots, applications, or menus', async () => {
   const { app, store, submitHelper } = setupHarness();
 
@@ -994,6 +1147,11 @@ test('strict tenant isolation prevents accessing another tenant slots, applicati
       method: 'PATCH',
       headers: jsonHeaders(TOKENS.staffA),
       body: JSON.stringify({ active: false }),
+    }),
+    new Request('http://localhost/api/liff/shop-a/admin/recoveries/slot-b-only', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ amountYen: 5000 }),
     }),
   ];
   for (const req of crossIdChecks) {
@@ -1113,4 +1271,462 @@ test('error logs never include customer names, free-text menus, userIds, or ID t
       `Error logs must not contain sensitive value: ${sensitive}`,
     );
   }
+});
+
+test('GET /admin/report and GET /admin/recoveries return JST default month, 6-month trend, zero-count month, and exclude PII', async () => {
+  // 2026-12-31T16:00:00Z is 2027-01-01 01:00 JST!
+  const { app, store, submitHelper, setNow } = setupHarness({
+    now: new Date('2026-11-15T01:00:00Z'), // 2026-11-15 10:00 JST
+  });
+
+  const secretCustomer1 = '極秘レポート太郎';
+  const secretCustomer2 = '極秘レポート花子';
+
+  await store.createMenu('shop-a', 'menu-cut', {
+    name: 'カット',
+    durationMinutes: 60,
+    active: true,
+    priceYen: 6600,
+  });
+  await store.createMenu('shop-a', 'menu-color', {
+    name: 'カラー',
+    durationMinutes: 90,
+    active: true,
+  });
+
+  // November 2026: 1 posted slot, 1 approved recovery (priced 6600, returning)
+  await store.createSlot('shop-a', 'slot-20261115-1500', {
+    startAt: new Date('2026-11-15T06:00:00Z'), // 15:00 JST
+    durationMinutes: 60,
+  });
+  const novSub = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261115-1500',
+    userId: CUSTOMER_1,
+    profile: { customerName: secretCustomer1, visitType: 'returning', menuId: 'menu-cut' },
+  });
+  assert.equal(novSub.status, 'submitted');
+  const novApprove = await app.fetch(
+    new Request(
+      `http://localhost/api/liff/shop-a/admin/slots/slot-20261115-1500/applications/${novSub.application.id}/approve`,
+      { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+    ),
+  );
+  assert.equal(novApprove.status, 200);
+
+  // December 2026: 3 posted slots, 2 approved recoveries (1 priced 6600 returning, 1 unpriced new), 1 waitlist added
+  setNow(new Date('2026-12-10T01:00:00Z')); // 2026-12-10 10:00 JST
+  await store.registerWaitlist('shop-a', {
+    waitlistId: 'wl-dec-1',
+    targetDate: '2026-12-12',
+    userId: CUSTOMER_3,
+    menuId: 'menu-cut',
+  });
+  await store.createSlot('shop-a', 'slot-20261210-1400', {
+    startAt: new Date('2026-12-10T05:00:00Z'),
+    durationMinutes: 60,
+  });
+  await store.createSlot('shop-a', 'slot-20261210-1600', {
+    startAt: new Date('2026-12-10T07:00:00Z'),
+    durationMinutes: 90,
+  });
+  await store.createSlot('shop-a', 'slot-20261210-1800', {
+    startAt: new Date('2026-12-10T09:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  const decSub1 = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261210-1400',
+    userId: CUSTOMER_1,
+    profile: { customerName: secretCustomer1, visitType: 'returning', menuId: 'menu-cut' },
+  });
+  const decSub2 = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261210-1600',
+    userId: CUSTOMER_2,
+    profile: { customerName: secretCustomer2, visitType: 'new', menuId: 'menu-color' },
+  });
+  assert.equal(decSub1.status, 'submitted');
+  assert.equal(decSub2.status, 'submitted');
+
+  assert.equal(
+    (await app.fetch(
+      new Request(
+        `http://localhost/api/liff/shop-a/admin/slots/slot-20261210-1400/applications/${decSub1.application.id}/approve`,
+        { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+      ),
+    )).status,
+    200,
+  );
+  assert.equal(
+    (await app.fetch(
+      new Request(
+        `http://localhost/api/liff/shop-a/admin/slots/slot-20261210-1600/applications/${decSub2.application.id}/approve`,
+        { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+      ),
+    )).status,
+    200,
+  );
+
+  // Advance clock to 2026-12-31T16:00:00Z = 2027-01-01 01:00 JST (0-count month!)
+  setNow(new Date('2026-12-31T16:00:00Z'));
+
+  // 1. Default month (omitted) -> JST 2027-01 (zero-count month) + 6-month trend 2026-08..2027-01
+  const defaultReportRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(defaultReportRes.status, 200);
+  assertSecurityHeaders(defaultReportRes);
+  const defaultReportRaw = await defaultReportRes.text();
+  for (const pii of [secretCustomer1, secretCustomer2, CUSTOMER_1, CUSTOMER_2, CUSTOMER_3]) {
+    assert.equal(defaultReportRaw.includes(pii), false, `Report response must not leak ${pii}`);
+  }
+  const defaultReportBody = JSON.parse(defaultReportRaw);
+  assert.equal(defaultReportBody.month, '2027-01');
+  assert.equal(defaultReportBody.currentMonth, '2027-01');
+  assert.deepEqual(defaultReportBody.report, {
+    month: '2027-01',
+    slotsPosted: 0,
+    applications: 0,
+    filled: 0,
+    fillRate: null,
+    amountTotalYen: 0,
+    unpricedCount: 0,
+    newCount: 0,
+    returningCount: 0,
+    waitlistAdded: 0,
+  });
+  assert.equal(defaultReportBody.history.length, 6);
+  assert.deepEqual(
+    defaultReportBody.history.map((h) => h.month),
+    ['2026-08', '2026-09', '2026-10', '2026-11', '2026-12', '2027-01'],
+  );
+  assert.equal(defaultReportBody.history[0].filled, 0);
+  assert.equal(defaultReportBody.history[0].fillRate, null);
+  assert.equal(defaultReportBody.history[3].filled, 1);
+  assert.equal(defaultReportBody.history[3].amountTotalYen, 6600);
+  assert.equal(defaultReportBody.history[4].filled, 2);
+  assert.equal(defaultReportBody.history[4].amountTotalYen, 6600);
+  assert.equal(defaultReportBody.history[4].unpricedCount, 1);
+  assert.deepEqual(defaultReportBody.settings, { monthlyPushEnabled: true });
+
+  // 2. Specified month (2026-12) matches getMonthlyReport exactly
+  const decReportRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report?month=2026-12', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(decReportRes.status, 200);
+  assertSecurityHeaders(decReportRes);
+  const decReportBody = await decReportRes.json();
+  assert.equal(decReportBody.month, '2026-12');
+  assert.deepEqual(decReportBody.report, await store.getMonthlyReport('shop-a', '2026-12'));
+  assert.equal(decReportBody.report.slotsPosted, 3);
+  assert.equal(decReportBody.report.applications, 2);
+  assert.equal(decReportBody.report.filled, 2);
+  assert.equal(decReportBody.report.fillRate, 2 / 3);
+  assert.equal(decReportBody.report.amountTotalYen, 6600);
+  assert.equal(decReportBody.report.unpricedCount, 1);
+  assert.equal(decReportBody.report.newCount, 1);
+  assert.equal(decReportBody.report.returningCount, 1);
+  assert.equal(decReportBody.report.waitlistAdded, 1);
+
+  // 3. GET /admin/recoveries?month=2026-12 returns both recoveries with zero PII
+  const decRecRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/recoveries?month=2026-12', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(decRecRes.status, 200);
+  assertSecurityHeaders(decRecRes);
+  const decRecRaw = await decRecRes.text();
+  for (const pii of [secretCustomer1, secretCustomer2, CUSTOMER_1, CUSTOMER_2, CUSTOMER_3]) {
+    assert.equal(decRecRaw.includes(pii), false, `Recoveries response must not leak ${pii}`);
+  }
+  const decRecBody = JSON.parse(decRecRaw);
+  assert.equal(decRecBody.month, '2026-12');
+  assert.equal(decRecBody.recoveries.length, 2);
+  assert.equal(decRecBody.recoveries[0].slotId, 'slot-20261210-1400');
+  assert.equal(decRecBody.recoveries[0].menuLabel, 'カット');
+  assert.equal(decRecBody.recoveries[0].visitType, 'returning');
+  assert.equal(decRecBody.recoveries[0].visitTypeLabel, '再来');
+  assert.equal(decRecBody.recoveries[0].amountYen, 6600);
+  assert.equal(decRecBody.recoveries[0].amountSource, 'menu');
+  assert.equal('customerName' in decRecBody.recoveries[0], false);
+  assert.equal('userId' in decRecBody.recoveries[0], false);
+  assert.equal(decRecBody.recoveries[1].slotId, 'slot-20261210-1600');
+  assert.equal(decRecBody.recoveries[1].menuLabel, 'カラー');
+  assert.equal(decRecBody.recoveries[1].visitType, 'new');
+  assert.equal(decRecBody.recoveries[1].amountYen, null);
+  assert.equal(decRecBody.recoveries[1].amountSource, null);
+
+  // 4. Default month recoveries (2027-01 -> empty list)
+  const emptyRecRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/recoveries', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(emptyRecRes.status, 200);
+  assertSecurityHeaders(emptyRecRes);
+  assert.deepEqual(await emptyRecRes.json(), { month: '2027-01', recoveries: [] });
+
+  // 5. Invalid month formats -> 400 on both /report and /recoveries
+  for (const badMonth of ['', '2026-00', '2026-13', '2026/12', '2026-12-01', 'invalid']) {
+    for (const endpoint of ['report', 'recoveries']) {
+      const badRes = await app.fetch(
+        new Request(`http://localhost/api/liff/shop-a/admin/${endpoint}?month=${encodeURIComponent(badMonth)}`, {
+          headers: authHeaders(TOKENS.staffA),
+        }),
+      );
+      assert.equal(badRes.status, 400, `Expected 400 for /${endpoint}?month=${badMonth}`);
+      assertSecurityHeaders(badRes);
+      assert.equal((await badRes.json()).error, 'invalid_month');
+    }
+  }
+  const underflowRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report?month=0000-01', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(underflowRes.status, 400);
+  assertSecurityHeaders(underflowRes);
+  assert.equal((await underflowRes.json()).error, 'invalid_month');
+});
+
+test('PATCH /admin/recoveries/:slotId validates amounts, updates past/current months, clears to null, and returns 404 when missing', async () => {
+  const { app, store, submitHelper, setNow } = setupHarness({
+    now: new Date('2026-11-10T01:00:00Z'),
+  });
+
+  await store.createSlot('shop-a', 'slot-20261110-1500', {
+    startAt: new Date('2026-11-10T06:00:00Z'),
+    durationMinutes: 60,
+  });
+  const novSub = await submitHelper.submitApplication({
+    tenantId: 'shop-a',
+    slotId: 'slot-20261110-1500',
+    userId: CUSTOMER_1,
+    profile: { customerName: '過去月テスト', visitType: 'new', freeTextMenu: 'カット＋ヘッドスパ' },
+  });
+  assert.equal(novSub.status, 'submitted');
+  assert.equal(
+    (await app.fetch(
+      new Request(
+        `http://localhost/api/liff/shop-a/admin/slots/slot-20261110-1500/applications/${novSub.application.id}/approve`,
+        { method: 'POST', headers: authHeaders(TOKENS.staffA) },
+      ),
+    )).status,
+    200,
+  );
+
+  // Move to December 2026 and edit November recovery
+  setNow(new Date('2026-12-20T01:00:00Z'));
+
+  // Enter amount on previously unpriced past-month recovery
+  const setRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/recoveries/slot-20261110-1500', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ amountYen: 9500 }),
+    }),
+  );
+  assert.equal(setRes.status, 200);
+  assertSecurityHeaders(setRes);
+  const setRaw = await setRes.text();
+  assert.equal(setRaw.includes('過去月テスト'), false);
+  assert.equal(setRaw.includes(CUSTOMER_1), false);
+  const setBody = JSON.parse(setRaw);
+  assert.equal(setBody.status, 'updated');
+  assert.equal(setBody.slotId, 'slot-20261110-1500');
+  assert.equal(setBody.recovery.amountYen, 9500);
+  assert.equal(setBody.recovery.amountSource, 'manual');
+
+  // Verify immediately reflected in both November report and December 6-month trend
+  const novReport = await (await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report?month=2026-11', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  )).json();
+  assert.equal(novReport.report.amountTotalYen, 9500);
+  assert.equal(novReport.report.unpricedCount, 0);
+
+  const decReport = await (await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report?month=2026-12', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  )).json();
+  const novTrend = decReport.history.find((h) => h.month === '2026-11');
+  assert.equal(novTrend.amountTotalYen, 9500);
+  assert.equal(novTrend.unpricedCount, 0);
+
+  // Boundary values: 0 and 1,000,000 -> 200
+  for (const boundary of [0, 1_000_000]) {
+    const boundaryRes = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/recoveries/slot-20261110-1500', {
+        method: 'PATCH',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify({ amountYen: boundary }),
+      }),
+    );
+    assert.equal(boundaryRes.status, 200);
+    assertSecurityHeaders(boundaryRes);
+    assert.equal((await boundaryRes.json()).recovery.amountYen, boundary);
+  }
+
+  // Clear amount with null -> 200 and unpricedCount increases back to 1
+  const clearRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/recoveries/slot-20261110-1500', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ amountYen: null }),
+    }),
+  );
+  assert.equal(clearRes.status, 200);
+  assertSecurityHeaders(clearRes);
+  const clearBody = await clearRes.json();
+  assert.equal(clearBody.recovery.amountYen, null);
+  assert.equal(clearBody.recovery.amountSource, null);
+
+  const afterClearReport = await (await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report?month=2026-11', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  )).json();
+  assert.equal(afterClearReport.report.amountTotalYen, 0);
+  assert.equal(afterClearReport.report.unpricedCount, 1);
+
+  // Invalid amounts -> 400
+  for (const payload of [
+    {},
+    { amountYen: -1 },
+    { amountYen: 100.5 },
+    { amountYen: 1_000_001 },
+    { amountYen: '8800' },
+    { amountYen: true },
+    { amountYen: {} },
+    { amountYen: [] },
+  ]) {
+    const badRes = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/recoveries/slot-20261110-1500', {
+        method: 'PATCH',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify(payload),
+      }),
+    );
+    assert.equal(badRes.status, 400, `Expected 400 for payload=${JSON.stringify(payload)}`);
+    assertSecurityHeaders(badRes);
+    assert.equal((await badRes.json()).error, 'invalid_amount');
+  }
+
+  // Invalid JSON -> 400
+  const badJsonRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/recoveries/slot-20261110-1500', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: '{invalid',
+    }),
+  );
+  assert.equal(badJsonRes.status, 400);
+  assertSecurityHeaders(badJsonRes);
+  assert.equal((await badJsonRes.json()).error, 'invalid_json');
+
+  // Missing slotId -> 404
+  const missingRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/recoveries/slot-nonexistent', {
+      method: 'PATCH',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ amountYen: 5000 }),
+    }),
+  );
+  assert.equal(missingRes.status, 404);
+  assertSecurityHeaders(missingRes);
+  assert.equal((await missingRes.json()).error, 'not_found');
+});
+
+test('PUT /admin/report-settings persists monthlyPushEnabled toggle and rejects non-boolean values with 400', async () => {
+  const { app } = setupHarness();
+
+  // Default is true
+  const initialRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(initialRes.status, 200);
+  assert.equal((await initialRes.json()).settings.monthlyPushEnabled, true);
+
+  // Turn OFF -> 200 and persisted
+  const offRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report-settings', {
+      method: 'PUT',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ monthlyPushEnabled: false }),
+    }),
+  );
+  assert.equal(offRes.status, 200);
+  assertSecurityHeaders(offRes);
+  const offBody = await offRes.json();
+  assert.equal(offBody.status, 'updated');
+  assert.equal(offBody.settings.monthlyPushEnabled, false);
+  assert.equal(typeof offBody.settings.updatedAt, 'string');
+
+  const afterOffReport = await (await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  )).json();
+  assert.equal(afterOffReport.settings.monthlyPushEnabled, false);
+
+  // Turn back ON -> 200 and persisted
+  const onRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report-settings', {
+      method: 'PUT',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ monthlyPushEnabled: true }),
+    }),
+  );
+  assert.equal(onRes.status, 200);
+  assert.equal((await onRes.json()).settings.monthlyPushEnabled, true);
+
+  const afterOnReport = await (await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  )).json();
+  assert.equal(afterOnReport.settings.monthlyPushEnabled, true);
+
+  // Non-boolean values -> 400
+  for (const payload of [
+    {},
+    { monthlyPushEnabled: 'false' },
+    { monthlyPushEnabled: 0 },
+    { monthlyPushEnabled: 1 },
+    { monthlyPushEnabled: null },
+  ]) {
+    const badRes = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/report-settings', {
+        method: 'PUT',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify(payload),
+      }),
+    );
+    assert.equal(badRes.status, 400, `Expected 400 for payload=${JSON.stringify(payload)}`);
+    assertSecurityHeaders(badRes);
+    assert.equal((await badRes.json()).error, 'invalid_request');
+  }
+
+  // Invalid JSON -> 400
+  const badJsonRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/report-settings', {
+      method: 'PUT',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: 'not-json',
+    }),
+  );
+  assert.equal(badJsonRes.status, 400);
+  assertSecurityHeaders(badJsonRes);
+  assert.equal((await badJsonRes.json()).error, 'invalid_json');
 });

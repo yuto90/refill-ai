@@ -414,6 +414,91 @@ terraform -chdir=infra/envs/prod fmt -check
 | --- | --- | --- | --- |
 | `REFILL_NOTIFY_LIMIT` | `3` | 非公開ワーカー | キャンセル枠登録時および次バッチ自動 Push で 1 回に案内を送る人数（正の整数） |
 | `APPLICATION_REVIEW_TIMEOUT_MINUTES` | `30` | 公開サービス / 非公開ワーカー | スタッフが応募確認に無回答の場合、次の応募者へ自動繰り上げするまでの分数（正の整数。未設定時は `APPLICATION_TIMEOUT_MINUTES` も参照。変更時は両サービスの値を揃えてください） |
+| `MONTHLY_REPORT_SCHEDULER_JOB_NAME` | `refill-staging-monthly-report`（staging）／`refill-prod-monthly-report`（prod） | 非公開ワーカー | `POST /internal/monthly-report` が検証する `X-CloudScheduler-JobName` の想定ジョブ名（既定値で `scripts/setup-monthly-report-scheduler.sh` と一致） |
+
+### 8-4. 月次レポート Push（Cloud Scheduler）の初回セットアップと運営向け CLI
+
+毎月 1 日 09:00（`Asia/Tokyo`）に非公開ワーカーの `POST /internal/monthly-report` を OIDC 認証付きで 1 回呼び出し、レポート Push が ON の各店舗の登録スタッフ全員（上限 5 名）へ先月分の回復売上レポート（Flex 1 通）を配信します（お客さまには送信されません。送信済みスタッフは `tenants/<店舗ID>/reportDispatches/<YYYY-MM>` に記録され、再実行・再試行でも二重送信されません）。
+
+#### 1. 事前確認：請求先アカウントの Cloud Scheduler ジョブが計 3 本以内であること
+
+Cloud Scheduler は **請求先アカウントあたり月 3 ジョブまで無料** です。`staging`（1 本）＋ `prod`（1 本）の計 2 本で無料枠（3 本以内）に収まるよう、作成前に同じ請求先アカウントに紐づく全プロジェクトの既存 Cloud Scheduler ジョブ本数を確認してください。
+
+```sh
+# 1. 請求先アカウントに紐づくプロジェクト一覧を確認
+gcloud billing accounts list
+gcloud billing projects list --billing-account='<BILLING_ACCOUNT_ID>' --format='value(projectId)'
+
+# 2. 各プロジェクトで Cloud Scheduler ジョブ本数を確認（計 3 本以内に収まること）
+for project in '<STAGING_GCP_PROJECT_ID>' '<PROD_GCP_PROJECT_ID>'; do
+  echo "=== ${project} ==="
+  gcloud scheduler jobs list --project="$project" --location="$GCP_REGION" \
+    --format='table(name,schedule,timeZone,state)' 2>/dev/null || true
+done
+```
+
+#### 2. 初回のみ：Cloud Scheduler API 有効化と OIDC IAM 確認
+
+対象プロジェクトで `cloudscheduler.googleapis.com` を有効化し、Cloud Scheduler サービスエージェントが OIDC 配信用サービスアカウント（staging: `refill-smoke-dispatch`、prod: `refill-line-dispatch`）の OIDC トークンを発行できることを確認します。
+
+```sh
+# 対象プロジェクトで Cloud Scheduler API を有効化（未有効時のみ）
+gcloud services enable cloudscheduler.googleapis.com --project='<GCP_PROJECT_ID>'
+
+# Cloud Scheduler サービスエージェントの OIDC 発行権限を確認・付与（初回のみ）
+PROJECT_NUMBER=$(gcloud projects describe '<GCP_PROJECT_ID>' --format='value(projectNumber)')
+gcloud iam service-accounts add-iam-policy-binding \
+  '<OIDC_SERVICE_ACCOUNT>' \
+  --project='<GCP_PROJECT_ID>' \
+  --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-cloudscheduler.iam.gserviceaccount.com" \
+  --role='roles/iam.serviceAccountTokenCreator'
+```
+
+> 補足: OIDC 配信用サービスアカウントへの対象非公開ワーカー Cloud Run サービス単位の `roles/run.invoker` 付与は、次の `scripts/setup-monthly-report-scheduler.sh` 内で冪等に実行されます。
+
+#### 3. Cloud Scheduler ジョブの作成・更新（冪等実行）
+
+`scripts/setup-monthly-report-scheduler.sh` は何度実行してもジョブが重複せず、同一設定（`0 9 1 * *`・`Asia/Tokyo`・OIDC・再試行設定・対象ワーカー単位の `roles/run.invoker`）へ収束します。
+
+```sh
+# staging 環境
+bash scripts/setup-monthly-report-scheduler.sh staging \
+  --project "$STAGING_GCP_PROJECT_ID" \
+  --region "$GCP_REGION" \
+  --worker-service "$STAGING_WORKER_SERVICE"
+
+# prod 環境
+bash scripts/setup-monthly-report-scheduler.sh prod \
+  --project "$PROD_GCP_PROJECT_ID" \
+  --region "$GCP_REGION" \
+  --worker-service "$PROD_WORKER_SERVICE"
+
+# 設定確認（0 9 1 * * / Asia/Tokyo / OIDC / 1 本のみ）
+gcloud scheduler jobs describe refill-staging-monthly-report \
+  --project="$STAGING_GCP_PROJECT_ID" \
+  --location="$GCP_REGION"
+
+# 動作確認のための手動 1 回実行（staging 等）
+gcloud scheduler jobs run refill-staging-monthly-report \
+  --project="$STAGING_GCP_PROJECT_ID" \
+  --location="$GCP_REGION"
+```
+
+#### 4. 運営向け CLI（`scripts/monthly-report.mjs`）による全店舗の月次集計確認
+
+Firestore を **読み取り専用**（ADC：`gcloud auth application-default login`）で参照し、全店舗の月次数字（募集枠数・埋まった件数・埋まり率・回復金額・金額未入力件数・応募数・新規/再来・キャンセル待ち登録増加数・レポート Push ON/OFF・送信状態）を表形式または CSV で一覧表示します。出力に氏名・LINE `userId`・アクセストークンは一切含まれません。
+
+```sh
+# 初回のみ：ADC ログインとビルド
+gcloud auth application-default login
+npm ci && npm run build
+
+# 全店舗の表形式一覧（--month 省略時は実行時点の JST 前月）
+node scripts/monthly-report.mjs --project '<GCP_PROJECT_ID>' --month '2026-03'
+
+# CSV 出力（スプレッドシート貼り付け・集計用）
+node scripts/monthly-report.mjs --project '<GCP_PROJECT_ID>' --month '2026-03' --csv
+```
 
 ---
 
