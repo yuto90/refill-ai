@@ -18,6 +18,11 @@ import {
   buildOgImageSvg,
   generateOgImagePng,
 } from './lp/generate-og-image.mjs';
+import {
+  APPLE_TOUCH_ICON_SIZE,
+  buildAppleTouchIconSvg,
+  generateAppleTouchIconPng,
+} from './lp/generate-apple-touch-icon.mjs';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -209,13 +214,71 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
   }
 });
 
-test('src/lp/render.ts keeps all user-facing copy in src/lp/content.ts with zero hardcoded Japanese literals', async () => {
-  const renderSource = await readFile(resolve('src/lp/render.ts'), 'utf8');
-  assert.equal(
-    /[\u3040-\u30ff\u3400-\u9fff]/.test(renderSource),
-    false,
-    'src/lp/render.ts must not contain hardcoded Japanese copy; keep all copy in src/lp/content.ts',
-  );
+test('src/lp/render.ts and src/lp/logo.ts keep all user-facing copy in src/lp/content.ts with zero hardcoded Japanese literals', async () => {
+  for (const filePath of ['src/lp/render.ts', 'src/lp/logo.ts']) {
+    const source = await readFile(resolve(filePath), 'utf8');
+    assert.equal(
+      /[\u3040-\u30ff\u3400-\u9fff]/.test(source),
+      false,
+      `${filePath} must not contain hardcoded Japanese copy; keep all copy in src/lp/content.ts`,
+    );
+  }
+});
+
+test('Official Puzzle & Slot logo SVG renders in header and footer on / and /privacy with unique gradient IDs and footer tagline', async () => {
+  const app = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-monitor',
+    },
+  });
+
+  for (const route of ['/', '/privacy']) {
+    const html = await (await app.request(`https://staging.example.com${route}`)).text();
+
+    // Header and footer both render the official Puzzle & Slot vector SVG with distinct <defs> IDs
+    assert.ok(html.includes('id="lp-header-logo-header"'), `${route} header must include official logo gradient ID`);
+    assert.ok(html.includes('id="lp-header-logo-piece"'), `${route} header must include puzzle piece gradient ID`);
+    assert.ok(html.includes('id="lp-footer-logo-header"'), `${route} footer must include distinct logo gradient ID`);
+    assert.ok(html.includes('id="lp-footer-logo-piece"'), `${route} footer must include distinct puzzle piece gradient ID`);
+
+    // Brand colors from approved Puzzle & Slot guideline
+    assert.ok(html.includes('#00B884'), `${route} must use primary emerald #00B884`);
+    assert.ok(html.includes('#00C897'), `${route} must use bright mint #00C897`);
+    assert.ok(html.includes('#1A3636'), `${route} must use deep outline #1A3636`);
+    assert.ok(html.includes('#F6C728'), `${route} must use gold sparkle #F6C728`);
+
+    // Legacy 4-dot slash mark must be gone
+    assert.equal(html.includes('M9.5 22.5L18.5 5.5'), false, `${route} must not render legacy slash logo`);
+
+    // Verify no duplicate SVG element IDs across the entire HTML document
+    const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(ids.length, new Set(ids).size, `${route} HTML must not have duplicate element IDs`);
+
+    // Footer includes horizontal lockup tagline
+    const footerStart = html.indexOf('<footer class="lp-footer">');
+    assert.ok(footerStart !== -1, `${route} must include footer`);
+    const footerHtml = html.slice(footerStart);
+    assert.ok(footerHtml.includes('lp-footer-logo-mark'), `${route} footer must render brand symbol`);
+    assert.ok(footerHtml.includes('akiume'), `${route} footer must include akiume slug`);
+    assert.ok(footerHtml.includes('LINE自動予約補充システム'), `${route} footer must include tagline`);
+    assert.ok(footerHtml.includes('akiume.sagaraka.jp'), `${route} footer must include public domain`);
+
+    // Header does NOT show tagline (keeps mobile 375/390 header clean on 1 row)
+    const headerMatch = html.match(/<header\b[\s\S]*?<\/header>/);
+    assert.ok(headerMatch, `${route} must include header`);
+    assert.equal(
+      headerMatch[0].includes('LINE自動予約補充システム'),
+      false,
+      `${route} header must omit long tagline so mobile header fits cleanly on one line`,
+    );
+
+    // Head emits apple-touch-icon link
+    assert.ok(
+      html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/lp/assets/apple-touch-icon.png">'),
+      `${route} head must emit 180x180 apple-touch-icon link`,
+    );
+  }
 });
 
 test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -> pending state across all 3 CTAs', async () => {
@@ -376,6 +439,7 @@ test('SEO, OGP, Twitter card, favicon, LP_SITE_URL, and LP_PUBLIC_BASE_URL absol
   assert.ok(html.includes('<meta name="description" content="'));
   assert.ok(html.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/">'));
   assert.ok(html.includes('<link rel="icon" type="image/svg+xml" href="/lp/assets/favicon.svg">'));
+  assert.ok(html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/lp/assets/apple-touch-icon.png">'));
   assert.ok(
     html.includes('<meta property="og:title" content="アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。">'),
   );
@@ -525,6 +589,7 @@ test('GET /lp/assets/* serves allowlisted files (including line-art illustration
     'lp.js',
     'og-image.png',
     'favicon.svg',
+    'apple-touch-icon.png',
     'illust-worry.jpg',
     'illust-happy.jpg',
   ]) {
@@ -674,7 +739,44 @@ test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CS
   assert.ok(cssText.includes('@media (min-width: 1024px)'), 'CSS must define dedicated desktop breakpoint');
 });
 
-test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs with updated WhatYa-style branding', async () => {
+test('Committed public/lp/favicon.svg and public/lp/apple-touch-icon.png match official Puzzle & Slot brand spec', async () => {
+  const app = createLpPagesApp({ env: {} });
+
+  // Verify favicon.svg served over HTTP with official brand palette
+  const favRes = await app.request('/lp/assets/favicon.svg');
+  assert.equal(favRes.status, 200);
+  assert.equal(favRes.headers.get('content-type'), 'image/svg+xml');
+  assert.equal(favRes.headers.get('cache-control'), 'no-cache');
+  const favSvg = await favRes.text();
+  assert.ok(favSvg.includes('#00B884'), 'favicon.svg must include primary emerald #00B884');
+  assert.ok(favSvg.includes('#00C897'), 'favicon.svg must include bright mint #00C897');
+  assert.ok(favSvg.includes('#1A3636'), 'favicon.svg must include deep outline #1A3636');
+  assert.ok(favSvg.includes('#F6C728'), 'favicon.svg must include gold sparkle #F6C728');
+  assert.equal(favSvg.includes('M22 49L42 15'), false, 'favicon.svg must not retain legacy slash path');
+
+  // Verify apple-touch-icon.png served over HTTP with valid 180x180 PNG header & reproducible generator
+  const atiRes = await app.request('/lp/assets/apple-touch-icon.png');
+  assert.equal(atiRes.status, 200);
+  assert.equal(atiRes.headers.get('content-type'), 'image/png');
+  assert.equal(atiRes.headers.get('cache-control'), 'no-cache');
+  const atiBuf = Buffer.from(await atiRes.arrayBuffer());
+  assert.deepEqual(parsePngDimensions(atiBuf), {
+    width: APPLE_TOUCH_ICON_SIZE,
+    height: APPLE_TOUCH_ICON_SIZE,
+  });
+
+  const atiSvg = buildAppleTouchIconSvg();
+  assert.ok(atiSvg.includes('#00C897'));
+  assert.ok(atiSvg.includes('#008E76'));
+  assert.ok(atiSvg.includes('#1A3636'));
+  assert.ok(atiSvg.includes('#F6C728'));
+  const generatedAti = generateAppleTouchIconPng();
+  assert.equal(generatedAti.width, 180);
+  assert.equal(generatedAti.height, 180);
+  assert.deepEqual(parsePngDimensions(generatedAti.buffer), { width: 180, height: 180 });
+});
+
+test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs with official Puzzle & Slot branding', async () => {
   const committedPng = await readFile(resolve(resolvePublicLpDir(), 'og-image.png'));
   const committedDims = parsePngDimensions(committedPng);
   assert.deepEqual(committedDims, { width: 1200, height: 630 });
@@ -682,6 +784,9 @@ test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs
   const svg = buildOgImageSvg();
   assert.ok(svg.includes('アキウメ'));
   assert.ok(svg.includes('akiume.sagaraka.jp'));
+  assert.ok(svg.includes('LINE自動予約補充システム'));
+  assert.ok(svg.includes('#00B884') && svg.includes('#00C897') && svg.includes('#1A3636') && svg.includes('#1E2D3D') && svg.includes('#F6C728'));
+  assert.equal(svg.includes('M10 26L20 6'), false, 'OGP image must not retain legacy slash mark');
   assert.ok(svg.includes('今の公式LINEはそのまま。'));
   assert.ok(svg.includes('キャンセル枠だけ、'));
   assert.ok(svg.includes('90分コース'));
@@ -730,6 +835,7 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
     'styles.css',
     'lp.js',
     'favicon.svg',
+    'apple-touch-icon.png',
     'og-image.png',
     'illust-worry.jpg',
     'illust-happy.jpg',

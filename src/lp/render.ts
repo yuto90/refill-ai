@@ -6,12 +6,14 @@ import type {
   StepScreenConfig,
   TimelineSlot,
 } from './content.js';
+import { renderBrandSymbolSvg } from './logo.js';
 
 export const ALLOWED_LP_ASSETS = Object.freeze({
   'styles.css': 'text/css; charset=utf-8',
   'lp.js': 'text/javascript; charset=utf-8',
   'og-image.png': 'image/png',
   'favicon.svg': 'image/svg+xml',
+  'apple-touch-icon.png': 'image/png',
   'illust-worry.jpg': 'image/jpeg',
   'illust-happy.jpg': 'image/jpeg',
   'demo.mp4': 'video/mp4',
@@ -55,15 +57,6 @@ const IMAGE_EXT_PATTERN = /\.(gif|webp|png|jpe?g)$/i;
 
 const GOOGLE_FONTS_STYLESHEET_URL =
   'https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap';
-
-const SVG_LOGO_MARK =
-  '<svg class="lp-logo-mark" width="24" height="24" viewBox="0 0 28 28" fill="none" aria-hidden="true">'
-  + '<path d="M9.5 22.5L18.5 5.5" stroke="#1A1A1A" stroke-width="3.2" stroke-linecap="round"/>'
-  + '<circle cx="6" cy="9" r="2.7" fill="#06C755"/>'
-  + '<circle cx="21.5" cy="9" r="2.5" fill="#00A2DE"/>'
-  + '<circle cx="7" cy="19.5" r="2.3" fill="#E7316E"/>'
-  + '<circle cx="21.5" cy="19.5" r="2.7" fill="#F6AC0E"/>'
-  + '</svg>';
 
 const SVG_ARROW_RIGHT =
   '<svg class="lp-arrow-icon" width="18" height="14" viewBox="0 0 18 14" fill="none" aria-hidden="true">'
@@ -826,6 +819,7 @@ function renderHead(params: {
   lines.push(
     `  <link rel="canonical" href="${escapeHtml(canonicalUrl)}">`,
     `  <link rel="icon" type="image/svg+xml" href="${escapeHtml(content.seo.faviconPath)}">`,
+    `  <link rel="apple-touch-icon" sizes="180x180" href="${escapeHtml(content.seo.appleTouchIconPath)}">`,
     `  <meta property="og:title" content="${escapeHtml(title)}">`,
     `  <meta property="og:description" content="${escapeHtml(description)}">`,
     '  <meta property="og:type" content="website">',
@@ -868,13 +862,22 @@ function renderHeader(
     className: 'lp-header-cta',
   });
 
+  const headerLogoSvg = renderBrandSymbolSvg({
+    idPrefix: 'lp-header-logo',
+    className: 'lp-logo-mark',
+    width: 40,
+    height: 37,
+  });
+
   return [
     '<header class="lp-header" data-lp-header>',
     '  <div class="lp-container lp-header-inner">',
     '    <a class="lp-logo" href="/">',
-    `      ${SVG_LOGO_MARK}`,
-    `      <span class="lp-logo-name">${escapeHtml(content.brand.name)}</span>`,
-    `      <span class="lp-logo-slug">${escapeHtml(content.brand.slug)}</span>`,
+    `      ${headerLogoSvg}`,
+    '      <span class="lp-logo-wordmark">',
+    `        <span class="lp-logo-name">${escapeHtml(content.brand.name)}</span>`,
+    `        <span class="lp-logo-slug">${escapeHtml(content.brand.slug)}</span>`,
+    '      </span>',
     '    </a>',
     `    <nav class="lp-header-nav" aria-label="${escapeHtml(content.ui.headerNavAriaLabel)}">`,
     `      ${headerCta}`,
@@ -898,21 +901,39 @@ function renderFooter(
   const topLinkHtml = includeTopLink
     ? `<a class="lp-footer-link" href="/">${escapeHtml(content.ui.backToTopLabel)}</a>`
     : '';
+  const footerLogoSvg = renderBrandSymbolSvg({
+    idPrefix: 'lp-footer-logo',
+    className: 'lp-logo-mark lp-footer-logo-mark',
+    width: 44,
+    height: 40,
+  });
 
   return [
     '<footer class="lp-footer">',
     '  <div class="lp-container lp-footer-inner">',
-    '    <div class="lp-footer-brand">',
-    `      <span class="lp-footer-name">${escapeHtml(content.footer.serviceName)}</span>`,
-    `      <span class="lp-footer-sep" aria-hidden="true">${escapeHtml(content.ui.footerDomainSeparator)}</span>`,
-    `      <span class="lp-footer-domain">${escapeHtml(content.footer.publicDomain)}</span>`,
+    '    <a class="lp-footer-brand" href="/">',
+    `      ${footerLogoSvg}`,
+    '      <span class="lp-logo-wordmark lp-footer-wordmark">',
+    `        <span class="lp-logo-name lp-footer-name">${escapeHtml(content.footer.serviceName)}</span>`,
+    '        <span class="lp-footer-tagline">',
+    `          <span class="lp-footer-slug">${escapeHtml(content.footer.serviceSlug)}</span>`,
+    `          <span class="lp-footer-tagline-sep" aria-hidden="true">${escapeHtml(content.ui.logoTaglineSeparator)}</span>`,
+    `          <span class="lp-footer-tagline-text">${escapeHtml(content.brand.logoTagline)}</span>`,
+    '        </span>',
+    '      </span>',
+    '    </a>',
+    '    <div class="lp-footer-meta">',
+    `      <nav class="lp-footer-links" aria-label="${escapeHtml(content.ui.footerNavAriaLabel)}">`,
+    topLinkHtml ? `        ${topLinkHtml}` : '',
+    `        <a class="lp-footer-link" href="/privacy">${escapeHtml(content.ui.privacyLinkLabel)}</a>`,
+    `        ${contactHtml}`,
+    '      </nav>',
+    '      <div class="lp-footer-sub">',
+    `        <span class="lp-footer-domain">${escapeHtml(content.footer.publicDomain)}</span>`,
+    `        <span class="lp-footer-sep" aria-hidden="true">${escapeHtml(content.ui.footerDomainSeparator)}</span>`,
+    `        <p class="lp-footer-copy">${escapeHtml(content.footer.copyright)}</p>`,
+    '      </div>',
     '    </div>',
-    `    <nav class="lp-footer-links" aria-label="${escapeHtml(content.ui.footerNavAriaLabel)}">`,
-    topLinkHtml ? `      ${topLinkHtml}` : '',
-    `      <a class="lp-footer-link" href="/privacy">${escapeHtml(content.ui.privacyLinkLabel)}</a>`,
-    `      ${contactHtml}`,
-    '    </nav>',
-    `    <p class="lp-footer-copy">${escapeHtml(content.footer.copyright)}</p>`,
     '  </div>',
     '</footer>',
   ].filter(Boolean).join('\n');
