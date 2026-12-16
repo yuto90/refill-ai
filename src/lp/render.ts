@@ -119,18 +119,180 @@ const ASSURANCE_ICONS: Record<AssuranceIconKey, string> = {
     + '</svg>',
 };
 
-const SVG_HERO_GEOMETRY =
-  '<svg class="lp-hero-geo" viewBox="0 0 1440 600" fill="none" preserveAspectRatio="xMidYMid slice" aria-hidden="true">'
-  + '<circle cx="1392" cy="22" r="120" stroke="#F6AC0E" stroke-width="4.5"/>'
-  + '<circle cx="38" cy="576" r="114" stroke="#F6AC0E" stroke-width="4.5"/>'
-  + '<circle cx="222" cy="68" r="24" stroke="#C5D2E0" stroke-width="1.8" stroke-dasharray="5 5"/>'
-  + '<circle cx="848" cy="456" r="32" stroke="#C5D2E0" stroke-width="1.8" stroke-dasharray="5 5"/>'
-  + '<polygon points="78,158 98,170 78,182" stroke="#00A2DE" stroke-width="2" fill="none"/>'
-  + '<polygon points="710,114 730,125 710,137" fill="#00A2DE"/>'
-  + '<polygon points="210,502 228,492 228,514" fill="#00A2DE"/>'
-  + '<polygon points="1312,214 1332,226 1312,238" stroke="#06C755" stroke-width="2" fill="none"/>'
-  + '<circle cx="672" cy="494" r="5" fill="#E7316E" fill-opacity="0.72"/>'
-  + '<circle cx="1292" cy="436" r="5.5" fill="#00A2DE" fill-opacity="0.4"/>'
+const SVG_HERO_STAGE_PC =
+  '<svg class="lp-hero-bg lp-hero-bg-pc" viewBox="0 0 1440 680" fill="none" preserveAspectRatio="xMidYMid slice" aria-hidden="true">'
+  + '<defs>'
+  + '<linearGradient id="lp-pc-mint-wash" x1="180" y1="620" x2="1120" y2="80" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#D7F9E7" stop-opacity="0.75"/>'
+  + '<stop offset="55%" stop-color="#C3F3DC" stop-opacity="0.62"/>'
+  + '<stop offset="100%" stop-color="#BEEBFB" stop-opacity="0.5"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-pc-wave-halo" x1="620" y1="650" x2="1280" y2="40" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.58"/>'
+  + '<stop offset="52%" stop-color="#2DD4BF" stop-opacity="0.5"/>'
+  + '<stop offset="100%" stop-color="#38BDF8" stop-opacity="0.46"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-pc-wave-mid" x1="680" y1="640" x2="1380" y2="60" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#14D96B" stop-opacity="0.72"/>'
+  + '<stop offset="52%" stop-color="#00B894" stop-opacity="0.68"/>'
+  + '<stop offset="100%" stop-color="#00A8E8" stop-opacity="0.72"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-pc-wave-main" x1="760" y1="620" x2="1420" y2="40" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#06C755"/>'
+  + '<stop offset="46%" stop-color="#04BE7B"/>'
+  + '<stop offset="100%" stop-color="#00A6E6"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-pc-cyan-fold" x1="1040" y1="10" x2="1430" y2="390" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.42"/>'
+  + '<stop offset="48%" stop-color="#38BDF8" stop-opacity="0.62"/>'
+  + '<stop offset="100%" stop-color="#0284C7" stop-opacity="0.34"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-pc-emerald-crest" x1="830" y1="660" x2="1440" y2="430" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#059B43"/>'
+  + '<stop offset="54%" stop-color="#06C755"/>'
+  + '<stop offset="100%" stop-color="#10D876"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-pc-gold-tongue" x1="1215" y1="472" x2="1440" y2="388" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#FDE047"/>'
+  + '<stop offset="55%" stop-color="#FACC15"/>'
+  + '<stop offset="100%" stop-color="#F59E0B"/>'
+  + '</linearGradient>'
+  + '</defs>'
+  + '<g fill="#86EFAC" fill-opacity="0.36">'
+  + '<circle cx="64" cy="54" r="2.2"/><circle cx="86" cy="54" r="2.2"/><circle cx="108" cy="54" r="2.2"/><circle cx="130" cy="54" r="2.2"/>'
+  + '<circle cx="64" cy="76" r="2.2"/><circle cx="86" cy="76" r="2.2"/><circle cx="108" cy="76" r="2.2"/><circle cx="130" cy="76" r="2.2"/>'
+  + '<circle cx="64" cy="98" r="2.2"/><circle cx="86" cy="98" r="2.2"/><circle cx="108" cy="98" r="2.2"/><circle cx="130" cy="98" r="2.2"/>'
+  + '</g>'
+  + '<path d="M0 518C185 492 360 582 575 552C765 526 842 384 918 214C968 104 1012 36 1054 0H1440V680H0V518Z" fill="url(#lp-pc-mint-wash)"/>'
+  + '<path d="M510 680C640 594 748 492 818 350C886 212 928 88 1002 0H1440V680H510Z" fill="url(#lp-pc-wave-halo)"/>'
+  + '<path d="M604 680C728 584 818 468 882 324C944 184 982 74 1052 0H1440V680H604Z" fill="url(#lp-pc-wave-mid)"/>'
+  + '<path d="M684 680C804 584 882 462 938 318C992 178 1034 72 1102 0H1440V680H684Z" fill="url(#lp-pc-wave-main)"/>'
+  + '<path d="M1076 0C1030 122 1058 248 1172 324C1262 384 1358 398 1440 374V0H1076Z" fill="url(#lp-pc-cyan-fold)"/>'
+  + '<path d="M1076 0C1030 122 1058 248 1172 324C1262 384 1358 398 1440 374" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="2"/>'
+  + '<path d="M1440 368C1346 380 1258 416 1204 470C1278 486 1364 480 1440 456V368Z" fill="#FEF08A" fill-opacity="0.45"/>'
+  + '<path d="M1440 382C1356 393 1274 426 1222 474C1288 486 1366 480 1440 458V382Z" fill="url(#lp-pc-gold-tongue)"/>'
+  + '<path d="M804 680C932 562 1076 476 1242 446C1328 430 1392 434 1440 450V680H804Z" fill="url(#lp-pc-emerald-crest)"/>'
+  + '<path d="M804 680C932 562 1076 476 1242 446C1328 430 1392 434 1440 450" stroke="#A7F3D0" stroke-opacity="0.45" stroke-width="1.8"/>'
+  + '<circle cx="914" cy="112" r="24" fill="#FFFFFF" fill-opacity="0.18"/>'
+  + '<circle cx="852" cy="252" r="16" fill="#FFFFFF" fill-opacity="0.22"/>'
+  + '<circle cx="1348" cy="134" r="36" fill="#FFFFFF" fill-opacity="0.1"/>'
+  + '<circle cx="1312" cy="540" r="28" fill="#FFFFFF" fill-opacity="0.12"/>'
+  + '<circle cx="774" cy="482" r="22" stroke="#10B981" stroke-opacity="0.28" stroke-width="1.6" stroke-dasharray="4 4"/>'
+  + '<polygon points="1346,184 1372,198 1352,220" stroke="#FFFFFF" stroke-opacity="0.58" stroke-width="2" fill="none"/>'
+  + '<path d="M824 388L828 399L839 403L828 407L824 418L820 407L809 403L820 399Z" fill="#FACC15"/>'
+  + '<path d="M884 136L886.8 143.2L894 146L886.8 148.8L884 156L881.2 148.8L874 146L881.2 143.2Z" fill="#FDE047"/>'
+  + '<path d="M1384 268L1387.2 276.8L1396 280L1387.2 283.2L1384 292L1380.8 283.2L1372 280L1380.8 276.8Z" fill="#FFFFFF" fill-opacity="0.88"/>'
+  + '<path d="M1354 548L1356.5 554.5L1363 557L1356.5 559.5L1354 566L1351.5 559.5L1345 557L1351.5 554.5Z" fill="#FFFFFF" fill-opacity="0.78"/>'
+  + '</svg>';
+
+const SVG_HERO_STAGE_SP =
+  '<svg class="lp-hero-bg lp-hero-bg-sp" viewBox="0 0 430 880" fill="none" preserveAspectRatio="xMidYMax slice" aria-hidden="true">'
+  + '<defs>'
+  + '<linearGradient id="lp-sp-mint-wash" x1="20" y1="840" x2="410" y2="330" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#D7F9E7" stop-opacity="0.82"/>'
+  + '<stop offset="100%" stop-color="#BEEBFB" stop-opacity="0.58"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-sp-wave-halo" x1="40" y1="850" x2="410" y2="360" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.62"/>'
+  + '<stop offset="55%" stop-color="#2DD4BF" stop-opacity="0.54"/>'
+  + '<stop offset="100%" stop-color="#38BDF8" stop-opacity="0.5"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-sp-wave-main" x1="60" y1="860" x2="420" y2="380" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#06C755"/>'
+  + '<stop offset="48%" stop-color="#04BE7B"/>'
+  + '<stop offset="100%" stop-color="#00A6E6"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-sp-cyan-fold" x1="250" y1="360" x2="430" y2="620" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.45"/>'
+  + '<stop offset="55%" stop-color="#38BDF8" stop-opacity="0.65"/>'
+  + '<stop offset="100%" stop-color="#0284C7" stop-opacity="0.35"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-sp-gold-tongue" x1="312" y1="696" x2="430" y2="624" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#FDE047"/>'
+  + '<stop offset="55%" stop-color="#FACC15"/>'
+  + '<stop offset="100%" stop-color="#F59E0B"/>'
+  + '</linearGradient>'
+  + '<linearGradient id="lp-sp-emerald-crest" x1="90" y1="880" x2="430" y2="670" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#059B43"/>'
+  + '<stop offset="55%" stop-color="#06C755"/>'
+  + '<stop offset="100%" stop-color="#10D876"/>'
+  + '</linearGradient>'
+  + '</defs>'
+  + '<g fill="#86EFAC" fill-opacity="0.36">'
+  + '<circle cx="28" cy="30" r="2"/><circle cx="44" cy="30" r="2"/><circle cx="60" cy="30" r="2"/>'
+  + '<circle cx="28" cy="46" r="2"/><circle cx="44" cy="46" r="2"/><circle cx="60" cy="46" r="2"/>'
+  + '</g>'
+  + '<path d="M392 44L394.5 50.5L401 53L394.5 55.5L392 62L389.5 55.5L383 53L389.5 50.5Z" fill="#FACC15" fill-opacity="0.82"/>'
+  + '<path d="M0 476C94 454 188 476 286 430C348 400 392 362 430 326V880H0V476Z" fill="url(#lp-sp-mint-wash)"/>'
+  + '<path d="M0 526C106 498 214 494 312 438C362 410 398 376 430 344V880H0V526Z" fill="url(#lp-sp-wave-halo)"/>'
+  + '<path d="M0 568C118 534 228 518 326 456C370 428 404 396 430 366V880H0V568Z" fill="url(#lp-sp-wave-main)"/>'
+  + '<path d="M312 412C298 486 322 558 382 602C400 615 416 622 430 624V366C394 380 352 396 312 412Z" fill="url(#lp-sp-cyan-fold)"/>'
+  + '<path d="M430 620C384 630 342 656 312 692C352 702 394 698 430 682V620Z" fill="url(#lp-sp-gold-tongue)"/>'
+  + '<path d="M42 880C148 794 274 714 382 686C400 681 416 680 430 682V880H42Z" fill="url(#lp-sp-emerald-crest)"/>'
+  + '<circle cx="48" cy="512" r="14" fill="#FFFFFF" fill-opacity="0.24"/>'
+  + '<circle cx="388" cy="462" r="22" fill="#FFFFFF" fill-opacity="0.14"/>'
+  + '<path d="M36 446L39 454L47 457L39 460L36 468L33 460L25 457L33 454Z" fill="#FACC15"/>'
+  + '<path d="M398 738L400.6 744.8L407.5 747.5L400.6 750.2L398 757L395.4 750.2L388.5 747.5L395.4 744.8Z" fill="#FFFFFF" fill-opacity="0.88"/>'
+  + '</svg>';
+
+const SVG_HERO_BOTTOM_WAVE =
+  '<svg class="lp-hero-bottom-wave" viewBox="0 0 1440 104" fill="none" preserveAspectRatio="none" aria-hidden="true">'
+  + '<defs>'
+  + '<linearGradient id="lp-bottom-gold-ribbon" x1="420" y1="88" x2="960" y2="26" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#F59E0B"/>'
+  + '<stop offset="52%" stop-color="#FACC15"/>'
+  + '<stop offset="100%" stop-color="#FEF08A"/>'
+  + '</linearGradient>'
+  + '</defs>'
+  + '<path d="M412 88C542 84 674 44 838 28C912 21 978 21 1038 25C968 27 894 33 820 44C668 66 538 92 412 88Z" fill="url(#lp-bottom-gold-ribbon)"/>'
+  + '<path d="M0 46C156 68 308 92 470 86C642 80 792 30 992 24C1162 19 1312 36 1440 58V105H0V46Z" fill="#FFFFFF"/>'
+  + '</svg>';
+
+const SVG_PILL_SPARKLES =
+  '<svg class="lp-hero-pill-sparkles" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+  + '<path d="M9.5 3.5L11.7 9.3L17.5 11.5L11.7 13.7L9.5 19.5L7.3 13.7L1.5 11.5L7.3 9.3Z" fill="#FACC15"/>'
+  + '<path d="M19 1.5L20.1 4.4L23 5.5L20.1 6.6L19 9.5L17.9 6.6L15 5.5L17.9 4.4Z" fill="#F59E0B"/>'
+  + '</svg>';
+
+const SVG_FLOAT_ALERT =
+  '<svg class="lp-float-alert-svg" width="70" height="56" viewBox="0 0 70 56" fill="none" aria-hidden="true">'
+  + '<defs>'
+  + '<linearGradient id="lp-alert-badge-grad" x1="44" y1="3" x2="66" y2="25" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#FB923C"/>'
+  + '<stop offset="100%" stop-color="#EF4444"/>'
+  + '</linearGradient>'
+  + '</defs>'
+  + '<path d="M12 11C12 7.134 15.134 4 19 4H49C52.866 4 56 7.134 56 11V33C56 36.866 52.866 40 49 40H24L14.5 47.5C13.6 48.2 12.3 47.5 12.5 46.4L13.5 39.6C12.55 38.4 12 36.85 12 35V11Z" fill="#FFFFFF" fill-opacity="0.86" stroke="#FFFFFF" stroke-width="1.6"/>'
+  + '<rect x="19" y="15" width="24" height="4.5" rx="2.25" fill="#94A3B8" fill-opacity="0.62"/>'
+  + '<rect x="19" y="24" width="17" height="4.5" rx="2.25" fill="#06C755" fill-opacity="0.52"/>'
+  + '<circle cx="55" cy="13" r="10.5" fill="url(#lp-alert-badge-grad)" stroke="#FFFFFF" stroke-width="1.8"/>'
+  + '<rect x="53.8" y="7.4" width="2.4" height="6.8" rx="1.2" fill="#FFFFFF"/>'
+  + '<circle cx="55" cy="17.4" r="1.35" fill="#FFFFFF"/>'
+  + '</svg>';
+
+const SVG_FLOAT_CHECK =
+  '<svg class="lp-float-check-svg" width="48" height="48" viewBox="0 0 48 48" fill="none" aria-hidden="true">'
+  + '<defs>'
+  + '<linearGradient id="lp-float-check-grad" x1="10" y1="10" x2="38" y2="38" gradientUnits="userSpaceOnUse">'
+  + '<stop offset="0%" stop-color="#10D876"/>'
+  + '<stop offset="100%" stop-color="#00B4D8"/>'
+  + '</linearGradient>'
+  + '</defs>'
+  + '<circle cx="24" cy="24" r="22" fill="#FFFFFF" fill-opacity="0.28" stroke="#FFFFFF" stroke-opacity="0.82" stroke-width="1.6"/>'
+  + '<circle cx="24" cy="24" r="14.5" fill="url(#lp-float-check-grad)"/>'
+  + '<path d="M18 24.3L22.1 28.4L30.4 19.8" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>'
+  + '</svg>';
+
+const SVG_FLOAT_LINE =
+  '<svg class="lp-float-line-svg" width="58" height="54" viewBox="0 0 58 54" fill="none" aria-hidden="true">'
+  + '<rect x="3" y="3" width="52" height="48" rx="14" fill="#FFFFFF" fill-opacity="0.78" stroke="#FFFFFF" stroke-width="1.6"/>'
+  + '<path d="M29 11.5C19.6 11.5 12 17.4 12 24.7C12 29.3 15 33.4 19.6 35.7L18.3 41.2C18.1 42 19 42.7 19.8 42.2L26.3 38C27.2 38.1 28.1 38.2 29 38.2C38.4 38.2 46 32.3 46 24.9C46 17.5 38.4 11.5 29 11.5Z" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>'
+  + '<path d="M17.2 21.6V28H21.2M23.8 21.6V28M26.8 28V21.6L31.6 28V21.6M34.6 21.6H39M34.6 24.8H38.2M34.6 28H39M34.6 21.6V28" stroke="#047B34" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>'
+  + '</svg>';
+
+const SVG_FLOAT_SPARKLE =
+  '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">'
+  + '<path d="M9 1L11.1 6.9L17 9L11.1 11.1L9 17L6.9 11.1L1 9L6.9 6.9Z" fill="currentColor"/>'
   + '</svg>';
 
 export function isAllowedLpAssetName(name: string): name is AllowedLpAssetName {
@@ -426,33 +588,41 @@ function renderHeroVisual(content: LpContent): string {
   const visual = content.hero.visual;
   return [
     `<aside class="lp-hero-phone-stage" aria-label="${escapeHtml(visual.ariaLabel)}">`,
-    '  <div class="lp-phone-shell lp-phone-hero">',
-    '    <div class="lp-phone-screen-bg">',
-    '      <div class="lp-phone-status-bar" aria-hidden="true"></div>',
-    '      <div class="lp-phone-app-header" aria-hidden="true"></div>',
-    '    </div>',
-    '    <div class="lp-pop-card lp-pop-chat">',
-    `      <div class="lp-pop-chat-icon">${SVG_LINE_BUBBLE}</div>`,
-    '      <div class="lp-pop-chat-body">',
-    `        <p class="lp-pop-chat-text"><span>${escapeHtml(visual.chatLine1)}</span><span>${escapeHtml(visual.chatLine2)}</span></p>`,
-    `        <span class="lp-mock-btn lp-mock-btn-emerald" aria-hidden="true">${escapeHtml(visual.chatActionLabel)}</span>`,
+    '  <div class="lp-hero-phone-cluster">',
+    `    <div class="lp-float-accent lp-float-alert" aria-hidden="true">${SVG_FLOAT_ALERT}</div>`,
+    `    <div class="lp-float-accent lp-float-check" aria-hidden="true">${SVG_FLOAT_CHECK}</div>`,
+    `    <div class="lp-float-accent lp-float-line" aria-hidden="true">${SVG_FLOAT_LINE}</div>`,
+    `    <span class="lp-float-sparkle lp-float-sparkle-top" aria-hidden="true">${SVG_FLOAT_SPARKLE}</span>`,
+    `    <span class="lp-float-sparkle lp-float-sparkle-left" aria-hidden="true">${SVG_FLOAT_SPARKLE}</span>`,
+    '    <div class="lp-phone-shell lp-phone-hero">',
+    '      <div class="lp-phone-screen-bg" aria-hidden="true">',
+    '        <div class="lp-phone-status-bar"></div>',
+    '        <div class="lp-phone-app-header"></div>',
+    '        <div class="lp-phone-home-bar"></div>',
     '      </div>',
-    '    </div>',
-    '    <div class="lp-pop-card lp-pop-approval">',
-    '      <div class="lp-pop-approval-head">',
-    `        ${SVG_AVATAR_ICON}`,
-    `        <p class="lp-pop-approval-customer">${escapeHtml(visual.approvalCustomer)}</p>`,
+    '      <div class="lp-pop-card lp-pop-chat">',
+    `        <div class="lp-pop-chat-icon">${SVG_LINE_BUBBLE}</div>`,
+    '        <div class="lp-pop-chat-body">',
+    `          <p class="lp-pop-chat-text"><span>${escapeHtml(visual.chatLine1)}</span><span>${escapeHtml(visual.chatLine2)}</span></p>`,
+    `          <span class="lp-mock-btn lp-mock-btn-emerald" aria-hidden="true">${escapeHtml(visual.chatActionLabel)}</span>`,
+    '        </div>',
     '      </div>',
-    '      <div class="lp-pop-approval-actions" aria-hidden="true">',
-    `        <span class="lp-mock-btn lp-mock-btn-emerald">${escapeHtml(visual.approvalApproveLabel)}</span>`,
-    `        <span class="lp-mock-btn lp-mock-btn-muted">${escapeHtml(visual.approvalPassLabel)}</span>`,
+    '      <div class="lp-pop-card lp-pop-approval">',
+    '        <div class="lp-pop-approval-head">',
+    `          ${SVG_AVATAR_ICON}`,
+    `          <p class="lp-pop-approval-customer">${escapeHtml(visual.approvalCustomer)}</p>`,
+    '        </div>',
+    '        <div class="lp-pop-approval-actions" aria-hidden="true">',
+    `          <span class="lp-mock-btn lp-mock-btn-emerald">${escapeHtml(visual.approvalApproveLabel)}</span>`,
+    `          <span class="lp-mock-btn lp-mock-btn-muted">${escapeHtml(visual.approvalPassLabel)}</span>`,
+    '        </div>',
     '      </div>',
-    '    </div>',
-    '    <div class="lp-pop-card lp-pop-timeline">',
-    `      <p class="lp-pop-timeline-title">${escapeHtml(visual.timelineHeading)}</p>`,
-    '      <ol class="lp-tl-list">',
+    '      <div class="lp-pop-card lp-pop-timeline">',
+    `        <p class="lp-pop-timeline-title">${escapeHtml(visual.timelineHeading)}</p>`,
+    '        <ol class="lp-tl-list">',
     renderTimelineRows(visual.timeline, false),
-    '      </ol>',
+    '        </ol>',
+    '      </div>',
     '    </div>',
     '  </div>',
     '</aside>',
@@ -784,12 +954,12 @@ export function renderLpHtml(ctx: RenderPageContext): {
     iconSvg: SVG_ARROW_RIGHT,
   });
 
-  const catchHtml = content.hero.catchLines
-    .map((line, idx) => {
-      const accentClass = idx === 1 ? ' lp-hero-catch-accent' : '';
-      return `<span class="lp-hero-catch-line${accentClass}">${escapeHtml(line)}</span>`;
-    })
-    .join('');
+  const headline = content.hero.headline;
+  const catchHtml = [
+    `<span class="lp-hero-catch-line">${escapeHtml(headline.line1)}</span>`,
+    `<span class="lp-hero-catch-line"><span class="lp-hero-accent-word">${escapeHtml(headline.line2Accent)}</span>${escapeHtml(headline.line2Suffix)}</span>`,
+    `<span class="lp-hero-catch-line"><span class="lp-hero-marker">${escapeHtml(headline.line3Marker)}</span></span>`,
+  ].join('');
 
   const subCopyHtml = content.hero.subCopyLines
     .map((line) => `<span class="lp-line-block">${escapeHtml(line)}</span>`)
@@ -858,13 +1028,29 @@ export function renderLpHtml(ctx: RenderPageContext): {
     renderHeader(content, consultFormUrl),
     '  <main id="main-content">',
     '    <section class="lp-hero" id="top">',
-    `      ${SVG_HERO_GEOMETRY}`,
+    `      ${SVG_HERO_STAGE_PC}`,
+    `      ${SVG_HERO_STAGE_SP}`,
+    `      ${SVG_HERO_BOTTOM_WAVE}`,
     '      <div class="lp-container lp-hero-grid">',
     '        <div class="lp-hero-copy">',
+    '          <div class="lp-hero-intro">',
+    '            <p class="lp-hero-lead">',
+    '              <span class="lp-hero-lead-slash" aria-hidden="true">\\</span>',
+    `              <span class="lp-hero-lead-text">${escapeHtml(content.hero.leadText)}</span>`,
+    '              <span class="lp-hero-lead-slash" aria-hidden="true">/</span>',
+    '            </p>',
+    '            <div class="lp-hero-pill-row">',
+    `              <span class="lp-hero-pill">${escapeHtml(content.hero.systemPillText)}</span>`,
+    `              ${SVG_PILL_SPARKLES}`,
+    '            </div>',
+    '          </div>',
     `          <h1 class="lp-hero-title">${catchHtml}</h1>`,
     `          <p class="lp-hero-sub">${subCopyHtml}</p>`,
-    '          <div class="lp-cta-block">',
-    `            ${heroCta}`,
+    '          <div class="lp-cta-block lp-hero-cta-block">',
+    '            <div class="lp-hero-cta-wrap">',
+    `              <span class="lp-cta-limit-tag">${escapeHtml(content.hero.ctaLimitTag)}</span>`,
+    `              ${heroCta}`,
+    '            </div>',
     `            <p class="lp-cta-note">${escapeHtml(content.hero.ctaNote)}</p>`,
     pendingHintHtml ? `            ${pendingHintHtml}` : '',
     '          </div>',

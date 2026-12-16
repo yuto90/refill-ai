@@ -142,8 +142,17 @@ export interface LpContent {
     footerDomainSeparator: string;
   };
   hero: {
+    leadText: string;
+    systemPillText: string;
+    headline: {
+      line1: string;
+      line2Accent: string;
+      line2Suffix: string;
+      line3Marker: string;
+    };
     catchLines: readonly string[];
     subCopyLines: readonly string[];
+    ctaLimitTag: string;
     ctaNote: string;
     visual: HeroVisualContent;
     demoMedia: DemoMediaConfig;
@@ -272,14 +281,24 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     footerDomainSeparator: '｜',
   },
   hero: {
+    leadText: '既存のLINEはそのまま！自動で枠が埋まる',
+    systemPillText: 'LINE自動予約補充システム',
+    headline: {
+      line1: '今の公式LINEはそのまま。',
+      line2Accent: 'キャンセル枠',
+      line2Suffix: 'だけ、',
+      line3Marker: '自動で埋める。',
+    },
     catchLines: [
       '今の公式LINEはそのまま。',
-      'キャンセル枠だけ、自動で埋める。',
+      'キャンセル枠だけ、',
+      '自動で埋める。',
     ],
     subCopyLines: [
       '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム。',
       '急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。',
     ],
+    ctaLimitTag: '【先着3店舗限定】',
     ctaNote: '既存の予約台帳・配信ツールと100%共存 ／ 合わなければURLを消すだけ',
     visual: {
       ariaLabel: '公式LINE通知・スタッフ承認・当日予約タイムラインの画面イメージ',
