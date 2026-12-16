@@ -1,14 +1,14 @@
 :root {
   --bg-white: #ffffff;
-  --bg-gray: #f5f7fa;
-  --bg-hero-tint: #f8fafc;
+  --bg-gray: #f4f7fa;
+  --bg-hero-tint: #f3f7fb;
   --surface-card: #ffffff;
   --surface-muted: #f1f5f9;
   --text-primary: #1a1a1a;
-  --text-secondary: #666666;
+  --text-secondary: #5c6675;
   --accent-emerald: #06c755;
-  --accent-emerald-cta: #05863a;
-  --accent-emerald-cta-hover: #046c2f;
+  --accent-emerald-cta: #05883b;
+  --accent-emerald-cta-hover: #047231;
   --accent-emerald-text: #047a34;
   --accent-emerald-soft: #ecfdf3;
   --accent-cyan: #00a2de;
@@ -28,7 +28,7 @@
   --radius-md: 14px;
   --radius-lg: 20px;
   --radius-phone: 32px;
-  --container-max: 1080px;
+  --container-max: 1040px;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -763,12 +763,23 @@ button {
   gap: 6px;
 }
 
-.lp-step-phone-frame {
+.lp-step-visual-card {
   order: 2;
+}
+
+.lp-step-phone-frame {
   background-color: var(--bg-gray);
   border: 1px solid var(--border-subtle);
   border-radius: 14px;
   overflow: hidden;
+}
+
+.lp-step-phone-screen {
+  display: block;
+}
+
+.lp-step-phone-notch {
+  display: none;
 }
 
 .lp-step-phone-top {
@@ -876,6 +887,18 @@ button {
   border-radius: 24px;
   overflow: hidden;
   box-shadow: var(--shadow-phone);
+}
+
+.lp-report-phone-screen {
+  display: block;
+}
+
+.lp-report-phone-notch {
+  display: none;
+}
+
+.lp-report-card-stage {
+  padding: 0;
 }
 
 .lp-report-card {
@@ -1461,7 +1484,7 @@ button {
    =========================== */
 @media (min-width: 768px) {
   .lp-container {
-    padding-inline: 32px;
+    padding-inline: 28px;
   }
 
   .lp-logo-slug {
@@ -1469,10 +1492,12 @@ button {
   }
 
   .lp-header-cta {
+    min-height: 40px;
+    border-radius: 6px;
     background-color: var(--bg-white);
     color: var(--accent-emerald-text);
     border-color: var(--accent-emerald);
-    padding: 0 20px;
+    padding: 0 18px;
   }
 
   .lp-header-cta:hover {
@@ -1483,22 +1508,32 @@ button {
 
   .lp-btn {
     gap: 10px;
-    padding: 15px 28px;
+    padding: 14px 28px;
+    border-radius: 8px;
     font-size: 0.9375rem;
   }
 
   .lp-btn-primary {
     width: auto;
-    min-width: 340px;
-    padding: 16px 32px;
+    min-width: 320px;
+    padding: 15px 30px;
+    box-shadow: 0 4px 14px rgba(5, 136, 59, 0.18);
+  }
+
+  .lp-btn-primary:hover {
+    box-shadow: 0 6px 18px rgba(4, 114, 49, 0.24);
   }
 
   .lp-section {
-    padding: 76px 0;
+    padding: 58px 0;
+  }
+
+  .lp-section-final {
+    padding: 58px 0;
   }
 
   .lp-hero {
-    padding: 48px 0 68px;
+    padding: 44px 0 56px;
   }
 
   .lp-hero-title {
@@ -1515,9 +1550,15 @@ button {
     display: block;
   }
 
+  .lp-empathy-heading,
+  #empathy .lp-section-title {
+    max-width: 24em;
+    margin-inline: auto;
+  }
+
   .lp-illust-frame {
-    max-width: 440px;
-    margin: 28px auto 24px;
+    max-width: 388px;
+    margin: 16px auto 12px;
   }
 
   .lp-empathy-bridge {
@@ -1525,29 +1566,121 @@ button {
     max-width: none;
   }
 
-  /* Report & 4 assurances: 2-column grid */
+  /* Report & 4 assurances: 2-column grid with cropped phone frame */
   .lp-report-showcase {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 40px;
-    margin-top: 36px;
+    gap: 36px;
+    align-items: end;
+    max-width: 800px;
+    margin: 30px auto 0;
+  }
+
+  .lp-report-phone-wrap {
+    overflow: hidden;
+    padding: 16px 24px 0;
+  }
+
+  .lp-phone-report {
+    width: 100%;
+    max-width: 304px;
+    padding: 10px 10px 0;
+    border-radius: 34px 34px 0 0;
+    border: 1px solid #d5dee8;
+    border-bottom: 0;
+    outline: none;
+    background: linear-gradient(160deg, #ffffff 0%, #eef3f8 100%);
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+  }
+
+  .lp-report-phone-screen {
+    position: relative;
+    border-radius: 24px 24px 0 0;
+    overflow: hidden;
+    background: linear-gradient(180deg, #d7effa 0%, #c6e1f2 100%);
+  }
+
+  .lp-report-phone-notch {
+    display: block;
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 102px;
+    height: 17px;
+    background-color: #ffffff;
+    border-radius: 0 0 11px 11px;
+    z-index: 2;
+  }
+
+  .lp-report-phone-notch::after {
+    content: '';
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 40px;
+    height: 4px;
+    border-radius: 999px;
+    background-color: #cbd5e1;
+  }
+
+  .lp-report-phone-top {
+    height: 36px;
+    background: linear-gradient(90deg, #06c755 0%, #00a2de 100%);
+  }
+
+  .lp-report-card-stage {
+    padding: 14px 12px 0;
+  }
+
+  .lp-report-card {
+    border-radius: 12px 12px 0 0;
+    padding: 16px 14px 18px;
+    background-color: var(--bg-white);
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+  }
+
+  .lp-report-metric-revenue {
+    color: var(--text-primary);
   }
 
   .lp-illust-happy {
-    max-width: 400px;
+    max-width: 356px;
   }
 
   .lp-assurances-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 16px;
-    margin-top: 40px;
+    margin-top: 32px;
   }
 
-  /* Pricing on tablet/desktop: 2 columns, Standard LEFT, Monitor RIGHT */
+  .lp-assurance-card {
+    align-items: center;
+    padding: 18px 20px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+    box-shadow: none;
+  }
+
+  .lp-assurance-icon {
+    width: 42px;
+    height: 42px;
+    border-radius: 50%;
+    background-color: #eafaf1;
+    color: #059642;
+  }
+
+  .lp-assurance-desc {
+    font-size: var(--text-sm);
+  }
+
+  /* Pricing on tablet/desktop: full container width 2 columns, Standard LEFT, Monitor RIGHT */
   .lp-pricing-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 24px;
-    margin-top: 36px;
+    max-width: 100%;
+    margin-top: 32px;
   }
 
   .lp-plan-standard {
@@ -1556,13 +1689,44 @@ button {
 
   .lp-plan-monitor {
     order: 2;
+    border-color: #dde4ec;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
   }
 
   .lp-plan-card {
-    padding: 34px 28px;
+    border: 1px solid #dde4ec;
+    border-radius: 12px;
+    padding: 36px 28px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
     display: flex;
     flex-direction: column;
     justify-content: center;
+  }
+
+  .lp-plan-accent-bar {
+    height: 6px;
+  }
+
+  .lp-plan-monitor .lp-plan-name {
+    color: var(--text-primary);
+  }
+
+  .lp-price-prefix {
+    font-size: 1.25rem;
+  }
+
+  .lp-price-amount {
+    font-size: clamp(2rem, 3vw, 2.375rem);
+  }
+
+  .lp-price-tax {
+    font-size: 0.9375rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .lp-plan-offer {
+    font-size: clamp(1.375rem, 2.2vw, 1.625rem);
   }
 
   .lp-privacy-article {
@@ -1577,24 +1741,29 @@ button {
 }
 
 /* ===========================
-   Desktop (>= 1024px)
+   Narrow Desktop (>= 900px)
    =========================== */
-@media (min-width: 1024px) {
+@media (min-width: 900px) {
   .lp-hero {
-    padding: 64px 0 80px;
+    background: linear-gradient(135deg, #f3f7fb 0%, #eef3f8 55%, #f7fafc 100%);
+    padding: 48px 0 56px;
   }
 
   .lp-hero-geo {
     display: block;
+    opacity: 0.95;
   }
 
   .lp-hero-grid {
     grid-template-columns: minmax(0, 1.22fr) minmax(0, 0.78fr);
-    gap: 40px;
+    gap: 28px;
+    align-items: center;
   }
 
   .lp-hero-title {
-    font-size: clamp(1.875rem, 2.55vw, 2.25rem);
+    font-size: clamp(1.75rem, 2.5vw, 2.125rem);
+    line-height: 1.32;
+    letter-spacing: -0.03em;
   }
 
   .lp-hero-copy {
@@ -1613,41 +1782,135 @@ button {
     align-items: center;
   }
 
-  /* Desktop Hero Phone: pop-out overlapping cards matching WhatYa approved PC base */
+  /* Desktop Hero Phone: white 3D bezel, sky-blue gradient screen, overlapping pop-out cards */
   .lp-phone-hero {
-    max-width: 310px;
-    padding: 16px 14px 22px;
-    gap: 12px;
+    position: relative;
+    width: 244px;
+    max-width: 244px;
+    min-height: 416px;
+    padding: 58px 12px 22px;
+    border-radius: 36px;
+    border: 1px solid #d5dee8;
+    outline: none;
+    background: linear-gradient(155deg, #ffffff 0%, #eef3f8 100%);
+    box-shadow: 0 24px 52px rgba(15, 23, 42, 0.12), 0 4px 14px rgba(15, 23, 42, 0.05);
+    gap: 13px;
+  }
+
+  .lp-phone-screen-bg {
+    position: absolute;
+    inset: 10px;
+    height: auto;
+    border-radius: 26px;
+    overflow: hidden;
+    background: linear-gradient(180deg, #98d8ef 0%, #89b7df 52%, #7ea0cc 100%);
+    z-index: 0;
+  }
+
+  .lp-phone-app-header {
+    width: 100%;
+    height: 42px;
+    background: linear-gradient(90deg, #06c755 0%, #00a2de 100%);
+  }
+
+  .lp-phone-status-bar {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 102px;
+    height: 18px;
+    border-radius: 0 0 12px 12px;
+    background-color: #ffffff;
+    z-index: 2;
+  }
+
+  .lp-phone-status-bar::after {
+    content: '';
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 42px;
+    height: 4px;
+    border-radius: 999px;
+    background-color: #cbd5e1;
+  }
+
+  .lp-pop-card {
+    border: 1px solid rgba(226, 232, 240, 0.92);
+    border-radius: 12px;
+    padding: 12px 14px;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.05);
   }
 
   .lp-pop-chat {
     order: 1;
-    margin-left: -42px;
+    margin-left: -46px;
     margin-right: 12px;
   }
 
   .lp-pop-approval {
     order: 2;
-    margin-left: -26px;
-    margin-right: 4px;
+    margin-left: -46px;
+    margin-right: -8px;
   }
 
   .lp-pop-timeline {
     order: 3;
-    margin-left: 24px;
-    margin-right: -34px;
+    margin-left: 18px;
+    margin-right: -40px;
   }
 
   .lp-pop-timeline-title {
     display: none;
   }
 
-  /* Desktop 3 steps: 3-column horizontal grid with top-cropped phone UIs */
+  /* Connected vertical timeline card in hero */
+  .lp-pop-timeline .lp-tl-list {
+    position: relative;
+    gap: 4px;
+  }
+
+  .lp-pop-timeline .lp-tl-list::before {
+    content: '';
+    position: absolute;
+    left: 17px;
+    top: 14px;
+    bottom: 14px;
+    width: 1.5px;
+    background-color: #cbd5e1;
+    z-index: 0;
+  }
+
+  .lp-pop-timeline .lp-tl-row {
+    position: relative;
+    z-index: 1;
+    background-color: transparent;
+    padding: 5px 10px;
+    border-radius: 8px;
+    gap: 8px;
+  }
+
+  .lp-pop-timeline .lp-tl-row.is-highlighted {
+    background-color: #e8faf0;
+    border: 1px solid rgba(6, 199, 85, 0.35);
+    color: var(--accent-emerald-text);
+  }
+
+  .lp-pop-timeline .lp-tl-marker-dot {
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid #94a3b8;
+    background-color: #ffffff;
+  }
+
+  /* Desktop 3 steps: 2-layer white card + cropped inner phone frame */
   .lp-steps-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 24px;
-    margin-top: 40px;
+    margin-top: 32px;
   }
 
   .lp-step-card {
@@ -1667,29 +1930,200 @@ button {
     gap: 16px;
   }
 
-  .lp-step-phone-frame {
+  .lp-step-visual-card {
     order: 1;
     background-color: var(--bg-white);
-    border: 6px solid #ffffff;
-    outline: 1px solid var(--border-subtle);
-    border-radius: 24px 24px 12px 12px;
-    box-shadow: var(--shadow-card);
-    min-height: 214px;
+    border: 1px solid #e6edf4;
+    border-radius: 14px;
+    padding: 18px 16px 0;
+    height: 224px;
+    overflow: hidden;
+    box-shadow: 0 4px 18px rgba(15, 23, 42, 0.04);
     display: flex;
-    flex-direction: column;
+    justify-content: center;
+    align-items: flex-start;
+  }
+
+  .lp-step-phone-frame {
+    position: relative;
+    width: 80%;
+    max-width: 218px;
+    min-height: 230px;
+    padding: 36px 10px 16px;
+    border-radius: 26px 26px 0 0;
+    border: 6px solid #f1f5f9;
+    border-bottom: 0;
+    outline: 1px solid #d5dee8;
+    background-color: transparent;
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.07);
+    overflow: visible;
+  }
+
+  .lp-step-phone-screen {
+    position: absolute;
+    inset: 0;
+    border-radius: 20px 20px 0 0;
+    overflow: hidden;
+    background: linear-gradient(180deg, #ffffff 0%, #f4f8fc 100%);
+    z-index: 0;
+  }
+
+  .lp-step-phone-approval .lp-step-phone-screen {
+    background: linear-gradient(180deg, #b8dcf2 0%, #86b0d8 100%);
+  }
+
+  .lp-step-phone-notch {
+    display: block;
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 76px;
+    height: 14px;
+    background-color: #ffffff;
+    border-radius: 0 0 9px 9px;
+    z-index: 2;
+  }
+
+  .lp-step-phone-notch::after {
+    content: '';
+    position: absolute;
+    top: 5px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 30px;
+    height: 3px;
+    border-radius: 999px;
+    background-color: #cbd5e1;
+  }
+
+  .lp-step-phone-top {
+    height: 28px;
+    width: 100%;
+    background: linear-gradient(90deg, #06c755 0%, #00a2de 100%);
   }
 
   .lp-step-ui {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    padding: 16px 14px;
+    position: relative;
+    z-index: 2;
+    padding: 0;
+    background-color: transparent;
+  }
+
+  /* Step 01 UI inside phone */
+  .lp-step-ui-setup {
+    background-color: var(--bg-white);
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 10px;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+  }
+
+  .lp-step-ui-setup .lp-step-ui-title {
+    display: none;
+  }
+
+  .lp-step-ui-setup .lp-step-fields {
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+
+  .lp-step-ui-setup .lp-step-field {
+    padding: 5px 8px;
+    background-color: var(--bg-white);
+    border: 1px solid #d5dee8;
+    border-radius: 6px;
+  }
+
+  .lp-step-ui-setup .lp-step-field:last-child .lp-step-field-value::after {
+    content: '';
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-left: 6px;
+    border-right: 1.5px solid #64748b;
+    border-bottom: 1.5px solid #64748b;
+    transform: rotate(45deg) translateY(-2px);
+  }
+
+  .lp-step-ui-setup .lp-mock-btn {
+    min-height: 32px;
+    padding: 5px 10px;
+  }
+
+  /* Step 02 floating approval card overlapping phone bezel */
+  .lp-step-ui-approval {
+    background-color: var(--bg-white);
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 11px 10px;
+    margin: 26px -18px 0;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
+    text-align: center;
+  }
+
+  .lp-step-ui-approval .lp-step-ui-title {
+    display: none;
+  }
+
+  .lp-step-ui-approval .lp-step-applicant {
+    margin-bottom: 9px;
+    line-height: 1.35;
+  }
+
+  .lp-step-ui-approval .lp-mock-btn {
+    min-height: 32px;
+    padding: 5px 8px;
+  }
+
+  /* Step 03 vertical connected timeline with floating 15:00 highlight */
+  .lp-step-ui-timeline {
+    padding-top: 2px;
+  }
+
+  .lp-tl-list-step {
+    position: relative;
+    gap: 3px;
+  }
+
+  .lp-tl-list-step::before {
+    content: '';
+    position: absolute;
+    left: 15px;
+    top: 14px;
+    bottom: 14px;
+    width: 1.5px;
+    background-color: #cbd5e1;
+    z-index: 0;
+  }
+
+  .lp-tl-list-step .lp-tl-row {
+    position: relative;
+    z-index: 1;
+    background-color: transparent;
+    padding: 5px 8px;
+    gap: 7px;
+  }
+
+  .lp-tl-list-step .lp-tl-marker-dot {
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid #94a3b8;
+    background-color: #ffffff;
+  }
+
+  .lp-tl-list-step .lp-tl-row.is-highlighted {
+    margin-inline: -16px;
+    padding: 7px 12px 7px 24px;
+    border-radius: 10px;
+    background-color: #ecfdf3;
+    border: 1.5px solid rgba(6, 199, 85, 0.45);
+    box-shadow: 0 8px 18px rgba(15, 23, 42, 0.11);
   }
 
   .lp-step-copy {
     order: 2;
-    padding-inline: 4px;
+    padding-inline: 2px;
   }
 
   .lp-step-num {
@@ -1698,6 +2132,86 @@ button {
 
   .lp-step-body {
     font-size: var(--text-sm);
+  }
+}
+
+/* ===========================
+   Desktop (>= 1024px)
+   =========================== */
+@media (min-width: 1024px) {
+  .lp-hero {
+    padding: 52px 0 60px;
+  }
+
+  .lp-hero-grid {
+    grid-template-columns: minmax(0, 1.24fr) minmax(0, 0.76fr);
+    gap: 32px;
+  }
+
+  .lp-hero-title {
+    font-size: clamp(2rem, 2.65vw, 2.25rem);
+    line-height: 1.32;
+    letter-spacing: -0.03em;
+  }
+
+  .lp-hero-catch-line {
+    white-space: nowrap;
+  }
+
+  .lp-phone-hero {
+    width: 266px;
+    max-width: 266px;
+    min-height: 440px;
+    padding: 62px 14px 24px;
+    gap: 14px;
+  }
+
+  .lp-pop-chat {
+    margin-left: -68px;
+    margin-right: 18px;
+  }
+
+  .lp-pop-approval {
+    margin-left: -52px;
+    margin-right: 6px;
+  }
+
+  .lp-pop-timeline {
+    margin-left: 28px;
+    margin-right: -54px;
+  }
+
+  .lp-step-visual-card {
+    height: 230px;
+    padding: 18px 18px 0;
+  }
+
+  .lp-step-phone-frame {
+    width: 78%;
+    max-width: 222px;
+  }
+
+  .lp-step-ui-approval {
+    margin: 30px -24px 0;
+    padding: 12px 12px;
+  }
+
+  .lp-tl-list-step .lp-tl-row.is-highlighted {
+    margin-inline: -22px;
+    padding: 8px 14px 8px 30px;
+  }
+
+  .lp-report-showcase {
+    gap: 52px;
+    max-width: 840px;
+  }
+
+  .lp-phone-report {
+    max-width: 316px;
+  }
+
+  .lp-illust-happy {
+    max-width: 376px;
   }
 }
 

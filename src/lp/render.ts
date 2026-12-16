@@ -82,12 +82,12 @@ const SVG_STEP_RAIL_CHECK =
   + '</svg>';
 
 const SVG_LINE_BUBBLE =
-  '<svg class="lp-line-icon" width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">'
-  + '<rect width="28" height="28" rx="8" fill="#06C755"/>'
-  + '<path d="M14 7C9.8 7 6.5 9.7 6.5 13C6.5 15.1 7.9 17 10 18L9.4 20.6C9.3 21 9.7 21.3 10.1 21.1L13.1 19.2C13.4 19.2 13.7 19.2 14 19.2C18.2 19.2 21.5 16.5 21.5 13.2C21.5 9.7 18.2 7 14 7Z" fill="#FFFFFF"/>'
-  + '<circle cx="11.2" cy="13.1" r="1.1" fill="#06C755"/>'
-  + '<circle cx="14" cy="13.1" r="1.1" fill="#06C755"/>'
-  + '<circle cx="16.8" cy="13.1" r="1.1" fill="#06C755"/>'
+  '<svg class="lp-line-icon" width="30" height="30" viewBox="0 0 28 28" fill="none" aria-hidden="true">'
+  + '<circle cx="14" cy="14" r="14" fill="#06C755"/>'
+  + '<path d="M14 7.4C9.9 7.4 6.7 10 6.7 13.2C6.7 15.2 8 17 10.1 18L9.5 20.5C9.4 20.9 9.8 21.2 10.2 21L13.1 19.2C13.4 19.2 13.7 19.2 14 19.2C18.1 19.2 21.3 16.6 21.3 13.3C21.3 10 18.1 7.4 14 7.4Z" fill="#FFFFFF"/>'
+  + '<circle cx="11.2" cy="13.2" r="1.1" fill="#06C755"/>'
+  + '<circle cx="14" cy="13.2" r="1.1" fill="#06C755"/>'
+  + '<circle cx="16.8" cy="13.2" r="1.1" fill="#06C755"/>'
   + '</svg>';
 
 const SVG_AVATAR_ICON =
@@ -120,17 +120,17 @@ const ASSURANCE_ICONS: Record<AssuranceIconKey, string> = {
 };
 
 const SVG_HERO_GEOMETRY =
-  '<svg class="lp-hero-geo" viewBox="0 0 1440 640" fill="none" preserveAspectRatio="xMidYMid slice" aria-hidden="true">'
-  + '<circle cx="1390" cy="40" r="142" stroke="#F6AC0E" stroke-width="4"/>'
-  + '<circle cx="48" cy="596" r="126" stroke="#F6AC0E" stroke-width="4"/>'
-  + '<circle cx="226" cy="72" r="24" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="5 5"/>'
-  + '<circle cx="852" cy="492" r="34" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="6 6"/>'
-  + '<polygon points="88,166 108,178 88,190" stroke="#00A2DE" stroke-width="2" fill="none"/>'
-  + '<polygon points="712,118 732,128 712,140" fill="#00A2DE"/>'
-  + '<polygon points="210,518 228,506 228,530" fill="#00A2DE"/>'
-  + '<polygon points="1312,196 1332,208 1312,220" stroke="#06C755" stroke-width="2" fill="none"/>'
-  + '<circle cx="670" cy="520" r="5" fill="#E7316E" fill-opacity="0.7"/>'
-  + '<circle cx="1296" cy="456" r="6" fill="#00A2DE" fill-opacity="0.35"/>'
+  '<svg class="lp-hero-geo" viewBox="0 0 1440 600" fill="none" preserveAspectRatio="xMidYMid slice" aria-hidden="true">'
+  + '<circle cx="1392" cy="22" r="120" stroke="#F6AC0E" stroke-width="4.5"/>'
+  + '<circle cx="38" cy="576" r="114" stroke="#F6AC0E" stroke-width="4.5"/>'
+  + '<circle cx="222" cy="68" r="24" stroke="#C5D2E0" stroke-width="1.8" stroke-dasharray="5 5"/>'
+  + '<circle cx="848" cy="456" r="32" stroke="#C5D2E0" stroke-width="1.8" stroke-dasharray="5 5"/>'
+  + '<polygon points="78,158 98,170 78,182" stroke="#00A2DE" stroke-width="2" fill="none"/>'
+  + '<polygon points="710,114 730,125 710,137" fill="#00A2DE"/>'
+  + '<polygon points="210,502 228,492 228,514" fill="#00A2DE"/>'
+  + '<polygon points="1312,214 1332,226 1312,238" stroke="#06C755" stroke-width="2" fill="none"/>'
+  + '<circle cx="672" cy="494" r="5" fill="#E7316E" fill-opacity="0.72"/>'
+  + '<circle cx="1292" cy="436" r="5.5" fill="#00A2DE" fill-opacity="0.4"/>'
   + '</svg>';
 
 export function isAllowedLpAssetName(name: string): name is AllowedLpAssetName {
@@ -513,9 +513,14 @@ function renderStepCard(step: FlowStepItem, index: number): string {
     '    <span class="lp-step-rail-line"></span>',
     '  </div>',
     '  <div class="lp-step-card-inner">',
-    '    <div class="lp-step-phone-frame">',
-    '      <div class="lp-step-phone-top" aria-hidden="true"></div>',
+    '    <div class="lp-step-visual-card">',
+    `      <div class="lp-step-phone-frame lp-step-phone-${step.screen.variant}">`,
+    '        <div class="lp-step-phone-screen" aria-hidden="true">',
+    '          <div class="lp-step-phone-notch"></div>',
+    '          <div class="lp-step-phone-top"></div>',
+    '        </div>',
     renderStepScreen(step.screen),
+    '      </div>',
     '    </div>',
     '    <div class="lp-step-copy">',
     `      <span class="lp-step-mobile-label" aria-hidden="true">${escapeHtml(step.mobileBadgeLabel)}</span>`,
@@ -579,16 +584,30 @@ function renderReportBarChartSvg(content: LpContent): string {
       const x = startX + index * (barWidth + gap);
       const y = baselineY - h;
       const fill = bar.tone === 'emerald'
-        ? '#06C755'
+        ? 'url(#lp-bar-emerald)'
         : bar.tone === 'cyan'
-          ? '#00A2DE'
-          : '#5AD8A6';
+          ? 'url(#lp-bar-cyan)'
+          : 'url(#lp-bar-mint)';
       return `<rect x="${x}" y="${y}" width="${barWidth}" height="${h}" rx="3.5" fill="${fill}"/>`;
     })
     .join('');
 
   return [
     `<svg class="lp-report-chart-svg" viewBox="0 0 ${viewWidth} 100" role="img" aria-label="${escapeHtml(content.report.chartAriaLabel)}">`,
+    '  <defs>',
+    '    <linearGradient id="lp-bar-mint" x1="0" y1="0" x2="0" y2="1">',
+    '      <stop offset="0%" stop-color="#6EE7B7"/>',
+    '      <stop offset="100%" stop-color="#34D399"/>',
+    '    </linearGradient>',
+    '    <linearGradient id="lp-bar-cyan" x1="0" y1="0" x2="0" y2="1">',
+    '      <stop offset="0%" stop-color="#2DD4BF"/>',
+    '      <stop offset="100%" stop-color="#00A2DE"/>',
+    '    </linearGradient>',
+    '    <linearGradient id="lp-bar-emerald" x1="0" y1="0" x2="0" y2="1">',
+    '      <stop offset="0%" stop-color="#06C755"/>',
+    '      <stop offset="100%" stop-color="#00A2DE"/>',
+    '    </linearGradient>',
+    '  </defs>',
     `  <line x1="2" y1="30" x2="${viewWidth - 2}" y2="30" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 3"/>`,
     `  <line x1="2" y1="60" x2="${viewWidth - 2}" y2="60" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 3"/>`,
     `  <line x1="2" y1="${baselineY}" x2="${viewWidth - 2}" y2="${baselineY}" stroke="#CBD5E1" stroke-width="1.2"/>`,
@@ -880,22 +899,27 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '        <div class="lp-report-showcase">',
     `          <div class="lp-report-phone-wrap" aria-label="${escapeHtml(content.report.phoneAriaLabel)}">`,
     '            <div class="lp-phone-shell lp-phone-report">',
-    '              <div class="lp-step-phone-top" aria-hidden="true"></div>',
-    '              <div class="lp-report-card">',
-    `                <p class="lp-report-card-title">${escapeHtml(content.report.reportTitle)}</p>`,
-    '                <div class="lp-report-card-body">',
-    '                  <div class="lp-report-metrics">',
-    '                    <div class="lp-report-metric">',
-    `                      <span class="lp-report-metric-label">${escapeHtml(content.report.filledLabel)}</span>`,
-    `                      <strong class="lp-report-metric-value">${escapeHtml(content.report.filledValue)}</strong>`,
-    '                    </div>',
-    '                    <div class="lp-report-metric">',
-    `                      <span class="lp-report-metric-label">${escapeHtml(content.report.revenueLabel)}</span>`,
-    `                      <strong class="lp-report-metric-value lp-report-metric-revenue">${escapeHtml(content.report.revenueValue)}</strong>`,
-    '                    </div>',
-    '                  </div>',
-    '                  <div class="lp-report-chart">',
+    '              <div class="lp-report-phone-screen">',
+    '                <div class="lp-report-phone-notch" aria-hidden="true"></div>',
+    '                <div class="lp-step-phone-top lp-report-phone-top" aria-hidden="true"></div>',
+    '                <div class="lp-report-card-stage">',
+    '                  <div class="lp-report-card">',
+    `                    <p class="lp-report-card-title">${escapeHtml(content.report.reportTitle)}</p>`,
+    '                    <div class="lp-report-card-body">',
+    '                      <div class="lp-report-metrics">',
+    '                        <div class="lp-report-metric">',
+    `                          <span class="lp-report-metric-label">${escapeHtml(content.report.filledLabel)}</span>`,
+    `                          <strong class="lp-report-metric-value">${escapeHtml(content.report.filledValue)}</strong>`,
+    '                        </div>',
+    '                        <div class="lp-report-metric">',
+    `                          <span class="lp-report-metric-label">${escapeHtml(content.report.revenueLabel)}</span>`,
+    `                          <strong class="lp-report-metric-value lp-report-metric-revenue">${escapeHtml(content.report.revenueValue)}</strong>`,
+    '                        </div>',
+    '                      </div>',
+    '                      <div class="lp-report-chart">',
     renderReportBarChartSvg(content),
+    '                      </div>',
+    '                    </div>',
     '                  </div>',
     '                </div>',
     '              </div>',
