@@ -77,10 +77,27 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     assert.equal(html.includes(forbidden), false, `LP HTML must not contain competitor name: ${forbidden}`);
   }
 
-  // Mock 5 fixes verification
-  assert.equal(html.includes('募集の時'), false, 'Step 01 must not contain typo 募集の時');
-  assert.equal(html.includes('初期費用130円'), false, 'Pricing section must not contain typo 初期費用130円');
-  assert.equal(html.includes('カット＋カラー'), false, 'Menu label must be industry-generic 90分コース');
+  // Mock 5 fixes & reference image lower-section typo exclusion verification
+  for (const forbiddenTypo of [
+    '募集の時',
+    'スロット確定',
+    '予充完定',
+    'アキウス',
+    '1,900円',
+    '初期費用130円',
+    'カット＋カラー',
+  ]) {
+    assert.equal(html.includes(forbiddenTypo), false, `LP HTML must not contain typo or non-generic term: ${forbiddenTypo}`);
+  }
+
+  // Hero visual impact & structure verification (PC & mobile unified)
+  assert.ok(html.includes('lp-hero-bg-pc'), 'Hero must render PC multi-layer wave backdrop SVG');
+  assert.ok(html.includes('lp-hero-bg-sp'), 'Hero must render mobile multi-layer wave backdrop SVG');
+  assert.ok(html.includes('lp-hero-bottom-wave'), 'Hero must render smooth white bottom wave transition SVG');
+  assert.ok(html.includes('<span class="lp-hero-accent-word">キャンセル枠</span>だけ、'), 'Hero H1 line 2 must highlight キャンセル枠 in emerald');
+  assert.ok(html.includes('<span class="lp-hero-marker">自動で埋める。</span>'), 'Hero H1 line 3 must apply yellow marker to 自動で埋める。');
+  assert.ok(html.includes('<span class="lp-cta-limit-tag">【先着3店舗限定】</span>'), 'Hero CTA must display 【先着3店舗限定】 micro-tag');
+  assert.ok(html.includes('lp-float-alert') && html.includes('lp-float-check') && html.includes('lp-float-line'), 'Hero phone stage must render floating glass accents');
 
   // Verify Step 03 timeline is strictly in ascending order: 11:00 -> 13:00 -> 15:00 予約確定・満席 -> 17:00
   const step3Start = html.indexOf('data-step-index="2"');
@@ -107,8 +124,11 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     'akiume',
     '無料モニター相談',
     // 1. FV
+    '既存のLINEはそのまま！自動で枠が埋まる',
+    'LINE自動予約補充システム',
     '今の公式LINEはそのまま。',
     'キャンセル枠だけ、自動で埋める。',
+    '【先着3店舗限定】',
     '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム。',
     '急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。',
     '先着3店舗・3か月無料モニターに相談する',
@@ -238,6 +258,10 @@ test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -
 
   const pendingApp = createLpPagesApp({ env: {} });
   const pendingHtml = await (await pendingApp.request('https://staging.example.com/')).text();
+  assert.ok(
+    pendingHtml.includes('<span class="lp-cta-limit-tag">【先着3店舗限定】</span>'),
+    'Pending hero CTA must retain 【先着3店舗限定】 micro-tag cleanly',
+  );
   for (const slot of ['header', 'hero', 'final']) {
     const pattern = new RegExp(
       `<button\\b[^>]*disabled[^>]*data-cta="${slot}"[^>]*data-cta-state="pending"[^>]*>相談フォーム準備中</button>`,
