@@ -1583,7 +1583,7 @@ button {
   align-items: center;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 8px;
+  gap: 4px 8px;
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
@@ -1591,6 +1591,22 @@ button {
 .lp-footer-sep,
 .lp-footer-domain {
   color: var(--text-secondary);
+}
+
+.lp-footer-email {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-decoration-color: rgba(92, 102, 117, 0.45);
+  text-underline-offset: 3px;
+  transition: color 160ms var(--ease-out), text-decoration-color 160ms var(--ease-out);
+}
+
+.lp-footer-email:hover {
+  color: var(--accent-emerald-text);
+  text-decoration-color: currentColor;
 }
 
 .lp-footer-links {
@@ -2115,6 +2131,10 @@ button {
 
   .lp-footer-sub {
     justify-content: flex-end;
+  }
+
+  .lp-footer-email {
+    min-height: 32px;
   }
 }
 

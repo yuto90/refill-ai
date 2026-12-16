@@ -71,9 +71,10 @@ LP 用の環境変数は `scripts/deploy-staging.sh` や `scripts/deploy-prod.sh
 | 環境変数 | 用途 | バリデーション・フォールバック |
 | --- | --- | --- |
 | `LP_CONSULT_FORM_URL` | 外部相談フォーム（Google フォーム／Tally 等）の URL。ヘッダー・FV・最終 CTA の 3 か所すべてに反映 | `https://` のみ有効。未設定または不正値のときは `src/lp/content.ts` の `cta.defaultConsultFormUrl` を使用。どちらも空なら「相談フォーム準備中」の無効ボタンを表示 |
+| `LP_CONTACT_FORM_URL` | `/`・`/privacy` 共通フッターの「お問い合わせ」リンク先 URL（新規タブ `target="_blank" rel="noopener noreferrer"`）。相談フォーム用 `LP_CONSULT_FORM_URL` とは独立 | `https://` のみ有効。未設定・空白・不正値のときは `src/lp/content.ts` の `footer.defaultContactFormUrl`（既定値：`https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform`）へフォールバック（Cloud Run 側の環境変数追加なしで動作） |
 | `LP_DEMO_MEDIA_URL` | 3 ステップセクションに表示する動画（`.mp4` / `.webm`）または画像（`.gif` / `.webp` / `.png` / `.jpg`）の URL | `/lp/assets/<許可ファイル名>` または `https://` URL のみ有効。未設定・不正値時は `src/lp/content.ts` の `hero.demoMedia` → 既定の生きた HTML/CSS スマホモック UI にフォールバック |
 | `LP_SITE_URL`（または `LP_PUBLIC_BASE_URL`） | `canonical`・`og:url`・`og:image` に使う公開オリジン URL（例：`https://akiume.sagaraka.jp`） | `https://` のみ有効。`LP_SITE_URL` を優先し、未設定時は `LP_PUBLIC_BASE_URL`、それも未設定時はリクエストのオリジンを使用 |
-| `LP_CONTACT_EMAIL` | フッターおよびプライバシーポリシーのお問い合わせ窓口メールアドレス | 有効なメールアドレスなら `mailto:` リンクを出力。未設定時は相談フォーム URL へフォールバック（フォーム URL も空なら準備中表示） |
+| `LP_CONTACT_EMAIL` | 共通フッターのメールアドレス `mailto:` 表示（`/`・`/privacy`）および `/privacy` 本文「6. 開示・訂正・削除等の請求窓口」のお問い合わせ先メールアドレス | 有効なメールアドレスなら `mailto:` リンクを出力。未設定・不正値時はフッターのメールアドレス表記と区切り線を省略し、`/privacy` 本文は相談フォーム URL（空なら準備中表示）へフォールバック |
 
 ### Cloud Run への設定コマンド例（prod / `akiume.sagaraka.jp`）
 

@@ -215,6 +215,7 @@ export interface LpContent {
     serviceSlug: string;
     publicDomain: string;
     publicUrl: string;
+    defaultContactFormUrl: string;
     copyright: string;
   };
   privacy: {
@@ -508,7 +509,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     serviceSlug: 'akiume',
     publicDomain: 'akiume.sagaraka.jp',
     publicUrl: 'https://akiume.sagaraka.jp',
-    copyright: '© アキウメ運営事務局',
+    defaultContactFormUrl:
+      'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform',
+    copyright: '© 2026 sagaraka',
   },
   privacy: {
     heading: 'プライバシーポリシー',
