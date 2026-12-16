@@ -40,7 +40,7 @@ function cloneContent() {
   return structuredClone(DEFAULT_LP_CONTENT);
 }
 
-test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 9 FAQs), pricing, akiume.sagaraka.jp, zero refill-ai, and zero competitor names', async () => {
+test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 9 FAQs), pricing, © 2026 sagaraka, zero refill-ai, and zero competitor names', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
@@ -204,7 +204,7 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     '次のキャンセルから、自動で埋め戻してみませんか？',
     '入力1分の簡易フォーム。無理な営業はなく、オンライン15分相談から始められます。',
     '1分フォームで無料モニターに相談する',
-    'akiume.sagaraka.jp',
+    '© 2026 sagaraka',
     'プライバシーポリシー',
     'お問い合わせ',
   ];
@@ -212,6 +212,19 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
   for (const snippet of requiredCopySnippets) {
     assert.ok(html.includes(snippet), `LP HTML must include finalized copy: ${snippet}`);
   }
+
+  const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
+  assert.ok(footerMatch, 'LP HTML must include footer');
+  assert.equal(
+    footerMatch[0].includes('akiume.sagaraka.jp'),
+    false,
+    'LP footer must not display akiume.sagaraka.jp',
+  );
+  assert.equal(
+    footerMatch[0].includes('© アキウメ運営事務局'),
+    false,
+    'LP footer must not retain legacy copyright text',
+  );
 });
 
 test('src/lp/render.ts and src/lp/logo.ts keep all user-facing copy in src/lp/content.ts with zero hardcoded Japanese literals', async () => {
@@ -255,14 +268,19 @@ test('Official Puzzle & Slot logo SVG renders in header and footer on / and /pri
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
     assert.equal(ids.length, new Set(ids).size, `${route} HTML must not have duplicate element IDs`);
 
-    // Footer includes horizontal lockup tagline
-    const footerStart = html.indexOf('<footer class="lp-footer">');
-    assert.ok(footerStart !== -1, `${route} must include footer`);
-    const footerHtml = html.slice(footerStart);
+    // Footer includes horizontal lockup tagline and updated copyright without public domain text
+    const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
+    assert.ok(footerMatch, `${route} must include footer`);
+    const footerHtml = footerMatch[0];
     assert.ok(footerHtml.includes('lp-footer-logo-mark'), `${route} footer must render brand symbol`);
     assert.ok(footerHtml.includes('akiume'), `${route} footer must include akiume slug`);
     assert.ok(footerHtml.includes('LINE自動予約補充システム'), `${route} footer must include tagline`);
-    assert.ok(footerHtml.includes('akiume.sagaraka.jp'), `${route} footer must include public domain`);
+    assert.ok(footerHtml.includes('© 2026 sagaraka'), `${route} footer must include updated copyright`);
+    assert.equal(
+      footerHtml.includes('akiume.sagaraka.jp'),
+      false,
+      `${route} footer must not display akiume.sagaraka.jp`,
+    );
 
     // Header does NOT show tagline (keeps mobile 375/390 header clean on 1 row)
     const headerMatch = html.match(/<header\b[\s\S]*?<\/header>/);
@@ -546,34 +564,165 @@ test('GET /privacy renders required privacy policy sections, akiume.sagaraka.jp,
   }
 });
 
-test('Footer contact link switches between mailto: (LP_CONTACT_EMAIL), consult form URL, and pending fallback', async () => {
-  const mailApp = createLpPagesApp({
+test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form (with LP_CONTACT_FORM_URL override & safe fallback), © 2026 sagaraka, while preserving LP_CONSULT_FORM_URL and /privacy body mailto:', async () => {
+  const DEFAULT_CONTACT_FORM_URL =
+    'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform';
+  const CONSULT_FORM_URL = 'https://forms.example.com/consult-monitor';
+
+  // 1. Standard staging/prod config: LP_CONTACT_EMAIL set, LP_CONTACT_FORM_URL unset -> default Google Form
+  const standardApp = createLpPagesApp({
     env: {
-      LP_CONTACT_EMAIL: 'contact@akiume.sagaraka.jp',
-      LP_CONSULT_FORM_URL: 'https://forms.example.com/consult',
+      APP_ENV: 'staging',
+      LP_SITE_URL: 'https://akiume.sagaraka.jp',
+      LP_CONTACT_EMAIL: 'sagaraka.office@gmail.com',
+      LP_CONSULT_FORM_URL: CONSULT_FORM_URL,
     },
   });
-  const mailHtml = await (await mailApp.request('https://staging.example.com/')).text();
+
+  for (const route of ['/', '/privacy']) {
+    const html = await (await standardApp.request(`https://staging.example.com${route}`)).text();
+    const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
+    assert.ok(footerMatch, `${route} must render footer`);
+    const footerHtml = footerMatch[0];
+
+    // Email mailto: link replaces akiume.sagaraka.jp in footer
+    assert.match(
+      footerHtml,
+      /<a\b[^>]*class="lp-footer-domain lp-footer-email"[^>]*href="mailto:sagaraka\.office@gmail\.com"[^>]*data-contact-link="email"[^>]*>sagaraka\.office@gmail\.com<\/a>/,
+      `${route} footer must display LP_CONTACT_EMAIL as mailto: link`,
+    );
+    assert.equal(
+      footerHtml.includes('akiume.sagaraka.jp'),
+      false,
+      `${route} footer must not display akiume.sagaraka.jp`,
+    );
+
+    // Contact link points to default Google Form with target="_blank" rel="noopener noreferrer"
+    assert.match(
+      footerHtml,
+      new RegExp(
+        `<a\\b[^>]*class="lp-footer-link"[^>]*href="${DEFAULT_CONTACT_FORM_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ</a>`,
+      ),
+      `${route} footer contact link must point to default Google Form in a new tab`,
+    );
+    assert.equal(
+      footerHtml.includes(CONSULT_FORM_URL),
+      false,
+      `${route} footer contact link must stay separate from LP_CONSULT_FORM_URL`,
+    );
+
+    // Copyright updated
+    assert.ok(footerHtml.includes('<p class="lp-footer-copy">© 2026 sagaraka</p>'));
+    assert.equal(footerHtml.includes('© アキウメ運営事務局'), false);
+  }
+
+  // Consult CTAs on / remain unchanged (still pointing to LP_CONSULT_FORM_URL)
+  const lpHtml = await (await standardApp.request('https://staging.example.com/')).text();
+  for (const slot of ['header', 'hero', 'final']) {
+    assert.match(
+      lpHtml,
+      new RegExp(
+        `<a\\b[^>]*href="${CONSULT_FORM_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-cta="${slot}"[^>]*data-cta-state="active"`,
+      ),
+      `CTA slot "${slot}" must keep LP_CONSULT_FORM_URL`,
+    );
+  }
+
+  // /privacy body section 6 mailto:, body lead akiume.sagaraka.jp, and canonical URL remain intact
+  const privacyHtml = await (await standardApp.request('https://staging.example.com/privacy')).text();
+  const privacyMainMatch = privacyHtml.match(/<main\b[\s\S]*?<\/main>/);
+  assert.ok(privacyMainMatch, '/privacy must include main content');
   assert.match(
-    mailHtml,
-    /<a\b[^>]*href="mailto:contact@akiume\.sagaraka\.jp"[^>]*data-contact-link="email"[^>]*>お問い合わせ<\/a>/,
+    privacyMainMatch[0],
+    /<p class="lp-privacy-contact">メールでのお問い合わせ：<a class="lp-inline-link" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a><\/p>/,
+    '/privacy body section 6 must keep mailto: link',
+  );
+  assert.ok(
+    privacyMainMatch[0].includes('紹介ページ（akiume.sagaraka.jp）'),
+    '/privacy body lead must retain akiume.sagaraka.jp',
+  );
+  assert.ok(
+    privacyHtml.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/privacy">'),
+    '/privacy canonical URL must remain unchanged',
   );
 
-  const formApp = createLpPagesApp({
+  // 2. LP_CONTACT_FORM_URL overrides footer contact link without affecting LP_CONSULT_FORM_URL CTAs
+  const customContactUrl = 'https://forms.example.com/custom-inquiry?ref=footer';
+  const customApp = createLpPagesApp({
     env: {
-      LP_CONSULT_FORM_URL: 'https://forms.example.com/consult',
+      LP_CONTACT_EMAIL: 'sagaraka.office@gmail.com',
+      LP_CONSULT_FORM_URL: CONSULT_FORM_URL,
+      LP_CONTACT_FORM_URL: customContactUrl,
     },
   });
-  const formHtml = await (await formApp.request('https://staging.example.com/')).text();
-  assert.match(
-    formHtml,
-    /<a\b[^>]*href="https:\/\/forms\.example\.com\/consult"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ<\/a>/,
-  );
+  for (const route of ['/', '/privacy']) {
+    const html = await (await customApp.request(`https://staging.example.com${route}`)).text();
+    const footerHtml = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.match(
+      footerHtml,
+      /<a\b[^>]*class="lp-footer-link"[^>]*href="https:\/\/forms\.example\.com\/custom-inquiry\?ref=footer"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ<\/a>/,
+      `${route} footer contact link must use LP_CONTACT_FORM_URL when valid https URL is set`,
+    );
+  }
+  const customLpHtml = await (await customApp.request('https://staging.example.com/')).text();
+  for (const slot of ['header', 'hero', 'final']) {
+    assert.match(
+      customLpHtml,
+      new RegExp(
+        `<a\\b[^>]*href="${CONSULT_FORM_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-cta="${slot}"`,
+      ),
+      `CTA slot "${slot}" must remain unaffected by LP_CONTACT_FORM_URL`,
+    );
+  }
 
-  const noneApp = createLpPagesApp({ env: {} });
-  const noneHtml = await (await noneApp.request('https://staging.example.com/')).text();
+  // 3. Unsafe / blank LP_CONTACT_FORM_URL safely falls back to the default Google Form URL
+  for (const badContactUrl of [
+    '',
+    '   ',
+    'javascript:alert(1)',
+    'http://insecure.example.com/contact',
+    'data:text/html,<script>alert(1)</script>',
+    'https://evil.example.com/form with spaces',
+    'not-a-url',
+  ]) {
+    const fallbackApp = createLpPagesApp({
+      env: { LP_CONTACT_FORM_URL: badContactUrl },
+    });
+    const html = await (await fallbackApp.request('https://staging.example.com/')).text();
+    const footerHtml = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    if (badContactUrl.trim()) {
+      assert.equal(
+        footerHtml.includes(badContactUrl),
+        false,
+        `Unsafe LP_CONTACT_FORM_URL (${badContactUrl}) must not appear in footer`,
+      );
+    }
+    assert.match(
+      footerHtml,
+      new RegExp(
+        `<a\\b[^>]*href="${DEFAULT_CONTACT_FORM_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ</a>`,
+      ),
+      `Invalid LP_CONTACT_FORM_URL (${badContactUrl}) must fall back to default Google Form URL`,
+    );
+  }
+
+  // 4. When LP_CONTACT_EMAIL is unset or invalid, footer omits email link & separator cleanly
+  const noEmailApp = createLpPagesApp({ env: { LP_CONTACT_EMAIL: 'invalid-email' } });
+  const noEmailHtml = await (await noEmailApp.request('https://staging.example.com/')).text();
+  const noEmailFooter = noEmailHtml.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+  assert.equal(noEmailFooter.includes('lp-footer-email'), false);
+  assert.equal(noEmailFooter.includes('lp-footer-sep'), false);
+  assert.equal(noEmailFooter.includes('akiume.sagaraka.jp'), false);
+  assert.ok(noEmailFooter.includes('<p class="lp-footer-copy">© 2026 sagaraka</p>'));
+
+  // 5. Pending fallback if both LP_CONTACT_FORM_URL and content defaultContactFormUrl are empty
+  const emptyContactContent = cloneContent();
+  emptyContactContent.footer.defaultContactFormUrl = '';
+  const pendingContactApp = createLpPagesApp({ content: emptyContactContent, env: {} });
+  const pendingHtml = await (await pendingContactApp.request('https://staging.example.com/')).text();
+  const pendingFooter = pendingHtml.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
   assert.match(
-    noneHtml,
+    pendingFooter,
     /<span\b[^>]*data-contact-link="pending"[^>]*>お問い合わせ（準備中）<\/span>/,
   );
 });

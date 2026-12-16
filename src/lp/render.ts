@@ -339,6 +339,29 @@ export function resolveConsultFormUrl(
   return null;
 }
 
+export function resolveContactFormUrl(
+  env: NodeJS.ProcessEnv,
+  content: LpContent,
+): string | null {
+  const fromEnv = parseSafeHttpsUrl(env.LP_CONTACT_FORM_URL);
+  if (fromEnv) {
+    return fromEnv.toString();
+  }
+  const fromContent = parseSafeHttpsUrl(content.footer.defaultContactFormUrl);
+  if (fromContent) {
+    return fromContent.toString();
+  }
+  return null;
+}
+
+export function resolveContactEmail(env: NodeJS.ProcessEnv): string | null {
+  const rawEmail = env.LP_CONTACT_EMAIL?.trim();
+  if (rawEmail && rawEmail.length <= 254 && VALID_EMAIL_PATTERN.test(rawEmail)) {
+    return rawEmail;
+  }
+  return null;
+}
+
 function parseSafeDemoMediaSrc(raw: string | undefined): {
   src: string;
   pathname: string;
@@ -475,12 +498,12 @@ export function resolveContactTarget(
   env: NodeJS.ProcessEnv,
   consultFormUrl: string | null,
 ): ResolvedContactTarget {
-  const rawEmail = env.LP_CONTACT_EMAIL?.trim();
-  if (rawEmail && rawEmail.length <= 254 && VALID_EMAIL_PATTERN.test(rawEmail)) {
+  const email = resolveContactEmail(env);
+  if (email) {
     return {
       kind: 'email',
-      email: rawEmail,
-      href: `mailto:${rawEmail}`,
+      email,
+      href: `mailto:${email}`,
     };
   }
   if (consultFormUrl) {
@@ -889,17 +912,27 @@ function renderHeader(
 
 function renderFooter(
   content: LpContent,
-  contact: ResolvedContactTarget,
+  contactFormUrl: string | null,
+  contactEmail: string | null,
   includeTopLink: boolean,
 ): string {
+  const contactTarget: ResolvedContactTarget = contactFormUrl
+    ? { kind: 'form', href: contactFormUrl }
+    : { kind: 'pending' };
   const contactHtml = renderContactLink(
     content,
-    contact,
+    contactTarget,
     'lp-footer-link',
     content.ui.contactLinkLabel,
   );
   const topLinkHtml = includeTopLink
     ? `<a class="lp-footer-link" href="/">${escapeHtml(content.ui.backToTopLabel)}</a>`
+    : '';
+  const emailHtml = contactEmail
+    ? `<a class="lp-footer-domain lp-footer-email" href="mailto:${escapeHtml(contactEmail)}" data-contact-link="email">${escapeHtml(contactEmail)}</a>`
+    : '';
+  const separatorHtml = contactEmail
+    ? `<span class="lp-footer-sep" aria-hidden="true">${escapeHtml(content.ui.footerDomainSeparator)}</span>`
     : '';
   const footerLogoSvg = renderBrandSymbolSvg({
     idPrefix: 'lp-footer-logo',
@@ -929,8 +962,8 @@ function renderFooter(
     `        ${contactHtml}`,
     '      </nav>',
     '      <div class="lp-footer-sub">',
-    `        <span class="lp-footer-domain">${escapeHtml(content.footer.publicDomain)}</span>`,
-    `        <span class="lp-footer-sep" aria-hidden="true">${escapeHtml(content.ui.footerDomainSeparator)}</span>`,
+    emailHtml ? `        ${emailHtml}` : '',
+    separatorHtml ? `        ${separatorHtml}` : '',
     `        <p class="lp-footer-copy">${escapeHtml(content.footer.copyright)}</p>`,
     '      </div>',
     '    </div>',
@@ -951,8 +984,9 @@ export function renderLpHtml(ctx: RenderPageContext): {
   const canonicalUrl = `${siteBase}/`;
   const ogImageUrl = `${siteBase}${content.seo.ogImagePath}`;
   const consultFormUrl = resolveConsultFormUrl(env, content);
+  const contactFormUrl = resolveContactFormUrl(env, content);
+  const contactEmail = resolveContactEmail(env);
   const demoMedia = resolveDemoMedia(env, content);
-  const contact = resolveContactTarget(env, consultFormUrl);
   const csp = buildLpContentSecurityPolicy(demoMedia);
 
   const heroCta = renderCtaControl({
@@ -1188,7 +1222,7 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '      </div>',
     '    </section>',
     '  </main>',
-    renderFooter(content, contact, false),
+    renderFooter(content, contactFormUrl, contactEmail, false),
     '  <dialog class="lp-dialog" id="lp-demo-dialog" aria-labelledby="lp-demo-dialog-title">',
     '    <div class="lp-dialog-panel">',
     '      <div class="lp-dialog-header">',
@@ -1215,6 +1249,8 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
   const canonicalUrl = `${siteBase}/privacy`;
   const ogImageUrl = `${siteBase}${content.seo.ogImagePath}`;
   const consultFormUrl = resolveConsultFormUrl(env, content);
+  const contactFormUrl = resolveContactFormUrl(env, content);
+  const contactEmail = resolveContactEmail(env);
   const contact = resolveContactTarget(env, consultFormUrl);
   const csp = buildLpContentSecurityPolicy();
 
@@ -1279,7 +1315,7 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
     '      </article>',
     '    </div>',
     '  </main>',
-    renderFooter(content, contact, true),
+    renderFooter(content, contactFormUrl, contactEmail, true),
     '</body>',
     '</html>',
   ].join('\n');
