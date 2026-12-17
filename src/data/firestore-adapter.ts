@@ -1484,10 +1484,12 @@ class TenantAdapter implements AdminRepository {
         if (daily.pushAttempted !== true) {
           transaction.update(dailyPath, { pushAttempted: true });
         }
+        const currentNowMs = currentNow.getTime();
         if (
           recipient
           && (
             recipient.pushAttempted !== true
+            || recipient.pushAttemptedAtMs !== currentNowMs
             || (input.leaseId !== undefined && recipient.pushAttemptLeaseId !== input.leaseId)
           )
         ) {
@@ -1496,7 +1498,7 @@ class TenantAdapter implements AdminRepository {
               ? {
                   ...r,
                   pushAttempted: true,
-                  ...(r.pushAttempted !== true && { pushAttemptedAtMs: currentNow.getTime() }),
+                  pushAttemptedAtMs: currentNowMs,
                   ...(input.leaseId !== undefined && { pushAttemptLeaseId: input.leaseId }),
                 }
               : r,
@@ -1520,10 +1522,12 @@ class TenantAdapter implements AdminRepository {
         }
         resolvedDateMenuName = menu.name.trim();
       }
+      const currentNowMs = currentNow.getTime();
       if (
         recipient
         && (
           recipient.pushAttempted !== true
+          || recipient.pushAttemptedAtMs !== currentNowMs
           || (input.leaseId !== undefined && recipient.pushAttemptLeaseId !== input.leaseId)
         )
       ) {
@@ -1532,7 +1536,7 @@ class TenantAdapter implements AdminRepository {
             ? {
                 ...r,
                 pushAttempted: true,
-                ...(r.pushAttempted !== true && { pushAttemptedAtMs: currentNow.getTime() }),
+                pushAttemptedAtMs: currentNowMs,
                 ...(input.leaseId !== undefined && { pushAttemptLeaseId: input.leaseId }),
               }
             : r,
