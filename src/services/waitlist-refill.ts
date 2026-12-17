@@ -1872,9 +1872,7 @@ export function createWaitlistRefill({
     let shouldScheduleEscalation = false;
     if (enqueueEscalation && didDispatchOpenSlot && totalEffectiveRecipients > 0 && dispatch.superseded !== true) {
       const latestBeforeComplete = await store.getRefillDispatch(tenantId, dispatchId);
-      if (latestBeforeComplete?.superseded !== true) {
-        shouldScheduleEscalation = await store.hasAnyActiveFlexWaitlist(tenantId, now());
-      }
+      shouldScheduleEscalation = latestBeforeComplete?.superseded !== true;
     }
 
     if (shouldScheduleEscalation) {
@@ -2100,7 +2098,8 @@ export type RefillEscalationResult =
         | 'dispatch_not_found'
         | 'already_advanced'
         | 'has_active_application'
-        | 'batch_has_application';
+        | 'batch_has_application'
+        | 'no_active_flex_waitlist';
     };
 
 export function createRefillEscalationProcessor({
@@ -2188,6 +2187,12 @@ export function createRefillEscalationProcessor({
     const batchUserIds = new Set(dispatch.recipients.map((recipient) => recipient.userId));
     if (slot.nextBatchPendingTriggerId === undefined && applications.some((a) => batchUserIds.has(a.userId))) {
       return { status: 'skipped', reason: 'batch_has_application' };
+    }
+    // Evaluate active flex waitlists live at T=30m so:
+    // - Flex waitlists registered after T=0 (e.g. T=5m) are still picked up at T=30m.
+    // - Date-only stores (0 active flex waitlists at T=30m) never timer-advance date batches.
+    if (!(await store.hasAnyActiveFlexWaitlist(tenantId, currentNow))) {
+      return { status: 'skipped', reason: 'no_active_flex_waitlist' };
     }
 
     const selected = await selectRefillCandidates(store, {
