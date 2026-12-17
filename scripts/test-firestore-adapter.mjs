@@ -1510,6 +1510,36 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         'owned_sent',
       );
 
+      // Monotonic lastNotifiedJstDate: older JST date never rolls back a newer lastNotifiedJstDate
+      await isolated.saveFlexWaitlist('salon-a', 'u-monotonic', ['holiday_morning'], queryNow);
+      await isolated.markFlexWaitlistNotified('salon-a', 'u-monotonic', '2026-05-05', queryNow);
+      assert.equal((await isolated.getFlexWaitlist('salon-a', 'u-monotonic', queryNow)).lastNotifiedJstDate, '2026-05-05');
+      await isolated.markFlexWaitlistNotified('salon-a', 'u-monotonic', '2026-05-02', queryNow);
+      assert.equal(
+        (await isolated.getFlexWaitlist('salon-a', 'u-monotonic', queryNow)).lastNotifiedJstDate,
+        '2026-05-05',
+        'markFlexWaitlistNotified must be monotonically non-decreasing',
+      );
+      await isolated.claimFlexDailyNotification('salon-a', {
+        userId: 'u-monotonic',
+        jstDate: '2026-05-02',
+        dispatchId: 'disp-mono',
+        slotId: 'slot-atomic-claim',
+        retryKey: retryKey1,
+      });
+      await isolated.confirmFlexDailyNotificationSent('salon-a', {
+        userId: 'u-monotonic',
+        jstDate: '2026-05-02',
+        dispatchId: 'disp-mono',
+        retryKey: retryKey1,
+        now: queryNow,
+      });
+      assert.equal(
+        (await isolated.getFlexWaitlist('salon-a', 'u-monotonic', queryNow)).lastNotifiedJstDate,
+        '2026-05-05',
+        'confirmFlexDailyNotificationSent must never roll back lastNotifiedJstDate',
+      );
+
       // acquireRefillDispatch with replaceEmptyRecipients replaces empty flex dispatch with newly selected date recipients
       const emptyDisp = await isolated.acquireRefillDispatch('salon-a', 'disp-empty-replace', {
         slotId: 'slot-atomic-claim',

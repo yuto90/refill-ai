@@ -255,6 +255,7 @@ export interface RefillRecipient {
   band?: FlexWaitlistBand;
   claimedJstDate?: string;
   pushAttempted?: boolean;
+  permanentFailed?: boolean;
 }
 
 export interface RefillDispatch {

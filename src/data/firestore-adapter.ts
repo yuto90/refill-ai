@@ -544,6 +544,7 @@ class TenantAdapter implements AdminRepository {
       | { userId: string; failed: boolean }
       | { addRecipient: RefillRecipient }
       | { removeRecipientUserId: string }
+      | { markPermanentFailedUserId: string }
       | { complete: true; escalation?: { scheduleAt: Date; taskId: string } }
       | { trimRecipientsToProcessed: true }
       | { escalationEnqueued: true }
@@ -577,6 +578,7 @@ class TenantAdapter implements AdminRepository {
         if (
           target
           && target.pushAttempted !== true
+          && target.permanentFailed !== true
           && !dispatch.notifiedUserIds.includes(update.removeRecipientUserId)
           && !dispatch.failedUserIds.includes(update.removeRecipientUserId)
         ) {
@@ -586,10 +588,29 @@ class TenantAdapter implements AdminRepository {
         }
         return;
       }
+      if ('markPermanentFailedUserId' in update) {
+        const idx = dispatch.recipients.findIndex((r) => r.userId === update.markPermanentFailedUserId);
+        if (idx !== -1 && dispatch.recipients[idx].permanentFailed !== true) {
+          const updatedRecipients = dispatch.recipients.map((r) =>
+            r.userId === update.markPermanentFailedUserId ? { ...r, permanentFailed: true } : r,
+          );
+          transaction.update(path, { recipients: updatedRecipients });
+        }
+        return;
+      }
       if ('trimRecipientsToProcessed' in update) {
         const processed = new Set([...dispatch.notifiedUserIds, ...dispatch.failedUserIds]);
+        const nextFailed = new Set(dispatch.failedUserIds);
+        for (const r of dispatch.recipients) {
+          if (r.permanentFailed === true && !dispatch.notifiedUserIds.includes(r.userId)) {
+            nextFailed.add(r.userId);
+          }
+        }
         transaction.update(path, {
-          recipients: dispatch.recipients.filter((r) => processed.has(r.userId) || r.pushAttempted === true),
+          recipients: dispatch.recipients.filter(
+            (r) => processed.has(r.userId) || r.pushAttempted === true || r.permanentFailed === true,
+          ),
+          ...(nextFailed.size !== dispatch.failedUserIds.length && { failedUserIds: [...nextFailed] }),
           dispatchedAt: now,
         });
         return;
@@ -650,6 +671,19 @@ class TenantAdapter implements AdminRepository {
       ) {
         throw new Error('Refill dispatch lease expired');
       }
+      const upsertRecipientDate = () => {
+        const existingIdx = dispatch.recipients.findIndex((r) => r.userId === recipientWithDate.userId);
+        if (existingIdx === -1) {
+          transaction.update(dispatchPath, { recipients: [...dispatch.recipients, recipientWithDate] });
+        } else if (dispatch.recipients[existingIdx].claimedJstDate !== input.jstDate) {
+          const updatedRecipients = dispatch.recipients.map((r) => {
+            if (r.userId !== recipientWithDate.userId) return r;
+            const { pushAttempted: _staleAttempt, ...rest } = r;
+            return { ...rest, claimedJstDate: input.jstDate };
+          });
+          transaction.update(dispatchPath, { recipients: updatedRecipients });
+        }
+      };
       const existing = readFlexDailyNotification(rawDaily);
       if (!existing) {
         transaction.create(dailyPath, {
@@ -660,15 +694,11 @@ class TenantAdapter implements AdminRepository {
           status: 'claimed',
           claimedAt: now,
         });
-        if (!dispatch.recipients.some((r) => r.userId === recipientWithDate.userId)) {
-          transaction.update(dispatchPath, { recipients: [...dispatch.recipients, recipientWithDate] });
-        }
+        upsertRecipientDate();
         return 'claimed';
       }
       if (existing.dispatchId === input.dispatchId && existing.retryKey === input.retryKey) {
-        if (!dispatch.recipients.some((r) => r.userId === recipientWithDate.userId)) {
-          transaction.update(dispatchPath, { recipients: [...dispatch.recipients, recipientWithDate] });
-        }
+        upsertRecipientDate();
         return existing.status === 'sent' ? 'owned_sent' : 'owned_pending';
       }
       return 'already_claimed';
@@ -697,7 +727,7 @@ class TenantAdapter implements AdminRepository {
       if (
         dispatch.notifiedUserIds.length > 0
         || dispatch.failedUserIds.length > 0
-        || dispatch.recipients.some((r) => r.pushAttempted === true)
+        || dispatch.recipients.some((r) => r.pushAttempted === true || r.permanentFailed === true)
       ) {
         return false;
       }
@@ -845,7 +875,11 @@ class TenantAdapter implements AdminRepository {
           transaction.update(dailyPath, { status: 'sent', sentAt: currentNow, pushAttempted: true });
         }
         const flex = readFlexWaitlist(rawFlex, tenantId, input.userId);
-        if (flex && isFlexWaitlistActive(flex, currentNow) && flex.lastNotifiedJstDate !== input.flexDaily.jstDate) {
+        if (
+          flex
+          && isFlexWaitlistActive(flex, currentNow)
+          && (!flex.lastNotifiedJstDate || input.flexDaily.jstDate > flex.lastNotifiedJstDate)
+        ) {
           transaction.update(flexPath, { lastNotifiedJstDate: input.flexDaily.jstDate, updatedAt });
         }
       }
@@ -1397,6 +1431,9 @@ class TenantAdapter implements AdminRepository {
     return this.store.runTransaction(async (transaction) => {
       const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
       if (!existing || !isFlexWaitlistActive(existing, currentNow)) return null;
+      if (existing.lastNotifiedJstDate && jstDate <= existing.lastNotifiedJstDate) {
+        return existing;
+      }
       transaction.update(path, { lastNotifiedJstDate: jstDate, updatedAt });
       return { ...existing, lastNotifiedJstDate: jstDate, updatedAt };
     });
@@ -1490,7 +1527,11 @@ class TenantAdapter implements AdminRepository {
         transaction.update(dailyPath, { status: 'sent', sentAt: currentNow, pushAttempted: true });
       }
       const flex = readFlexWaitlist(rawFlex, tenantId, input.userId);
-      if (flex && isFlexWaitlistActive(flex, currentNow) && flex.lastNotifiedJstDate !== input.jstDate) {
+      if (
+        flex
+        && isFlexWaitlistActive(flex, currentNow)
+        && (!flex.lastNotifiedJstDate || input.jstDate > flex.lastNotifiedJstDate)
+      ) {
         transaction.update(flexPath, { lastNotifiedJstDate: input.jstDate, updatedAt });
       }
     });
