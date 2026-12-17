@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   APPLICATION_TTL_DAYS,
@@ -183,7 +183,15 @@ function readSlot(value: unknown): Slot | undefined {
 function readWaitlistProfile(value: unknown): WaitlistProfile | undefined {
   const profile = value as (Omit<WaitlistProfile, 'updatedAt'> & { updatedAt: Date | Timestamp }) | undefined;
   if (!profile) return undefined;
-  return { ...profile, updatedAt: asDate(profile.updatedAt) };
+  const revisionToken = typeof profile.revisionToken === 'string' && profile.revisionToken.trim().length > 0
+    ? profile.revisionToken.trim()
+    : undefined;
+  const { revisionToken: _ignoredRevisionToken, ...rest } = profile;
+  return {
+    ...rest,
+    updatedAt: asDate(profile.updatedAt),
+    ...(revisionToken !== undefined && { revisionToken }),
+  };
 }
 
 function readApplication(value: unknown): Application | undefined {
@@ -354,6 +362,12 @@ function asIsoString(value: unknown): string | undefined {
   return undefined;
 }
 
+function flexWaitlistVersion(record: { version?: unknown } | undefined): number {
+  return record && typeof record.version === 'number' && Number.isInteger(record.version) && record.version >= 1
+    ? record.version
+    : 1;
+}
+
 function readFlexWaitlist(
   value: unknown,
   fallbackTenantId: string,
@@ -383,6 +397,9 @@ function readFlexWaitlist(
   const lastNotifiedJstDate = isScheduleDate(record.lastNotifiedJstDate)
     ? record.lastNotifiedJstDate
     : undefined;
+  const revisionToken = typeof record.revisionToken === 'string' && record.revisionToken.trim().length > 0
+    ? record.revisionToken.trim()
+    : undefined;
   return {
     userId,
     tenantId,
@@ -390,6 +407,8 @@ function readFlexWaitlist(
     createdAt,
     updatedAt,
     expiresAt,
+    version: flexWaitlistVersion(record),
+    ...(revisionToken !== undefined && { revisionToken }),
     ...(lastNotifiedJstDate !== undefined && { lastNotifiedJstDate }),
   };
 }
@@ -1316,6 +1335,24 @@ class TenantAdapter implements AdminRepository {
     }).sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.id.localeCompare(b.id));
   }
 
+  async listOpenSlots(
+    tenantId: string,
+    { fromDate, toDate }: { fromDate?: string; toDate?: string } = {},
+  ) {
+    if (fromDate !== undefined && !isScheduleDate(fromDate)) throw new TypeError('Invalid fromDate');
+    if (toDate !== undefined && !isScheduleDate(toDate)) throw new TypeError('Invalid toDate');
+    const path = collectionPath(tenantId, 'slots');
+    const rows = await this.store.query<'slots'>(path, 'status', 'open');
+    return rows.flatMap(({ id, data }) => {
+      const slot = readSlot(data);
+      if (!slot?.startAt || slot.status !== 'open') return [];
+      const slotDate = refillTargetDate(slot.startAt);
+      if (fromDate !== undefined && slotDate < fromDate) return [];
+      if (toDate !== undefined && slotDate > toDate) return [];
+      return [{ ...slot, id, startAt: slot.startAt }];
+    }).sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.id.localeCompare(b.id));
+  }
+
   async getDailyScheduleSummary(tenantId: string, targetDate: string): Promise<DailyScheduleSummary> {
     if (!isScheduleDate(targetDate)) throw new TypeError('Invalid targetDate');
     const slots = await this.listSlotsByDate(tenantId, targetDate);
@@ -1539,6 +1576,7 @@ class TenantAdapter implements AdminRepository {
       visitType: input.visitType,
       ...(hasMenuId ? { menuId: input.menuId } : { freeTextMenu }),
       updatedAt: this.now(),
+      revisionToken: randomUUID(),
     };
     await this.store.runTransaction(async (transaction) => {
       transaction.set(path, profile);
@@ -1577,12 +1615,224 @@ class TenantAdapter implements AdminRepository {
         createdAt: activeExisting ? activeExisting.createdAt : nowIso,
         updatedAt: nowIso,
         expiresAt,
+        version: activeExisting ? flexWaitlistVersion(activeExisting) + 1 : 1,
+        revisionToken: randomUUID(),
         ...(activeExisting?.lastNotifiedJstDate !== undefined && {
           lastNotifiedJstDate: activeExisting.lastNotifiedJstDate,
         }),
       };
       transaction.set(path, record);
       return record;
+    });
+  }
+
+  async saveFlexWaitlistWithCondition(
+    tenantId: string,
+    userId: string,
+    bands: readonly FlexWaitlistBand[],
+    {
+      requireAbsent = false,
+      requireExisting = false,
+      expectedUpdatedAt,
+      expectedVersion,
+      expectedRevisionToken,
+      now,
+    }: {
+      requireAbsent?: boolean;
+      requireExisting?: boolean;
+      expectedUpdatedAt?: string;
+      expectedVersion?: number;
+      expectedRevisionToken?: string;
+      now?: Date;
+    } = {},
+  ): Promise<{ status: 'saved'; flexWaitlist: FlexWaitlist } | { status: 'conflict' }> {
+    if (
+      requireAbsent &&
+      (requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined)
+    ) {
+      throw new TypeError('requireAbsent cannot be combined with existing-record CAS conditions');
+    }
+    const path = documentPath(tenantId, 'flexWaitlists', userId);
+    const normalizedBands = normalizeFlexWaitlistBands(bands);
+    const currentNow = resolveNow(now, this.now);
+    const nowIso = currentNow.toISOString();
+    const expiresAt = calculateFlexWaitlistExpiresAt(currentNow);
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
+      const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
+      if (requireAbsent) {
+        if (activeExisting) {
+          return { status: 'conflict' as const };
+        }
+      } else if (
+        requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined
+      ) {
+        if (!activeExisting) {
+          return { status: 'conflict' as const };
+        }
+        if (expectedRevisionToken !== undefined && activeExisting.revisionToken !== expectedRevisionToken) {
+          return { status: 'conflict' as const };
+        }
+        if (expectedVersion !== undefined && flexWaitlistVersion(activeExisting) !== expectedVersion) {
+          return { status: 'conflict' as const };
+        }
+        if (expectedUpdatedAt !== undefined && activeExisting.updatedAt !== expectedUpdatedAt) {
+          return { status: 'conflict' as const };
+        }
+      }
+      const record: FlexWaitlist = {
+        userId,
+        tenantId,
+        bands: normalizedBands,
+        createdAt: activeExisting ? activeExisting.createdAt : nowIso,
+        updatedAt: nowIso,
+        expiresAt,
+        version: activeExisting ? flexWaitlistVersion(activeExisting) + 1 : 1,
+        revisionToken: randomUUID(),
+        ...(activeExisting?.lastNotifiedJstDate !== undefined && {
+          lastNotifiedJstDate: activeExisting.lastNotifiedJstDate,
+        }),
+      };
+      transaction.set(path, record);
+      return { status: 'saved' as const, flexWaitlist: record };
+    });
+  }
+
+  async saveProfileAndFlexWaitlist(
+    tenantId: string,
+    userId: string,
+    profileInput: WaitlistProfileInput,
+    bands: readonly FlexWaitlistBand[],
+    now?: Date,
+    {
+      requireAbsent = false,
+      requireExisting = false,
+      expectedUpdatedAt,
+      expectedVersion,
+      expectedRevisionToken,
+      requireProfileAbsent = false,
+      expectedProfileRevisionToken,
+      expectedProfileUpdatedAt,
+    }: {
+      requireAbsent?: boolean;
+      requireExisting?: boolean;
+      expectedUpdatedAt?: string;
+      expectedVersion?: number;
+      expectedRevisionToken?: string;
+      requireProfileAbsent?: boolean;
+      expectedProfileRevisionToken?: string | null;
+      expectedProfileUpdatedAt?: string;
+    } = {},
+  ): Promise<
+    | { status: 'saved'; profile: WaitlistProfile; flexWaitlist: FlexWaitlist }
+    | { status: 'conflict'; reason: 'flex_waitlist' | 'profile' }
+  > {
+    if (
+      requireAbsent &&
+      (requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined)
+    ) {
+      throw new TypeError('requireAbsent cannot be combined with existing-record CAS conditions');
+    }
+    const profilePath = documentPath(tenantId, 'waitlistProfiles', userId);
+    const flexPath = documentPath(tenantId, 'flexWaitlists', userId);
+    const customerName = normalizeCustomerName(profileInput.customerName);
+    if (!isCustomerVisitType(profileInput.visitType)) throw new TypeError('Invalid visitType');
+    const hasMenuId = profileInput.menuId !== undefined;
+    const hasFreeText = profileInput.freeTextMenu !== undefined;
+    if (hasMenuId === hasFreeText) {
+      throw new TypeError('Exactly one of menuId or freeTextMenu must be provided');
+    }
+    if (hasMenuId) documentPath(tenantId, 'menus', profileInput.menuId!);
+    const freeTextMenu = hasFreeText ? normalizeFreeTextMenu(profileInput.freeTextMenu) : undefined;
+    const normalizedBands = normalizeFlexWaitlistBands(bands);
+    const currentNow = resolveNow(now, this.now);
+    const nowIso = currentNow.toISOString();
+    const expiresAt = calculateFlexWaitlistExpiresAt(currentNow);
+
+    return this.store.runTransaction(async (transaction) => {
+      const [rawExistingProfile, rawExistingFlex] = await Promise.all([
+        transaction.get(profilePath),
+        transaction.get(flexPath),
+      ]);
+      const existingProfile = readWaitlistProfile(rawExistingProfile);
+      const existing = readFlexWaitlist(rawExistingFlex, tenantId, userId);
+      const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
+      if (requireAbsent) {
+        if (activeExisting) {
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
+        }
+      } else if (
+        requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined
+      ) {
+        if (!activeExisting) {
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
+        }
+        if (expectedRevisionToken !== undefined && activeExisting.revisionToken !== expectedRevisionToken) {
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
+        }
+        if (expectedVersion !== undefined && flexWaitlistVersion(activeExisting) !== expectedVersion) {
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
+        }
+        if (expectedUpdatedAt !== undefined && activeExisting.updatedAt !== expectedUpdatedAt) {
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
+        }
+      }
+      if (requireProfileAbsent || expectedProfileRevisionToken === null) {
+        if (existingProfile !== undefined) {
+          return { status: 'conflict' as const, reason: 'profile' as const };
+        }
+      } else if (expectedProfileRevisionToken !== undefined || expectedProfileUpdatedAt !== undefined) {
+        if (!existingProfile) {
+          return { status: 'conflict' as const, reason: 'profile' as const };
+        }
+        if (
+          expectedProfileRevisionToken !== undefined &&
+          existingProfile.revisionToken !== expectedProfileRevisionToken
+        ) {
+          return { status: 'conflict' as const, reason: 'profile' as const };
+        }
+        if (
+          expectedProfileUpdatedAt !== undefined &&
+          existingProfile.updatedAt.toISOString() !== expectedProfileUpdatedAt
+        ) {
+          return { status: 'conflict' as const, reason: 'profile' as const };
+        }
+      }
+      const profile: WaitlistProfile = {
+        customerName,
+        visitType: profileInput.visitType,
+        ...(hasMenuId ? { menuId: profileInput.menuId } : { freeTextMenu }),
+        updatedAt: currentNow,
+        revisionToken: randomUUID(),
+      };
+      const flexWaitlist: FlexWaitlist = {
+        userId,
+        tenantId,
+        bands: normalizedBands,
+        createdAt: activeExisting ? activeExisting.createdAt : nowIso,
+        updatedAt: nowIso,
+        expiresAt,
+        version: activeExisting ? flexWaitlistVersion(activeExisting) + 1 : 1,
+        revisionToken: randomUUID(),
+        ...(activeExisting?.lastNotifiedJstDate !== undefined && {
+          lastNotifiedJstDate: activeExisting.lastNotifiedJstDate,
+        }),
+      };
+      transaction.set(profilePath, profile);
+      transaction.set(flexPath, flexWaitlist);
+      return { status: 'saved' as const, profile, flexWaitlist };
     });
   }
 
@@ -1602,8 +1852,10 @@ class TenantAdapter implements AdminRepository {
     return this.store.runTransaction(async (transaction) => {
       const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
       if (!existing || !isFlexWaitlistActive(existing, currentNow)) return null;
-      transaction.update(path, { updatedAt, expiresAt });
-      return { ...existing, updatedAt, expiresAt };
+      const nextVersion = flexWaitlistVersion(existing) + 1;
+      const revisionToken = randomUUID();
+      transaction.update(path, { updatedAt, expiresAt, version: nextVersion, revisionToken });
+      return { ...existing, updatedAt, expiresAt, version: nextVersion, revisionToken };
     });
   }
 

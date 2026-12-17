@@ -4,13 +4,19 @@ import { bodyLimit } from 'hono/body-limit';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { getRuntimeFirestoreAdapter, type FirestoreAdapter } from '../data/firestore-adapter.js';
 import {
+  FLEX_WAITLIST_BANDS,
   isBookableMenu,
   isCustomerVisitType,
+  isFlexWaitlistBand,
   isScheduleDate,
   isScheduleDocumentId,
+  jstDateString,
+  normalizeFlexWaitlistBands,
   refillTargetDate,
   type ApplicationStatus,
   type CustomerVisitType,
+  type FlexWaitlist,
+  type FlexWaitlistBand,
   type Slot,
   type StoredApplication,
   type StoredMenu,
@@ -40,9 +46,11 @@ import {
 } from '../services/line-messaging.js';
 import {
   findOpenSlotsForDate,
+  findOpenSlotsForFlexWaitlist,
   findOpenSlotsForWaitlists,
   type OpenSlotSummary,
 } from '../services/open-slot-finder.js';
+import { FLEX_WAITLIST_BAND_LABELS } from '../services/flex-waitlist-band.js';
 import { isStaffUser } from '../services/staff-auth.js';
 import type { StaffNotifier } from '../services/staff-notifier.js';
 
@@ -63,6 +71,12 @@ export type LiffCustomerApiRepository = Pick<
   | 'registerWaitlist'
   | 'listWaitlistsByUser'
   | 'cancelWaitlist'
+  | 'getFlexWaitlist'
+  | 'saveFlexWaitlist'
+  | 'saveFlexWaitlistWithCondition'
+  | 'saveProfileAndFlexWaitlist'
+  | 'extendFlexWaitlist'
+  | 'deleteFlexWaitlist'
   | 'getSlot'
   | 'submitApplication'
   | 'approveApplication'
@@ -71,7 +85,14 @@ export type LiffCustomerApiRepository = Pick<
   | 'getApplication'
   | 'listApplicationsBySlot'
   | 'closeSlot'
-> & Partial<Pick<FirestoreAdapter, 'listSlotsByDate' | 'listApplicationsByUser'>>;
+> & Partial<
+  Pick<
+    FirestoreAdapter,
+    | 'listSlotsByDate'
+    | 'listOpenSlots'
+    | 'listApplicationsByUser'
+  >
+>;
 
 export interface SerializedPublicMenu {
   id: string;
@@ -86,6 +107,7 @@ export interface SerializedWaitlistProfile {
   menuName?: string;
   freeTextMenu?: string;
   updatedAt: string;
+  revisionToken?: string;
 }
 
 export interface SerializedWaitlist {
@@ -98,6 +120,18 @@ export interface SerializedWaitlist {
   status: 'waiting' | 'converted' | 'cancelled';
   createdAt?: string;
   openSlots?: OpenSlotSummary[];
+}
+
+export interface SerializedFlexWaitlist {
+  bands: FlexWaitlistBand[];
+  bandLabels: string[];
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+  expiresAtDate: string;
+  expiresAtLabel: string;
+  version: number;
+  revisionToken?: string;
 }
 
 export interface SerializedCustomerSlot {
@@ -200,6 +234,9 @@ function serializeProfile(
     ...(resolvedMenuName !== undefined && { menuName: resolvedMenuName }),
     ...(profile.freeTextMenu !== undefined && { freeTextMenu: profile.freeTextMenu }),
     updatedAt: profile.updatedAt.toISOString(),
+    ...(typeof profile.revisionToken === 'string' && profile.revisionToken.length > 0 && {
+      revisionToken: profile.revisionToken,
+    }),
   };
 }
 
@@ -217,6 +254,89 @@ function serializeWaitlist(
     ...(waitlist.freeTextMenu !== undefined && { freeTextMenu: waitlist.freeTextMenu }),
     status: waitlist.status ?? 'waiting',
     ...(waitlist.createdAt !== undefined && { createdAt: waitlist.createdAt.toISOString() }),
+  };
+}
+
+function formatJstMonthDay(date: Date): string {
+  const jstDate = jstDateString(date);
+  const [, month, day] = jstDate.split('-');
+  return `${Number(month)}/${Number(day)}`;
+}
+
+function serializeFlexWaitlist(flex: FlexWaitlist): SerializedFlexWaitlist {
+  const expiresAtDate = jstDateString(flex.expiresAt);
+  return {
+    bands: [...flex.bands],
+    bandLabels: flex.bands.map((band) => FLEX_WAITLIST_BAND_LABELS[band]),
+    createdAt: flex.createdAt,
+    updatedAt: flex.updatedAt,
+    expiresAt: flex.expiresAt.toISOString(),
+    expiresAtDate,
+    expiresAtLabel: formatJstMonthDay(flex.expiresAt),
+    version: typeof flex.version === 'number' && Number.isInteger(flex.version) && flex.version >= 1
+      ? flex.version
+      : 1,
+    ...(typeof flex.revisionToken === 'string' && flex.revisionToken.length > 0 && {
+      revisionToken: flex.revisionToken,
+    }),
+  };
+}
+
+function parseFlexWaitlistBands(
+  value: unknown,
+): { ok: true; bands: FlexWaitlistBand[] } | { ok: false } {
+  if (!Array.isArray(value) || value.length === 0 || value.length > FLEX_WAITLIST_BANDS.length) {
+    return { ok: false };
+  }
+  for (const item of value) {
+    if (!isFlexWaitlistBand(item)) {
+      return { ok: false };
+    }
+  }
+  try {
+    return { ok: true, bands: normalizeFlexWaitlistBands(value) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function resolveFlexMenuTarget(
+  profile: WaitlistProfile | undefined,
+  allMenus: readonly StoredMenu[],
+  { requireActiveMenu }: { requireActiveMenu: boolean },
+):
+  | { ok: true; target: { menuId?: string; freeTextMenu?: string }; menuName?: string }
+  | { ok: false; error: 'profile_required' | 'invalid_menu' | 'free_text_required' } {
+  if (!profile) {
+    return { ok: false, error: 'profile_required' };
+  }
+  const activeMenus = allMenus.filter((menu) => isBookableMenu(menu));
+  if (activeMenus.length > 0) {
+    const candidateMenus = requireActiveMenu ? activeMenus : allMenus;
+    const matchedMenu = profile.menuId !== undefined
+      ? candidateMenus.find((menu) => menu.id === profile.menuId)
+      : undefined;
+    if (!matchedMenu) {
+      return { ok: false, error: 'invalid_menu' };
+    }
+    const trimmedMenuName = matchedMenu.name.trim() || undefined;
+    return {
+      ok: true,
+      target: { menuId: matchedMenu.id },
+      ...(trimmedMenuName !== undefined && { menuName: trimmedMenuName }),
+    };
+  }
+  const normalizedFree = normalizeInlineText(profile.freeTextMenu);
+  if (
+    !normalizedFree.ok ||
+    normalizedFree.value.length < 1 ||
+    normalizedFree.value.length > MAX_FREE_TEXT_MENU_LENGTH
+  ) {
+    return { ok: false, error: 'free_text_required' };
+  }
+  return {
+    ok: true,
+    target: { freeTextMenu: normalizedFree.value },
   };
 }
 
@@ -590,10 +710,12 @@ export function createLiffCustomerApi({
 
     try {
       const store = getStore();
-      const [profile, waitlists, menus] = await Promise.all([
+      const currentTime = now();
+      const [profile, waitlists, menus, flexWaitlist] = await Promise.all([
         store.getWaitlistProfile(auth.tenantId, auth.userId),
         store.listWaitlistsByUser(auth.tenantId, auth.userId, { status: 'waiting' }),
         store.listMenus(auth.tenantId),
+        store.getFlexWaitlist(auth.tenantId, auth.userId, currentTime),
       ]);
 
       const menuNameById = new Map<string, string>();
@@ -611,20 +733,39 @@ export function createLiffCustomerApi({
           )
         : null;
 
-      const openSlotsPerWaitlist = await findOpenSlotsForWaitlists({
-        store,
-        tenantId: auth.tenantId,
-        userId: auth.userId,
-        targets: waitlists.map((waitlist) => ({
-          ...(waitlist.targetDate !== undefined && { targetDate: waitlist.targetDate }),
-          ...(waitlist.menuId !== undefined && { menuId: waitlist.menuId }),
-          ...(waitlist.freeTextMenu !== undefined && { freeTextMenu: waitlist.freeTextMenu }),
-        })),
-        menus,
-        now: now(),
-        ...(leadMinutes !== undefined && { leadMinutes }),
-        logError,
-      });
+      const flexTargetResult = flexWaitlist
+        ? resolveFlexMenuTarget(profile, menus, { requireActiveMenu: false })
+        : undefined;
+
+      const [openSlotsPerWaitlist, flexOpenSlots] = await Promise.all([
+        findOpenSlotsForWaitlists({
+          store,
+          tenantId: auth.tenantId,
+          userId: auth.userId,
+          targets: waitlists.map((waitlist) => ({
+            ...(waitlist.targetDate !== undefined && { targetDate: waitlist.targetDate }),
+            ...(waitlist.menuId !== undefined && { menuId: waitlist.menuId }),
+            ...(waitlist.freeTextMenu !== undefined && { freeTextMenu: waitlist.freeTextMenu }),
+          })),
+          menus,
+          now: currentTime,
+          ...(leadMinutes !== undefined && { leadMinutes }),
+          logError,
+        }),
+        flexWaitlist && flexTargetResult?.ok
+          ? findOpenSlotsForFlexWaitlist({
+              store,
+              tenantId: auth.tenantId,
+              userId: auth.userId,
+              bands: flexWaitlist.bands,
+              ...flexTargetResult.target,
+              menus,
+              now: currentTime,
+              ...(leadMinutes !== undefined && { leadMinutes }),
+              logError,
+            })
+          : Promise.resolve<OpenSlotSummary[]>([]),
+      ]);
 
       return jsonResponse(c, {
         tenantId: auth.tenantId,
@@ -635,6 +776,8 @@ export function createLiffCustomerApi({
           ...serializeWaitlist(waitlist, menuNameById),
           openSlots: openSlotsPerWaitlist[index] ?? [],
         })),
+        flexWaitlist: flexWaitlist ? serializeFlexWaitlist(flexWaitlist) : null,
+        flexOpenSlots,
       });
     } catch (error) {
       logSafeError('get_me', auth.tenantId, error);
@@ -798,6 +941,306 @@ export function createLiffCustomerApi({
       });
     } catch (error) {
       logSafeError('delete_waitlist', auth.tenantId, error);
+      return jsonResponse(c, { error: 'internal_error' }, 500);
+    }
+  });
+
+  // 5b. PUT /api/liff/:tenantId/flex-waitlist
+  app.put('/api/liff/:tenantId/flex-waitlist', liffAuth, jsonBodyLimit, async (c) => {
+    const auth = requireAuthenticatedContext(c);
+    if (!auth) return jsonResponse(c, { error: 'unauthorized' }, 401);
+
+    const parsedBody = await readJsonObject(c);
+    if (!parsedBody.ok) {
+      return jsonResponse(c, { error: 'invalid_json' }, 400);
+    }
+
+    const parsedBands = parseFlexWaitlistBands(parsedBody.data.bands);
+    if (!parsedBands.ok) {
+      return jsonResponse(
+        c,
+        { error: 'invalid_bands', message: '曜日・時間帯を 1 つ以上選択してください。' },
+        400,
+      );
+    }
+
+    const rawRequireAbsent = parsedBody.data.requireAbsent;
+    if (rawRequireAbsent !== undefined && typeof rawRequireAbsent !== 'boolean') {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+    const requireAbsent = rawRequireAbsent === true;
+
+    const rawRequireExisting = parsedBody.data.requireExisting;
+    if (rawRequireExisting !== undefined && typeof rawRequireExisting !== 'boolean') {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+    const requireExisting = rawRequireExisting === true;
+
+    const rawExpectedUpdatedAt = parsedBody.data.expectedUpdatedAt;
+    let expectedUpdatedAt: string | undefined;
+    if (rawExpectedUpdatedAt !== undefined) {
+      if (
+        typeof rawExpectedUpdatedAt !== 'string' ||
+        rawExpectedUpdatedAt.trim().length === 0 ||
+        rawExpectedUpdatedAt.length > 64 ||
+        CONTROL_CHAR_PATTERN.test(rawExpectedUpdatedAt)
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      }
+      expectedUpdatedAt = rawExpectedUpdatedAt.trim();
+    }
+
+    const rawExpectedVersion = parsedBody.data.expectedVersion;
+    let expectedVersion: number | undefined;
+    if (rawExpectedVersion !== undefined) {
+      if (
+        typeof rawExpectedVersion !== 'number' ||
+        !Number.isInteger(rawExpectedVersion) ||
+        rawExpectedVersion < 1
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      }
+      expectedVersion = rawExpectedVersion;
+    }
+
+    const rawExpectedRevisionToken = parsedBody.data.expectedRevisionToken;
+    let expectedRevisionToken: string | undefined;
+    if (rawExpectedRevisionToken !== undefined) {
+      if (
+        typeof rawExpectedRevisionToken !== 'string' ||
+        rawExpectedRevisionToken.trim().length === 0 ||
+        rawExpectedRevisionToken.length > 128 ||
+        CONTROL_CHAR_PATTERN.test(rawExpectedRevisionToken)
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      }
+      expectedRevisionToken = rawExpectedRevisionToken.trim();
+    }
+
+    if (
+      requireAbsent &&
+      (requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined)
+    ) {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+
+    const rawRequireProfileAbsent = parsedBody.data.requireProfileAbsent;
+    if (rawRequireProfileAbsent !== undefined && typeof rawRequireProfileAbsent !== 'boolean') {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+    const requireProfileAbsent = rawRequireProfileAbsent === true;
+
+    const rawExpectedProfileRevisionToken = parsedBody.data.expectedProfileRevisionToken;
+    let expectedProfileRevisionToken: string | null | undefined;
+    if (rawExpectedProfileRevisionToken !== undefined) {
+      if (rawExpectedProfileRevisionToken === null) {
+        expectedProfileRevisionToken = null;
+      } else if (
+        typeof rawExpectedProfileRevisionToken !== 'string' ||
+        rawExpectedProfileRevisionToken.trim().length === 0 ||
+        rawExpectedProfileRevisionToken.length > 128 ||
+        CONTROL_CHAR_PATTERN.test(rawExpectedProfileRevisionToken)
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      } else {
+        expectedProfileRevisionToken = rawExpectedProfileRevisionToken.trim();
+      }
+    }
+
+    const rawExpectedProfileUpdatedAt = parsedBody.data.expectedProfileUpdatedAt;
+    let expectedProfileUpdatedAt: string | undefined;
+    if (rawExpectedProfileUpdatedAt !== undefined) {
+      if (
+        typeof rawExpectedProfileUpdatedAt !== 'string' ||
+        rawExpectedProfileUpdatedAt.trim().length === 0 ||
+        rawExpectedProfileUpdatedAt.length > 64 ||
+        CONTROL_CHAR_PATTERN.test(rawExpectedProfileUpdatedAt)
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      }
+      expectedProfileUpdatedAt = rawExpectedProfileUpdatedAt.trim();
+    }
+
+    if (
+      (requireProfileAbsent || expectedProfileRevisionToken === null) &&
+      (typeof expectedProfileRevisionToken === 'string' || expectedProfileUpdatedAt !== undefined)
+    ) {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+
+    const currentTime = now();
+
+    try {
+      const store = getStore();
+      const [existingProfile, allMenus] = await Promise.all([
+        store.getWaitlistProfile(auth.tenantId, auth.userId),
+        store.listMenus(auth.tenantId),
+      ]);
+      const activeMenus = allMenus.filter((menu) => isBookableMenu(menu));
+
+      let effectiveProfile: WaitlistProfile;
+      let effectiveMenuName: string | undefined;
+      let matchTarget: { menuId?: string; freeTextMenu?: string };
+      let savedFlex: FlexWaitlist;
+
+      if (parsedBody.data.profile !== undefined) {
+        if (!isPlainObject(parsedBody.data.profile)) {
+          return jsonResponse(c, { error: 'invalid_profile' }, 400);
+        }
+        const validated = validateProfilePayload(parsedBody.data.profile, activeMenus);
+        if (!validated.ok) {
+          return jsonResponse(c, { error: validated.error }, 400);
+        }
+        effectiveMenuName = validated.menuName;
+        matchTarget = validated.input.menuId !== undefined
+          ? { menuId: validated.input.menuId }
+          : { freeTextMenu: validated.input.freeTextMenu! };
+
+        const saved = await store.saveProfileAndFlexWaitlist(
+          auth.tenantId,
+          auth.userId,
+          validated.input,
+          parsedBands.bands,
+          currentTime,
+          {
+            ...(requireAbsent && { requireAbsent }),
+            requireExisting,
+            ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
+            ...(expectedVersion !== undefined && { expectedVersion }),
+            ...(expectedRevisionToken !== undefined && { expectedRevisionToken }),
+            ...(requireProfileAbsent && { requireProfileAbsent }),
+            ...(expectedProfileRevisionToken !== undefined && { expectedProfileRevisionToken }),
+            ...(expectedProfileUpdatedAt !== undefined && { expectedProfileUpdatedAt }),
+          },
+        );
+        if (saved.status === 'conflict') {
+          if (saved.reason === 'profile') {
+            return jsonResponse(
+              c,
+              {
+                error: 'profile_conflict',
+                code: 'profile_conflict',
+                message: 'プロフィールが別の操作で更新されています。最新状態を確認してからもう一度お試しください。',
+              },
+              409,
+            );
+          }
+          return jsonResponse(
+            c,
+            {
+              error: 'flex_waitlist_conflict',
+              code: 'flex_waitlist_conflict',
+              message: 'ゆる登録の状態が更新または解除されています。最新状態を確認してからもう一度お試しください。',
+            },
+            409,
+          );
+        }
+        effectiveProfile = saved.profile;
+        savedFlex = saved.flexWaitlist;
+      } else {
+        const resolved = resolveFlexMenuTarget(existingProfile, allMenus, {
+          requireActiveMenu: true,
+        });
+        if (!resolved.ok) {
+          return jsonResponse(c, { error: resolved.error }, 400);
+        }
+        effectiveProfile = existingProfile!;
+        effectiveMenuName = resolved.menuName;
+        matchTarget = resolved.target;
+        const saved = await store.saveFlexWaitlistWithCondition(
+          auth.tenantId,
+          auth.userId,
+          parsedBands.bands,
+          {
+            ...(requireAbsent && { requireAbsent }),
+            requireExisting,
+            ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
+            ...(expectedVersion !== undefined && { expectedVersion }),
+            ...(expectedRevisionToken !== undefined && { expectedRevisionToken }),
+            now: currentTime,
+          },
+        );
+        if (saved.status === 'conflict') {
+          return jsonResponse(
+            c,
+            {
+              error: 'flex_waitlist_conflict',
+              code: 'flex_waitlist_conflict',
+              message: 'ゆる登録の状態が更新または解除されています。最新状態を確認してからもう一度お試しください。',
+            },
+            409,
+          );
+        }
+        savedFlex = saved.flexWaitlist;
+      }
+
+      const openSlots = await findOpenSlotsForFlexWaitlist({
+        store,
+        tenantId: auth.tenantId,
+        userId: auth.userId,
+        bands: savedFlex.bands,
+        ...matchTarget,
+        menus: allMenus,
+        now: currentTime,
+        ...(leadMinutes !== undefined && { leadMinutes }),
+        logError,
+      });
+
+      return jsonResponse(c, {
+        flexWaitlist: serializeFlexWaitlist(savedFlex),
+        profile: serializeProfile(effectiveProfile, effectiveMenuName),
+        openSlots,
+      }, 200);
+    } catch (error) {
+      logSafeError('put_flex_waitlist', auth.tenantId, error);
+      return jsonResponse(c, { error: 'internal_error' }, 500);
+    }
+  });
+
+  // 5c. POST /api/liff/:tenantId/flex-waitlist/extend
+  app.post('/api/liff/:tenantId/flex-waitlist/extend', liffAuth, async (c) => {
+    const auth = requireAuthenticatedContext(c);
+    if (!auth) return jsonResponse(c, { error: 'unauthorized' }, 401);
+
+    try {
+      const currentTime = now();
+      const extended = await getStore().extendFlexWaitlist(
+        auth.tenantId,
+        auth.userId,
+        currentTime,
+      );
+      if (!extended) {
+        return jsonResponse(
+          c,
+          { error: 'not_found', message: '有効なゆる登録が見つかりませんでした。' },
+          404,
+        );
+      }
+      return jsonResponse(c, {
+        flexWaitlist: serializeFlexWaitlist(extended),
+      }, 200);
+    } catch (error) {
+      logSafeError('extend_flex_waitlist', auth.tenantId, error);
+      return jsonResponse(c, { error: 'internal_error' }, 500);
+    }
+  });
+
+  // 5d. DELETE /api/liff/:tenantId/flex-waitlist
+  app.delete('/api/liff/:tenantId/flex-waitlist', liffAuth, async (c) => {
+    const auth = requireAuthenticatedContext(c);
+    if (!auth) return jsonResponse(c, { error: 'unauthorized' }, 401);
+
+    try {
+      const deleted = await getStore().deleteFlexWaitlist(auth.tenantId, auth.userId);
+      return jsonResponse(c, {
+        deleted,
+        status: deleted ? 'deleted' : 'not_found',
+      }, 200);
+    } catch (error) {
+      logSafeError('delete_flex_waitlist', auth.tenantId, error);
       return jsonResponse(c, { error: 'internal_error' }, 500);
     }
   });
