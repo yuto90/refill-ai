@@ -259,6 +259,7 @@ export interface RefillRecipient {
   pushAttempted?: boolean;
   pushAttemptLeaseId?: string;
   permanentFailed?: boolean;
+  preserveClaimOnPermanentFailure?: boolean;
 }
 
 export interface RefillDispatch {

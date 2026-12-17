@@ -4549,4 +4549,363 @@ test('fault injection (Round 13 #2): superseded in-flight 200 transient settleme
   assert.deepEqual(delivered, ['u-r13-200', 'u-r13-400', 'u-r13-fence']);
 });
 
+test('fault injection (Round 14 #1): superseded 200 and accepted 409 settle after 1 record failure + 1 getRefillDispatch failure, and return 503 if still unsettled', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r14-1';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  for (const [id, iso] of [
+    ['slot-r14-200-1', '2026-03-07T02:00:00Z'], ['slot-r14-200-2', '2026-03-07T02:15:00Z'],
+    ['slot-r14-409-1', '2026-03-07T02:00:00Z'], ['slot-r14-409-2', '2026-03-07T02:15:00Z'],
+    ['slot-r14-503-1', '2026-03-07T02:00:00Z'],
+  ]) {
+    await store.createSlot(tenantId, id, { startAt: new Date(iso), durationMinutes: 60, status: 'open', createdAt: clock });
+  }
+  const setupUser = async (uid, band) => {
+    await store.upsertWaitlistProfile(tenantId, uid, { customerName: uid, visitType: 'new', menuId: 'cut' });
+    await store.saveFlexWaitlist(tenantId, uid, [band], clock);
+  };
+  await setupUser('u-r14-200', 'holiday_morning');
+
+  const gate200 = Promise.withResolvers();
+  const resume200 = Promise.withResolvers();
+  const gate409 = Promise.withResolvers();
+  const resume409 = Promise.withResolvers();
+  const gate503 = Promise.withResolvers();
+  const resume503 = Promise.withResolvers();
+  const delivered = [];
+  let attempt409 = 0;
+
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    logError: () => {},
+    push: async (_t, user) => {
+      if (user === 'u-r14-200') {
+        gate200.resolve();
+        await resume200.promise;
+        delivered.push(user);
+        return; // HTTP 200
+      }
+      if (user === 'u-r14-409') {
+        attempt409++;
+        if (attempt409 === 1) {
+          throw new LineMessagingError('http', 500);
+        }
+        gate409.resolve();
+        await resume409.promise;
+        delivered.push('u-r14-409:409');
+        return; // HTTP 409 with X-Line-Accepted-Request-Id resolves normally
+      }
+      if (user === 'u-r14-503') {
+        gate503.resolve();
+        await resume503.promise;
+        delivered.push(user);
+        return; // HTTP 200
+      }
+      delivered.push(user);
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+  const triggerNext = createNextRefillBatchTrigger({ getStore: () => store, now, enqueue: async () => {} });
+  const supersedeWhileInFlight = async (sId, appId) => {
+    await store.submitApplication(tenantId, {
+      applicationId: appId, slotId: sId, userId: `u-other-${appId}`, customerName: '他応募', visitType: 'new', menuId: 'cut',
+    });
+    const rej = await store.rejectApplication(tenantId, { slotId: sId, applicationId: appId });
+    assert.equal(rej.status, 'rejected');
+    await triggerNext({ tenantId, slotId: sId, triggerApplicationId: appId, targetBatchNumber: rej.nextBatchTargetNumber });
+  };
+
+  // Part A: superseded in-flight 200 -> 1 recordRefillPushSucceeded failure + 1 getRefillDispatch failure ->
+  // end-of-loop read sees superseded and settles notifiedUserIds + owned_sent + lastNotifiedJstDate (never escapes 204 unsettled).
+  const disp200Id = refillTaskId({ tenantId, slotId: 'slot-r14-200-1', batchNumber: 1 });
+  const p200 = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-200-1', batchNumber: 1 }),
+  });
+  await gate200.promise;
+  await supersedeWhileInFlight('slot-r14-200-1', 'app-r14-200');
+  const origSuccess = store.recordRefillPushSucceeded.bind(store);
+  const origGetDispatch = store.getRefillDispatch.bind(store);
+  let failSuccess200Once = true;
+  let failGet200Once = true;
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (failSuccess200Once && input.userId === 'u-r14-200') {
+      failSuccess200Once = false;
+      throw new Error('transient recordRefillPushSucceeded failure');
+    }
+    return origSuccess(t, input);
+  };
+  store.getRefillDispatch = async (t, dId) => {
+    if (failGet200Once && dId === disp200Id) {
+      failGet200Once = false;
+      throw new Error('transient getRefillDispatch failure');
+    }
+    return origGetDispatch(t, dId);
+  };
+  resume200.resolve();
+  assert.equal((await p200).status, 204);
+  const d200 = await origGetDispatch(tenantId, disp200Id);
+  assert.deepEqual(d200.notifiedUserIds, ['u-r14-200']);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r14-200', jstDate: '2026-03-07', dispatchId: disp200Id, slotId: 'slot-r14-200-1', retryKey: d200.recipients[0].retryKey,
+    }),
+    'owned_sent',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r14-200', clock)).lastNotifiedJstDate, '2026-03-07');
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-200-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r14-200']);
+
+  // Part B: superseded in-flight accepted 409 -> 1 recordRefillPushSucceeded failure + 1 getRefillDispatch failure -> settles completely!
+  await store.deleteFlexWaitlist(tenantId, 'u-r14-200');
+  await setupUser('u-r14-409', 'holiday_morning');
+  const disp409Id = refillTaskId({ tenantId, slotId: 'slot-r14-409-1', batchNumber: 1 });
+  store.recordRefillPushSucceeded = origSuccess;
+  store.getRefillDispatch = origGetDispatch;
+  // Attempt 1 gets LINE 500 -> HTTP 503 (pushAttempted=true)
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-409-1', batchNumber: 1 }),
+  })).status, 503);
+  // Attempt 2 gets superseded while waiting on LINE 409
+  const p409 = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-409-1', batchNumber: 1 }),
+  });
+  await gate409.promise;
+  await supersedeWhileInFlight('slot-r14-409-1', 'app-r14-409');
+  let failSuccess409Once = true;
+  let failGet409Once = true;
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (failSuccess409Once && input.userId === 'u-r14-409') {
+      failSuccess409Once = false;
+      throw new Error('transient recordRefillPushSucceeded failure on 409');
+    }
+    return origSuccess(t, input);
+  };
+  store.getRefillDispatch = async (t, dId) => {
+    if (failGet409Once && dId === disp409Id) {
+      failGet409Once = false;
+      throw new Error('transient getRefillDispatch failure on 409');
+    }
+    return origGetDispatch(t, dId);
+  };
+  resume409.resolve();
+  assert.equal((await p409).status, 204);
+  const d409 = await origGetDispatch(tenantId, disp409Id);
+  assert.deepEqual(d409.notifiedUserIds, ['u-r14-409']);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r14-409', jstDate: '2026-03-07', dispatchId: disp409Id, slotId: 'slot-r14-409-1', retryKey: d409.recipients[0].retryKey,
+    }),
+    'owned_sent',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r14-409', clock)).lastNotifiedJstDate, '2026-03-07');
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-409-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r14-200', 'u-r14-409:409']);
+
+  // Part C: persistent failure on ALL settlement writes after superseded 200 -> MUST return 503 (never 204 while unsettled)!
+  await store.deleteFlexWaitlist(tenantId, 'u-r14-409');
+  await setupUser('u-r14-503', 'holiday_morning');
+  const origUpdateDispatch = store.updateRefillDispatch.bind(store);
+  const origConfirmDaily = store.confirmFlexDailyNotificationSent.bind(store);
+  store.recordRefillPushSucceeded = origSuccess;
+  store.getRefillDispatch = origGetDispatch;
+  const p503 = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-503-1', batchNumber: 1 }),
+  });
+  await gate503.promise;
+  await supersedeWhileInFlight('slot-r14-503-1', 'app-r14-503');
+  store.recordRefillPushSucceeded = async () => { throw new Error('persistent outage'); };
+  store.updateRefillDispatch = async (t, dId, lu, u) => {
+    if ('userId' in u && u.userId === 'u-r14-503') throw new Error('persistent outage');
+    return origUpdateDispatch(t, dId, lu, u);
+  };
+  store.confirmFlexDailyNotificationSent = async () => { throw new Error('persistent outage'); };
+  resume503.resolve();
+  assert.equal((await p503).status, 503);
+  store.recordRefillPushSucceeded = origSuccess;
+  store.updateRefillDispatch = origUpdateDispatch;
+  store.confirmFlexDailyNotificationSent = origConfirmDaily;
+});
+
+test('fault injection (Round 14 #2): initial LINE 400 permanentFailed followed by supersede releases daily claim, while ambiguous retry 4xx preserves it', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const rawStore = store.store;
+  const tenantId = 'salon-r14-2';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  for (const [id, iso] of [
+    ['slot-r14-p400-1', '2026-03-07T02:00:00Z'], ['slot-r14-p400-2', '2026-03-07T02:15:00Z'],
+    ['slot-r14-redel-1', '2026-03-07T02:00:00Z'], ['slot-r14-redel-2', '2026-03-07T02:15:00Z'],
+    ['slot-r14-ambig-1', '2026-03-07T02:00:00Z'], ['slot-r14-ambig-2', '2026-03-07T02:15:00Z'],
+  ]) {
+    await store.createSlot(tenantId, id, { startAt: new Date(iso), durationMinutes: 60, status: 'open', createdAt: clock });
+  }
+  const setupUser = async (uid) => {
+    await store.upsertWaitlistProfile(tenantId, uid, { customerName: uid, visitType: 'new', menuId: 'cut' });
+    await store.saveFlexWaitlist(tenantId, uid, ['holiday_morning'], clock);
+  };
+  await setupUser('u-r14-p400');
+
+  const delivered = [];
+  let p400First = true;
+  let ambigCalls = 0;
+
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    logError: () => {},
+    push: async (_t, user) => {
+      if (user === 'u-r14-p400' && p400First) {
+        p400First = false;
+        throw new LineMessagingError('http', 400);
+      }
+      if (user === 'u-r14-ambig') {
+        ambigCalls++;
+        throw new LineMessagingError('http', ambigCalls === 1 ? 500 : 400);
+      }
+      delivered.push(user);
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // Part A: LINE 400 -> recordRefillPushPermanentFailure & releaseFlexDailyNotificationClaim fail ->
+  // markPermanentFailedUserId commits permanentFailed=true -> supersede runs immediately ->
+  // claim is released and another slot on the same JST day notifies u-r14-p400!
+  const origPerm = store.recordRefillPushPermanentFailure.bind(store);
+  const origRel = store.releaseFlexDailyNotificationClaim.bind(store);
+  const origUpdate = store.updateRefillDispatch.bind(store);
+  let outageA = true;
+  store.recordRefillPushPermanentFailure = async (t, input) => {
+    if (outageA && input.userId === 'u-r14-p400') throw new Error('transient perm fail error');
+    return origPerm(t, input);
+  };
+  store.releaseFlexDailyNotificationClaim = async (t, input) => {
+    if (outageA && input.userId === 'u-r14-p400') throw new Error('transient release error');
+    return origRel(t, input);
+  };
+  store.updateRefillDispatch = async (t, dId, lu, update) => {
+    const res = await origUpdate(t, dId, lu, update);
+    if ('markPermanentFailedUserId' in update && update.markPermanentFailedUserId === 'u-r14-p400') {
+      // Immediately supersede right after permanentFailed=true is recorded!
+      await store.supersedeInProgressRefillDispatches(tenantId, 'slot-r14-p400-1', { beforeBatchNumber: 2 });
+    }
+    return res;
+  };
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-p400-1', batchNumber: 1 }),
+  })).status, 503);
+  outageA = false;
+  store.recordRefillPushPermanentFailure = origPerm;
+  store.releaseFlexDailyNotificationClaim = origRel;
+  store.updateRefillDispatch = origUpdate;
+
+  // Redelivery returns 204 and daily claim is gone -> same-day slot-r14-p400-2 notifies u-r14-p400!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-p400-1', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r14-p400', '2026-03-07'), false);
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-p400-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r14-p400']);
+
+  // Part B: Even if a superseded dispatch already has userId in failedUserIds AND an owned_pending daily doc still exists,
+  // redelivery does NOT skip failedUserIds: returns 503 on reconcile error, then releases on retry and frees same-day slot!
+  await store.deleteFlexWaitlist(tenantId, 'u-r14-p400');
+  await setupUser('u-r14-redel');
+  const redelDispatchId = refillTaskId({ tenantId, slotId: 'slot-r14-redel-1', batchNumber: 1 });
+  const redelRetryKey = '22222222-2222-4222-8222-222222222222';
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r14-redel',
+      jstDate: '2026-03-07',
+      dispatchId: redelDispatchId,
+      slotId: 'slot-r14-redel-1',
+      retryKey: redelRetryKey,
+    }),
+    'claimed',
+  );
+  await rawStore.create(`tenants/${tenantId}/refillDispatches/${redelDispatchId}`, {
+    slotId: 'slot-r14-redel-1',
+    batchNumber: 1,
+    source: 'flex',
+    band: 'holiday_morning',
+    recipients: [{
+      userId: 'u-r14-redel',
+      menuId: 'cut',
+      menuName: 'カット',
+      source: 'flex',
+      band: 'holiday_morning',
+      claimedJstDate: '2026-03-07',
+      retryKey: redelRetryKey,
+      pushAttempted: true,
+      permanentFailed: true,
+    }],
+    notifiedUserIds: [],
+    failedUserIds: ['u-r14-redel'],
+    leaseUntil: clock,
+    dispatchedAt: clock,
+    superseded: true,
+  });
+  const origReconcile = store.reconcileSupersededPermanentFailure.bind(store);
+  let failReconcileOnce = true;
+  store.reconcileSupersededPermanentFailure = async (t, input) => {
+    if (failReconcileOnce && input.userId === 'u-r14-redel') {
+      failReconcileOnce = false;
+      throw new Error('transient reconcile error');
+    }
+    return origReconcile(t, input);
+  };
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-redel-1', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r14-redel', '2026-03-07'), true);
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-redel-1', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r14-redel', '2026-03-07'), false);
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-redel-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r14-p400', 'u-r14-redel']);
+  store.reconcileSupersededPermanentFailure = origReconcile;
+
+  // Part C: Negative safety — ambiguous LINE 500 -> retry LINE 400 sets preserveClaimOnPermanentFailure=true ->
+  // supersede + redelivery MUST NOT release the daily claim, blocking another same-day slot from double-notifying!
+  await store.deleteFlexWaitlist(tenantId, 'u-r14-redel');
+  await setupUser('u-r14-ambig');
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-ambig-1', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-ambig-1', batchNumber: 1 }),
+  })).status, 204);
+  // Even if the dispatch is marked superseded and redelivered, preserveClaimOnPermanentFailure protects the daily claim!
+  const ambigDispatchId = refillTaskId({ tenantId, slotId: 'slot-r14-ambig-1', batchNumber: 1 });
+  const ambigBefore = await store.getRefillDispatch(tenantId, ambigDispatchId);
+  assert.equal(ambigBefore.recipients[0].preserveClaimOnPermanentFailure, true);
+  await rawStore.runTransaction(async (tx) => {
+    tx.update(`tenants/${tenantId}/refillDispatches/${ambigDispatchId}`, { superseded: true });
+  });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-ambig-1', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r14-ambig', '2026-03-07'), true);
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r14-ambig-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r14-p400', 'u-r14-redel']);
+});
+
 
