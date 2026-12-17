@@ -974,13 +974,11 @@ export function createWaitlistRefill({
     const unsettledPushSuccesses: { userId: string; flexDaily?: { jstDate: string; retryKey: string } }[] = [];
     let totalEffectiveRecipients = dispatch.recipients.length;
     let partialEscalationEnqueued = dispatch.escalationEnqueued === true;
-    let partialEscalationTried = false;
 
     const tryPreSchedulePartialEscalation = async (): Promise<void> => {
-      if (!enqueueEscalation || partialEscalationEnqueued || partialEscalationTried || dispatch.superseded === true) {
+      if (!enqueueEscalation || partialEscalationEnqueued || dispatch.superseded === true) {
         return;
       }
-      partialEscalationTried = true;
       const result = await reserveAndEnqueuePartialEscalation(dispatch.leaseUntil, dispatch.leaseId);
       if (result === 'enqueued' || result === 'already_enqueued') {
         partialEscalationEnqueued = true;
@@ -1987,7 +1985,6 @@ export function createWaitlistRefill({
         enqueueEscalation
         && didDispatchOpenSlot
         && !partialEscalationEnqueued
-        && !partialEscalationTried
         && latestAfterFailure
         && latestAfterFailure.superseded !== true
         && !latestAfterFailure.dispatchedAt

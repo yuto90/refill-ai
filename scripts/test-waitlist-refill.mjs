@@ -6839,6 +6839,183 @@ test('Round 23 leaseId fence: single slow 26s push (200 or 500) reserves escalat
   assert.equal(afterStale.escalationPending, undefined);
 });
 
+test('Round 24: transient UNAVAILABLE on early in-loop escalation retries before 503 (flex A/B/C limit=2, attempts 1-2 429, attempt 3 A=200+UNAVAILABLE & B=9s 500 -> escalates to C at T=30m)', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r24';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r24', {
+    startAt: new Date('2026-03-07T02:30:00Z'), // 11:30 JST (holiday_morning)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  for (const [uid, name, offset] of [
+    ['u-r24-a', 'ゆるA', 1],
+    ['u-r24-b', 'ゆるB', 2],
+    ['u-r24-c', 'ゆるC', 3],
+  ]) {
+    await store.upsertWaitlistProfile(tenantId, uid, { customerName: name, visitType: 'new', menuId: 'cut' });
+    await store.saveFlexWaitlist(tenantId, uid, ['holiday_morning'], new Date(clock.getTime() + offset));
+  }
+
+  let attemptNo = 0;
+  let failEscalationOnce = true;
+  const escalationAttempts = [];
+  const escalations = [];
+  const enqueuedNotify = [];
+  const pushCalls = [];
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R24: 'test-token' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      pushCalls.push({ to: body.to, retryKey: init.headers['X-Line-Retry-Key'], attemptNo });
+      if (attemptNo <= 2 && (body.to === 'u-r24-a' || body.to === 'u-r24-b')) {
+        return new Response('{"message":"rate limit"}', { status: 429 });
+      }
+      if (attemptNo === 3 && body.to === 'u-r24-b') {
+        clock = new Date(clock.getTime() + 9_000);
+        return new Response('{"message":"internal error"}', { status: 500 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 2,
+    escalationDelayMinutes: 30,
+    logError: () => {},
+    enqueueEscalation: async (task) => {
+      escalationAttempts.push(task);
+      if (failEscalationOnce) {
+        failEscalationOnce = false;
+        const err = new Error('14 UNAVAILABLE: Cloud Tasks transient outage');
+        err.code = 14;
+        throw err;
+      }
+      escalations.push(task);
+    },
+    push: lineClient.pushMessage,
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore: () => store,
+    now,
+    escalationDelayMinutes: 30,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+  });
+  const notifyApp = createRefillNotifyHandler(queue, notify);
+  const escalateApp = createRefillEscalationHandler(queue, escalate);
+
+  // Attempt 1 & 2: A and B both hit 429 -> 503, pushAttempted cleared, 0 escalations attempted
+  attemptNo = 1;
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r24', batchNumber: 1 }),
+  })).status, 503);
+  clock = new Date(clock.getTime() + 5_000);
+  attemptNo = 2;
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r24', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(escalationAttempts.length, 0);
+  assert.equal(escalations.length, 0);
+
+  // Attempt 3 (final Cloud Tasks attempt): A=200 (early Cloud Tasks create fails UNAVAILABLE once), B=9s 500 ->
+  // retry inside same attempt succeeds, clearing escalationPending and recording escalationEnqueued=true!
+  clock = new Date(clock.getTime() + 5_000);
+  const tAttempt3 = clock.getTime();
+  attemptNo = 3;
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r24', batchNumber: 1 }),
+  })).status, 503);
+
+  assert.equal(escalationAttempts.length, 2, 'Must retry escalation after initial UNAVAILABLE failure');
+  assert.equal(escalations.length, 1, 'Exactly 1 escalation task must be registered after recovery');
+  assert.equal(escalations[0].scheduleTime.getTime(), tAttempt3 + 30 * 60_000);
+
+  const batch1Id = refillTaskId({ tenantId, slotId: 'slot-r24', batchNumber: 1 });
+  const d1 = await store.getRefillDispatch(tenantId, batch1Id);
+  assert.deepEqual(d1.notifiedUserIds, ['u-r24-a']);
+  assert.equal(d1.dispatchedAt, undefined);
+  assert.equal(d1.escalationPending, false);
+  assert.equal(d1.escalationEnqueued, true);
+  assert.equal(d1.escalationScheduleAt?.getTime(), tAttempt3 + 30 * 60_000);
+
+  // At T+30m (open slot, 0 apps): scheduled escalation supersedes Batch 1 and launches Batch 2 for C!
+  clock = new Date(tAttempt3 + 30 * 60_000);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r24', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(enqueuedNotify, [{ tenantId, slotId: 'slot-r24', batchNumber: 2 }]);
+
+  // Execute Batch 2 -> notifies C without duplicating A or B, while preserving B's owned_pending claim!
+  attemptNo = 4;
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r24-c').length, 1);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r24-a' && c.attemptNo >= 3).length, 1);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r24-b' && c.attemptNo >= 3).length, 1);
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r24-c', clock)).lastNotifiedJstDate, '2026-03-07');
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r24-b', clock)).lastNotifiedJstDate, undefined);
+
+  // Also verify batch-tail retry specifically when B hits 429 (cleared, no in-loop escalation retry on B) after A=200 + UNAVAILABLE!
+  clock = new Date('2026-03-08T00:00:00Z');
+  const tTail = clock.getTime();
+  await store.createSlot(tenantId, 'slot-r24-tail', {
+    startAt: new Date('2026-03-08T05:00:00Z'), // 14:00 JST (holiday_afternoon)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  for (const [uid, name, offset] of [
+    ['u-r24-ta', 'ゆるTA', 1],
+    ['u-r24-tb', 'ゆるTB', 2],
+  ]) {
+    await store.upsertWaitlistProfile(tenantId, uid, { customerName: name, visitType: 'new', menuId: 'cut' });
+    await store.saveFlexWaitlist(tenantId, uid, ['holiday_afternoon'], new Date(tTail + offset));
+  }
+  const tailEscalations = [];
+  let tailFailOnce = true;
+  const tailClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R24: 'test-token' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.to === 'u-r24-tb') {
+        return new Response('{"message":"rate limit"}', { status: 429 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+  const tailNotifyApp = createRefillNotifyHandler(queue, createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 2,
+    escalationDelayMinutes: 30,
+    logError: () => {},
+    enqueueEscalation: async (task) => {
+      if (tailFailOnce) {
+        tailFailOnce = false;
+        throw new Error('14 UNAVAILABLE');
+      }
+      tailEscalations.push(task);
+    },
+    push: tailClient.pushMessage,
+  }));
+  assert.equal((await tailNotifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r24-tail', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(tailEscalations.length, 1, 'Batch tail before 503 must retry escalation after early UNAVAILABLE');
+  const dTail = await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-r24-tail', batchNumber: 1 }));
+  assert.equal(dTail.escalationPending, false);
+  assert.equal(dTail.escalationEnqueued, true);
+});
+
+
 
 
 
