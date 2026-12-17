@@ -2239,3 +2239,390 @@ test('Stale GET /me cannot resurrect deleted flexWaitlist, tab round-trip preser
   assert.ok(afterSoftFailProfileNodes.some((n) => n.classList?.contains('banner-success')));
   assert.equal(afterSoftFailProfileNodes.some((n) => n.dataset?.openSlotId === 'slot-90m-ok'), false);
 });
+
+test('Async concurrency guards: /me completion never unlocks subsequent PUT, delayed PUT never resurrects DELETEd flex, and profile save while switching to manage re-renders new openSlots', async (t) => {
+  function createFakeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const dataset = {};
+    const classSet = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      children: [],
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      readOnly: false,
+      required: false,
+      dataset,
+      classList: {
+        toggle(name, force) {
+          if (force) classSet.add(name);
+          else classSet.delete(name);
+        },
+        contains(name) {
+          return classSet.has(name);
+        },
+      },
+      get className() {
+        return [...classSet].join(' ');
+      },
+      set className(val) {
+        classSet.clear();
+        for (const token of String(val || '').split(/\s+/).filter(Boolean)) {
+          classSet.add(token);
+        }
+      },
+      get firstChild() {
+        return this.children[0] ?? null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        return child;
+      },
+      setAttribute(name, val) {
+        attrs.set(name, String(val));
+        if (name.startsWith('data-')) {
+          const camel = name
+            .slice(5)
+            .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          dataset[camel] = String(val);
+        }
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      addEventListener(event, fn) {
+        listeners.set(event, fn);
+      },
+      _attrs: attrs,
+      _listeners: listeners,
+    };
+  }
+
+  function collectNodes(rootNode) {
+    const out = [];
+    const visit = (n) => {
+      if (!n) return;
+      out.push(n);
+      if (Array.isArray(n.children)) {
+        for (const child of n.children) visit(child);
+      }
+    };
+    visit(rootNode);
+    return out;
+  }
+
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => createFakeNode(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text), children: [] }),
+  };
+  t.after(() => {
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+  });
+
+  const activeFlex = {
+    bands: ['holiday_morning'],
+    bandLabels: ['土日祝 午前'],
+    expiresAtDate: '2027-02-15',
+    expiresAtLabel: '2/15',
+  };
+
+  // 1) Prior PUT #1's follow-up GET /me completing must NEVER unlock subsequent in-flight PUT #2 (preventing 3rd submit)
+  let seqMeCount = 0;
+  let resolvePut1Me = null;
+  let seqPutCount = 0;
+  let resolvePut2 = null;
+  const seqRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: seqRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      get(path) {
+        if (path === '/config') {
+          return Promise.resolve({ tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] });
+        }
+        if (path === '/me') {
+          seqMeCount += 1;
+          if (seqMeCount === 1) {
+            return Promise.resolve({
+              userId: 'U_SEQ_1',
+              isStaff: false,
+              profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+              waitlists: [],
+              flexWaitlist: activeFlex,
+              flexOpenSlots: [],
+            });
+          }
+          if (seqMeCount === 2) {
+            // Delayed /me triggered by PUT #1
+            return new Promise((resolve) => {
+              resolvePut1Me = resolve;
+            });
+          }
+          return Promise.resolve({
+            userId: 'U_SEQ_1',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: activeFlex,
+            flexOpenSlots: [],
+          });
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      put(path) {
+        if (path === '/flex-waitlist') {
+          seqPutCount += 1;
+          if (seqPutCount === 1) {
+            return Promise.resolve({ flexWaitlist: activeFlex, openSlots: [] });
+          }
+          // PUT #2 stays in-flight
+          return new Promise((resolve) => {
+            resolvePut2 = resolve;
+          });
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Submit PUT #1 -> succeeds immediately, starts slow GET /me #2
+  collectNodes(seqRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(seqPutCount, 1);
+  assert.equal(seqMeCount, 2);
+  assert.ok(resolvePut1Me);
+
+  // Immediately submit PUT #2 while PUT #1's GET /me #2 is still pending
+  const put2Nodes = collectNodes(seqRoot);
+  const put2Form = put2Nodes.find((n) => n.tagName === 'FORM');
+  const put2SubmitBtn = put2Nodes.find((n) => n.tagName === 'BUTTON' && n.textContent === 'この内容で待つ');
+  const put2BandBtns = put2Nodes.filter((n) => Boolean(n.dataset?.band));
+  put2Form._listeners.get('submit')({ preventDefault() {} });
+  assert.equal(seqPutCount, 2);
+  assert.equal(put2SubmitBtn.disabled, true);
+
+  // Now PUT #1's follow-up GET /me #2 resolves while PUT #2 is STILL in-flight!
+  resolvePut1Me({
+    userId: 'U_SEQ_1',
+    isStaff: false,
+    profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+    waitlists: [],
+    flexWaitlist: activeFlex,
+    flexOpenSlots: [],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // PUT #2 MUST still be locked, and a 3rd submit must be blocked!
+  assert.equal(put2SubmitBtn.disabled, true, 'PUT #1 /me completion must not unlock PUT #2 submit button');
+  for (const btn of put2BandBtns) {
+    assert.equal(btn.disabled, true, 'PUT #1 /me completion must not unlock PUT #2 band toggles');
+  }
+  put2Form._listeners.get('submit')({ preventDefault() {} });
+  assert.equal(seqPutCount, 2, '3rd PUT must be blocked while PUT #2 is in-flight');
+
+  // Resolve PUT #2 cleanly
+  resolvePut2({ flexWaitlist: activeFlex, openSlots: [] });
+  await new Promise((r) => setTimeout(r, 10));
+  const afterPut2SubmitBtn = collectNodes(seqRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === 'この内容で待つ');
+  assert.equal(afterPut2SubmitBtn.disabled, false);
+
+  // 2) Delayed PUT response arriving AFTER DELETE succeeds must NOT resurrect deleted flexWaitlist
+  let resolveDelayedPut = null;
+  let serverDeleted = false;
+  const delRaceRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: delRaceRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return { tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] };
+        }
+        if (path === '/me') {
+          return {
+            userId: 'U_DELRACE_1',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: serverDeleted ? null : activeFlex,
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      put(path) {
+        if (path === '/flex-waitlist') {
+          return new Promise((resolve) => {
+            resolveDelayedPut = resolve;
+          });
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+      async delete(path) {
+        if (path === '/flex-waitlist') {
+          serverDeleted = true;
+          return { deleted: true, status: 'deleted' };
+        }
+        throw new Error(`Unexpected DELETE ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Start slow PUT #1
+  collectNodes(delRaceRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  assert.ok(resolveDelayedPut);
+
+  // User switches to manage tab and deletes flexWaitlist BEFORE slow PUT #1 resolves
+  collectNodes(delRaceRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  collectNodes(delRaceRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '解除')._listeners.get('click')({});
+  collectNodes(delRaceRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '解除を確定')._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(collectNodes(delRaceRoot).some((n) => n.dataset?.flexWaitlistCard === 'true'), false);
+
+  // Now the delayed PUT #1 finally resolves with activeFlex -> MUST be discarded!
+  resolveDelayedPut({
+    flexWaitlist: activeFlex,
+    openSlots: [{
+      slotId: 'slot-ghost',
+      startAt: '2026-12-19T01:00:00.000Z',
+      endAt: '2026-12-19T02:00:00.000Z',
+      durationMinutes: 60,
+      timeRange: '12/19 10:00〜11:00',
+    }],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    collectNodes(delRaceRoot).some((n) => n.dataset?.flexWaitlistCard === 'true'),
+    false,
+    'Delayed PUT arriving after DELETE must not resurrect deleted flex waitlist card',
+  );
+  assert.equal(
+    collectNodes(delRaceRoot).some((n) => n.dataset?.openSlotId === 'slot-ghost'),
+    false,
+    'Delayed PUT arriving after DELETE must not resurrect flex openSlots',
+  );
+
+  // 3) Profile save initiated on register tab completes AFTER user switched to manage tab -> manage tab re-renders new menu openSlots
+  const slot30m = {
+    slotId: 'slot-30m-stale',
+    startAt: '2026-12-19T01:00:00.000Z',
+    endAt: '2026-12-19T01:30:00.000Z',
+    durationMinutes: 30,
+    timeRange: '12/19 10:00〜10:30',
+  };
+  const slot90m = {
+    slotId: 'slot-90m-fresh',
+    startAt: '2026-12-19T02:00:00.000Z',
+    endAt: '2026-12-19T03:30:00.000Z',
+    durationMinutes: 90,
+    timeRange: '12/19 11:00〜12:30',
+  };
+  let profMenuId = 'cut30';
+  let resolveSlowProfilePut = null;
+  const profTabRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: profTabRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return {
+            tenantId: 'demo-salon',
+            hasMenus: true,
+            menus: [
+              { id: 'cut30', name: '前髪カット', durationMinutes: 30 },
+              { id: 'perm90', name: 'パーマ', durationMinutes: 90 },
+            ],
+          };
+        }
+        if (path === '/me') {
+          return {
+            userId: 'U_PROFTAB_1',
+            isStaff: false,
+            profile: {
+              customerName: '山田花子',
+              visitType: 'returning',
+              menuId: profMenuId,
+              menuName: profMenuId === 'perm90' ? 'パーマ' : '前髪カット',
+            },
+            waitlists: [],
+            flexWaitlist: activeFlex,
+            flexOpenSlots: profMenuId === 'perm90' ? [slot90m] : [slot30m],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      put(path, body) {
+        if (path === '/profile') {
+          return new Promise((resolve) => {
+            resolveSlowProfilePut = () => {
+              profMenuId = body.menuId;
+              resolve({
+                profile: {
+                  ...body,
+                  menuName: body.menuId === 'perm90' ? 'パーマ' : '前髪カット',
+                },
+              });
+            };
+          });
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Start editing profile on register tab, pick perm90, submit slow PUT /profile
+  collectNodes(profTabRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '変更')._listeners.get('click')({});
+  collectNodes(profTabRoot).find((n) => n.dataset?.menuId === 'perm90')._listeners.get('click')({});
+  collectNodes(profTabRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  assert.ok(resolveSlowProfilePut);
+
+  // Switch to manage tab BEFORE PUT /profile completes (initially fetches old 30m slot)
+  collectNodes(profTabRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(collectNodes(profTabRoot).some((n) => n.dataset?.openSlotId === 'slot-30m-stale'));
+
+  // Now slow PUT /profile completes while user is on manage tab -> manage tab must re-fetch /me and render fresh 90m slot!
+  resolveSlowProfilePut();
+  await new Promise((r) => setTimeout(r, 20));
+  const afterCrossTabProfNodes = collectNodes(profTabRoot);
+  assert.equal(
+    afterCrossTabProfNodes.some((n) => n.dataset?.openSlotId === 'slot-30m-stale'),
+    false,
+    'Old 30m open slot must disappear on manage tab once cross-tab profile save finishes',
+  );
+  assert.ok(
+    afterCrossTabProfNodes.some((n) => n.dataset?.openSlotId === 'slot-90m-fresh'),
+    'New 90m open slot must render on manage tab once cross-tab profile save finishes',
+  );
+});

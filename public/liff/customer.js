@@ -639,7 +639,10 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
   let manageRefreshToken = 0;
   let stateVersion = 0;
   let latestMeSeq = 0;
-  let isFlexSubmitting = false;
+  let flexSubmitSeq = 0;
+  let activeFlexSubmitSeq = 0;
+  let latestFlexMutationSeq = 0;
+  let latestProfileMutationSeq = 0;
   let activeFlexControls = null;
 
   const replaceUrl = (query) => {
@@ -653,18 +656,43 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
     manageRefreshToken += 1;
   };
 
+  const beginFlexMutation = () => {
+    markMutationStart();
+    latestFlexMutationSeq += 1;
+    return latestFlexMutationSeq;
+  };
+
+  const beginProfileMutation = () => {
+    markMutationStart();
+    latestProfileMutationSeq += 1;
+    return latestProfileMutationSeq;
+  };
+
+  const isFlexSubmitLocked = () => activeFlexSubmitSeq !== 0;
+
   const registerFlexControls = (controls) => {
     activeFlexControls = controls;
     if (controls) {
-      controls.setDisabled(isFlexSubmitting);
+      controls.setDisabled(isFlexSubmitLocked());
       controls.syncSubmitState();
     }
   };
 
-  const setFlexSubmitting = (next) => {
-    isFlexSubmitting = Boolean(next);
+  const beginFlexSubmit = () => {
+    const seq = ++flexSubmitSeq;
+    activeFlexSubmitSeq = seq;
     if (activeFlexControls) {
-      activeFlexControls.setDisabled(isFlexSubmitting);
+      activeFlexControls.setDisabled(true);
+      activeFlexControls.syncSubmitState();
+    }
+    return seq;
+  };
+
+  const endFlexSubmit = (seq) => {
+    if (activeFlexSubmitSeq !== seq) return;
+    activeFlexSubmitSeq = 0;
+    if (activeFlexControls) {
+      activeFlexControls.setDisabled(false);
       activeFlexControls.syncSubmitState();
     }
   };
@@ -689,6 +717,14 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
     } catch {
       return false;
     }
+  };
+
+  const scheduleSoftRefreshAndRender = () => {
+    void trySoftRefreshMe().then((refreshed) => {
+      if (refreshed) {
+        render();
+      }
+    });
   };
 
   const openManageTab = () => {
@@ -789,10 +825,13 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
         editingProfile,
         recentRegistration,
         recentFlexRegistration,
-        getFlexSubmitting: () => isFlexSubmitting,
-        setFlexSubmitting,
+        getFlexSubmitting: isFlexSubmitLocked,
+        beginFlexSubmit,
+        endFlexSubmit,
         registerFlexControls,
         markMutationStart,
+        beginFlexMutation,
+        beginProfileMutation,
         setRegisterMode: (nextMode) => {
           registerMode = nextMode === 'flex' ? 'flex' : 'date';
           bannerState = null;
@@ -815,7 +854,10 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
           recentFlexRegistration = null;
           render();
         },
-        onProfileSaved: async (saved, { showBannerMessage = null, refreshAfter = false } = {}) => {
+        onProfileSaved: (saved, { showBannerMessage = null, refreshAfter = false, profileMutationSeq = null } = {}) => {
+          if (profileMutationSeq !== null && profileMutationSeq !== latestProfileMutationSeq) {
+            return;
+          }
           stateVersion += 1;
           currentProfile = saved;
           editingProfile = false;
@@ -824,16 +866,15 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
           recentFlexRegistration = null;
           if (showBannerMessage) {
             bannerState = { type: 'success', message: showBannerMessage };
+          }
+          if (showBannerMessage || currentTab === 'manage') {
             render();
           }
           if (refreshAfter) {
-            const refreshed = await trySoftRefreshMe();
-            if (refreshed && currentTab === 'register') {
-              render();
-            }
+            scheduleSoftRefreshAndRender();
           }
         },
-        onWaitlistRegistered: async (targetDate, registeredOpenSlots, createdWaitlist = null) => {
+        onWaitlistRegistered: (targetDate, registeredOpenSlots, createdWaitlist = null) => {
           stateVersion += 1;
           const normalizedOpenSlots = normalizeOpenSlots(registeredOpenSlots);
           if (createdWaitlist && typeof createdWaitlist.id === 'string') {
@@ -854,15 +895,15 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
             message: `${formatDateJa(targetDate)} のキャンセル待ちを登録しました。空きが出たら LINE でお知らせします。`,
           };
           render();
-          const refreshed = await trySoftRefreshMe();
-          if (refreshed && currentTab === 'register') {
-            render();
-          }
+          scheduleSoftRefreshAndRender();
         },
-        onFlexWaitlistSaved: async (savedFlex, savedOpenSlots, savedProfile = null) => {
+        onFlexWaitlistSaved: (savedFlex, savedOpenSlots, savedProfile = null, mutationSeq = null) => {
+          if (mutationSeq !== null && mutationSeq !== latestFlexMutationSeq) {
+            return;
+          }
           stateVersion += 1;
-          isFlexSubmitting = false;
           if (savedProfile) {
+            latestProfileMutationSeq += 1;
             currentProfile = savedProfile;
             editingProfile = false;
           }
@@ -885,10 +926,7 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
               : 'ゆる登録を保存しました。空きが出たら LINE でお知らせします。',
           };
           render();
-          const refreshed = await trySoftRefreshMe();
-          if (refreshed && currentTab === 'register') {
-            render();
-          }
+          scheduleSoftRefreshAndRender();
         },
         onOpenManage: openManageTab,
       });
@@ -904,6 +942,8 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
         currentFlexOpenSlots,
         editingProfile,
         markMutationStart,
+        beginFlexMutation,
+        beginProfileMutation,
         setEditingProfile: (val) => {
           editingProfile = val;
           render();
@@ -912,7 +952,10 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
           bannerState = next;
           render();
         },
-        onProfileSaved: async (saved) => {
+        onProfileSaved: (saved, profileMutationSeq = null) => {
+          if (profileMutationSeq !== null && profileMutationSeq !== latestProfileMutationSeq) {
+            return;
+          }
           stateVersion += 1;
           currentProfile = saved;
           editingProfile = false;
@@ -921,24 +964,21 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
           recentFlexRegistration = null;
           bannerState = { type: 'success', message: 'プロフィールを更新しました。' };
           render();
-          const refreshed = await trySoftRefreshMe();
-          if (refreshed && currentTab === 'manage') {
-            render();
-          }
+          scheduleSoftRefreshAndRender();
         },
-        onWaitlistCancelled: async (cancelledId) => {
+        onWaitlistCancelled: (cancelledId) => {
           stateVersion += 1;
           if (cancelledId) {
             currentWaitlists = currentWaitlists.filter((w) => w.id !== cancelledId);
           }
           bannerState = { type: 'success', message: 'キャンセル待ちを解除しました。' };
           render();
-          const refreshed = await trySoftRefreshMe();
-          if (refreshed && currentTab === 'manage') {
-            render();
-          }
+          scheduleSoftRefreshAndRender();
         },
-        onFlexWaitlistExtended: async (extendedFlex) => {
+        onFlexWaitlistExtended: (extendedFlex, mutationSeq = null) => {
+          if (mutationSeq !== null && mutationSeq !== latestFlexMutationSeq) {
+            return;
+          }
           stateVersion += 1;
           if (extendedFlex) {
             currentFlexWaitlist = extendedFlex;
@@ -949,21 +989,18 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
             message: `ゆる登録の有効期限を ${expiryLabel} まで延長しました。`,
           };
           render();
-          const refreshed = await trySoftRefreshMe();
-          if (refreshed && currentTab === 'manage') {
-            render();
-          }
+          scheduleSoftRefreshAndRender();
         },
-        onFlexWaitlistDeleted: async () => {
+        onFlexWaitlistDeleted: (mutationSeq = null) => {
+          if (mutationSeq !== null && mutationSeq !== latestFlexMutationSeq) {
+            return;
+          }
           stateVersion += 1;
           currentFlexWaitlist = null;
           currentFlexOpenSlots = [];
           bannerState = { type: 'success', message: 'ゆる登録を解除しました。' };
           render();
-          const refreshed = await trySoftRefreshMe();
-          if (refreshed && currentTab === 'manage') {
-            render();
-          }
+          scheduleSoftRefreshAndRender();
         },
         onEditFlexBands: () => {
           manageRefreshToken += 1;
@@ -1045,9 +1082,12 @@ function renderRegisterTab(main, opts) {
     recentRegistration,
     recentFlexRegistration,
     getFlexSubmitting,
-    setFlexSubmitting,
+    beginFlexSubmit,
+    endFlexSubmit,
     registerFlexControls,
     markMutationStart,
+    beginFlexMutation,
+    beginProfileMutation,
     setRegisterMode,
     setEditingProfile,
     setBanner,
@@ -1131,9 +1171,7 @@ function renderRegisterTab(main, opts) {
           e.preventDefault();
           if (isFlexInitial && getFlexSubmitting()) return;
           void withSubmitLock(submitBtn, async () => {
-            if (isFlexInitial) {
-              setFlexSubmitting(true);
-            }
+            const submitSeq = isFlexInitial ? beginFlexSubmit() : 0;
             try {
               clearEl(errorBox);
               const validatedProfile = profileForm.validateAndBuildPayload();
@@ -1147,14 +1185,15 @@ function renderRegisterTab(main, opts) {
                   errorBox.appendChild(renderBanner('error', validatedBands.message));
                   return;
                 }
-                markMutationStart();
+                const mutationSeq = beginFlexMutation();
                 try {
                   const res = await api.put('/flex-waitlist', {
                     bands: validatedBands.bands,
                     profile: validatedProfile.payload,
                   });
                   const savedProfile = res?.profile || validatedProfile.payload;
-                  await onFlexWaitlistSaved(res?.flexWaitlist, res?.openSlots, savedProfile);
+                  endFlexSubmit(submitSeq);
+                  onFlexWaitlistSaved(res?.flexWaitlist, res?.openSlots, savedProfile, mutationSeq);
                 } catch (err) {
                   errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '保存に失敗しました。'));
                 }
@@ -1171,21 +1210,22 @@ function renderRegisterTab(main, opts) {
                 targetDate = validatedDate.targetDate;
               }
 
-              markMutationStart();
+              const profileMutationSeq = beginProfileMutation();
               try {
                 const savedRes = await api.put('/profile', validatedProfile.payload);
                 const savedProfile = savedRes?.profile || savedRes || validatedProfile.payload;
 
                 if (isFirstTime && targetDate) {
-                  await onProfileSaved(savedProfile, { refreshAfter: false });
+                  onProfileSaved(savedProfile, { refreshAfter: false, profileMutationSeq });
                   const regRes = await api.post('/waitlists', { targetDate });
-                  await onWaitlistRegistered(targetDate, regRes?.openSlots, regRes?.waitlist);
+                  onWaitlistRegistered(targetDate, regRes?.openSlots, regRes?.waitlist);
                 } else {
-                  await onProfileSaved(savedProfile, {
+                  onProfileSaved(savedProfile, {
                     showBannerMessage: registerMode === 'flex'
                       ? 'プロフィールを保存しました。曜日・時間帯を選択して登録できます。'
                       : 'プロフィールを保存しました。ご希望日を選択して登録できます。',
                     refreshAfter: true,
+                    profileMutationSeq,
                   });
                 }
               } catch (err) {
@@ -1193,8 +1233,7 @@ function renderRegisterTab(main, opts) {
               }
             } finally {
               if (isFlexInitial) {
-                if (flexSelector) flexSelector.setDisabled(false);
-                setFlexSubmitting(false);
+                endFlexSubmit(submitSeq);
               }
             }
           }).finally(() => {
@@ -1291,7 +1330,7 @@ function renderRegisterTab(main, opts) {
             e.preventDefault();
             if (getFlexSubmitting()) return;
             void withSubmitLock(submitBtn, async () => {
-              setFlexSubmitting(true);
+              const submitSeq = beginFlexSubmit();
               try {
                 clearEl(errorBox);
                 const validated = flexSelector.validate();
@@ -1299,16 +1338,16 @@ function renderRegisterTab(main, opts) {
                   errorBox.appendChild(renderBanner('error', validated.message));
                   return;
                 }
-                markMutationStart();
+                const mutationSeq = beginFlexMutation();
                 try {
                   const res = await api.put('/flex-waitlist', { bands: validated.bands });
-                  await onFlexWaitlistSaved(res?.flexWaitlist, res?.openSlots, res?.profile);
+                  endFlexSubmit(submitSeq);
+                  onFlexWaitlistSaved(res?.flexWaitlist, res?.openSlots, res?.profile, mutationSeq);
                 } catch (err) {
                   errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '登録に失敗しました。'));
                 }
               } finally {
-                flexSelector.setDisabled(false);
-                setFlexSubmitting(false);
+                endFlexSubmit(submitSeq);
               }
             }).finally(() => {
               syncFlexSubmitState();
@@ -1416,6 +1455,8 @@ function renderManageTab(main, opts) {
     currentFlexOpenSlots,
     editingProfile,
     markMutationStart,
+    beginFlexMutation,
+    beginProfileMutation,
     setEditingProfile,
     onProfileSaved,
     onWaitlistCancelled,
@@ -1454,9 +1495,9 @@ function renderManageTab(main, opts) {
                 return;
               }
               try {
-                markMutationStart();
+                const profileMutationSeq = beginProfileMutation();
                 const res = await api.put('/profile', validated.payload);
-                await onProfileSaved(res?.profile || res || validated.payload);
+                onProfileSaved(res?.profile || res || validated.payload, profileMutationSeq);
               } catch (err) {
                 errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '保存に失敗しました。'));
               }
@@ -1517,9 +1558,9 @@ function renderManageTab(main, opts) {
           clearEl(errorSlot);
           clearEl(confirmSlot);
           try {
-            markMutationStart();
+            const mutationSeq = beginFlexMutation();
             const res = await api.post('/flex-waitlist/extend');
-            await onFlexWaitlistExtended(res?.flexWaitlist);
+            onFlexWaitlistExtended(res?.flexWaitlist, mutationSeq);
           } catch (err) {
             errorSlot.appendChild(renderBanner('error', err instanceof Error ? err.message : '延長に失敗しました。'));
           }
@@ -1541,9 +1582,9 @@ function renderManageTab(main, opts) {
             onConfirm: async () => {
               clearEl(errorSlot);
               try {
-                markMutationStart();
+                const mutationSeq = beginFlexMutation();
                 await api.delete('/flex-waitlist');
-                await onFlexWaitlistDeleted();
+                onFlexWaitlistDeleted(mutationSeq);
               } catch (err) {
                 errorSlot.appendChild(renderBanner('error', err instanceof Error ? err.message : '解除に失敗しました。'));
               }
