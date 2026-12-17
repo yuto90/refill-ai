@@ -465,6 +465,23 @@ class TenantAdapter implements AdminRepository {
     return true;
   }
 
+  private isDispatchLeaseOwner(
+    dispatch: RefillDispatch | undefined,
+    leaseUntil: Date,
+    now: Date,
+    leaseId?: string,
+    allowCompleted = false,
+  ): boolean {
+    if (!dispatch) return false;
+    if (!allowCompleted && dispatch.dispatchedAt) return false;
+    // Fence post-push/settlement/completion writes by leaseId when provided so a slow LINE
+    // response (>25s) can still settle cleanly as long as no newer worker rotated leaseId.
+    if (leaseId !== undefined) {
+      return dispatch.leaseId === leaseId;
+    }
+    return this.isDispatchLeaseValid(dispatch, leaseUntil, now, undefined, allowCompleted);
+  }
+
   private isSupersededLastPushAttempt(
     dispatch: RefillDispatch | undefined,
     userId: string,
@@ -833,21 +850,12 @@ class TenantAdapter implements AdminRepository {
       }
       const allowSupersededClearEscalation = ('escalationEnqueued' in update || 'clearEscalationPending' in update)
         && Boolean(dispatch && dispatch.dispatchedAt && dispatch.superseded === true);
-      const allowSameLeasePartialEscalationEnqueued = 'escalationEnqueued' in update
-        && update.keepOpen === true
-        && Boolean(
-          dispatch
-          && !dispatch.dispatchedAt
-          && update.leaseId !== undefined
-          && dispatch.leaseId === update.leaseId,
-        );
       if (
         !dispatch
-        || (!this.isDispatchLeaseValid(dispatch, leaseUntil, now, update.leaseId, true)
+        || (!this.isDispatchLeaseOwner(dispatch, leaseUntil, now, update.leaseId, true)
           && !allowSupersededMarkPermFail
           && !allowSupersededMarkSent
-          && !allowSupersededClearEscalation
-          && !allowSameLeasePartialEscalationEnqueued)
+          && !allowSupersededClearEscalation)
       ) {
         throw new Error('Refill dispatch lease expired');
       }
@@ -985,17 +993,12 @@ class TenantAdapter implements AdminRepository {
       if (dispatch.dispatchedAt !== undefined || dispatch.superseded === true) {
         return { reserved: false, reason: 'ineligible' };
       }
-      // Fence strictly by leaseId when provided so a slow LINE response (>25s) can still
-      // pre-schedule escalation as long as no other worker has taken over the lease.
-      const leaseMatches = input.leaseId !== undefined
-        ? dispatch.leaseId === input.leaseId
-        : this.isDispatchLeaseValid(dispatch, input.leaseUntil, now);
-      if (!leaseMatches) {
+      if (!this.isDispatchLeaseOwner(dispatch, input.leaseUntil, now, input.leaseId)) {
         return { reserved: false, reason: 'stale_lease' };
       }
-      const hasNotifiedOrAttempted = dispatch.notifiedUserIds.length > 0
-        || dispatch.recipients.some((r) => r.pushAttempted === true);
-      if (!hasNotifiedOrAttempted) {
+      const hasEligibleRecipient = dispatch.recipients.length > 0
+        || dispatch.notifiedUserIds.length > 0;
+      if (!hasEligibleRecipient) {
         return { reserved: false, reason: 'ineligible' };
       }
       const slot = readSlot(rawSlot);
@@ -1053,7 +1056,7 @@ class TenantAdapter implements AdminRepository {
       if (dispatch.dispatchedAt !== undefined) {
         return { applied: false, reason: 'superseded_or_closed' };
       }
-      if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, now, input.leaseId)) {
+      if (!this.isDispatchLeaseOwner(dispatch, input.leaseUntil, now, input.leaseId)) {
         return { applied: false, reason: 'stale_lease' };
       }
       if (dispatch.superseded === true) {
@@ -1460,7 +1463,7 @@ class TenantAdapter implements AdminRepository {
         dailyPath ? transaction.get(dailyPath) : Promise.resolve(undefined),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
-      const normalLease = this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId);
+      const normalLease = this.isDispatchLeaseOwner(dispatch, input.leaseUntil, currentNow, input.leaseId);
       const supersededLast = !normalLease && this.isSupersededLastPushAttempt(dispatch, input.userId, input.leaseId);
       if (!dispatch || (!normalLease && !supersededLast)) {
         throw new Error('Refill dispatch lease expired');
@@ -1658,7 +1661,7 @@ class TenantAdapter implements AdminRepository {
         flexPath ? transaction.get(flexPath) : Promise.resolve(undefined),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
-      const normalLease = this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId);
+      const normalLease = this.isDispatchLeaseOwner(dispatch, input.leaseUntil, currentNow, input.leaseId);
       const supersededLast = !normalLease && this.isSupersededLastPushAttempt(dispatch, input.userId, input.leaseId);
       if (!dispatch || (!normalLease && !supersededLast)) {
         throw new Error('Refill dispatch lease expired');
@@ -1740,7 +1743,7 @@ class TenantAdapter implements AdminRepository {
         dailyPath ? transaction.get(dailyPath) : Promise.resolve(undefined),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
-      const normalLease = this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId);
+      const normalLease = this.isDispatchLeaseOwner(dispatch, input.leaseUntil, currentNow, input.leaseId);
       const supersededLast = !normalLease && this.isSupersededLastPushAttempt(dispatch, input.userId, input.leaseId);
       if (!dispatch || (!normalLease && !supersededLast)) {
         throw new Error('Refill dispatch lease expired');
@@ -2837,9 +2840,12 @@ class TenantAdapter implements AdminRepository {
         const normalLease = Boolean(
           dispatch
           && !dispatch.dispatchedAt
-          && (input.leaseUntil === undefined
-            || (dispatch.leaseUntil.getTime() === input.leaseUntil.getTime() && input.leaseUntil > currentNow))
-          && (input.leaseId === undefined || dispatch.leaseId === input.leaseId),
+          && (
+            input.leaseId !== undefined
+              ? dispatch.leaseId === input.leaseId
+              : (input.leaseUntil === undefined
+                || (dispatch.leaseUntil.getTime() === input.leaseUntil.getTime() && input.leaseUntil > currentNow))
+          ),
         );
         const supersededLast = Boolean(
           dispatch

@@ -1532,16 +1532,13 @@ export function createWaitlistRefill({
           pushSucceeded = true;
         } catch (error) {
           if (isRetryableLinePushError(error)) {
-            const explicit429 = isExplicitRateLimit429Error(error);
-            if (explicit429) {
+            if (isExplicitRateLimit429Error(error)) {
               // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted so
               // interruption/close releases the single daily claim and midnight rollover uses a fresh key.
               await clearPushAttemptOnRateLimit(prePushVerified.userId, activeClaimJstDate, activeRetryKey);
             }
             hasRetryableFailure = true;
-            if (!explicit429) {
-              await tryPreSchedulePartialEscalation();
-            }
+            await tryPreSchedulePartialEscalation();
           } else {
             await handleFlexPermanentPushFailure(prePushVerified.userId, activeClaimJstDate, activeRetryKey);
           }
@@ -1810,15 +1807,12 @@ export function createWaitlistRefill({
             pushSucceeded = true;
           } catch (error) {
             if (isRetryableLinePushError(error)) {
-              const clearedOn429 = isExplicitRateLimit429Error(error) && !wasAlreadyAttempted;
-              if (clearedOn429) {
+              if (isExplicitRateLimit429Error(error) && !wasAlreadyAttempted) {
                 // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted on single claim.
                 await clearPushAttemptOnRateLimit(userId, claimJstDate, flexRetryKey);
               }
               hasRetryableFailure = true;
-              if (!clearedOn429) {
-                await tryPreSchedulePartialEscalation();
-              }
+              await tryPreSchedulePartialEscalation();
             } else if (!wasAlreadyAttempted) {
               await handleFlexPermanentPushFailure(userId, claimJstDate, flexRetryKey);
             } else {
@@ -1901,16 +1895,13 @@ export function createWaitlistRefill({
             pushSucceeded = true;
           } catch (error) {
             if (isRetryableLinePushError(error)) {
-              const clearedOn429 = isExplicitRateLimit429Error(error) && !wasAlreadyAttempted;
-              if (clearedOn429) {
+              if (isExplicitRateLimit429Error(error) && !wasAlreadyAttempted) {
                 // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted
                 // so a 30m escalation or supersede prioritizes this unnotified date recipient.
                 await clearPushAttemptOnRateLimit(userId);
               }
               hasRetryableFailure = true;
-              if (!clearedOn429) {
-                await tryPreSchedulePartialEscalation();
-              }
+              await tryPreSchedulePartialEscalation();
             } else {
               await recordPermanentFailure(userId);
             }
@@ -2002,8 +1993,8 @@ export function createWaitlistRefill({
         && !latestAfterFailure.dispatchedAt
         && latestAfterFailure.escalationEnqueued !== true
         && (
-          latestAfterFailure.notifiedUserIds.length > 0
-          || latestAfterFailure.recipients.some((r) => r.pushAttempted === true)
+          latestAfterFailure.recipients.length > 0
+          || latestAfterFailure.notifiedUserIds.length > 0
           || unsettledPushSuccesses.length > 0
         )
       ) {
@@ -2299,9 +2290,9 @@ export function createRefillEscalationProcessor({
       if (dispatch.leaseUntil.getTime() > currentNow.getTime()) {
         return { status: 'busy' };
       }
-      const hasNotifiedOrAttempted = dispatch.notifiedUserIds.length > 0
-        || dispatch.recipients.some((r) => r.pushAttempted === true);
-      if (!hasNotifiedOrAttempted) {
+      const hasEligibleRecipient = dispatch.recipients.length > 0
+        || dispatch.notifiedUserIds.length > 0;
+      if (!hasEligibleRecipient) {
         return { status: 'skipped', reason: 'dispatch_not_found' };
       }
     }
