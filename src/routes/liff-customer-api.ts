@@ -107,6 +107,7 @@ export interface SerializedWaitlistProfile {
   menuName?: string;
   freeTextMenu?: string;
   updatedAt: string;
+  revisionToken?: string;
 }
 
 export interface SerializedWaitlist {
@@ -233,6 +234,9 @@ function serializeProfile(
     ...(resolvedMenuName !== undefined && { menuName: resolvedMenuName }),
     ...(profile.freeTextMenu !== undefined && { freeTextMenu: profile.freeTextMenu }),
     updatedAt: profile.updatedAt.toISOString(),
+    ...(typeof profile.revisionToken === 'string' && profile.revisionToken.length > 0 && {
+      revisionToken: profile.revisionToken,
+    }),
   };
 }
 
@@ -1007,6 +1011,50 @@ export function createLiffCustomerApi({
       expectedRevisionToken = rawExpectedRevisionToken.trim();
     }
 
+    const rawRequireProfileAbsent = parsedBody.data.requireProfileAbsent;
+    if (rawRequireProfileAbsent !== undefined && typeof rawRequireProfileAbsent !== 'boolean') {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+    const requireProfileAbsent = rawRequireProfileAbsent === true;
+
+    const rawExpectedProfileRevisionToken = parsedBody.data.expectedProfileRevisionToken;
+    let expectedProfileRevisionToken: string | null | undefined;
+    if (rawExpectedProfileRevisionToken !== undefined) {
+      if (rawExpectedProfileRevisionToken === null) {
+        expectedProfileRevisionToken = null;
+      } else if (
+        typeof rawExpectedProfileRevisionToken !== 'string' ||
+        rawExpectedProfileRevisionToken.trim().length === 0 ||
+        rawExpectedProfileRevisionToken.length > 128 ||
+        CONTROL_CHAR_PATTERN.test(rawExpectedProfileRevisionToken)
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      } else {
+        expectedProfileRevisionToken = rawExpectedProfileRevisionToken.trim();
+      }
+    }
+
+    const rawExpectedProfileUpdatedAt = parsedBody.data.expectedProfileUpdatedAt;
+    let expectedProfileUpdatedAt: string | undefined;
+    if (rawExpectedProfileUpdatedAt !== undefined) {
+      if (
+        typeof rawExpectedProfileUpdatedAt !== 'string' ||
+        rawExpectedProfileUpdatedAt.trim().length === 0 ||
+        rawExpectedProfileUpdatedAt.length > 64 ||
+        CONTROL_CHAR_PATTERN.test(rawExpectedProfileUpdatedAt)
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      }
+      expectedProfileUpdatedAt = rawExpectedProfileUpdatedAt.trim();
+    }
+
+    if (
+      (requireProfileAbsent || expectedProfileRevisionToken === null) &&
+      (typeof expectedProfileRevisionToken === 'string' || expectedProfileUpdatedAt !== undefined)
+    ) {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+
     const currentTime = now();
 
     try {
@@ -1046,9 +1094,23 @@ export function createLiffCustomerApi({
             ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
             ...(expectedVersion !== undefined && { expectedVersion }),
             ...(expectedRevisionToken !== undefined && { expectedRevisionToken }),
+            ...(requireProfileAbsent && { requireProfileAbsent }),
+            ...(expectedProfileRevisionToken !== undefined && { expectedProfileRevisionToken }),
+            ...(expectedProfileUpdatedAt !== undefined && { expectedProfileUpdatedAt }),
           },
         );
         if (saved.status === 'conflict') {
+          if (saved.reason === 'profile') {
+            return jsonResponse(
+              c,
+              {
+                error: 'profile_conflict',
+                code: 'profile_conflict',
+                message: 'プロフィールが別の操作で更新されています。最新状態を確認してからもう一度お試しください。',
+              },
+              409,
+            );
+          }
           return jsonResponse(
             c,
             {

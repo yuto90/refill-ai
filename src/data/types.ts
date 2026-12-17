@@ -274,9 +274,10 @@ export interface WaitlistProfile {
   menuId?: string;
   freeTextMenu?: string;
   updatedAt: Date;
+  revisionToken?: string;
 }
 
-export type WaitlistProfileInput = Omit<WaitlistProfile, 'updatedAt'>;
+export type WaitlistProfileInput = Omit<WaitlistProfile, 'updatedAt' | 'revisionToken'>;
 
 export const DEFAULT_APPLICATION_TIMEOUT_MINUTES = 30;
 export const APPLICATION_TTL_DAYS = 30;

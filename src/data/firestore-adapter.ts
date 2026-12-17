@@ -172,7 +172,15 @@ function readSlot(value: unknown): Slot | undefined {
 function readWaitlistProfile(value: unknown): WaitlistProfile | undefined {
   const profile = value as (Omit<WaitlistProfile, 'updatedAt'> & { updatedAt: Date | Timestamp }) | undefined;
   if (!profile) return undefined;
-  return { ...profile, updatedAt: asDate(profile.updatedAt) };
+  const revisionToken = typeof profile.revisionToken === 'string' && profile.revisionToken.trim().length > 0
+    ? profile.revisionToken.trim()
+    : undefined;
+  const { revisionToken: _ignoredRevisionToken, ...rest } = profile;
+  return {
+    ...rest,
+    updatedAt: asDate(profile.updatedAt),
+    ...(revisionToken !== undefined && { revisionToken }),
+  };
 }
 
 function readApplication(value: unknown): Application | undefined {
@@ -877,6 +885,7 @@ class TenantAdapter implements AdminRepository {
       visitType: input.visitType,
       ...(hasMenuId ? { menuId: input.menuId } : { freeTextMenu }),
       updatedAt: this.now(),
+      revisionToken: randomUUID(),
     };
     await this.store.runTransaction(async (transaction) => {
       transaction.set(path, profile);
@@ -1000,15 +1009,21 @@ class TenantAdapter implements AdminRepository {
       expectedUpdatedAt,
       expectedVersion,
       expectedRevisionToken,
+      requireProfileAbsent = false,
+      expectedProfileRevisionToken,
+      expectedProfileUpdatedAt,
     }: {
       requireExisting?: boolean;
       expectedUpdatedAt?: string;
       expectedVersion?: number;
       expectedRevisionToken?: string;
+      requireProfileAbsent?: boolean;
+      expectedProfileRevisionToken?: string | null;
+      expectedProfileUpdatedAt?: string;
     } = {},
   ): Promise<
     | { status: 'saved'; profile: WaitlistProfile; flexWaitlist: FlexWaitlist }
-    | { status: 'conflict' }
+    | { status: 'conflict'; reason: 'flex_waitlist' | 'profile' }
   > {
     const profilePath = documentPath(tenantId, 'waitlistProfiles', userId);
     const flexPath = documentPath(tenantId, 'flexWaitlists', userId);
@@ -1027,7 +1042,12 @@ class TenantAdapter implements AdminRepository {
     const expiresAt = calculateFlexWaitlistExpiresAt(currentNow);
 
     return this.store.runTransaction(async (transaction) => {
-      const existing = readFlexWaitlist(await transaction.get(flexPath), tenantId, userId);
+      const [rawExistingProfile, rawExistingFlex] = await Promise.all([
+        transaction.get(profilePath),
+        transaction.get(flexPath),
+      ]);
+      const existingProfile = readWaitlistProfile(rawExistingProfile);
+      const existing = readFlexWaitlist(rawExistingFlex, tenantId, userId);
       const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
       if (
         requireExisting ||
@@ -1036,16 +1056,37 @@ class TenantAdapter implements AdminRepository {
         expectedRevisionToken !== undefined
       ) {
         if (!activeExisting) {
-          return { status: 'conflict' as const };
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
         }
         if (expectedRevisionToken !== undefined && activeExisting.revisionToken !== expectedRevisionToken) {
-          return { status: 'conflict' as const };
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
         }
         if (expectedVersion !== undefined && flexWaitlistVersion(activeExisting) !== expectedVersion) {
-          return { status: 'conflict' as const };
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
         }
         if (expectedUpdatedAt !== undefined && activeExisting.updatedAt !== expectedUpdatedAt) {
-          return { status: 'conflict' as const };
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
+        }
+      }
+      if (requireProfileAbsent || expectedProfileRevisionToken === null) {
+        if (existingProfile !== undefined) {
+          return { status: 'conflict' as const, reason: 'profile' as const };
+        }
+      } else if (expectedProfileRevisionToken !== undefined || expectedProfileUpdatedAt !== undefined) {
+        if (!existingProfile) {
+          return { status: 'conflict' as const, reason: 'profile' as const };
+        }
+        if (
+          expectedProfileRevisionToken !== undefined &&
+          existingProfile.revisionToken !== expectedProfileRevisionToken
+        ) {
+          return { status: 'conflict' as const, reason: 'profile' as const };
+        }
+        if (
+          expectedProfileUpdatedAt !== undefined &&
+          existingProfile.updatedAt.toISOString() !== expectedProfileUpdatedAt
+        ) {
+          return { status: 'conflict' as const, reason: 'profile' as const };
         }
       }
       const profile: WaitlistProfile = {
@@ -1053,6 +1094,7 @@ class TenantAdapter implements AdminRepository {
         visitType: profileInput.visitType,
         ...(hasMenuId ? { menuId: profileInput.menuId } : { freeTextMenu }),
         updatedAt: currentNow,
+        revisionToken: randomUUID(),
       };
       const flexWaitlist: FlexWaitlist = {
         userId,

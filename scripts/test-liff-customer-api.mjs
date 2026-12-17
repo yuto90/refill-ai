@@ -2378,3 +2378,102 @@ test('PUT /flex-waitlist with requireExisting/expectedUpdatedAt rejects 409 afte
   assert.deepEqual(currentAfterConflict.json.flexWaitlist.bands, ['weekday_morning']);
   assert.equal(currentAfterConflict.json.flexWaitlist.revisionToken, recreatedSameMs.json.flexWaitlist.revisionToken);
 });
+
+test('PUT /flex-waitlist with inline profile enforces profile CAS (409 profile_conflict) so stale bundled PUT never rolls back newer PUT /profile', async () => {
+  const h = createHarness();
+  const baseNow = new Date('2026-12-17T04:00:00.000Z');
+  h.setNow(baseNow);
+  await h.store.createMenuIfAbsent(SHOP_A, 'cut30', { name: 'カット30', durationMinutes: 30, active: true });
+  await h.store.createMenuIfAbsent(SHOP_A, 'perm90', { name: 'パーマ90', durationMinutes: 90, active: true });
+
+  // 1) First-time flex registration expects absent profile, but a concurrent PUT /profile creates a profile first
+  const createdByProfilePut = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '新しいプロフィール', visitType: 'returning', menuId: 'perm90' },
+  });
+  assert.equal(createdByProfilePut.status, 200);
+  const rev1 = createdByProfilePut.json.profile.revisionToken;
+  assert.equal(typeof rev1, 'string');
+  assert.ok(rev1.length > 0);
+
+  // Stale first-time bundled PUT /flex-waitlist (requireProfileAbsent: true / expectedProfileRevisionToken: null) -> 409 profile_conflict!
+  const staleFirstTime = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['weekday_morning'],
+      profile: { customerName: '古い初回入力', visitType: 'new', menuId: 'cut30' },
+      requireProfileAbsent: true,
+      expectedProfileRevisionToken: null,
+    },
+  });
+  assert.equal(staleFirstTime.status, 409);
+  assert.equal(staleFirstTime.json.error, 'profile_conflict');
+  assert.equal(staleFirstTime.json.code, 'profile_conflict');
+
+  const meAfterFirstConflict = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(meAfterFirstConflict.status, 200);
+  assert.equal(meAfterFirstConflict.json.profile.customerName, '新しいプロフィール');
+  assert.equal(meAfterFirstConflict.json.profile.menuId, 'perm90');
+  assert.equal(meAfterFirstConflict.json.profile.revisionToken, rev1);
+  assert.equal(meAfterFirstConflict.json.flexWaitlist, null);
+
+  // 2) Existing profile updated by a newer PUT /profile at the EXACT SAME millisecond -> stale bundled PUT with rev1 gets 409 profile_conflict
+  const updatedByProfilePut = await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '最新90分ユーザー', visitType: 'returning', menuId: 'perm90' },
+  });
+  assert.equal(updatedByProfilePut.status, 200);
+  const rev2 = updatedByProfilePut.json.profile.revisionToken;
+  assert.equal(typeof rev2, 'string');
+  assert.notEqual(rev2, rev1);
+
+  const staleRepairPut = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      profile: { customerName: '古い30分ユーザー', visitType: 'new', menuId: 'cut30' },
+      expectedProfileRevisionToken: rev1,
+      expectedProfileUpdatedAt: createdByProfilePut.json.profile.updatedAt,
+    },
+  });
+  assert.equal(staleRepairPut.status, 409);
+  assert.equal(staleRepairPut.json.error, 'profile_conflict');
+  assert.equal(staleRepairPut.json.code, 'profile_conflict');
+
+  const meAfterSecondConflict = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(meAfterSecondConflict.status, 200);
+  assert.equal(meAfterSecondConflict.json.profile.customerName, '最新90分ユーザー');
+  assert.equal(meAfterSecondConflict.json.profile.menuId, 'perm90');
+  assert.equal(meAfterSecondConflict.json.profile.revisionToken, rev2);
+  assert.equal(meAfterSecondConflict.json.flexWaitlist, null);
+
+  // 3) Bundled PUT with matching latest expectedProfileRevisionToken succeeds and rotates profile.revisionToken
+  const freshBundledPut = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      profile: { customerName: '最新90分ユーザー', visitType: 'returning', menuId: 'perm90' },
+      expectedProfileRevisionToken: rev2,
+    },
+  });
+  assert.equal(freshBundledPut.status, 200);
+  assert.equal(typeof freshBundledPut.json.profile.revisionToken, 'string');
+  assert.notEqual(freshBundledPut.json.profile.revisionToken, rev2);
+  assert.deepEqual(freshBundledPut.json.flexWaitlist.bands, ['holiday_morning']);
+
+  // 4) Invalid profile CAS inputs return 400 invalid_request
+  for (const badBody of [
+    { bands: ['holiday_morning'], requireProfileAbsent: 'yes' },
+    { bands: ['holiday_morning'], expectedProfileRevisionToken: '' },
+    { bands: ['holiday_morning'], expectedProfileRevisionToken: 123 },
+    { bands: ['holiday_morning'], requireProfileAbsent: true, expectedProfileRevisionToken: 'rev-x' },
+    { bands: ['holiday_morning'], expectedProfileRevisionToken: null, expectedProfileUpdatedAt: '2026-12-17T04:00:00.000Z' },
+  ]) {
+    const badRes = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+      token: 'tok-a-user1',
+      body: badBody,
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.json.error, 'invalid_request');
+  }
+});

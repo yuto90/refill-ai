@@ -1335,6 +1335,8 @@ test('Flex waitlist query parsing, 6-cell register UI, manage actions with dedup
   assert.deepEqual(firstTimePuts[0].body, {
     bands: ['holiday_morning'],
     profile: { customerName: '初回太郎', visitType: 'returning', freeTextMenu: 'カット希望' },
+    requireProfileAbsent: true,
+    expectedProfileRevisionToken: null,
   });
 
   // 4) Manage tab: displays summary, dedupes flexOpenSlots vs date openSlots, extend, edit bands, delete
@@ -3112,7 +3114,14 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
             userId: 'U_REPAIR_1',
             isStaff: false,
             // Profile has old menuId not in activeMenus -> triggers needsProfileRepair!
-            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'old-removed-menu', menuName: '旧メニュー' },
+            profile: {
+              customerName: '山田花子',
+              visitType: 'returning',
+              menuId: 'old-removed-menu',
+              menuName: '旧メニュー',
+              revisionToken: 'prof-rev-4',
+              updatedAt: '2026-12-17T01:25:00.000Z',
+            },
             waitlists: [],
             flexWaitlist: repairDeletedOnServer
               ? null
@@ -3152,6 +3161,8 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
   assert.deepEqual(repairPutBodies[0], {
     bands: ['holiday_morning'],
     profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut-new' },
+    expectedProfileRevisionToken: 'prof-rev-4',
+    expectedProfileUpdatedAt: '2026-12-17T01:25:00.000Z',
     requireExisting: true,
     expectedVersion: 4,
     expectedRevisionToken: 'rev-tok-4',
@@ -3328,4 +3339,284 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
     false,
     'Older profile-bundled PUT 30m openSlot must not remain on manage tab after newer 90m profile save even when /me fails',
   );
+
+  // 12) Retained bands-only edit form after 409 (deleted on server): re-submitting MUST keep frozen CAS (NOT resurrect deleted flex!)
+  const resubmitConfig = {
+    tenantId: 'demo-salon',
+    hasMenus: true,
+    menus: [
+      { id: 'cut30', name: '前髪カット', durationMinutes: 30 },
+      { id: 'perm90', name: 'パーマ', durationMinutes: 90 },
+    ],
+  };
+  const resubmitDelBodies = [];
+  let serverFlexAfterDel = {
+    ...activeFlex,
+    bands: ['holiday_morning'],
+    version: 2,
+    revisionToken: 'rev-frozen-del-1',
+    updatedAt: '2026-12-17T01:00:00.000Z',
+  };
+  const resubmitDelRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: resubmitDelRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') return resubmitConfig;
+        if (path === '/me') {
+          return {
+            userId: 'U_RESUBMIT_DEL',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut30', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: serverFlexAfterDel,
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path, body) {
+        if (path === '/flex-waitlist') {
+          resubmitDelBodies.push(body);
+          if (body.requireExisting) {
+            // Simulate deleted on server -> reject every conditional PUT with 409
+            serverFlexAfterDel = null;
+            const err = new Error('別の操作で内容が更新または解除されました。最新状態を確認してからやり直してください。');
+            err.status = 409;
+            err.code = 'flex_waitlist_conflict';
+            throw err;
+          }
+          serverFlexAfterDel = {
+            ...activeFlex,
+            bands: body.bands,
+            version: 1,
+            revisionToken: 'rev-fresh-create-1',
+            updatedAt: '2026-12-17T01:10:00.000Z',
+          };
+          return { flexWaitlist: serverFlexAfterDel, openSlots: [] };
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // 1st submit -> 409 + soft /me updates state.flexWaitlist to null
+  collectNodes(resubmitDelRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resubmitDelBodies.length, 1);
+  assert.equal(resubmitDelBodies[0].requireExisting, true);
+  assert.equal(resubmitDelBodies[0].expectedRevisionToken, 'rev-frozen-del-1');
+  assert.equal(serverFlexAfterDel, null);
+
+  // 2nd submit on the retained form WITHOUT clicking reload -> MUST keep frozen CAS tokens (NOT drop requireExisting and resurrect!)
+  collectNodes(resubmitDelRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resubmitDelBodies.length, 2);
+  assert.deepEqual(
+    resubmitDelBodies[1],
+    resubmitDelBodies[0],
+    'Re-submitting a retained form after 409 must keep the frozen CAS snapshot and never drop requireExisting',
+  );
+  assert.equal(serverFlexAfterDel, null, 'Deleted flex waitlist must NOT be resurrected by re-submitting retained form');
+
+  // Clicking "最新の状態でやり直す" refreshes the form session with latest state (null) so user can intentionally create anew
+  const reloadDelBtn = collectNodes(resubmitDelRoot).find((n) => n.dataset?.flexReload === 'true');
+  assert.ok(reloadDelBtn, '409 conflict must render a reload button to start fresh');
+  reloadDelBtn._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  collectNodes(resubmitDelRoot).find((n) => n.dataset?.band === 'weekday_morning')._listeners.get('click')({});
+  collectNodes(resubmitDelRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resubmitDelBodies.length, 3);
+  assert.equal(resubmitDelBodies[2].requireExisting, undefined);
+  assert.deepEqual(resubmitDelBodies[2].bands, ['weekday_morning']);
+  assert.equal(serverFlexAfterDel?.revisionToken, 'rev-fresh-create-1');
+
+  // 13) Retained bands-only edit form after 409 (re-registered on another screen): re-submitting MUST keep old token (NOT overwrite other screen's registration!)
+  const resubmitOtherBodies = [];
+  let serverFlexOther = {
+    ...activeFlex,
+    bands: ['holiday_morning'],
+    version: 1,
+    revisionToken: 'rev-orig-1',
+    updatedAt: '2026-12-17T02:00:00.000Z',
+  };
+  const resubmitOtherRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: resubmitOtherRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') return resubmitConfig;
+        if (path === '/me') {
+          return {
+            userId: 'U_RESUBMIT_OTHER',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut30', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: serverFlexOther,
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path, body) {
+        if (path === '/flex-waitlist') {
+          resubmitOtherBodies.push(body);
+          if (body.expectedRevisionToken !== serverFlexOther.revisionToken) {
+            // Another screen already replaced with rev-other-2
+            serverFlexOther = {
+              ...activeFlex,
+              bands: ['weekday_evening'],
+              version: 1,
+              revisionToken: 'rev-other-2',
+              updatedAt: '2026-12-17T02:00:00.000Z',
+            };
+            const err = new Error('別の操作で内容が更新または解除されました。最新状態を確認してからやり直してください。');
+            err.status = 409;
+            err.code = 'flex_waitlist_conflict';
+            throw err;
+          }
+          // First submit simulates concurrent replacement happening right before server check
+          if (resubmitOtherBodies.length === 1) {
+            serverFlexOther = {
+              ...activeFlex,
+              bands: ['weekday_evening'],
+              version: 1,
+              revisionToken: 'rev-other-2',
+              updatedAt: '2026-12-17T02:00:00.000Z',
+            };
+            const err = new Error('別の操作で内容が更新または解除されました。最新状態を確認してからやり直してください。');
+            err.status = 409;
+            err.code = 'flex_waitlist_conflict';
+            throw err;
+          }
+          serverFlexOther = {
+            ...serverFlexOther,
+            bands: body.bands,
+            version: 2,
+            revisionToken: 'rev-other-3',
+          };
+          return { flexWaitlist: serverFlexOther, openSlots: [] };
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // 1st submit -> 409 + soft /me updates state.flexWaitlist to rev-other-2 (weekday_evening)
+  collectNodes(resubmitOtherRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resubmitOtherBodies.length, 1);
+  assert.equal(resubmitOtherBodies[0].expectedRevisionToken, 'rev-orig-1');
+
+  // 2nd submit on retained form -> MUST still send 'rev-orig-1' (NOT swapped to 'rev-other-2'!)
+  collectNodes(resubmitOtherRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resubmitOtherBodies.length, 2);
+  assert.equal(
+    resubmitOtherBodies[1].expectedRevisionToken,
+    'rev-orig-1',
+    'Re-submitting retained form after 409 must NEVER silently swap expectedRevisionToken to another screen token',
+  );
+  assert.deepEqual(serverFlexOther.bands, ['weekday_evening']);
+  assert.equal(serverFlexOther.revisionToken, 'rev-other-2');
+
+  // Clicking reload picks up 'rev-other-2' explicitly and allows saving cleanly
+  collectNodes(resubmitOtherRoot).find((n) => n.dataset?.flexReload === 'true')._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  collectNodes(resubmitOtherRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resubmitOtherBodies.length, 3);
+  assert.equal(resubmitOtherBodies[2].expectedRevisionToken, 'rev-other-2');
+  assert.equal(serverFlexOther.revisionToken, 'rev-other-3');
+
+  // 14) Retained profile-bundled form after 409 profile_conflict: keeps frozen expectedProfileRevisionToken & expectedRevisionToken on re-submit
+  const resubmitProfBodies = [];
+  let serverProfState = {
+    customerName: '山田花子',
+    visitType: 'returning',
+    menuId: 'old-removed-menu',
+    menuName: '旧メニュー',
+    revisionToken: 'prof-frozen-1',
+    updatedAt: '2026-12-17T03:00:00.000Z',
+  };
+  const resubmitProfRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: resubmitProfRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') return resubmitConfig;
+        if (path === '/me') {
+          return {
+            userId: 'U_RESUBMIT_PROF',
+            isStaff: false,
+            profile: serverProfState,
+            waitlists: [],
+            flexWaitlist: {
+              ...activeFlex,
+              version: 2,
+              revisionToken: 'flex-frozen-2',
+              updatedAt: '2026-12-17T03:00:00.000Z',
+            },
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path, body) {
+        if (path === '/flex-waitlist') {
+          resubmitProfBodies.push(body);
+          // Simulate newer PUT /profile having saved perm90 with prof-newer-2
+          serverProfState = {
+            customerName: '最新プロフィール',
+            visitType: 'returning',
+            menuId: 'perm90',
+            menuName: 'パーマ',
+            revisionToken: 'prof-newer-2',
+            updatedAt: '2026-12-17T03:01:00.000Z',
+          };
+          const err = new Error('プロフィールが別の操作で更新されています。最新状態を確認してからもう一度お試しください。');
+          err.status = 409;
+          err.code = 'profile_conflict';
+          throw err;
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  collectNodes(resubmitProfRoot).find((n) => n.dataset?.menuId === 'cut30')._listeners.get('click')({});
+  collectNodes(resubmitProfRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resubmitProfBodies.length, 1);
+  assert.equal(resubmitProfBodies[0].expectedProfileRevisionToken, 'prof-frozen-1');
+  assert.equal(resubmitProfBodies[0].expectedRevisionToken, 'flex-frozen-2');
+  assert.ok(
+    collectNodes(resubmitProfRoot).some(
+      (n) => n.classList?.contains('banner-error') && String(n.textContent).includes('プロフィールが別の操作で更新されています'),
+    ),
+    'profile_conflict error banner must remain visible after soft /me refresh',
+  );
+
+  // Re-submitting retained repair form WITHOUT clicking reload must keep prof-frozen-1 (never swap to prof-newer-2)
+  collectNodes(resubmitProfRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resubmitProfBodies.length, 2);
+  assert.equal(resubmitProfBodies[1].expectedProfileRevisionToken, 'prof-frozen-1');
+  assert.equal(resubmitProfBodies[1].expectedRevisionToken, 'flex-frozen-2');
 });

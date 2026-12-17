@@ -403,27 +403,33 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         visitType: 'new',
         menuId: 'cut',
       });
+      assert.equal(typeof saved.revisionToken, 'string');
+      assert.ok(saved.revisionToken.length > 0);
       assert.deepEqual(saved, {
         customerName: 'Yamada Hanako',
         visitType: 'new',
         menuId: 'cut',
         updatedAt: clock,
+        revisionToken: saved.revisionToken,
       });
       assert.deepEqual(await isolated.getWaitlistProfile('salon-a', 'user-1'), saved);
       assert.equal(await isolated.getWaitlistProfile('salon-b', 'user-1'), undefined);
 
-      // Overwriting switches cleanly from menuId to freeTextMenu without leaving stale keys.
+      // Overwriting switches cleanly from menuId to freeTextMenu without leaving stale keys and rotates revisionToken.
       clock = new Date('2026-02-01T02:00:00Z');
       const switched = await isolated.upsertWaitlistProfile('salon-a', 'user-1', {
         customerName: 'Yamada Hanako',
         visitType: 'returning',
         freeTextMenu: '  カットとカラー相談  ',
       });
+      assert.equal(typeof switched.revisionToken, 'string');
+      assert.notEqual(switched.revisionToken, saved.revisionToken);
       assert.deepEqual(switched, {
         customerName: 'Yamada Hanako',
         visitType: 'returning',
         freeTextMenu: 'カットとカラー相談',
         updatedAt: clock,
+        revisionToken: switched.revisionToken,
       });
       const reloaded = await isolated.getWaitlistProfile('salon-a', 'user-1');
       assert.deepEqual(reloaded, switched);
@@ -449,6 +455,21 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         assert.ok(freshFirestore.paths.has('tenants/salon-a/waitlistProfiles/user-1'));
+        // Backward compatibility: legacy profile doc without revisionToken reads cleanly with revisionToken omitted
+        freshFirestore.records().set('tenants/salon-a/waitlistProfiles/legacy-user', {
+          customerName: '旧プロフィール',
+          visitType: 'returning',
+          menuId: 'cut',
+          updatedAt: clock,
+        });
+        const legacyProfile = await isolated.getWaitlistProfile('salon-a', 'legacy-user');
+        assert.deepEqual(legacyProfile, {
+          customerName: '旧プロフィール',
+          visitType: 'returning',
+          menuId: 'cut',
+          updatedAt: clock,
+        });
+        assert.equal(Object.hasOwn(legacyProfile, 'revisionToken'), false);
       }
     });
 
@@ -1251,6 +1272,62 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       await assert.rejects(isolated.listActiveFlexWaitlistsByBand('salon-a', 'invalid_band'), TypeError);
       await assert.rejects(isolated.markFlexWaitlistNotified('salon-a', 'u-late', '2026-02-30', queryNow), TypeError);
       await assert.rejects(isolated.getFlexWaitlist('salon-a', 'u-late', new Date('invalid')), TypeError);
+
+      // saveProfileAndFlexWaitlist enforces profile CAS atomically (including same-ms updates and requireProfileAbsent)
+      const casNow = new Date('2026-07-01T00:00:00.123Z');
+      const initialCasSave = await isolated.saveProfileAndFlexWaitlist(
+        'salon-a',
+        'u-cas-profile',
+        { customerName: '初期ユーザー', visitType: 'new', menuId: 'cut30' },
+        ['weekday_morning'],
+        casNow,
+        { requireProfileAbsent: true, expectedProfileRevisionToken: null },
+      );
+      assert.equal(initialCasSave.status, 'saved');
+      assert.equal(typeof initialCasSave.profile.revisionToken, 'string');
+      const profileRev1 = initialCasSave.profile.revisionToken;
+
+      // Duplicate requireProfileAbsent now conflicts with reason: 'profile' without mutating either doc
+      const absentConflict = await isolated.saveProfileAndFlexWaitlist(
+        'salon-a',
+        'u-cas-profile',
+        { customerName: '上書き禁止', visitType: 'returning', menuId: 'perm90' },
+        ['holiday_evening'],
+        casNow,
+        { requireProfileAbsent: true, expectedProfileRevisionToken: null },
+      );
+      assert.deepEqual(absentConflict, { status: 'conflict', reason: 'profile' });
+
+      // Newer upsertWaitlistProfile at the EXACT SAME millisecond rotates revisionToken
+      clock = casNow;
+      const newerProfile = await isolated.upsertWaitlistProfile('salon-a', 'u-cas-profile', {
+        customerName: '最新プロフィール',
+        visitType: 'returning',
+        menuId: 'perm90',
+      });
+      assert.equal(newerProfile.updatedAt.getTime(), casNow.getTime());
+      assert.notEqual(newerProfile.revisionToken, profileRev1);
+
+      // Stale saveProfileAndFlexWaitlist with old expectedProfileRevisionToken conflicts and does NOT roll back profile or mutate flex
+      const staleProfileSave = await isolated.saveProfileAndFlexWaitlist(
+        'salon-a',
+        'u-cas-profile',
+        { customerName: '古いプロフィール', visitType: 'new', menuId: 'cut30' },
+        ['holiday_morning'],
+        casNow,
+        {
+          requireExisting: true,
+          expectedRevisionToken: initialCasSave.flexWaitlist.revisionToken,
+          expectedProfileRevisionToken: profileRev1,
+        },
+      );
+      assert.deepEqual(staleProfileSave, { status: 'conflict', reason: 'profile' });
+      const storedAfterConflict = await isolated.getWaitlistProfile('salon-a', 'u-cas-profile');
+      assert.equal(storedAfterConflict?.customerName, '最新プロフィール');
+      assert.equal(storedAfterConflict?.menuId, 'perm90');
+      assert.equal(storedAfterConflict?.revisionToken, newerProfile.revisionToken);
+      const flexAfterConflict = await isolated.getFlexWaitlist('salon-a', 'u-cas-profile', casNow);
+      assert.deepEqual(flexAfterConflict?.bands, ['weekday_morning']);
     });
   });
 }
