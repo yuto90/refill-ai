@@ -486,15 +486,14 @@ class TenantAdapter implements AdminRepository {
   }
 
   private earliestDeliveryAnchorMs(dispatch: RefillDispatch): number | undefined {
-    if (dispatch.firstNotifiedAt !== undefined) {
-      return dispatch.firstNotifiedAt.getTime();
-    }
-    let earliest: number | undefined;
+    let earliest: number | undefined = dispatch.firstNotifiedAt?.getTime();
+    const notified = new Set(dispatch.notifiedUserIds);
     const failed = new Set(dispatch.failedUserIds);
     for (const r of dispatch.recipients) {
       if (
         r.pushAttempted === true
         && r.permanentFailed !== true
+        && !notified.has(r.userId)
         && !failed.has(r.userId)
         && typeof r.pushAttemptedAtMs === 'number'
         && Number.isFinite(r.pushAttemptedAtMs)
@@ -1063,7 +1062,7 @@ class TenantAdapter implements AdminRepository {
         : undefined;
       const needsReschedule = existingScheduleAt !== undefined
         && notifiedRequiredAt !== undefined
-        && notifiedRequiredAt.getTime() > existingScheduleAt.getTime();
+        && notifiedRequiredAt.getTime() !== existingScheduleAt.getTime();
       if (effectiveDispatch.escalationEnqueued === true && !needsReschedule) {
         if (recipientsUpdated) {
           transaction.update(dispatchPath, { recipients: nextRecipients });
@@ -1131,15 +1130,22 @@ class TenantAdapter implements AdminRepository {
       scheduleAt: Date;
       scheduleAtMs: number;
       taskId: string;
+      delayMinutes?: number;
     },
   ): Promise<void> {
     const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
     await this.store.runTransaction(async (transaction) => {
       const dispatch = this.readRefillDispatch(await transaction.get(dispatchPath));
       if (!dispatch || dispatch.superseded === true) return;
+      const deliveryAnchorMs = this.earliestDeliveryAnchorMs(dispatch);
+      const currentRequiredMs = deliveryAnchorMs !== undefined && input.delayMinutes !== undefined
+        ? deliveryAnchorMs + input.delayMinutes * 60_000
+        : undefined;
       if (
-        dispatch.escalationScheduleAt !== undefined
-        && dispatch.escalationScheduleAt.getTime() > input.scheduleAt.getTime()
+        currentRequiredMs !== undefined
+          ? input.scheduleAt.getTime() < currentRequiredMs
+          : (dispatch.escalationScheduleAt !== undefined
+            && dispatch.escalationScheduleAt.getTime() > input.scheduleAt.getTime())
       ) {
         return;
       }
@@ -1202,7 +1208,7 @@ class TenantAdapter implements AdminRepository {
           : undefined;
         const needsReschedule = existingScheduleAt !== undefined
           && notifiedRequiredAt !== undefined
-          && notifiedRequiredAt.getTime() > existingScheduleAt.getTime();
+          && notifiedRequiredAt.getTime() !== existingScheduleAt.getTime();
         if (dispatch.escalationEnqueued === true && !needsReschedule) {
           transaction.update(
             dispatchPath,

@@ -142,15 +142,14 @@ function isDispatchLeaseActiveError(error: unknown): boolean {
 }
 
 function earliestDeliveryAnchorMs(dispatch: RefillDispatch): number | undefined {
-  if (dispatch.firstNotifiedAt !== undefined) {
-    return dispatch.firstNotifiedAt.getTime();
-  }
-  let earliest: number | undefined;
+  let earliest: number | undefined = dispatch.firstNotifiedAt?.getTime();
+  const notified = new Set(dispatch.notifiedUserIds);
   const failed = new Set(dispatch.failedUserIds);
   for (const r of dispatch.recipients) {
     if (
       r.pushAttempted === true
       && r.permanentFailed !== true
+      && !notified.has(r.userId)
       && !failed.has(r.userId)
       && typeof r.pushAttemptedAtMs === 'number'
       && Number.isFinite(r.pushAttemptedAtMs)
@@ -1022,12 +1021,18 @@ export function createWaitlistRefill({
     const tryPreSchedulePartialEscalation = async (
       hasNotified = false,
       freshAccepted?: { userId: string; acceptedAtMs: number }[],
+      forceReschedule = false,
     ): Promise<void> => {
       if (!enqueueEscalation || dispatch.superseded === true) {
         return;
       }
       const hasFreshAccepted = freshAccepted !== undefined && freshAccepted.length > 0;
-      if (partialEscalationEnqueued && !hasFreshAccepted && (!hasNotified || partialEscalationAnchoredToNotified)) {
+      if (
+        !forceReschedule
+        && partialEscalationEnqueued
+        && !hasFreshAccepted
+        && (!hasNotified || partialEscalationAnchoredToNotified)
+      ) {
         return;
       }
       const result = await reserveAndEnqueuePartialEscalation(
@@ -2129,7 +2134,7 @@ export function createWaitlistRefill({
         : undefined;
       const needsPartialReschedule = latestExistingScheduleMs !== undefined
         && latestRequiredNotifiedMs !== undefined
-        && latestRequiredNotifiedMs > latestExistingScheduleMs;
+        && latestRequiredNotifiedMs !== latestExistingScheduleMs;
       if (
         enqueueEscalation
         && didDispatchOpenSlot
@@ -2147,6 +2152,7 @@ export function createWaitlistRefill({
         await tryPreSchedulePartialEscalation(
           latestDeliveryAnchorMs !== undefined,
           batchTailFreshAccepted,
+          needsPartialReschedule,
         );
       }
       await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
@@ -2169,7 +2175,7 @@ export function createWaitlistRefill({
           : undefined;
         const needsReschedule = existingScheduleMs !== undefined
           && requiredNotifiedMs !== undefined
-          && requiredNotifiedMs > existingScheduleMs;
+          && requiredNotifiedMs !== existingScheduleMs;
         const needsInitial = !partialEscalationEnqueued && latestBeforeComplete?.escalationEnqueued !== true;
         shouldScheduleEscalation = needsInitial || needsReschedule;
       }
@@ -2469,9 +2475,7 @@ export function createRefillEscalationProcessor({
         ?? (dispatch.dispatchedAt
           ? new Date(dispatch.dispatchedAt.getTime() + delayMinutes * 60_000)
           : new Date(dispatch.leaseUntil.getTime() + delayMinutes * 60_000));
-      const escalateAt = requiredEscalationAt && requiredEscalationAt.getTime() > baseEscalateAt.getTime()
-        ? requiredEscalationAt
-        : baseEscalateAt;
+      const escalateAt = requiredEscalationAt ?? baseEscalateAt;
       if (currentNow.getTime() < escalateAt.getTime()) {
         const rescheduleAtMs = escalateAt.getTime();
         // If this request IS already scheduled for >= escalateAt (e.g. the sole rescheduled task
@@ -2481,14 +2485,14 @@ export function createRefillEscalationProcessor({
         }
         // Incoming task is strictly distinct from targetTaskId (either legacy no-header task or
         // an older scheduleAtMs < rescheduleAtMs): safe to retire with 204 only once the distinct
-        // target task for >= rescheduleAtMs is confirmed enqueued.
+        // target task for rescheduleAtMs is confirmed enqueued.
         const hasLaterRescheduledTask = dispatch.escalationScheduleAtMs !== undefined
-          && dispatch.escalationScheduleAtMs >= rescheduleAtMs
+          && dispatch.escalationScheduleAtMs === rescheduleAtMs
           && scheduleAtMs !== dispatch.escalationScheduleAtMs;
         const needsNewRescheduleTask = requiredEscalationAt !== undefined
           && (
             !dispatch.escalationScheduleAt
-            || dispatch.escalationScheduleAt.getTime() < requiredEscalationAt.getTime()
+            || dispatch.escalationScheduleAt.getTime() !== requiredEscalationAt.getTime()
             || (dispatch.escalationScheduleAtMs !== undefined && dispatch.escalationEnqueued !== true)
           );
         if (needsNewRescheduleTask && enqueueEscalation) {
@@ -2511,6 +2515,7 @@ export function createRefillEscalationProcessor({
             scheduleAt: escalateAt,
             scheduleAtMs: rescheduleAtMs,
             taskId,
+            delayMinutes,
           });
           return { status: 'rescheduled', escalateAt };
         }
