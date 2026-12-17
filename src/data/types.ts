@@ -257,6 +257,7 @@ export interface RefillRecipient {
   claimedJstDate?: string;
   retryKey?: string;
   pushAttempted?: boolean;
+  pushAttemptedAtMs?: number;
   pushAttemptLeaseId?: string;
   permanentFailed?: boolean;
   preserveClaimOnPermanentFailure?: boolean;

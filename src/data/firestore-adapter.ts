@@ -485,6 +485,26 @@ class TenantAdapter implements AdminRepository {
     return this.isDispatchLeaseValid(dispatch, leaseUntil, now, undefined, allowCompleted);
   }
 
+  private earliestDeliveryAnchorMs(dispatch: RefillDispatch): number | undefined {
+    if (dispatch.firstNotifiedAt !== undefined) {
+      return dispatch.firstNotifiedAt.getTime();
+    }
+    let earliest: number | undefined;
+    const failed = new Set(dispatch.failedUserIds);
+    for (const r of dispatch.recipients) {
+      if (
+        r.pushAttempted === true
+        && r.permanentFailed !== true
+        && !failed.has(r.userId)
+        && typeof r.pushAttemptedAtMs === 'number'
+        && Number.isFinite(r.pushAttemptedAtMs)
+      ) {
+        earliest = earliest === undefined ? r.pushAttemptedAtMs : Math.min(earliest, r.pushAttemptedAtMs);
+      }
+    }
+    return earliest;
+  }
+
   private isSupersededLastPushAttempt(
     dispatch: RefillDispatch | undefined,
     userId: string,
@@ -1001,8 +1021,9 @@ class TenantAdapter implements AdminRepository {
         return { reserved: false, reason: 'stale_lease' };
       }
       const existingScheduleAt = dispatch.escalationScheduleAt;
-      const notifiedRequiredAt = dispatch.firstNotifiedAt && input.escalation.delayMinutes !== undefined
-        ? new Date(dispatch.firstNotifiedAt.getTime() + input.escalation.delayMinutes * 60_000)
+      const deliveryAnchorMs = this.earliestDeliveryAnchorMs(dispatch);
+      const notifiedRequiredAt = deliveryAnchorMs !== undefined && input.escalation.delayMinutes !== undefined
+        ? new Date(deliveryAnchorMs + input.escalation.delayMinutes * 60_000)
         : undefined;
       const needsReschedule = existingScheduleAt !== undefined
         && notifiedRequiredAt !== undefined
@@ -1135,8 +1156,9 @@ class TenantAdapter implements AdminRepository {
       }
       if (input.escalation) {
         const existingScheduleAt = dispatch.escalationScheduleAt;
-        const notifiedRequiredAt = dispatch.firstNotifiedAt && input.escalation.delayMinutes !== undefined
-          ? new Date(dispatch.firstNotifiedAt.getTime() + input.escalation.delayMinutes * 60_000)
+        const deliveryAnchorMs = this.earliestDeliveryAnchorMs(dispatch);
+        const notifiedRequiredAt = deliveryAnchorMs !== undefined && input.escalation.delayMinutes !== undefined
+          ? new Date(deliveryAnchorMs + input.escalation.delayMinutes * 60_000)
           : undefined;
         const needsReschedule = existingScheduleAt !== undefined
           && notifiedRequiredAt !== undefined
@@ -1261,7 +1283,7 @@ class TenantAdapter implements AdminRepository {
         ) {
           const updatedRecipients = dispatch.recipients.map((r) => {
             if (r.userId !== recipientWithDate.userId) return r;
-            const { pushAttempted: _staleAttempt, ...rest } = r;
+            const { pushAttempted: _staleAttempt, pushAttemptedAtMs: _staleAt, ...rest } = r;
             return { ...rest, claimedJstDate: input.jstDate, retryKey: input.retryKey };
           });
           transaction.update(dispatchPath, { recipients: updatedRecipients });
@@ -1474,6 +1496,7 @@ class TenantAdapter implements AdminRepository {
               ? {
                   ...r,
                   pushAttempted: true,
+                  ...(r.pushAttempted !== true && { pushAttemptedAtMs: currentNow.getTime() }),
                   ...(input.leaseId !== undefined && { pushAttemptLeaseId: input.leaseId }),
                 }
               : r,
@@ -1509,6 +1532,7 @@ class TenantAdapter implements AdminRepository {
             ? {
                 ...r,
                 pushAttempted: true,
+                ...(r.pushAttempted !== true && { pushAttemptedAtMs: currentNow.getTime() }),
                 ...(input.leaseId !== undefined && { pushAttemptLeaseId: input.leaseId }),
               }
             : r,
@@ -1579,7 +1603,12 @@ class TenantAdapter implements AdminRepository {
       ) {
         const updatedRecipients = dispatch.recipients.map((r) => {
           if (r.userId !== input.userId) return r;
-          const { pushAttempted: _cleared, pushAttemptLeaseId: _clearedLease, ...rest } = r;
+          const {
+            pushAttempted: _cleared,
+            pushAttemptedAtMs: _clearedAt,
+            pushAttemptLeaseId: _clearedLease,
+            ...rest
+          } = r;
           return rest;
         });
         transaction.update(dispatchPath, { recipients: updatedRecipients });
@@ -1690,7 +1719,7 @@ class TenantAdapter implements AdminRepository {
       const updateRecipientForNewDay = () => {
         const updatedRecipients = dispatch.recipients.map((r) => {
           if (r.userId !== input.userId) return r;
-          const { pushAttempted: _staleAttempt, ...rest } = r;
+          const { pushAttempted: _staleAttempt, pushAttemptedAtMs: _staleAt, ...rest } = r;
           return { ...rest, claimedJstDate: input.toJstDate, retryKey: input.toRetryKey };
         });
         transaction.update(dispatchPath, { recipients: updatedRecipients });

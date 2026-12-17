@@ -141,6 +141,26 @@ function isDispatchLeaseActiveError(error: unknown): boolean {
   return error instanceof Error && error.message === 'Refill dispatch lease active';
 }
 
+function earliestDeliveryAnchorMs(dispatch: RefillDispatch): number | undefined {
+  if (dispatch.firstNotifiedAt !== undefined) {
+    return dispatch.firstNotifiedAt.getTime();
+  }
+  let earliest: number | undefined;
+  const failed = new Set(dispatch.failedUserIds);
+  for (const r of dispatch.recipients) {
+    if (
+      r.pushAttempted === true
+      && r.permanentFailed !== true
+      && !failed.has(r.userId)
+      && typeof r.pushAttemptedAtMs === 'number'
+      && Number.isFinite(r.pushAttemptedAtMs)
+    ) {
+      earliest = earliest === undefined ? r.pushAttemptedAtMs : Math.min(earliest, r.pushAttemptedAtMs);
+    }
+  }
+  return earliest;
+}
+
 export function buildRefillOfferCard(
   startAt: Date,
   slotDuration: number,
@@ -988,7 +1008,8 @@ export function createWaitlistRefill({
     const unsettledPushSuccesses: { userId: string; flexDaily?: { jstDate: string; retryKey: string } }[] = [];
     let totalEffectiveRecipients = dispatch.recipients.length;
     let partialEscalationEnqueued = dispatch.escalationEnqueued === true;
-    let partialEscalationAnchoredToNotified = dispatch.escalationEnqueued === true && dispatch.firstNotifiedAt !== undefined;
+    let partialEscalationAnchoredToNotified = dispatch.escalationEnqueued === true
+      && earliestDeliveryAnchorMs(dispatch) !== undefined;
 
     const tryPreSchedulePartialEscalation = async (hasNotified = false): Promise<void> => {
       if (!enqueueEscalation || dispatch.superseded === true) {
@@ -2006,8 +2027,9 @@ export function createWaitlistRefill({
         return;
       }
       const latestExistingScheduleMs = latestAfterFailure?.escalationScheduleAt?.getTime();
-      const latestRequiredNotifiedMs = latestAfterFailure?.firstNotifiedAt !== undefined
-        ? latestAfterFailure.firstNotifiedAt.getTime() + delayMinutes * 60_000
+      const latestDeliveryAnchorMs = latestAfterFailure ? earliestDeliveryAnchorMs(latestAfterFailure) : undefined;
+      const latestRequiredNotifiedMs = latestDeliveryAnchorMs !== undefined
+        ? latestDeliveryAnchorMs + delayMinutes * 60_000
         : undefined;
       const needsPartialReschedule = latestExistingScheduleMs !== undefined
         && latestRequiredNotifiedMs !== undefined
@@ -2026,7 +2048,7 @@ export function createWaitlistRefill({
           || unsettledPushSuccesses.length > 0
         )
       ) {
-        await tryPreSchedulePartialEscalation(latestAfterFailure.firstNotifiedAt !== undefined);
+        await tryPreSchedulePartialEscalation(latestDeliveryAnchorMs !== undefined);
       }
       await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
       return 'retry';
@@ -2042,8 +2064,9 @@ export function createWaitlistRefill({
       const latestBeforeComplete = await store.getRefillDispatch(tenantId, dispatchId);
       if (latestBeforeComplete?.superseded !== true) {
         const existingScheduleMs = latestBeforeComplete?.escalationScheduleAt?.getTime();
-        const requiredNotifiedMs = latestBeforeComplete?.firstNotifiedAt !== undefined
-          ? latestBeforeComplete.firstNotifiedAt.getTime() + delayMinutes * 60_000
+        const latestCompleteAnchorMs = latestBeforeComplete ? earliestDeliveryAnchorMs(latestBeforeComplete) : undefined;
+        const requiredNotifiedMs = latestCompleteAnchorMs !== undefined
+          ? latestCompleteAnchorMs + delayMinutes * 60_000
           : undefined;
         const needsReschedule = existingScheduleMs !== undefined
           && requiredNotifiedMs !== undefined
@@ -2338,11 +2361,10 @@ export function createRefillEscalationProcessor({
     }
 
     if (!isIncomplete || !slotAlreadyAdvanced) {
-      const notifiedAnchor = dispatch.notifiedUserIds.length > 0
-        ? (dispatch.firstNotifiedAt ?? dispatch.dispatchedAt)
-        : undefined;
-      const requiredEscalationAt = notifiedAnchor
-        ? new Date(notifiedAnchor.getTime() + delayMinutes * 60_000)
+      const deliveryAnchorMs = earliestDeliveryAnchorMs(dispatch)
+        ?? (dispatch.notifiedUserIds.length > 0 ? dispatch.dispatchedAt?.getTime() : undefined);
+      const requiredEscalationAt = deliveryAnchorMs !== undefined
+        ? new Date(deliveryAnchorMs + delayMinutes * 60_000)
         : undefined;
       const baseEscalateAt = dispatch.escalationScheduleAt
         ?? (dispatch.dispatchedAt
@@ -2352,16 +2374,25 @@ export function createRefillEscalationProcessor({
         ? requiredEscalationAt
         : baseEscalateAt;
       if (currentNow.getTime() < escalateAt.getTime()) {
+        const rescheduleAtMs = escalateAt.getTime();
+        // If this request IS already scheduled for >= escalateAt (e.g. the sole rescheduled task
+        // arriving 1ms early), NEVER self-reschedule into ALREADY_EXISTS + 204; return 503 not_due!
+        if (scheduleAtMs !== undefined && scheduleAtMs >= rescheduleAtMs) {
+          return { status: 'not_due', escalateAt };
+        }
+        // Incoming task is strictly distinct from targetTaskId (either legacy no-header task or
+        // an older scheduleAtMs < rescheduleAtMs): safe to retire with 204 only once the distinct
+        // target task for >= rescheduleAtMs is confirmed enqueued.
         const hasLaterRescheduledTask = dispatch.escalationScheduleAtMs !== undefined
+          && dispatch.escalationScheduleAtMs >= rescheduleAtMs
           && scheduleAtMs !== dispatch.escalationScheduleAtMs;
         const needsNewRescheduleTask = requiredEscalationAt !== undefined
           && (
-            dispatch.escalationEnqueued !== true
-            || !dispatch.escalationScheduleAt
+            !dispatch.escalationScheduleAt
             || dispatch.escalationScheduleAt.getTime() < requiredEscalationAt.getTime()
+            || (dispatch.escalationScheduleAtMs !== undefined && dispatch.escalationEnqueued !== true)
           );
         if (needsNewRescheduleTask && enqueueEscalation) {
-          const rescheduleAtMs = escalateAt.getTime();
           const taskId = refillEscalationTaskId({
             tenantId,
             slotId,
