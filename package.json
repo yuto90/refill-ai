@@ -8,6 +8,7 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/start.js",
+    "menu:import": "node scripts/import-menus.mjs",
     "test:monthly-report": "node --test scripts/test-monthly-report.mjs"
   },
   "dependencies": {

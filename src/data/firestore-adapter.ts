@@ -16,6 +16,10 @@ import {
   isTenantId,
   isYearMonth,
   jstYearMonth,
+  MAX_INITIAL_MENU_IMPORT_COUNT,
+  MAX_MENU_DURATION_MINUTES,
+  MAX_MENU_NAME_LENGTH,
+  MIN_MENU_DURATION_MINUTES,
   REFILL_LEAD_MINUTES,
   refillTargetDate,
   shiftYearMonth,
@@ -26,6 +30,8 @@ import {
   type CancelWaitlistResult,
   type CloseSlotResult,
   type DailyScheduleSummary,
+  type InitialMenuImportErrorCode,
+  type InitialMenuImportOptions,
   type Menu,
   type MenuUpdatePatch,
   type MonthlyReport,
@@ -93,9 +99,39 @@ interface Store extends Reader {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_MONTHLY_REPORT_RANGE_MONTHS = 60;
 
+export class InitialMenuImportError extends Error {
+  constructor(
+    readonly code: InitialMenuImportErrorCode,
+    message: string,
+    readonly existingCount?: number,
+  ) {
+    super(message);
+    this.name = 'InitialMenuImportError';
+  }
+}
+
+function tenantDocumentPath(tenantId: string): string {
+  assertTenantId(tenantId);
+  return `tenants/${tenantId}`;
+}
+
 function collectionPath(tenantId: string, collection: Collection): string {
   assertTenantId(tenantId);
   return `tenants/${tenantId}/${collection}`;
+}
+
+function sanitizeMenuForStorage({ name, durationMinutes, active, priceYen }: Menu): Menu {
+  if (typeof name !== 'string' || !name.trim()) throw new TypeError('Menu name must not be empty');
+  if (!isDuration(durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
+  if (priceYen !== undefined && !isAmountYen(priceYen)) {
+    throw new TypeError('priceYen must be an integer between 0 and 1000000');
+  }
+  return {
+    name,
+    durationMinutes,
+    ...(active !== undefined && { active }),
+    ...(priceYen !== undefined && { priceYen }),
+  };
 }
 
 function documentPath(tenantId: string, collection: Collection, id: string): string {
@@ -322,19 +358,9 @@ class TenantAdapter implements AdminRepository {
     });
   }
 
-  async createMenu(tenantId: string, menuId: string, { name, durationMinutes, active, priceYen }: Menu): Promise<void> {
+  async createMenu(tenantId: string, menuId: string, menu: Menu): Promise<void> {
     const path = documentPath(tenantId, 'menus', menuId);
-    if (typeof name !== 'string' || !name.trim()) throw new TypeError('Menu name must not be empty');
-    if (!isDuration(durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
-    if (priceYen !== undefined && !isAmountYen(priceYen)) {
-      throw new TypeError('priceYen must be an integer between 0 and 1000000');
-    }
-    await this.store.create(path, {
-      name,
-      durationMinutes,
-      ...(active !== undefined && { active }),
-      ...(priceYen !== undefined && { priceYen }),
-    });
+    await this.store.create(path, sanitizeMenuForStorage(menu));
   }
 
   async setMenuActive(tenantId: string, menuId: string, active: boolean) {
@@ -387,21 +413,109 @@ class TenantAdapter implements AdminRepository {
 
   async createMenuIfAbsent(tenantId: string, menuId: string, menu: Menu) {
     const path = documentPath(tenantId, 'menus', menuId);
-    if (typeof menu.name !== 'string' || !menu.name.trim()) throw new TypeError('Menu name must not be empty');
-    if (!isDuration(menu.durationMinutes)) throw new TypeError('durationMinutes must be a positive integer');
-    if (menu.priceYen !== undefined && !isAmountYen(menu.priceYen)) {
-      throw new TypeError('priceYen must be an integer between 0 and 1000000');
-    }
-    const sanitized: Menu = {
-      name: menu.name,
-      durationMinutes: menu.durationMinutes,
-      ...(menu.active !== undefined && { active: menu.active }),
-      ...(menu.priceYen !== undefined && { priceYen: menu.priceYen }),
-    };
+    const sanitized = sanitizeMenuForStorage(menu);
     return this.store.runTransaction(async (transaction) => {
       if (await transaction.get(path) !== undefined) return { status: 'exists' as const };
       transaction.create(path, sanitized);
       return { status: 'created' as const };
+    });
+  }
+
+  async importInitialMenus(
+    tenantId: string,
+    menus: readonly Menu[],
+    options: InitialMenuImportOptions = {},
+  ): Promise<StoredMenu[]> {
+    assertTenantId(tenantId);
+    if (!Array.isArray(menus) || menus.length === 0) {
+      throw new InitialMenuImportError('empty_menus', 'At least one menu must be provided');
+    }
+    if (menus.length > MAX_INITIAL_MENU_IMPORT_COUNT) {
+      throw new InitialMenuImportError(
+        'too_many_menus',
+        `Cannot import more than ${MAX_INITIAL_MENU_IMPORT_COUNT} menus in a single transaction`,
+      );
+    }
+
+    const seenNames = new Set<string>();
+    const prepared: { id: string; path: string; data: Menu }[] = [];
+    for (let i = 0; i < menus.length; i++) {
+      const item = menus[i];
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+        throw new InitialMenuImportError('invalid_menu', `Menu at index ${i} must be an object`);
+      }
+      const trimmedName = typeof item.name === 'string' ? item.name.trim() : '';
+      if (trimmedName.length < 1 || trimmedName.length > MAX_MENU_NAME_LENGTH) {
+        throw new InitialMenuImportError(
+          'invalid_menu',
+          `Menu at index ${i} must have a name between 1 and ${MAX_MENU_NAME_LENGTH} characters`,
+        );
+      }
+      if (seenNames.has(trimmedName)) {
+        throw new InitialMenuImportError('invalid_menu', `Duplicate menu name "${trimmedName}" at index ${i}`);
+      }
+      seenNames.add(trimmedName);
+
+      if (
+        typeof item.durationMinutes !== 'number' ||
+        !Number.isInteger(item.durationMinutes) ||
+        item.durationMinutes < MIN_MENU_DURATION_MINUTES ||
+        item.durationMinutes > MAX_MENU_DURATION_MINUTES
+      ) {
+        throw new InitialMenuImportError(
+          'invalid_menu',
+          `Menu at index ${i} durationMinutes must be an integer between ${MIN_MENU_DURATION_MINUTES} and ${MAX_MENU_DURATION_MINUTES}`,
+        );
+      }
+      if (item.priceYen !== undefined && !isAmountYen(item.priceYen)) {
+        throw new InitialMenuImportError(
+          'invalid_menu',
+          `Menu at index ${i} priceYen must be an integer between 0 and 1000000`,
+        );
+      }
+
+      const id = `menu-${String(i + 1).padStart(3, '0')}`;
+      const path = documentPath(tenantId, 'menus', id);
+      const data = sanitizeMenuForStorage({
+        name: trimmedName,
+        durationMinutes: item.durationMinutes,
+        active: true,
+        ...(item.priceYen !== undefined && { priceYen: item.priceYen }),
+      });
+      prepared.push({ id, path, data });
+    }
+
+    const tenantPath = tenantDocumentPath(tenantId);
+    const menusPath = collectionPath(tenantId, 'menus');
+
+    return this.store.runTransaction(async (transaction) => {
+      const [tenantDoc, existingMenus] = await Promise.all([
+        transaction.get(tenantPath),
+        transaction.listMenus(menusPath),
+      ]);
+
+      let exists = tenantDoc !== undefined || existingMenus.length > 0;
+      if (!exists) {
+        exists = options.tenantExists
+          ? Boolean(await options.tenantExists())
+          : (await this.store.listTenantIds()).includes(tenantId);
+      }
+      if (!exists) {
+        throw new InitialMenuImportError('tenant_not_found', `Tenant "${tenantId}" does not exist`);
+      }
+      if (existingMenus.length > 0) {
+        throw new InitialMenuImportError(
+          'menus_already_exist',
+          `Tenant "${tenantId}" already has ${existingMenus.length} menu(s)`,
+          existingMenus.length,
+        );
+      }
+
+      for (const entry of prepared) {
+        transaction.create(entry.path, entry.data);
+      }
+
+      return prepared.map(({ id, data }) => ({ ...data, id }));
     });
   }
 
