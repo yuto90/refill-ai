@@ -2,7 +2,6 @@ import type {
   AssuranceIconKey,
   FlowStepItem,
   LpContent,
-  RichText,
   StepScreenConfig,
   TimelineSlot,
 } from './content.js';
@@ -555,15 +554,6 @@ export function renderRobotsTxt(isProd: boolean): string {
     : 'User-agent: *\nDisallow: /\n';
 }
 
-function renderRichText(segments: RichText): string {
-  return segments
-    .map((segment) => {
-      const escaped = escapeHtml(segment.text);
-      return segment.strong ? `<strong>${escaped}</strong>` : escaped;
-    })
-    .join('');
-}
-
 function renderCtaControl(params: {
   slot: 'header' | 'hero' | 'final';
   consultFormUrl: string | null;
@@ -1103,7 +1093,6 @@ export function renderLpHtml(ctx: RenderPageContext): {
     `          <p class="lp-hero-sub">${subCopyHtml}</p>`,
     '          <div class="lp-cta-block lp-hero-cta-block">',
     '            <div class="lp-hero-cta-wrap">',
-    `              <span class="lp-cta-limit-tag">${escapeHtml(content.hero.ctaLimitTag)}</span>`,
     `              ${heroCta}`,
     '            </div>',
     `            <p class="lp-cta-note">${escapeHtml(content.hero.ctaNote)}</p>`,
@@ -1182,14 +1171,8 @@ export function renderLpHtml(ctx: RenderPageContext): {
     `        <h2 class="lp-section-title">${escapeHtml(content.pricing.heading)}</h2>`,
     `        <p class="lp-section-lead">${escapeHtml(content.pricing.lead)}</p>`,
     '        <div class="lp-pricing-grid">',
-    '          <article class="lp-plan-card lp-plan-monitor" data-pricing-plan="monitor">',
-    '            <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
-    `            <h3 class="lp-plan-name">${escapeHtml(content.pricing.monitor.name)}</h3>`,
-    `            <p class="lp-plan-offer">${escapeHtml(content.pricing.monitor.offerHeadline)}</p>`,
-    `            <p class="lp-plan-note">${escapeHtml(content.pricing.monitor.noteLine1)}</p>`,
-    `            <p class="lp-plan-note lp-plan-note-highlight">${renderRichText(content.pricing.monitor.noteLine2)}</p>`,
-    '          </article>',
     '          <article class="lp-plan-card lp-plan-standard" data-pricing-plan="standard">',
+    '            <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
     `            <h3 class="lp-plan-name">${escapeHtml(content.pricing.standard.name)}</h3>`,
     '            <p class="lp-plan-price">',
     `              <span class="lp-price-prefix">${escapeHtml(content.pricing.standard.pricePrefix)}</span>`,
