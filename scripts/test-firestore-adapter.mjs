@@ -260,6 +260,19 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           retryKey: '11111111-1111-4111-8111-111111111111',
           recipient: { userId: 'user', menuId: '', menuName: 'Cut', source: 'flex', band: 'weekday_morning' },
         }],
+        beginRefillPushAttempt: [{
+          dispatchId: 'disp-1',
+          leaseUntil: new Date('2026-01-02T00:00:00Z'),
+          slotId: 'slot',
+          userId: 'user',
+          flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
+        }],
+        recordRefillPushSucceeded: [{
+          dispatchId: 'disp-1',
+          leaseUntil: new Date('2026-01-02T00:00:00Z'),
+          userId: 'user',
+          flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
+        }],
         clearSlotNextBatchPending: ['slot', 'app-1'],
         releaseSlotNextBatchLease: ['slot', 'app-1'],
         submitApplication: [{
@@ -1455,6 +1468,68 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       const updatedAtomicDisp = await isolated.getRefillDispatch('salon-a', 'disp-atomic-1');
       assert.deepEqual(updatedAtomicDisp.recipients.map((r) => r.userId), ['u-orphan-check']);
       assert.equal(updatedAtomicDisp.recipients[0].claimedJstDate, '2026-05-02');
+
+      // beginRefillPushAttempt atomically persists pushAttempted=true on dispatch + daily claim;
+      // releaseFlexDailyNotificationClaim refuses to release pushAttempted unless allowPushAttempted=true;
+      // recordRefillPushSucceeded atomically commits notifiedUserIds + daily status='sent'.
+      const gate = await isolated.beginRefillPushAttempt('salon-a', {
+        dispatchId: 'disp-atomic-1',
+        leaseUntil: acq.leaseUntil,
+        slotId: 'slot-atomic-claim',
+        userId: 'u-orphan-check',
+        flexDaily: { jstDate: '2026-05-02', retryKey: retryKey1 },
+      });
+      assert.equal(gate.status, 'ready');
+      assert.equal((await isolated.getRefillDispatch('salon-a', 'disp-atomic-1')).recipients[0].pushAttempted, true);
+      assert.equal(
+        await isolated.releaseFlexDailyNotificationClaim('salon-a', {
+          userId: 'u-orphan-check',
+          jstDate: '2026-05-02',
+          dispatchId: 'disp-atomic-1',
+          retryKey: retryKey1,
+        }),
+        false,
+        'must NOT release pushAttempted claim without allowPushAttempted',
+      );
+      assert.equal(await isolated.hasFlexDailyNotification('salon-a', 'u-orphan-check', '2026-05-02'), true);
+      await isolated.recordRefillPushSucceeded('salon-a', {
+        dispatchId: 'disp-atomic-1',
+        leaseUntil: acq.leaseUntil,
+        userId: 'u-orphan-check',
+        flexDaily: { jstDate: '2026-05-02', retryKey: retryKey1 },
+      });
+      assert.deepEqual((await isolated.getRefillDispatch('salon-a', 'disp-atomic-1')).notifiedUserIds, ['u-orphan-check']);
+      assert.equal(
+        await isolated.claimFlexDailyNotification('salon-a', {
+          userId: 'u-orphan-check',
+          jstDate: '2026-05-02',
+          dispatchId: 'disp-atomic-1',
+          slotId: 'slot-atomic-claim',
+          retryKey: retryKey1,
+        }),
+        'owned_sent',
+      );
+
+      // acquireRefillDispatch with replaceEmptyRecipients replaces empty flex dispatch with newly selected date recipients
+      const emptyDisp = await isolated.acquireRefillDispatch('salon-a', 'disp-empty-replace', {
+        slotId: 'slot-atomic-claim',
+        batchNumber: 2,
+        source: 'flex',
+        band: 'holiday_morning',
+        recipients: [],
+      });
+      assert.equal(typeof emptyDisp, 'object');
+      await isolated.updateRefillDispatch('salon-a', 'disp-empty-replace', emptyDisp.leaseUntil, { releaseLease: true });
+      const replacedDisp = await isolated.acquireRefillDispatch('salon-a', 'disp-empty-replace', {
+        slotId: 'slot-atomic-claim',
+        batchNumber: 2,
+        source: 'date',
+        recipients: [{ userId: 'u-new-date', menuId: '', menuName: 'Cut', source: 'date' }],
+      }, { replaceEmptyRecipients: true });
+      assert.equal(typeof replacedDisp, 'object');
+      assert.equal(replacedDisp.source, 'date');
+      assert.equal(replacedDisp.band, undefined);
+      assert.deepEqual(replacedDisp.recipients.map((r) => r.userId), ['u-new-date']);
 
       // Conditional CAS clearSlotNextBatchPending ignores stale triggerApplicationId
       await isolated.submitApplication('salon-a', {

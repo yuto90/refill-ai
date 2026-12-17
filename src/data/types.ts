@@ -254,6 +254,7 @@ export interface RefillRecipient {
   source?: RefillNotificationSource;
   band?: FlexWaitlistBand;
   claimedJstDate?: string;
+  pushAttempted?: boolean;
 }
 
 export interface RefillDispatch {
@@ -288,9 +289,17 @@ export interface FlexDailyNotification {
   slotId: string;
   retryKey: string;
   status: 'claimed' | 'sent';
+  pushAttempted?: boolean;
   claimedAt: Date;
   sentAt?: Date;
 }
+
+export type BeginRefillPushAttemptResult =
+  | { status: 'ready'; slot: Slot & { startAt: Date }; durationMinutes: number }
+  | { status: 'slot_unavailable' }
+  | { status: 'has_active_application' }
+  | { status: 'already_sent' }
+  | { status: 'claim_lost' };
 
 export type ClaimFlexDailyNotificationResult =
   | 'claimed'
