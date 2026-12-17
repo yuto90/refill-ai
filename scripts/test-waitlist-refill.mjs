@@ -10,6 +10,7 @@ import {
   enqueueRefillEscalation,
   enqueueRefillNotify,
   enqueueSlotAutoClose,
+  refillCloudTaskId,
   refillEscalationTaskId,
   refillTaskId,
   resolveApplicationTimeoutMinutes,
@@ -51,12 +52,15 @@ const defaultLiffEnv = {
 function notifyHeaders(task, { includeBatch = true } = {}) {
   const headers = {
     'X-CloudTasks-QueueName': queue,
-    'X-CloudTasks-TaskName': refillTaskId(task),
+    'X-CloudTasks-TaskName': refillCloudTaskId(task),
     'X-Refill-Tenant': task.tenantId,
     'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
   };
   if (includeBatch) {
     headers['X-Refill-Batch'] = String(task.batchNumber ?? 1);
+  }
+  if (task.resumeTriggerId !== undefined) {
+    headers['X-Refill-Resume-Trigger'] = encodeURIComponent(task.resumeTriggerId);
   }
   return headers;
 }
@@ -5400,8 +5404,11 @@ test('fault injection (Round 16 #3): superseded Batch 1 with unsettled pushAttem
   clock = new Date(clock.getTime() + 30_000); // lease expired
   assert.equal((await app.request('/internal/refill-notify', {
     method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-rej', batchNumber: 1 }),
-  })).status, 503, 'superseded Batch 1 with unsettled pushAttempted must NOT permanently close during reviewing');
-  assert.equal((await store.getRefillDispatch(tenantId, dispAId)).dispatchedAt, undefined);
+  })).status, 204, 'superseded Batch 1 with unsettled pushAttempted pauses with 204 without burning retries during reviewing');
+  const pausedA = await store.getRefillDispatch(tenantId, dispAId);
+  assert.equal(pausedA.dispatchedAt, undefined);
+  assert.equal(pausedA.pausedForReview, true);
+  assert.equal(pausedA.leaseId, undefined);
 
   // Staff rejects Batch 2's reviewing app -> Batch 1 redelivery #2 settles cleanly via 409 already_accepted!
   assert.equal((await store.rejectApplication(tenantId, { slotId: 'slot-r16-3-rej', applicationId: 'app-r16-3-b2-rev' })).status, 'rejected');
@@ -5457,10 +5464,11 @@ test('fault injection (Round 16 #3): superseded Batch 1 with unsettled pushAttem
     applicationId: 'app-r16-3-b2-app', slotId: 'slot-r16-3-app', userId: 'u-r16-3-b2', customerName: 'Batch2確定応募', visitType: 'new', menuId: 'cut',
   });
   clock = new Date(clock.getTime() + 30_000);
-  // While reviewing -> 503 (open)
+  // While reviewing -> 204 (paused & open, zero retries burned)
   assert.equal((await app.request('/internal/refill-notify', {
     method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-app', batchNumber: 1 }),
-  })).status, 503);
+  })).status, 204);
+  assert.equal((await store.getRefillDispatch(tenantId, dispBId)).dispatchedAt, undefined);
   // Staff approves -> slot is now reserved -> Batch 1 redelivery closes cleanly with 204 without falsely promoting owned_pending!
   assert.equal((await store.approveApplication(tenantId, { slotId: 'slot-r16-3-app', applicationId: 'app-r16-3-b2-app' })).status, 'approved');
   assert.equal((await app.request('/internal/refill-notify', {
@@ -5475,6 +5483,350 @@ test('fault injection (Round 16 #3): superseded Batch 1 with unsettled pushAttem
     'owned_pending',
   );
   assert.equal((await store.getFlexWaitlist(tenantId, 'u-r16-3-b1', clock)).lastNotifiedJstDate, undefined);
+});
+
+test('fault injection (Round 17 #1): pending escalation recovery on superseded, advanced, or closed batch clears escalationPending without enqueuing and returns 204', async () => {
+  const clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const rawStore = store.store;
+  const tenantId = 'salon-r17-1';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  for (const sId of ['slot-r17-1-sup', 'slot-r17-1-adv', 'slot-r17-1-closed']) {
+    await store.createSlot(tenantId, sId, {
+      startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 60, status: 'open', createdAt: clock,
+    });
+  }
+  await store.closeSlot(tenantId, { slotId: 'slot-r17-1-closed', reason: 'staff_cancelled' });
+
+  const enqueuedEscalations = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 1,
+    logError: () => {},
+    enqueueEscalation: async (task) => { enqueuedEscalations.push(task); },
+    push: async () => {},
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // Case A: Batch 1 has escalationPending=true AND superseded=true -> must NOT enqueue escalation and must return 204!
+  const supDispId = refillTaskId({ tenantId, slotId: 'slot-r17-1-sup', batchNumber: 1 });
+  await rawStore.create(`tenants/${tenantId}/refillDispatches/${supDispId}`, {
+    slotId: 'slot-r17-1-sup',
+    batchNumber: 1,
+    source: 'date',
+    recipients: [{ userId: 'u-1', menuId: 'cut', menuName: 'カット', source: 'date' }],
+    notifiedUserIds: ['u-1'],
+    failedUserIds: [],
+    leaseUntil: clock,
+    dispatchedAt: clock,
+    superseded: true,
+    escalationPending: true,
+    escalationScheduleAt: new Date(clock.getTime() + 30 * 60_000),
+    escalationTaskId: refillEscalationTaskId({ tenantId, slotId: 'slot-r17-1-sup', batchNumber: 1 }),
+  });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-1-sup', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal((await store.getRefillDispatch(tenantId, supDispId)).escalationPending, false);
+
+  // Case B: Batch 1 has escalationPending=true while Batch 2 already started (refillBatchSequence=2) -> must NOT enqueue and returns 204!
+  const advDisp1Id = refillTaskId({ tenantId, slotId: 'slot-r17-1-adv', batchNumber: 1 });
+  const advDisp2Id = refillTaskId({ tenantId, slotId: 'slot-r17-1-adv', batchNumber: 2 });
+  await rawStore.create(`tenants/${tenantId}/refillDispatches/${advDisp1Id}`, {
+    slotId: 'slot-r17-1-adv',
+    batchNumber: 1,
+    source: 'date',
+    recipients: [{ userId: 'u-2', menuId: 'cut', menuName: 'カット', source: 'date' }],
+    notifiedUserIds: ['u-2'],
+    failedUserIds: [],
+    leaseUntil: clock,
+    dispatchedAt: clock,
+    escalationPending: true,
+    escalationScheduleAt: new Date(clock.getTime() + 30 * 60_000),
+    escalationTaskId: refillEscalationTaskId({ tenantId, slotId: 'slot-r17-1-adv', batchNumber: 1 }),
+  });
+  await rawStore.create(`tenants/${tenantId}/refillDispatches/${advDisp2Id}`, {
+    slotId: 'slot-r17-1-adv',
+    batchNumber: 2,
+    source: 'flex',
+    recipients: [],
+    notifiedUserIds: [],
+    failedUserIds: [],
+    leaseUntil: clock,
+  });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-1-adv', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal((await store.getRefillDispatch(tenantId, advDisp1Id)).escalationPending, false);
+
+  // Case C: Batch 1 has escalationPending=true while slot is closed -> must NOT enqueue and returns 204!
+  const closedDispId = refillTaskId({ tenantId, slotId: 'slot-r17-1-closed', batchNumber: 1 });
+  await rawStore.create(`tenants/${tenantId}/refillDispatches/${closedDispId}`, {
+    slotId: 'slot-r17-1-closed',
+    batchNumber: 1,
+    source: 'date',
+    recipients: [{ userId: 'u-3', menuId: 'cut', menuName: 'カット', source: 'date' }],
+    notifiedUserIds: ['u-3'],
+    failedUserIds: [],
+    leaseUntil: clock,
+    dispatchedAt: clock,
+    escalationPending: true,
+    escalationScheduleAt: new Date(clock.getTime() + 30 * 60_000),
+    escalationTaskId: refillEscalationTaskId({ tenantId, slotId: 'slot-r17-1-closed', batchNumber: 1 }),
+  });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-1-closed', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal((await store.getRefillDispatch(tenantId, closedDispId)).escalationPending, false);
+  assert.deepEqual(enqueuedEscalations, []);
+});
+
+test('fault injection (Round 17 #2): superseded Batch 1 pauses with 204 during reviewing (zero retry burn), resumes via fresh deterministic task on reject/timeout even after transient enqueue error, and settles via 409', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r17-2';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r17-2', {
+    startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 60, status: 'open', createdAt: clock,
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r17-2-b1', { customerName: 'B1客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r17-2-b1', ['holiday_morning'], new Date(clock.getTime() + 1));
+  await store.upsertWaitlistProfile(tenantId, 'u-r17-2-b2', { customerName: 'B2客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r17-2-b2', ['holiday_morning'], new Date(clock.getTime() + 2));
+
+  const gateB1 = Promise.withResolvers();
+  const resumeB1 = Promise.withResolvers();
+  const seenKeys = new Map();
+  const httpCalls = [];
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R17_2: 'token-fixture' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init.body));
+      const retryKey = init.headers['X-Line-Retry-Key'];
+      httpCalls.push({ to: body.to, retryKey });
+      if (body.to === 'u-r17-2-b1' && !seenKeys.has(retryKey)) {
+        gateB1.resolve();
+        await resumeB1.promise;
+      }
+      if (seenKeys.has(retryKey)) {
+        return new Response(JSON.stringify({ message: 'Conflict' }), {
+          status: 409,
+          headers: { 'X-Line-Accepted-Request-Id': seenKeys.get(retryKey) },
+        });
+      }
+      seenKeys.set(retryKey, `req-${seenKeys.size + 1}`);
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 1,
+    logError: () => {},
+    push: lineClient.pushMessage,
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  const enqueuedTasks = [];
+  let failResumeEnqueueOnce = false;
+  const triggerNext = createNextRefillBatchTrigger({
+    getStore: () => store,
+    now,
+    enqueue: async (task) => {
+      if (failResumeEnqueueOnce && task.resumeTriggerId !== undefined) {
+        failResumeEnqueueOnce = false;
+        throw new Error('transient Cloud Tasks enqueue failure on resume');
+      }
+      enqueuedTasks.push(task);
+    },
+  });
+
+  // Start Batch 1 -> pause mid-push -> supersede & enqueue Batch 2 -> run Batch 2
+  const disp1Id = refillTaskId({ tenantId, slotId: 'slot-r17-2', batchNumber: 1 });
+  const pB1 = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-2', batchNumber: 1 }),
+  });
+  await gateB1.promise;
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r17-sup', slotId: 'slot-r17-2', userId: 'u-other-r17', customerName: '他応募', visitType: 'new', menuId: 'cut',
+  });
+  const rejSup = await store.rejectApplication(tenantId, { slotId: 'slot-r17-2', applicationId: 'app-r17-sup' });
+  assert.deepEqual(
+    await triggerNext({ tenantId, slotId: 'slot-r17-2', triggerApplicationId: 'app-r17-sup', targetBatchNumber: rejSup.nextBatchTargetNumber }),
+    { status: 'enqueued', batchNumber: 2 },
+  );
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedTasks[0]),
+  })).status, 204);
+
+  // Total post-push DB outage on Batch 1 -> HTTP 503
+  const origSuccess = store.recordRefillPushSucceeded.bind(store);
+  const origUpdate = store.updateRefillDispatch.bind(store);
+  const origConfirm = store.confirmFlexDailyNotificationSent.bind(store);
+  let outage = true;
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (outage && input.userId === 'u-r17-2-b1') throw new Error('total outage');
+    return origSuccess(t, input);
+  };
+  store.updateRefillDispatch = async (t, dId, lu, u) => {
+    if (outage && dId === disp1Id && 'userId' in u && u.userId === 'u-r17-2-b1') throw new Error('total outage');
+    return origUpdate(t, dId, lu, u);
+  };
+  store.confirmFlexDailyNotificationSent = async (t, input) => {
+    if (outage && input.userId === 'u-r17-2-b1') throw new Error('total outage');
+    return origConfirm(t, input);
+  };
+  resumeB1.resolve();
+  assert.equal((await pB1).status, 503);
+  outage = false;
+  store.recordRefillPushSucceeded = origSuccess;
+  store.updateRefillDispatch = origUpdate;
+  store.confirmFlexDailyNotificationSent = origConfirm;
+
+  // Batch 2 applicant submits -> reviewing!
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r17-b2-rev', slotId: 'slot-r17-2', userId: 'u-r17-2-b2', customerName: 'B2応募', visitType: 'new', menuId: 'cut',
+  });
+  clock = new Date(clock.getTime() + 30_000);
+
+  // Batch 1 redelivery during reviewing returns 204 (zero retries burned), keeps dispatchedAt undefined, sets pausedForReview=true, clears lease!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-2', batchNumber: 1 }),
+  })).status, 204);
+  const paused1 = await store.getRefillDispatch(tenantId, disp1Id);
+  assert.equal(paused1.dispatchedAt, undefined);
+  assert.equal(paused1.pausedForReview, true);
+  assert.equal(paused1.leaseId, undefined);
+  // Duplicate delivery during reviewing also returns 204 (never busy 503!)
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-2', batchNumber: 1 }),
+  })).status, 204);
+
+  // Batch 2 applicant is REJECTED -> triggerNext resumes paused Batch 1 with fresh deterministic resumeTriggerId (even after 1 transient enqueue error)!
+  const rejB2 = await store.rejectApplication(tenantId, { slotId: 'slot-r17-2', applicationId: 'app-r17-b2-rev' });
+  assert.equal(rejB2.status, 'rejected');
+  enqueuedTasks.length = 0;
+  failResumeEnqueueOnce = true;
+  await assert.rejects(
+    triggerNext({ tenantId, slotId: 'slot-r17-2', triggerApplicationId: 'app-r17-b2-rev', targetBatchNumber: rejB2.nextBatchTargetNumber }),
+    /transient Cloud Tasks enqueue failure/,
+  );
+  // Pending marker must remain persisted on slot so retry succeeds!
+  assert.equal((await store.getSlot(tenantId, 'slot-r17-2')).nextBatchPendingTriggerId, 'app-r17-b2-rev');
+
+  // Retry triggerNext -> enqueues Batch 1 resume task with distinct deterministic Cloud Task ID!
+  assert.deepEqual(
+    await triggerNext({ tenantId, slotId: 'slot-r17-2', triggerApplicationId: 'app-r17-b2-rev', targetBatchNumber: rejB2.nextBatchTargetNumber }),
+    { status: 'no_more_recipients' },
+  );
+  assert.equal((await store.getSlot(tenantId, 'slot-r17-2')).nextBatchPendingTriggerId, undefined);
+  assert.equal(enqueuedTasks.length, 1);
+  assert.deepEqual(enqueuedTasks[0], {
+    tenantId,
+    slotId: 'slot-r17-2',
+    batchNumber: 1,
+    resumeTriggerId: 'app-r17-b2-rev',
+  });
+  assert.notEqual(refillCloudTaskId(enqueuedTasks[0]), disp1Id, 'resume Cloud Task ID must differ from original task ID');
+
+  // Deliver the resumed task via HTTP handler -> reuses exact same X-Line-Retry-Key -> 409 already_accepted -> settles & closes Batch 1!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedTasks[0]),
+  })).status, 204);
+  const done1 = await store.getRefillDispatch(tenantId, disp1Id);
+  assert.ok(done1.dispatchedAt instanceof Date);
+  assert.equal(done1.pausedForReview, undefined);
+  assert.deepEqual(done1.notifiedUserIds, ['u-r17-2-b1']);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r17-2-b1', jstDate: '2026-03-07', dispatchId: disp1Id, slotId: 'slot-r17-2', retryKey: done1.recipients[0].retryKey,
+    }),
+    'owned_sent',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r17-2-b1', clock)).lastNotifiedJstDate, '2026-03-07');
+  const callsB1 = httpCalls.filter((c) => c.to === 'u-r17-2-b1');
+  assert.equal(callsB1.length, 2);
+  assert.equal(callsB1[0].retryKey, callsB1[1].retryKey);
+});
+
+test('fault injection (Round 17 #3): superseded batch with unsettled pushAttempted closes cleanly (dispatchedAt set) after JST midnight skip so immediate duplicate delivery returns 204', async () => {
+  let clock = new Date('2026-03-07T14:59:00Z'); // Sat 23:59 JST (Day D = 2026-03-07)
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r17-3';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r17-mid', {
+    startAt: new Date('2026-03-08T02:00:00Z'), durationMinutes: 60, status: 'open', createdAt: clock,
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r17-mid', { customerName: '日跨ぎ置換客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r17-mid', ['holiday_morning'], new Date(clock.getTime() + 1));
+
+  const gate = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const pushCalls = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 1,
+    logError: () => {},
+    push: async (_t, user, _msgs, key) => {
+      pushCalls.push({ user, key, jstDate: jstDateString(clock) });
+      if (pushCalls.length === 1) {
+        gate.resolve();
+        await resume.promise;
+        throw new LineMessagingError('http', 500);
+      }
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // Day D (23:59 JST): pushAttempted=true -> supersede mid-push -> LINE 500 -> HTTP 503 (keeps Batch 1 open!)
+  const dispId = refillTaskId({ tenantId, slotId: 'slot-r17-mid', batchNumber: 1 });
+  const p1 = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-mid', batchNumber: 1 }),
+  });
+  await gate.promise;
+  assert.equal(await store.supersedeInProgressRefillDispatches(tenantId, 'slot-r17-mid', { beforeBatchNumber: 2 }), 1);
+  resume.resolve();
+  assert.equal((await p1).status, 503);
+  assert.equal((await store.getRefillDispatch(tenantId, dispId)).dispatchedAt, undefined);
+
+  // Cross JST midnight to Day D+1 (2026-03-08 00:01 JST)
+  clock = new Date('2026-03-07T15:01:00Z');
+
+  // Redelivery #1 on Day D+1: skips without calling LINE, keeps Day D owned_pending (NOT sent), does NOT touch Day D+1,
+  // AND atomically closes Batch 1 (dispatchedAt set) returning HTTP 204!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-mid', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(pushCalls.length, 1, 'must NOT call LINE after crossing JST midnight');
+  const closedDisp = await store.getRefillDispatch(tenantId, dispId);
+  assert.ok(closedDisp.dispatchedAt instanceof Date, 'superseded batch must be closed after JST midnight skip');
+  assert.equal(closedDisp.leaseId, undefined);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r17-mid', jstDate: '2026-03-07', dispatchId: dispId, slotId: 'slot-r17-mid', retryKey: pushCalls[0].key,
+    }),
+    'owned_pending',
+    'Day D claim must stay owned_pending (never falsely marked sent)',
+  );
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r17-mid', '2026-03-08'), false, 'Day D+1 must remain untouched');
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r17-mid', clock)).lastNotifiedJstDate, undefined);
+
+  // Immediate duplicate delivery (same millisecond, before 25s lease would have expired) MUST return 204, NEVER 503!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-mid', batchNumber: 1 }),
+  })).status, 204);
 });
 
 

@@ -651,6 +651,10 @@ class TenantAdapter implements AdminRepository {
       const leaseUntil = new Date(now.getTime() + 25_000);
       const leaseId = randomUUID();
       if (current?.dispatchedAt && current.escalationPending) {
+        if (current.superseded === true) {
+          transaction.update(path, { escalationPending: false, leaseUntil: now }, ['leaseId', 'pausedForReview']);
+          return 'complete';
+        }
         transaction.update(path, { leaseUntil, leaseId });
         return { ...current, leaseUntil, leaseId };
       }
@@ -757,12 +761,18 @@ class TenantAdapter implements AdminRepository {
         notifiedUserIds: [],
         failedUserIds: [],
       };
+      const baseRecord = current
+        ? (() => {
+            const { pausedForReview: _clearedPause, ...rest } = current;
+            return rest;
+          })()
+        : initialRecord;
       const dispatch: RefillDispatch = {
-        ...(current ?? initialRecord),
+        ...baseRecord,
         leaseUntil,
         leaseId,
       };
-      if (current) transaction.update(path, { leaseUntil, leaseId });
+      if (current) transaction.update(path, { leaseUntil, leaseId }, ['pausedForReview']);
       else transaction.create(path, dispatch);
       return dispatch;
     });
@@ -787,7 +797,7 @@ class TenantAdapter implements AdminRepository {
       | { removeRecipientUserId: string }
       | { markPermanentFailedUserId: string }
       | { complete: true; escalation?: { scheduleAt: Date; taskId: string } }
-      | { trimRecipientsToProcessed: true; keepOpen?: boolean }
+      | { trimRecipientsToProcessed: true; keepOpen?: boolean; pausedForReview?: boolean }
       | { escalationEnqueued: true }
       | { releaseLease: true }
     ) & { leaseId?: string },
@@ -814,11 +824,14 @@ class TenantAdapter implements AdminRepository {
       if (allowSupersededAlreadyComplete) {
         return;
       }
+      const allowSupersededClearEscalation = 'escalationEnqueued' in update
+        && Boolean(dispatch && dispatch.dispatchedAt && dispatch.superseded === true);
       if (
         !dispatch
         || (!this.isDispatchLeaseValid(dispatch, leaseUntil, now, update.leaseId, true)
           && !allowSupersededMarkPermFail
-          && !allowSupersededMarkSent)
+          && !allowSupersededMarkSent
+          && !allowSupersededClearEscalation)
       ) {
         throw new Error('Refill dispatch lease expired');
       }
@@ -828,7 +841,8 @@ class TenantAdapter implements AdminRepository {
       }
       if ('escalationEnqueued' in update) {
         if (!dispatch.dispatchedAt) throw new Error('Refill dispatch is not completed');
-        transaction.update(path, { escalationPending: false }, ['leaseId']);
+        if (dispatch.escalationPending !== true) return;
+        transaction.update(path, { escalationPending: false, leaseUntil: now }, ['leaseId', 'pausedForReview']);
         return;
       }
       if (dispatch.dispatchedAt && !allowSupersededMarkPermFail && !allowSupersededMarkSent) {
@@ -872,9 +886,17 @@ class TenantAdapter implements AdminRepository {
         const { patch, deleteFields } = this.buildSupersededDispatchPatch(dispatch, now);
         if (update.keepOpen === true) {
           const { dispatchedAt: _omitDispatchedAt, ...openPatch } = patch;
-          transaction.update(path, { ...openPatch, leaseUntil: now }, ['leaseId']);
+          transaction.update(
+            path,
+            {
+              ...openPatch,
+              leaseUntil: now,
+              ...(update.pausedForReview === true && { pausedForReview: true }),
+            },
+            update.pausedForReview === true ? ['leaseId'] : ['leaseId', 'pausedForReview'],
+          );
         } else {
-          transaction.update(path, patch, deleteFields);
+          transaction.update(path, patch, [...deleteFields, 'pausedForReview']);
         }
         return;
       }
@@ -921,11 +943,15 @@ class TenantAdapter implements AdminRepository {
       if (!dispatch) {
         return { applied: false, reason: 'stale_lease' };
       }
-      if (dispatch.superseded === true || dispatch.dispatchedAt !== undefined) {
+      if (dispatch.dispatchedAt !== undefined) {
         return { applied: false, reason: 'superseded_or_closed' };
       }
       if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, now, input.leaseId)) {
         return { applied: false, reason: 'stale_lease' };
+      }
+      if (dispatch.superseded === true) {
+        transaction.update(dispatchPath, { dispatchedAt: now, leaseUntil: now }, ['leaseId', 'pausedForReview']);
+        return { applied: true, escalationPending: false };
       }
       if (input.escalation) {
         const slot = readSlot(rawSlot);
@@ -933,18 +959,22 @@ class TenantAdapter implements AdminRepository {
         const canEscalate = slot?.status === 'open'
           && (slot.refillBatchSequence ?? 0) <= effectiveBatch;
         if (!canEscalate) {
-          transaction.update(dispatchPath, { dispatchedAt: now }, ['leaseId']);
+          transaction.update(dispatchPath, { dispatchedAt: now, leaseUntil: now }, ['leaseId', 'pausedForReview']);
           return { applied: true, escalationPending: false };
         }
-        transaction.update(dispatchPath, {
-          dispatchedAt: now,
-          escalationPending: true,
-          escalationScheduleAt: input.escalation.scheduleAt,
-          escalationTaskId: input.escalation.taskId,
-        });
+        transaction.update(
+          dispatchPath,
+          {
+            dispatchedAt: now,
+            escalationPending: true,
+            escalationScheduleAt: input.escalation.scheduleAt,
+            escalationTaskId: input.escalation.taskId,
+          },
+          ['pausedForReview'],
+        );
         return { applied: true, escalationPending: true };
       }
-      transaction.update(dispatchPath, { dispatchedAt: now }, ['leaseId']);
+      transaction.update(dispatchPath, { dispatchedAt: now, leaseUntil: now }, ['leaseId', 'pausedForReview']);
       return { applied: true, escalationPending: false };
     });
   }
@@ -1305,7 +1335,7 @@ class TenantAdapter implements AdminRepository {
           ...(shouldClose && { dispatchedAt: currentNow, leaseUntil: currentNow }),
         };
         if (Object.keys(dispatchPatch).length > 0) {
-          transaction.update(dispatchPath, dispatchPatch, shouldClose ? ['leaseId'] : []);
+          transaction.update(dispatchPath, dispatchPatch, shouldClose ? ['leaseId', 'pausedForReview'] : []);
         }
       } else if (
         idx !== -1
@@ -1514,7 +1544,7 @@ class TenantAdapter implements AdminRepository {
         dispatchPatch.leaseUntil = currentNow;
       }
       if (Object.keys(dispatchPatch).length > 0) {
-        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId'] : []);
+        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId', 'pausedForReview'] : []);
       }
       if (dailyPath && flexPath && input.flexDaily) {
         const daily = readFlexDailyNotification(rawDaily);
@@ -1606,7 +1636,7 @@ class TenantAdapter implements AdminRepository {
         dispatchPatch.leaseUntil = currentNow;
       }
       if (Object.keys(dispatchPatch).length > 0) {
-        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId'] : []);
+        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId', 'pausedForReview'] : []);
       }
       if (dailyPath && input.flexDaily) {
         const daily = readFlexDailyNotification(rawDaily);
@@ -1679,7 +1709,7 @@ class TenantAdapter implements AdminRepository {
         ...(shouldCloseSuperseded && { dispatchedAt: this.now(), leaseUntil: this.now() }),
       };
       if (Object.keys(dispatchPatch).length > 0) {
-        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId'] : []);
+        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId', 'pausedForReview'] : []);
         changed = true;
       }
       return changed;
@@ -1737,7 +1767,7 @@ class TenantAdapter implements AdminRepository {
           notifiedUserIds: nextNotified,
           ...(shouldCloseSuperseded && { dispatchedAt: currentNow, leaseUntil: currentNow }),
         },
-        shouldCloseSuperseded ? ['leaseId'] : [],
+        shouldCloseSuperseded ? ['leaseId', 'pausedForReview'] : [],
       );
       const flex = readFlexWaitlist(rawFlex, tenantId, input.userId);
       if (

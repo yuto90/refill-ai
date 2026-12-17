@@ -2,8 +2,8 @@ import { Hono } from 'hono';
 import { assertTenantId, isScheduleDocumentId } from '../data/types.js';
 import {
   applicationTimeoutTaskId,
+  refillCloudTaskId,
   refillEscalationTaskId,
-  refillTaskId,
   slotAutoCloseTaskId,
   type ApplicationTimeoutTask,
   type RefillEscalationTask,
@@ -47,12 +47,20 @@ export function createRefillNotifyHandler(
       if (!slotId) return c.body(null, 400);
       const batchNumber = readBatchNumber(c.req.header('X-Refill-Batch'));
       if (batchNumber === undefined) return c.body(null, 400);
-      input = { tenantId, slotId, batchNumber };
+      const rawResumeTrigger = c.req.header('X-Refill-Resume-Trigger');
+      const resumeTriggerId = rawResumeTrigger === undefined ? undefined : readId(rawResumeTrigger);
+      if (rawResumeTrigger !== undefined && !resumeTriggerId) return c.body(null, 400);
+      input = {
+        tenantId,
+        slotId,
+        batchNumber,
+        ...(resumeTriggerId !== undefined && { resumeTriggerId }),
+      };
     } catch {
       return c.body(null, 400);
     }
     if (c.req.header('X-CloudTasks-QueueName') !== queue ||
-      c.req.header('X-CloudTasks-TaskName') !== refillTaskId(input)) return c.body(null, 400);
+      c.req.header('X-CloudTasks-TaskName') !== refillCloudTaskId(input)) return c.body(null, 400);
     try {
       return c.body(null, shouldRetry(await notify(input)) ? 503 : 204);
     } catch {

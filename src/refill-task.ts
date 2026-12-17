@@ -6,6 +6,7 @@ export interface RefillTask {
   tenantId: string;
   slotId: string;
   batchNumber?: number;
+  resumeTriggerId?: string;
 }
 
 export interface RefillEscalationTask {
@@ -121,6 +122,16 @@ export function refillTaskId({ tenantId, slotId, batchNumber }: RefillTask): str
   return 'refill-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
 }
 
+export function refillCloudTaskId({ tenantId, slotId, batchNumber, resumeTriggerId }: RefillTask): string {
+  if (resumeTriggerId === undefined) {
+    return refillTaskId({ tenantId, slotId, batchNumber });
+  }
+  const batch = normalizeBatchNumber(batchNumber);
+  return 'refill-resume-' + createHash('sha256').update(
+    JSON.stringify([tenantId, slotId, 'batch', batch, 'resume', resumeTriggerId]),
+  ).digest('hex');
+}
+
 export function refillEscalationTaskId({ tenantId, slotId, batchNumber }: RefillEscalationTask): string {
   const batch = normalizeBatchNumber(batchNumber);
   return 'refill-escalate-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
@@ -184,9 +195,12 @@ export async function enqueueRefillNotify(input: RefillTask): Promise<void> {
     'X-Refill-Tenant': input.tenantId,
     'X-Refill-Slot-Id': encodeURIComponent(input.slotId),
     'X-Refill-Batch': String(normalizeBatchNumber(input.batchNumber)),
+    ...(input.resumeTriggerId !== undefined && {
+      'X-Refill-Resume-Trigger': encodeURIComponent(input.resumeTriggerId),
+    }),
   };
   await enqueueWorkerTask({
-    taskId: refillTaskId(input),
+    taskId: refillCloudTaskId(input),
     path: '/internal/refill-notify',
     headers,
   });

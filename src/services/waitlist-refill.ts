@@ -19,6 +19,7 @@ import {
   type RolloverFlexDailyNotificationResult,
   type Slot,
   type StoredApplication,
+  type StoredRefillDispatch,
 } from '../data/types.js';
 import {
   refillEscalationTaskId,
@@ -453,6 +454,25 @@ export function createWaitlistRefill({
       scheduleTime: Date,
       dispatchLeaseId?: string,
     ): Promise<'retry' | void> => {
+      const [latestDispatch, liveCheck, slotDispatches] = await Promise.all([
+        store.getRefillDispatch(tenantId, dispatchId),
+        checkSlotOpenWithoutActiveApplications(store, tenantId, slotId, now()),
+        store.listRefillDispatchesBySlot(tenantId, slotId),
+      ]);
+      if (!latestDispatch || !latestDispatch.escalationPending) return;
+      const hasNewerBatch = slotDispatches.some((d) => (d.batchNumber ?? 1) > resolvedBatchNumber)
+        || (liveCheck.ok && (liveCheck.slot.refillBatchSequence ?? 0) > resolvedBatchNumber);
+      if (latestDispatch.superseded === true || !liveCheck.ok || hasNewerBatch) {
+        try {
+          await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, {
+            escalationEnqueued: true,
+            ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
+          });
+        } catch (error) {
+          if (!isLeaseExpiredError(error)) throw error;
+        }
+        return;
+      }
       if (enqueueEscalation) {
         try {
           await enqueueEscalation({
@@ -481,10 +501,18 @@ export function createWaitlistRefill({
           return 'retry';
         }
       }
-      await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, {
-        escalationEnqueued: true,
-        ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
-      });
+      try {
+        await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, {
+          escalationEnqueued: true,
+          ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
+        });
+      } catch (error) {
+        if (isLeaseExpiredError(error)) {
+          const after = await store.getRefillDispatch(tenantId, dispatchId);
+          if (!after || !after.escalationPending || after.superseded === true) return;
+        }
+        throw error;
+      }
     };
 
     const releaseLeaseBestEffort = async (leaseUntil: Date, leaseId?: string): Promise<void> => {
@@ -570,7 +598,7 @@ export function createWaitlistRefill({
     const cleanupInterruptedDispatch = async (
       leasedDispatch: RefillDispatch,
       reason: 'has_active_application' | 'slot_unavailable',
-    ): Promise<'closed' | 'retry'> => {
+    ): Promise<'closed' | 'paused' | 'retry'> => {
       const latest = await store.getRefillDispatch(tenantId, dispatchId);
       if (
         !latest
@@ -635,9 +663,17 @@ export function createWaitlistRefill({
           await store.updateRefillDispatch(tenantId, dispatchId, leasedDispatch.leaseUntil, {
             trimRecipientsToProcessed: true,
             keepOpen: true,
+            pausedForReview: true,
             ...(leasedDispatch.leaseId !== undefined && { leaseId: leasedDispatch.leaseId }),
           });
-          return 'retry';
+          // Re-check after committing pausedForReview: if the reviewing application already finished
+          // right before pause committed (racing ahead of triggerNext), return 'retry' to settle immediately;
+          // otherwise return 'paused' (HTTP 204) so Cloud Tasks max_attempts are never burned during review.
+          const appsAfterPause = await store.listApplicationsBySlot(tenantId, slotId);
+          const stillHasActiveApp = appsAfterPause.some(
+            (a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved',
+          );
+          return stillHasActiveApp ? 'paused' : 'retry';
         }
         if (!hasKeptRecipient && reason === 'has_active_application') {
           await store.abortSuppressedRefillDispatch(
@@ -1931,11 +1967,31 @@ export function createNextRefillBatchTrigger({
       observedMaxBatch = Math.max(observedMaxBatch, d.batchNumber ?? 1);
     }
 
+    const resumePausedSupersededDispatches = async (
+      dispatches: StoredRefillDispatch[],
+      targetBatch: number,
+    ): Promise<void> => {
+      const resumeTriggerId = triggerApplicationId ?? `batch-${targetBatch}`;
+      for (const d of dispatches) {
+        if (d.pausedForReview !== true || d.dispatchedAt !== undefined) continue;
+        await enqueue({
+          tenantId,
+          slotId,
+          batchNumber: d.batchNumber ?? 1,
+          resumeTriggerId,
+        });
+      }
+    };
+
     const capturedTargetBatchNumber = providedTargetBatchNumber ?? slot.nextBatchTargetNumber;
     let targetBatchNumber: number;
     if (capturedTargetBatchNumber !== undefined) {
       targetBatchNumber = capturedTargetBatchNumber;
       if (observedMaxBatch >= targetBatchNumber) {
+        const appsBeforeSkip = await store.listApplicationsBySlot(tenantId, slotId);
+        if (!appsBeforeSkip.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
+          await resumePausedSupersededDispatches(priorDispatchesBefore, targetBatchNumber);
+        }
         if (triggerApplicationId !== undefined) {
           await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
         }
@@ -1961,6 +2017,8 @@ export function createNextRefillBatchTrigger({
     if (applications.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
       return { status: 'skipped', reason: 'has_active_application' };
     }
+    const dispatchesAfterSupersede = await store.listRefillDispatchesBySlot(tenantId, slotId);
+    await resumePausedSupersededDispatches(dispatchesAfterSupersede, targetBatchNumber);
     if (capturedTargetBatchNumber !== undefined && maxBatchNumber >= targetBatchNumber) {
       if (triggerApplicationId !== undefined) {
         await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);

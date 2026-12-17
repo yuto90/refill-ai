@@ -274,6 +274,7 @@ export interface RefillDispatch {
   leaseId?: string;
   dispatchedAt?: Date;
   superseded?: boolean;
+  pausedForReview?: boolean;
   escalationPending?: boolean;
   escalationScheduleAt?: Date;
   escalationTaskId?: string;
