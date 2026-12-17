@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { getRuntimeFirestoreAdapter } from '../data/firestore-adapter.js';
 import {
   enqueueApplicationTimeout,
+  enqueueRefillEscalation,
   enqueueRefillNotify,
   resolveApplicationTimeoutMinutes,
 } from '../refill-task.js';
@@ -12,10 +13,15 @@ import {
   type MonthlyReportDispatchStore,
 } from '../services/monthly-report.js';
 import { createStaffNotifier, type StaffNotifier } from '../services/staff-notifier.js';
-import { createNextRefillBatchTrigger, createWaitlistRefill } from '../services/waitlist-refill.js';
+import {
+  createNextRefillBatchTrigger,
+  createRefillEscalationProcessor,
+  createWaitlistRefill,
+} from '../services/waitlist-refill.js';
 import { createMonthlyReportWorkerHandler } from './monthly-report-worker.js';
 import {
   createApplicationTimeoutHandler,
+  createRefillEscalationHandler,
   createRefillNotifyHandler,
   createSlotAutoCloseHandler,
 } from './refill-notify.js';
@@ -24,11 +30,13 @@ export interface LineWorkerOptions {
   getStore?: typeof getRuntimeFirestoreAdapter;
   push?: typeof pushMessage;
   enqueue?: typeof enqueueRefillNotify;
+  enqueueEscalation?: typeof enqueueRefillEscalation;
   enqueueTimeout?: typeof enqueueApplicationTimeout;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   staffNotifier?: StaffNotifier;
   refillNotifyLimit?: number;
+  escalationDelayMinutes?: number;
   monthlyReportDispatchStore?: MonthlyReportDispatchStore;
   monthlyReportJobName?: string;
   logInfo?: (message: string) => void;
@@ -39,11 +47,13 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   getStore = getRuntimeFirestoreAdapter,
   push = pushMessage,
   enqueue = enqueueRefillNotify,
+  enqueueEscalation = enqueueRefillEscalation,
   enqueueTimeout = enqueueApplicationTimeout,
   now = () => new Date(),
   env = process.env,
   staffNotifier,
   refillNotifyLimit,
+  escalationDelayMinutes,
   monthlyReportDispatchStore,
   monthlyReportJobName,
   logInfo = console.log,
@@ -68,8 +78,13 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
         scheduleTime: reviewDeadlineAt,
       });
     },
-    enqueueNextRefillBatch: async ({ tenantId, slotId }) => {
-      await triggerNextBatch({ tenantId, slotId });
+    enqueueNextRefillBatch: async ({ tenantId, slotId, triggerApplicationId, targetBatchNumber }) => {
+      await triggerNextBatch({
+        tenantId,
+        slotId,
+        triggerApplicationId,
+        ...(targetBatchNumber !== undefined && { targetBatchNumber }),
+      });
     },
     ...(reviewTimeoutMinutes !== undefined && { reviewTimeoutMinutes }),
     now,
@@ -78,7 +93,24 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   });
   const rawLimit = env.REFILL_NOTIFY_LIMIT?.trim();
   const limit = refillNotifyLimit ?? (rawLimit ? Number(rawLimit) : 3);
-  const notify = createWaitlistRefill({ getStore, push, now, limit, env, logError });
+  const notify = createWaitlistRefill({
+    getStore,
+    push,
+    enqueueEscalation,
+    ...(escalationDelayMinutes !== undefined && { escalationDelayMinutes }),
+    now,
+    limit,
+    env,
+    logError,
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore,
+    enqueue,
+    enqueueEscalation,
+    ...(escalationDelayMinutes !== undefined && { escalationDelayMinutes }),
+    now,
+    env,
+  });
   const monthlyReport = createMonthlyReportService({
     getStore,
     ...(monthlyReportDispatchStore !== undefined && { dispatchStore: monthlyReportDispatchStore }),
@@ -101,6 +133,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
 
   app
     .route('/', createRefillNotifyHandler(queue, notify))
+    .route('/', createRefillEscalationHandler(queue, escalate))
     .route('/', createApplicationTimeoutHandler(queue, (task) => applicationFlow.handleApplicationTimeout(task)))
     .route('/', createSlotAutoCloseHandler(queue, (task) => applicationFlow.handleSlotAutoClose(task)))
     .route('/', createMonthlyReportWorkerHandler({

@@ -54,6 +54,10 @@ export interface Slot {
   label?: string;
   durationMinutes?: number;
   applicationSequence?: number;
+  refillBatchSequence?: number;
+  nextBatchPendingTriggerId?: string;
+  nextBatchTargetNumber?: number;
+  nextBatchLeaseUntil?: Date;
   reviewingApplicationId?: string;
   approvedApplicationId?: string;
   closedReason?: SlotCloseReason;
@@ -242,25 +246,95 @@ export interface ReportSettingsInput {
   monthlyPushEnabled: boolean;
 }
 
+export type RefillNotificationSource = 'date' | 'flex';
+
 export interface RefillRecipient {
   userId: string;
   menuId: string;
   menuName: string;
+  source?: RefillNotificationSource;
+  band?: FlexWaitlistBand;
+  claimedJstDate?: string;
+  retryKey?: string;
+  pushAttempted?: boolean;
+  pushAttemptedAtMs?: number;
+  pushAttemptLeaseId?: string;
+  permanentFailed?: boolean;
+  preserveClaimOnPermanentFailure?: boolean;
 }
 
 export interface RefillDispatch {
   slotId: string;
   batchNumber?: number;
+  source?: RefillNotificationSource;
+  band?: FlexWaitlistBand;
   recipients: RefillRecipient[];
   notifiedUserIds: string[];
   failedUserIds: string[];
+  firstNotifiedAt?: Date;
   leaseUntil: Date;
+  leaseId?: string;
   dispatchedAt?: Date;
+  superseded?: boolean;
+  pausedForReview?: boolean;
+  escalationPending?: boolean;
+  escalationEnqueued?: boolean;
+  escalationScheduleAt?: Date;
+  escalationScheduleAtMs?: number;
+  escalationTaskId?: string;
 }
 
 export interface StoredRefillDispatch extends RefillDispatch {
   id: string;
 }
+
+export type AcquireRefillDispatchResult =
+  | RefillDispatch
+  | 'busy'
+  | 'complete'
+  | 'slot_unavailable'
+  | 'has_active_application';
+
+export interface FlexDailyNotification {
+  jstDate: string;
+  dispatchId: string;
+  slotId: string;
+  retryKey: string;
+  status: 'claimed' | 'sent';
+  pushAttempted?: boolean;
+  claimedAt: Date;
+  sentAt?: Date;
+}
+
+export type BeginRefillPushAttemptResult =
+  | { status: 'ready'; slot: Slot & { startAt: Date }; durationMinutes: number; menuId?: string; menuName?: string }
+  | { status: 'slot_unavailable' }
+  | { status: 'has_active_application' }
+  | { status: 'already_sent' }
+  | { status: 'claim_lost' }
+  | { status: 'recipient_invalid' }
+  | { status: 'superseded_unattempted' }
+  | { status: 'date_rolled_over'; currentJstDate: string };
+
+export type RolloverFlexDailyNotificationResult =
+  | ClaimFlexDailyNotificationResult
+  | 'prior_owned_sent'
+  | 'prior_push_attempted';
+
+export type ClaimFlexDailyNotificationResult =
+  | 'claimed'
+  | 'owned_pending'
+  | 'owned_sent'
+  | 'already_claimed'
+  | 'superseded';
+
+export type CompleteRefillDispatchResult =
+  | { applied: true; escalationPending: boolean; escalationScheduleAt?: Date; escalationScheduleAtMs?: number }
+  | { applied: false; reason: 'superseded_or_closed' | 'stale_lease' };
+
+export type ReserveRefillDispatchEscalationResult =
+  | { reserved: true; scheduleAt: Date; scheduleAtMs?: number }
+  | { reserved: false; reason: 'already_enqueued' | 'ineligible' | 'stale_lease' };
 
 export type CustomerVisitType = 'new' | 'returning';
 
@@ -280,6 +354,23 @@ export interface WaitlistProfile {
 export type WaitlistProfileInput = Omit<WaitlistProfile, 'updatedAt' | 'revisionToken'>;
 
 export const DEFAULT_APPLICATION_TIMEOUT_MINUTES = 30;
+export const APPLICATION_REVIEW_TIMEOUT_ENV_KEY = 'APPLICATION_REVIEW_TIMEOUT_MINUTES';
+
+export function parsePositiveDurationEnv(
+  rawValue: string | undefined,
+  envKey: string,
+): number | undefined {
+  const raw = rawValue?.trim();
+  if (!raw) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new RangeError(`${envKey} must be a positive integer`);
+  }
+  const parsed = Number(raw);
+  if (!isDuration(parsed)) {
+    throw new RangeError(`${envKey} must be a positive integer`);
+  }
+  return parsed;
+}
 export const APPLICATION_TTL_DAYS = 30;
 export const FLEX_WAITLIST_TTL_DAYS = 60;
 
@@ -352,6 +443,7 @@ export interface Application {
   menuId?: string;
   menuName?: string;
   freeTextMenu?: string;
+  source?: RefillNotificationSource;
   status: ApplicationStatus;
   queueOrder: number;
   createdAt: Date;
@@ -374,6 +466,7 @@ export interface SubmitApplicationInput {
   menuId?: string;
   menuName?: string;
   freeTextMenu?: string;
+  source?: RefillNotificationSource;
   reviewTimeoutMinutes?: number;
   leadMinutes?: number;
 }
@@ -401,8 +494,15 @@ export type AdvanceApplicationResult =
       application: StoredApplication;
       nextApplication?: StoredApplication;
       exhausted: boolean;
+      nextBatchTargetNumber?: number;
     }
-  | { status: 'already_decided'; currentStatus: ApplicationStatus }
+  | {
+      status: 'already_decided';
+      currentStatus: ApplicationStatus;
+      nextBatchPending?: boolean;
+      nextBatchBusy?: boolean;
+      nextBatchTargetNumber?: number;
+    }
   | { status: 'not_due'; reviewDeadlineAt: Date }
   | { status: 'slot_closed' | 'not_found' };
 

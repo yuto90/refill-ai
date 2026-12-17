@@ -1,11 +1,31 @@
 import { CloudTasksClient } from '@google-cloud/tasks';
 import { createHash } from 'node:crypto';
-import { DEFAULT_APPLICATION_TIMEOUT_MINUTES, REFILL_LEAD_MINUTES } from './data/types.js';
+import {
+  APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
+  DEFAULT_APPLICATION_TIMEOUT_MINUTES,
+  isDuration,
+  parsePositiveDurationEnv,
+  REFILL_LEAD_MINUTES,
+} from './data/types.js';
 
 export interface RefillTask {
   tenantId: string;
   slotId: string;
   batchNumber?: number;
+  resumeTriggerId?: string;
+}
+
+export interface RefillEscalationTask {
+  tenantId: string;
+  slotId: string;
+  batchNumber: number;
+  scheduleAtMs?: number;
+}
+
+export interface EnqueueRefillEscalationInput extends RefillEscalationTask {
+  scheduleTime?: Date;
+  delayMinutes?: number;
+  now?: Date;
 }
 
 export interface ApplicationTimeoutTask {
@@ -43,21 +63,35 @@ export function resolveApplicationTimeoutMinutes(
   env: NodeJS.ProcessEnv = process.env,
 ): number {
   if (override !== undefined) {
-    if (!Number.isSafeInteger(override) || override < 1) {
-      throw new Error('APPLICATION_TIMEOUT_MINUTES must be a positive integer');
+    if (!isDuration(override)) {
+      throw new RangeError('APPLICATION_TIMEOUT_MINUTES must be a positive integer');
     }
     return override;
   }
-  const raw = env.APPLICATION_TIMEOUT_MINUTES?.trim();
-  if (raw === undefined || raw === '') return DEFAULT_APPLICATION_TIMEOUT_MINUTES;
-  if (!/^[1-9]\d*$/.test(raw)) {
-    throw new Error('APPLICATION_TIMEOUT_MINUTES must be a positive integer');
+  return (
+    parsePositiveDurationEnv(env.APPLICATION_TIMEOUT_MINUTES, 'APPLICATION_TIMEOUT_MINUTES') ??
+    DEFAULT_APPLICATION_TIMEOUT_MINUTES
+  );
+}
+
+export function resolveRefillEscalationDelayMinutes(
+  override?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (override !== undefined) {
+    if (!isDuration(override)) {
+      throw new RangeError('REFILL_ESCALATION_DELAY_MINUTES must be a positive integer');
+    }
+    return override;
   }
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new Error('APPLICATION_TIMEOUT_MINUTES must be a positive integer');
+  const reviewMinutes = parsePositiveDurationEnv(
+    env[APPLICATION_REVIEW_TIMEOUT_ENV_KEY],
+    APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
+  );
+  if (reviewMinutes !== undefined) {
+    return reviewMinutes;
   }
-  return parsed;
+  return resolveApplicationTimeoutMinutes(undefined, env);
 }
 
 export function slotAutoCloseAt(startAt: Date, leadMinutes = REFILL_LEAD_MINUTES): Date {
@@ -83,6 +117,34 @@ function toProtoTimestamp(date: Date): { seconds: number; nanos: number } {
 export function refillTaskId({ tenantId, slotId, batchNumber }: RefillTask): string {
   const batch = normalizeBatchNumber(batchNumber);
   return 'refill-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
+}
+
+export function refillCloudTaskId({ tenantId, slotId, batchNumber, resumeTriggerId }: RefillTask): string {
+  if (resumeTriggerId === undefined) {
+    return refillTaskId({ tenantId, slotId, batchNumber });
+  }
+  const batch = normalizeBatchNumber(batchNumber);
+  return 'refill-resume-' + createHash('sha256').update(
+    JSON.stringify([tenantId, slotId, 'batch', batch, 'resume', resumeTriggerId]),
+  ).digest('hex');
+}
+
+export function refillEscalationTaskId({
+  tenantId,
+  slotId,
+  batchNumber,
+  scheduleAtMs,
+}: RefillEscalationTask): string {
+  const batch = normalizeBatchNumber(batchNumber);
+  if (scheduleAtMs !== undefined) {
+    if (!Number.isSafeInteger(scheduleAtMs) || scheduleAtMs < 0) {
+      throw new TypeError('scheduleAtMs must be a non-negative integer');
+    }
+    return 'refill-escalate-' + createHash('sha256').update(
+      JSON.stringify([tenantId, slotId, 'batch', batch, 'at', scheduleAtMs]),
+    ).digest('hex');
+  }
+  return 'refill-escalate-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
 }
 
 export function applicationTimeoutTaskId({ tenantId, slotId, applicationId }: ApplicationTimeoutTask): string {
@@ -143,11 +205,50 @@ export async function enqueueRefillNotify(input: RefillTask): Promise<void> {
     'X-Refill-Tenant': input.tenantId,
     'X-Refill-Slot-Id': encodeURIComponent(input.slotId),
     'X-Refill-Batch': String(normalizeBatchNumber(input.batchNumber)),
+    ...(input.resumeTriggerId !== undefined && {
+      'X-Refill-Resume-Trigger': encodeURIComponent(input.resumeTriggerId),
+    }),
   };
   await enqueueWorkerTask({
-    taskId: refillTaskId(input),
+    taskId: refillCloudTaskId(input),
     path: '/internal/refill-notify',
     headers,
+  });
+}
+
+export async function enqueueRefillEscalation(input: EnqueueRefillEscalationInput): Promise<void> {
+  const batchNumber = normalizeBatchNumber(input.batchNumber);
+  let scheduleAt: Date;
+  if (input.scheduleTime !== undefined) {
+    if (!(input.scheduleTime instanceof Date) || !Number.isFinite(input.scheduleTime.getTime())) {
+      throw new TypeError('scheduleTime must be a valid Date');
+    }
+    scheduleAt = input.scheduleTime;
+  } else {
+    const minutes = resolveRefillEscalationDelayMinutes(input.delayMinutes);
+    const base = input.now ?? new Date();
+    if (!(base instanceof Date) || !Number.isFinite(base.getTime())) {
+      throw new TypeError('now must be a valid Date');
+    }
+    scheduleAt = new Date(base.getTime() + minutes * 60_000);
+  }
+  await enqueueWorkerTask({
+    taskId: refillEscalationTaskId({
+      tenantId: input.tenantId,
+      slotId: input.slotId,
+      batchNumber,
+      ...(input.scheduleAtMs !== undefined && { scheduleAtMs: input.scheduleAtMs }),
+    }),
+    path: '/internal/refill-escalate',
+    headers: {
+      'X-Refill-Tenant': input.tenantId,
+      'X-Refill-Slot-Id': encodeURIComponent(input.slotId),
+      'X-Refill-Batch': String(batchNumber),
+      ...(input.scheduleAtMs !== undefined && {
+        'X-Refill-Escalation-At': String(input.scheduleAtMs),
+      }),
+    },
+    scheduleTime: scheduleAt,
   });
 }
 
