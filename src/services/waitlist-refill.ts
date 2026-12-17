@@ -1920,6 +1920,30 @@ export type NextRefillBatchResult =
   | { status: 'no_more_recipients' }
   | { status: 'skipped'; reason: 'slot_not_open' | 'too_close' | 'has_active_application' | 'already_advanced' };
 
+async function enqueuePausedSupersededResumes({
+  enqueue,
+  tenantId,
+  slotId,
+  dispatches,
+  resumeTriggerId,
+}: {
+  enqueue: (task: RefillTask) => Promise<void>;
+  tenantId: string;
+  slotId: string;
+  dispatches: StoredRefillDispatch[];
+  resumeTriggerId: string;
+}): Promise<void> {
+  for (const d of dispatches) {
+    if (d.pausedForReview !== true || d.dispatchedAt !== undefined) continue;
+    await enqueue({
+      tenantId,
+      slotId,
+      batchNumber: d.batchNumber ?? 1,
+      resumeTriggerId,
+    });
+  }
+}
+
 export function createNextRefillBatchTrigger({
   getStore,
   enqueue,
@@ -1953,7 +1977,21 @@ export function createNextRefillBatchTrigger({
     // If this trigger is bound to a specific exhausted application whose pending marker was already
     // cleared (e.g., by concurrent escalation launching the target batch) or superseded by a newer
     // trigger, NEVER fall back to observedMaxBatch + 1 or supersede any running batch.
+    // Still resume any open pausedForReview dispatches if no active applications remain.
     if (triggerApplicationId !== undefined && slot.nextBatchPendingTriggerId !== triggerApplicationId) {
+      const [dispatches, apps] = await Promise.all([
+        store.listRefillDispatchesBySlot(tenantId, slotId),
+        store.listApplicationsBySlot(tenantId, slotId),
+      ]);
+      if (!apps.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
+        await enqueuePausedSupersededResumes({
+          enqueue,
+          tenantId,
+          slotId,
+          dispatches,
+          resumeTriggerId: triggerApplicationId,
+        });
+      }
       return { status: 'skipped', reason: 'already_advanced' };
     }
 
@@ -1967,22 +2005,6 @@ export function createNextRefillBatchTrigger({
       observedMaxBatch = Math.max(observedMaxBatch, d.batchNumber ?? 1);
     }
 
-    const resumePausedSupersededDispatches = async (
-      dispatches: StoredRefillDispatch[],
-      targetBatch: number,
-    ): Promise<void> => {
-      const resumeTriggerId = triggerApplicationId ?? `batch-${targetBatch}`;
-      for (const d of dispatches) {
-        if (d.pausedForReview !== true || d.dispatchedAt !== undefined) continue;
-        await enqueue({
-          tenantId,
-          slotId,
-          batchNumber: d.batchNumber ?? 1,
-          resumeTriggerId,
-        });
-      }
-    };
-
     const capturedTargetBatchNumber = providedTargetBatchNumber ?? slot.nextBatchTargetNumber;
     let targetBatchNumber: number;
     if (capturedTargetBatchNumber !== undefined) {
@@ -1990,7 +2012,13 @@ export function createNextRefillBatchTrigger({
       if (observedMaxBatch >= targetBatchNumber) {
         const appsBeforeSkip = await store.listApplicationsBySlot(tenantId, slotId);
         if (!appsBeforeSkip.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
-          await resumePausedSupersededDispatches(priorDispatchesBefore, targetBatchNumber);
+          await enqueuePausedSupersededResumes({
+            enqueue,
+            tenantId,
+            slotId,
+            dispatches: priorDispatchesBefore,
+            resumeTriggerId: triggerApplicationId ?? `batch-${targetBatchNumber}`,
+          });
         }
         if (triggerApplicationId !== undefined) {
           await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
@@ -2018,7 +2046,13 @@ export function createNextRefillBatchTrigger({
       return { status: 'skipped', reason: 'has_active_application' };
     }
     const dispatchesAfterSupersede = await store.listRefillDispatchesBySlot(tenantId, slotId);
-    await resumePausedSupersededDispatches(dispatchesAfterSupersede, targetBatchNumber);
+    await enqueuePausedSupersededResumes({
+      enqueue,
+      tenantId,
+      slotId,
+      dispatches: dispatchesAfterSupersede,
+      resumeTriggerId: triggerApplicationId ?? `batch-${targetBatchNumber}`,
+    });
     if (capturedTargetBatchNumber !== undefined && maxBatchNumber >= targetBatchNumber) {
       if (triggerApplicationId !== undefined) {
         await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
@@ -2116,18 +2150,41 @@ export function createRefillEscalationProcessor({
       undefined,
       slot,
     );
+    const hasActiveApp = applications.some(
+      (a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved',
+    );
     if (maxBatchNumber > batchNumber) {
       if (
         slot.nextBatchPendingTriggerId !== undefined
         && (slot.nextBatchTargetNumber === undefined || maxBatchNumber >= slot.nextBatchTargetNumber)
       ) {
+        if (!hasActiveApp) {
+          const slotDispatches = await store.listRefillDispatchesBySlot(tenantId, slotId);
+          await enqueuePausedSupersededResumes({
+            enqueue,
+            tenantId,
+            slotId,
+            dispatches: slotDispatches,
+            resumeTriggerId: slot.nextBatchPendingTriggerId,
+          });
+        }
         await store.clearSlotNextBatchPending(tenantId, slotId, slot.nextBatchPendingTriggerId);
       }
       return { status: 'skipped', reason: 'already_advanced' };
     }
-    if (applications.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
+    if (hasActiveApp) {
       return { status: 'skipped', reason: 'has_active_application' };
     }
+    // Before returning or clearing nextBatchPendingTriggerId on an open slot with zero active apps,
+    // always ensure any open pausedForReview dispatches are resumed (throwing -> 503 on enqueue failure).
+    const slotDispatches = await store.listRefillDispatchesBySlot(tenantId, slotId);
+    await enqueuePausedSupersededResumes({
+      enqueue,
+      tenantId,
+      slotId,
+      dispatches: slotDispatches,
+      resumeTriggerId: slot.nextBatchPendingTriggerId ?? `escalate-${batchNumber}`,
+    });
     const batchUserIds = new Set(dispatch.recipients.map((recipient) => recipient.userId));
     if (slot.nextBatchPendingTriggerId === undefined && applications.some((a) => batchUserIds.has(a.userId))) {
       return { status: 'skipped', reason: 'batch_has_application' };
@@ -2171,6 +2228,7 @@ export function createApplicationTimeoutProcessor({
   enqueueNextBatch?: (input: {
     tenantId: string;
     slotId: string;
+    triggerApplicationId?: string;
     targetBatchNumber?: number;
   }) => Promise<NextRefillBatchResult | void>;
   onPromoted?: (event: {
@@ -2237,6 +2295,7 @@ export function createApplicationTimeoutProcessor({
           await enqueueNextBatch({
             tenantId,
             slotId,
+            triggerApplicationId: applicationId,
             ...(result.nextBatchTargetNumber !== undefined && {
               targetBatchNumber: result.nextBatchTargetNumber,
             }),
@@ -2249,6 +2308,20 @@ export function createApplicationTimeoutProcessor({
             // Lease expires naturally.
           }
           throw error;
+        }
+      } else if (enqueueNextBatch) {
+        const store = getStore();
+        const slot = await store.getSlot(tenantId, slotId);
+        if (slot?.status === 'open') {
+          const [dispatches, apps] = await Promise.all([
+            store.listRefillDispatchesBySlot(tenantId, slotId),
+            store.listApplicationsBySlot(tenantId, slotId),
+          ]);
+          const hasPaused = dispatches.some((d) => d.pausedForReview === true && d.dispatchedAt === undefined);
+          const hasActive = apps.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved');
+          if (hasPaused && !hasActive) {
+            await enqueueNextBatch({ tenantId, slotId, triggerApplicationId: applicationId });
+          }
         }
       }
     }

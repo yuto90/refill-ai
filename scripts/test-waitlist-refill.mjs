@@ -25,6 +25,7 @@ import {
   createRefillNotifyHandler,
   createSlotAutoCloseHandler,
 } from '../dist/routes/refill-notify.js';
+import { createApplicationFlow } from '../dist/services/application-flow.js';
 import { LiffConfigError } from '../dist/services/liff-config.js';
 import { createLineMessagingClient, LineMessagingError } from '../dist/services/line-messaging.js';
 import * as waitlistRefillModule from '../dist/services/waitlist-refill.js';
@@ -5827,6 +5828,257 @@ test('fault injection (Round 17 #3): superseded batch with unsettled pushAttempt
   assert.equal((await app.request('/internal/refill-notify', {
     method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r17-mid', batchNumber: 1 }),
   })).status, 204);
+});
+
+test('fault injection (Round 18): no-more-recipients escalation resumes paused Batch 1 before clearing nextBatchPendingTriggerId, and application-flow timeout retry failsafe resumes even if marker was already cleared', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r18';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r18-a', {
+    startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 60, status: 'open', createdAt: clock,
+  });
+  await store.createSlot(tenantId, 'slot-r18-b', {
+    startAt: new Date('2026-03-07T04:00:00Z'), durationMinutes: 60, status: 'open', createdAt: clock,
+  });
+
+  const setupUser = async (uid, band, offsetMs) => {
+    await store.upsertWaitlistProfile(tenantId, uid, { customerName: uid, visitType: 'new', menuId: 'cut' });
+    await store.saveFlexWaitlist(tenantId, uid, [band], new Date(clock.getTime() + offsetMs));
+  };
+  await setupUser('u-r18-a1', 'holiday_morning', 1);
+  await setupUser('u-r18-a2', 'holiday_morning', 2);
+  await setupUser('u-r18-b1', 'holiday_afternoon', 3);
+  await setupUser('u-r18-b2', 'holiday_afternoon', 4);
+
+  const gateA = Promise.withResolvers();
+  const resumeA = Promise.withResolvers();
+  const gateB = Promise.withResolvers();
+  const resumeB = Promise.withResolvers();
+  const seenKeys = new Map();
+  const httpCalls = [];
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R18: 'token-fixture' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init.body));
+      const retryKey = init.headers['X-Line-Retry-Key'];
+      httpCalls.push({ to: body.to, retryKey });
+      if (body.to === 'u-r18-a1' && !seenKeys.has(retryKey)) {
+        gateA.resolve();
+        await resumeA.promise;
+      }
+      if (body.to === 'u-r18-b1' && !seenKeys.has(retryKey)) {
+        gateB.resolve();
+        await resumeB.promise;
+      }
+      if (seenKeys.has(retryKey)) {
+        return new Response(JSON.stringify({ message: 'Conflict' }), {
+          status: 409,
+          headers: { 'X-Line-Accepted-Request-Id': seenKeys.get(retryKey) },
+        });
+      }
+      seenKeys.set(retryKey, `req-${seenKeys.size + 1}`);
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  const enqueuedNotify = [];
+  let failEnqueueResume = false;
+  const enqueueNotify = async (task) => {
+    if (failEnqueueResume && task.resumeTriggerId !== undefined) {
+      throw new Error('transient Cloud Tasks enqueue failure');
+    }
+    enqueuedNotify.push(task);
+  };
+
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 1,
+    logError: () => {},
+    enqueueEscalation: async () => {},
+    push: lineClient.pushMessage,
+  });
+  const triggerNext = createNextRefillBatchTrigger({ getStore: () => store, now, enqueue: enqueueNotify });
+  const escalate = createRefillEscalationProcessor({ getStore: () => store, now, enqueue: enqueueNotify });
+  const flow = createApplicationFlow({
+    getStore: () => store,
+    now,
+    logError: () => {},
+    pushMessage: async () => {},
+    enqueueNextRefillBatch: async (input) => {
+      await triggerNext(input);
+    },
+  });
+
+  const notifyApp = createRefillNotifyHandler(queue, notify);
+  const escalateApp = createRefillEscalationHandler(queue, escalate);
+  const timeoutApp = createApplicationTimeoutHandler(queue, flow.handleApplicationTimeout);
+
+  const origSuccess = store.recordRefillPushSucceeded.bind(store);
+  const origUpdate = store.updateRefillDispatch.bind(store);
+  const origConfirm = store.confirmFlexDailyNotificationSent.bind(store);
+
+  const setupPausedBatch1AndBatch2Reviewing = async (sId, u1, u2, gate, resume, supAppId, b2AppId) => {
+    const d1Id = refillTaskId({ tenantId, slotId: sId, batchNumber: 1 });
+    const p1 = notifyApp.request('/internal/refill-notify', {
+      method: 'POST', headers: notifyHeaders({ tenantId, slotId: sId, batchNumber: 1 }),
+    });
+    await gate.promise;
+    await store.submitApplication(tenantId, {
+      applicationId: supAppId, slotId: sId, userId: `u-other-${supAppId}`, customerName: '他応募', visitType: 'new', menuId: 'cut',
+    });
+    const rejSup = await store.rejectApplication(tenantId, { slotId: sId, applicationId: supAppId });
+    enqueuedNotify.length = 0;
+    assert.deepEqual(
+      await triggerNext({ tenantId, slotId: sId, triggerApplicationId: supAppId, targetBatchNumber: rejSup.nextBatchTargetNumber }),
+      { status: 'enqueued', batchNumber: 2 },
+    );
+    assert.equal((await notifyApp.request('/internal/refill-notify', {
+      method: 'POST', headers: notifyHeaders(enqueuedNotify[0]),
+    })).status, 204);
+
+    let outage = true;
+    store.recordRefillPushSucceeded = async (t, input) => {
+      if (outage && input.userId === u1) throw new Error('total outage');
+      return origSuccess(t, input);
+    };
+    store.updateRefillDispatch = async (t, dId, lu, u) => {
+      if (outage && dId === d1Id && 'userId' in u && u.userId === u1) throw new Error('total outage');
+      return origUpdate(t, dId, lu, u);
+    };
+    store.confirmFlexDailyNotificationSent = async (t, input) => {
+      if (outage && input.userId === u1) throw new Error('total outage');
+      return origConfirm(t, input);
+    };
+    resume.resolve();
+    assert.equal((await p1).status, 503);
+    outage = false;
+    store.recordRefillPushSucceeded = origSuccess;
+    store.updateRefillDispatch = origUpdate;
+    store.confirmFlexDailyNotificationSent = origConfirm;
+
+    // Batch 2 applicant submits -> reviewing, then Batch 1 redelivers and parks as pausedForReview=true (204)
+    await store.submitApplication(tenantId, {
+      applicationId: b2AppId, slotId: sId, userId: u2, customerName: 'B2応募', visitType: 'new', menuId: 'cut',
+    });
+    clock = new Date(clock.getTime() + 30_000);
+    assert.equal((await notifyApp.request('/internal/refill-notify', {
+      method: 'POST', headers: notifyHeaders({ tenantId, slotId: sId, batchNumber: 1 }),
+    })).status, 204);
+    const paused = await store.getRefillDispatch(tenantId, d1Id);
+    assert.equal(paused.pausedForReview, true);
+    assert.equal(paused.dispatchedAt, undefined);
+    return d1Id;
+  };
+
+  // Part A (Exact Codex Round 18 repro):
+  // 1. Batch 1 pausedForReview=true (204)
+  // 2. Batch 2 application timeout fails once to enqueue resume -> 503 (nextBatchPendingTriggerId stays set)
+  // 3. Before timeout retries, no-more-recipients Batch 2 escalation fires:
+  //    - When resume enqueue fails -> returns 503 and MUST NOT clear nextBatchPendingTriggerId!
+  //    - When resume enqueue succeeds -> enqueues Batch 1 resume BEFORE clearing nextBatchPendingTriggerId -> 204!
+  // 4. Timeout retry also returns 204 cleanly, and delivering the resumed Batch 1 settles via 409 already_accepted!
+  const d1A = await setupPausedBatch1AndBatch2Reviewing('slot-r18-a', 'u-r18-a1', 'u-r18-a2', gateA, resumeA, 'app-r18-sup-a', 'app-r18-b2-a');
+  clock = new Date(clock.getTime() + 31 * 60_000); // past both 30m review timeout and 30m escalation delay
+
+  enqueuedNotify.length = 0;
+  failEnqueueResume = true;
+  assert.equal((await timeoutApp.request('/internal/application-timeout', {
+    method: 'POST', headers: timeoutHeaders({ tenantId, slotId: 'slot-r18-a', applicationId: 'app-r18-b2-a' }),
+  })).status, 503);
+  assert.equal((await store.getSlot(tenantId, 'slot-r18-a')).nextBatchPendingTriggerId, 'app-r18-b2-a');
+
+  // No-more-recipients Batch 2 escalation while resume enqueue is still failing -> 503 & marker NOT cleared!
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r18-a', batchNumber: 2 }),
+  })).status, 503);
+  assert.equal((await store.getSlot(tenantId, 'slot-r18-a')).nextBatchPendingTriggerId, 'app-r18-b2-a');
+
+  // Resume enqueue recovers -> Batch 2 escalation resumes paused Batch 1 BEFORE clearing marker -> 204!
+  failEnqueueResume = false;
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r18-a', batchNumber: 2 }),
+  })).status, 204);
+  assert.equal((await store.getSlot(tenantId, 'slot-r18-a')).nextBatchPendingTriggerId, undefined);
+  assert.equal(enqueuedNotify.length, 1);
+  assert.deepEqual(enqueuedNotify[0], {
+    tenantId,
+    slotId: 'slot-r18-a',
+    batchNumber: 1,
+    resumeTriggerId: 'app-r18-b2-a',
+  });
+
+  // Deliver resumed Batch 1 -> settles via 409 already_accepted -> notifiedUserIds, owned_sent, lastNotifiedJstDate, closed!
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+  const settledA = await store.getRefillDispatch(tenantId, d1A);
+  assert.ok(settledA.dispatchedAt instanceof Date);
+  assert.equal(settledA.pausedForReview, undefined);
+  assert.deepEqual(settledA.notifiedUserIds, ['u-r18-a1']);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r18-a1', jstDate: '2026-03-07', dispatchId: d1A, slotId: 'slot-r18-a', retryKey: settledA.recipients[0].retryKey,
+    }),
+    'owned_sent',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r18-a1', clock)).lastNotifiedJstDate, '2026-03-07');
+  assert.equal((await timeoutApp.request('/internal/application-timeout', {
+    method: 'POST', headers: timeoutHeaders({ tenantId, slotId: 'slot-r18-a', applicationId: 'app-r18-b2-a' }),
+  })).status, 204);
+
+  // Part B (application-flow.ts:1312 failsafe):
+  // Even if nextBatchPendingTriggerId was ALREADY cleared while pausedForReview=true Batch 1 remains open,
+  // timeout retry via HTTP handler MUST resume Batch 1 (returning 503 if resume enqueue fails, 204 once enqueued)!
+  const d1B = await setupPausedBatch1AndBatch2Reviewing('slot-r18-b', 'u-r18-b1', 'u-r18-b2', gateB, resumeB, 'app-r18-sup-b', 'app-r18-b2-b');
+  clock = new Date(clock.getTime() + 31 * 60_000);
+  enqueuedNotify.length = 0;
+  failEnqueueResume = true;
+  assert.equal((await timeoutApp.request('/internal/application-timeout', {
+    method: 'POST', headers: timeoutHeaders({ tenantId, slotId: 'slot-r18-b', applicationId: 'app-r18-b2-b' }),
+  })).status, 503);
+  // Simulate nextBatchPendingTriggerId already cleared before timeout retry arrives!
+  await store.clearSlotNextBatchPending(tenantId, 'slot-r18-b', 'app-r18-b2-b');
+  assert.equal((await store.getSlot(tenantId, 'slot-r18-b')).nextBatchPendingTriggerId, undefined);
+
+  // Timeout retry #1 while resume enqueue still fails -> MUST return 503 (never silently 204 while pausedForReview remains!)
+  assert.equal((await timeoutApp.request('/internal/application-timeout', {
+    method: 'POST', headers: timeoutHeaders({ tenantId, slotId: 'slot-r18-b', applicationId: 'app-r18-b2-b' }),
+  })).status, 503);
+  // Timeout retry #2 after enqueue recovers -> enqueues Batch 1 resume & returns 204!
+  failEnqueueResume = false;
+  assert.equal((await timeoutApp.request('/internal/application-timeout', {
+    method: 'POST', headers: timeoutHeaders({ tenantId, slotId: 'slot-r18-b', applicationId: 'app-r18-b2-b' }),
+  })).status, 204);
+  assert.equal(enqueuedNotify.length, 1);
+  assert.deepEqual(enqueuedNotify[0], {
+    tenantId,
+    slotId: 'slot-r18-b',
+    batchNumber: 1,
+    resumeTriggerId: 'app-r18-b2-b',
+  });
+  // Deliver resumed Batch 1 -> settles via 409 already_accepted -> notifiedUserIds, owned_sent, lastNotifiedJstDate, closed!
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+  const settledB = await store.getRefillDispatch(tenantId, d1B);
+  assert.ok(settledB.dispatchedAt instanceof Date);
+  assert.equal(settledB.pausedForReview, undefined);
+  assert.deepEqual(settledB.notifiedUserIds, ['u-r18-b1']);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r18-b1', jstDate: '2026-03-07', dispatchId: d1B, slotId: 'slot-r18-b', retryKey: settledB.recipients[0].retryKey,
+    }),
+    'owned_sent',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r18-b1', clock)).lastNotifiedJstDate, '2026-03-07');
+  const callsB1 = httpCalls.filter((c) => c.to === 'u-r18-b1');
+  assert.equal(callsB1.length, 2);
+  assert.equal(callsB1[0].retryKey, callsB1[1].retryKey);
 });
 
 

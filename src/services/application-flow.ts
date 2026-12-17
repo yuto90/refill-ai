@@ -650,6 +650,25 @@ export function createApplicationFlow({
     }
   }
 
+  async function hasOpenPausedRefillDispatch(
+    store: ApplicationFlowRepository,
+    tenantId: string,
+    slotId: string,
+  ): Promise<boolean> {
+    if (!store.listRefillDispatchesBySlot) return false;
+    const slot = await store.getSlot(tenantId, slotId);
+    if (!slot || slot.status !== 'open') return false;
+    if (slot.startAt !== undefined && !hasRefillLeadTime(slot.startAt, now(), leadMinutes)) return false;
+    const [dispatches, apps] = await Promise.all([
+      store.listRefillDispatchesBySlot(tenantId, slotId),
+      store.listApplicationsBySlot(tenantId, slotId),
+    ]);
+    if (apps.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
+      return false;
+    }
+    return dispatches.some((d) => d.pausedForReview === true && d.dispatchedAt === undefined);
+  }
+
   async function triggerNextRefillBatch(
     store: ApplicationFlowRepository,
     tenantId: string,
@@ -1176,7 +1195,10 @@ export function createApplicationFlow({
     }
 
     if (result.status === 'already_decided') {
-      if (result.nextBatchPending) {
+      if (
+        result.nextBatchPending
+        || (enqueueNextRefillBatch && await hasOpenPausedRefillDispatch(store, tenantId, slotId))
+      ) {
         const outcome = await triggerNextRefillBatch(
           store,
           tenantId,
@@ -1309,7 +1331,10 @@ export function createApplicationFlow({
         if (result.nextBatchBusy) {
           return { status: 'retry' };
         }
-        if (result.nextBatchPending) {
+        if (
+          result.nextBatchPending
+          || (enqueueNextRefillBatch && await hasOpenPausedRefillDispatch(store, tenantId, slotId))
+        ) {
           const outcome = await triggerNextRefillBatch(
             store,
             tenantId,
