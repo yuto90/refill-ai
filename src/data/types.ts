@@ -461,8 +461,15 @@ export type AdvanceApplicationResult =
       application: StoredApplication;
       nextApplication?: StoredApplication;
       exhausted: boolean;
+      nextBatchTargetNumber?: number;
     }
-  | { status: 'already_decided'; currentStatus: ApplicationStatus; nextBatchPending?: boolean; nextBatchBusy?: boolean }
+  | {
+      status: 'already_decided';
+      currentStatus: ApplicationStatus;
+      nextBatchPending?: boolean;
+      nextBatchBusy?: boolean;
+      nextBatchTargetNumber?: number;
+    }
   | { status: 'not_due'; reviewDeadlineAt: Date }
   | { status: 'slot_closed' | 'not_found' };
 

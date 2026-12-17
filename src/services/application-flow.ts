@@ -99,6 +99,7 @@ export interface NextRefillBatchInput {
   slotId: string;
   reason: 'applicants_exhausted';
   triggerApplicationId: string;
+  targetBatchNumber?: number;
 }
 
 export type ApplicationFlowRepository = Pick<
@@ -654,6 +655,7 @@ export function createApplicationFlow({
     tenantId: string,
     slotId: string,
     triggerApplicationId: string,
+    targetBatchNumber?: number,
   ): Promise<'enqueued' | 'skipped' | 'failed'> {
     if (!enqueueNextRefillBatch) return 'skipped';
     let slot: Slot | undefined;
@@ -688,6 +690,7 @@ export function createApplicationFlow({
         slotId,
         reason: 'applicants_exhausted',
         triggerApplicationId,
+        ...(targetBatchNumber !== undefined && { targetBatchNumber }),
       });
       await clearNextBatchPendingSafely(store, tenantId, slotId, triggerApplicationId);
       return 'enqueued';
@@ -1157,7 +1160,13 @@ export function createApplicationFlow({
           nextApplication: result.nextApplication,
         };
       }
-      const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+      const outcome = await triggerNextRefillBatch(
+        store,
+        tenantId,
+        slotId,
+        applicationId,
+        result.nextBatchTargetNumber,
+      );
       return {
         status: 'exhausted',
         application: result.application,
@@ -1168,7 +1177,13 @@ export function createApplicationFlow({
 
     if (result.status === 'already_decided') {
       if (result.nextBatchPending) {
-        const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+        const outcome = await triggerNextRefillBatch(
+          store,
+          tenantId,
+          slotId,
+          applicationId,
+          result.nextBatchTargetNumber,
+        );
         return {
           status: 'already_decided',
           currentStatus: result.currentStatus,
@@ -1272,7 +1287,13 @@ export function createApplicationFlow({
             nextApplication: result.nextApplication,
           };
         }
-        const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+        const outcome = await triggerNextRefillBatch(
+          store,
+          tenantId,
+          slotId,
+          applicationId,
+          result.nextBatchTargetNumber,
+        );
         if (outcome === 'failed') {
           return { status: 'retry' };
         }
@@ -1289,7 +1310,13 @@ export function createApplicationFlow({
           return { status: 'retry' };
         }
         if (result.nextBatchPending) {
-          const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+          const outcome = await triggerNextRefillBatch(
+            store,
+            tenantId,
+            slotId,
+            applicationId,
+            result.nextBatchTargetNumber,
+          );
           if (outcome === 'failed') {
             return { status: 'retry' };
           }

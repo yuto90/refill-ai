@@ -289,6 +289,11 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           userId: 'user',
           flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
         }],
+        reconcileSupersededPermanentFailure: [{
+          dispatchId: 'disp-1',
+          userId: 'user',
+          flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
+        }],
         clearRefillPushAttemptOnRateLimit: [{
           dispatchId: 'disp-1',
           leaseUntil: new Date('2026-01-02T00:00:00Z'),

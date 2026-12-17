@@ -176,6 +176,7 @@ test('handles timeout promotion, custom review timeout, and next refill batch tr
     slotId: 'slot-exhaust',
     reason: 'applicants_exhausted',
     triggerApplicationId: app2Id,
+    targetBatchNumber: 1,
   }]);
   assert.equal(f.customerPushes('U_A1').length, 0);
   assert.equal(f.customerPushes('U_A2').length, 0);
@@ -682,6 +683,7 @@ test('direct rejectApplication promotes next applicant and triggers next refill 
     slotId: 'slot-rej-flow',
     reason: 'applicants_exhausted',
     triggerApplicationId: sub2.application.id,
+    targetBatchNumber: 1,
   }]);
   assert.equal(f.customerPushes('U_R2').length, 0);
 });

@@ -764,7 +764,24 @@ class TenantAdapter implements AdminRepository {
     await this.store.runTransaction(async (transaction) => {
       const dispatch = this.readRefillDispatch(await transaction.get(path));
       const now = this.now();
-      if (!dispatch || !this.isDispatchLeaseValid(dispatch, leaseUntil, now, update.leaseId, true)) {
+      const allowSupersededMarkPermFail = 'markPermanentFailedUserId' in update
+        && Boolean(
+          dispatch
+          && this.isSupersededLastPushAttempt(dispatch, update.markPermanentFailedUserId, update.leaseId)
+          && !dispatch.notifiedUserIds.includes(update.markPermanentFailedUserId),
+        );
+      const allowSupersededMarkSent = 'userId' in update
+        && update.failed === false
+        && Boolean(
+          dispatch
+          && this.isSupersededLastPushAttempt(dispatch, update.userId, update.leaseId),
+        );
+      if (
+        !dispatch
+        || (!this.isDispatchLeaseValid(dispatch, leaseUntil, now, update.leaseId, true)
+          && !allowSupersededMarkPermFail
+          && !allowSupersededMarkSent)
+      ) {
         throw new Error('Refill dispatch lease expired');
       }
       if ('releaseLease' in update) {
@@ -776,7 +793,9 @@ class TenantAdapter implements AdminRepository {
         transaction.update(path, { escalationPending: false }, ['leaseId']);
         return;
       }
-      if (dispatch.dispatchedAt) throw new Error('Refill dispatch lease expired');
+      if (dispatch.dispatchedAt && !allowSupersededMarkPermFail && !allowSupersededMarkSent) {
+        throw new Error('Refill dispatch lease expired');
+      }
       if ('addRecipient' in update) {
         if (!dispatch.recipients.some((r) => r.userId === update.addRecipient.userId)) {
           transaction.update(path, { recipients: [...dispatch.recipients, update.addRecipient] });
@@ -1431,6 +1450,55 @@ class TenantAdapter implements AdminRepository {
           transaction.delete(dailyPath);
         }
       }
+    });
+  }
+
+  async reconcileSupersededPermanentFailure(
+    tenantId: string,
+    input: {
+      dispatchId: string;
+      userId: string;
+      flexDaily: { jstDate: string; retryKey: string };
+    },
+  ): Promise<boolean> {
+    const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
+    if (!isScheduleDocumentId(input.userId)) throw new TypeError('Invalid userId');
+    if (typeof input.flexDaily.retryKey !== 'string' || !input.flexDaily.retryKey.trim()) {
+      throw new TypeError('Invalid retryKey');
+    }
+    const dailyPath = flexDailyNotificationPath(tenantId, input.userId, input.flexDaily.jstDate);
+
+    return this.store.runTransaction(async (transaction) => {
+      const [rawDispatch, rawDaily] = await Promise.all([
+        transaction.get(dispatchPath),
+        transaction.get(dailyPath),
+      ]);
+      const dispatch = this.readRefillDispatch(rawDispatch);
+      if (
+        !dispatch
+        || dispatch.superseded !== true
+        || dispatch.notifiedUserIds.includes(input.userId)
+        || dispatch.failedUserIds.includes(input.userId)
+      ) {
+        return false;
+      }
+      const recipient = dispatch.recipients.find((r) => r.userId === input.userId);
+      if (!recipient || recipient.permanentFailed !== true) {
+        return false;
+      }
+      const daily = readFlexDailyNotification(rawDaily);
+      if (
+        daily
+        && daily.status === 'claimed'
+        && daily.dispatchId === input.dispatchId
+        && daily.retryKey === input.flexDaily.retryKey
+      ) {
+        transaction.delete(dailyPath);
+      }
+      transaction.update(dispatchPath, {
+        failedUserIds: [...dispatch.failedUserIds, input.userId],
+      });
+      return true;
     });
   }
 
@@ -2609,6 +2677,9 @@ class TenantAdapter implements AdminRepository {
             status: 'already_decided',
             currentStatus: target.status,
             nextBatchPending: true,
+            ...(slot.nextBatchTargetNumber !== undefined && {
+              nextBatchTargetNumber: slot.nextBatchTargetNumber,
+            }),
           };
         }
         if (hasPending && leaseActive) {
@@ -2685,6 +2756,7 @@ class TenantAdapter implements AdminRepository {
         status: outcome,
         application: updatedTarget,
         exhausted: true,
+        nextBatchTargetNumber,
       };
     });
   }

@@ -640,6 +640,30 @@ export function createWaitlistRefill({
     };
 
     const existing = await store.getRefillDispatch(tenantId, dispatchId);
+    if (existing?.dispatchedAt && existing.superseded === true) {
+      // Reconcile any unsettled post-push outcomes recorded before an outage on a superseded dispatch.
+      // NEVER invoke LINE push on a superseded dispatch.
+      if (existing.notifiedUserIds.length > 0) {
+        await convergeNotifiedFlexClaims(existing, { throwOnError: true });
+      }
+      const notifiedSet = new Set(existing.notifiedUserIds);
+      const failedSet = new Set(existing.failedUserIds);
+      const fallbackJstDate = jstDateString(now());
+      for (const recipient of existing.recipients) {
+        if (recipient.permanentFailed !== true) continue;
+        if (notifiedSet.has(recipient.userId) || failedSet.has(recipient.userId)) continue;
+        const source = recipient.source ?? existing.source ?? 'date';
+        if (source !== 'flex') continue;
+        const claimJstDate = recipient.claimedJstDate ?? fallbackJstDate;
+        const lineRetryKey = recipient.retryKey ?? retryKey(dispatchId, recipient.userId, claimJstDate);
+        await store.reconcileSupersededPermanentFailure(tenantId, {
+          dispatchId,
+          userId: recipient.userId,
+          flexDaily: { jstDate: claimJstDate, retryKey: lineRetryKey },
+        });
+      }
+      if (!existing.escalationPending) return;
+    }
     if (existing?.dispatchedAt && !existing.escalationPending) return;
     if (existing?.dispatchedAt && existing.escalationPending) {
       const leased = await store.acquireRefillDispatch(tenantId, dispatchId, {
@@ -796,6 +820,7 @@ export function createWaitlistRefill({
     let didDispatchOpenSlot = false;
     let interruptedReason: 'has_active_application' | 'slot_unavailable' | undefined;
     let hasRetryableFailure = false;
+    let hasUnsettledSupersededFailure = false;
     let totalEffectiveRecipients = dispatch.recipients.length;
 
     const recordPostPushSuccess = async (
@@ -811,6 +836,7 @@ export function createWaitlistRefill({
           ...(flexDaily && { flexDaily }),
           now: now(),
         });
+        return;
       } catch (error) {
         logError(JSON.stringify({
           event: 'waitlist_refill_dispatch_update_failed',
@@ -818,6 +844,76 @@ export function createWaitlistRefill({
           slotId,
           ...describeError(error),
         }));
+        if (isLeaseExpiredError(error)) {
+          hasRetryableFailure = true;
+          return;
+        }
+        // If dispatch was superseded while push was in-flight, Cloud Tasks redelivery will not re-push:
+        // retry settlement immediately (pushAttemptLeaseId-fenced), with fallback convergence on outage.
+        let latest: RefillDispatch | undefined;
+        try {
+          latest = await store.getRefillDispatch(tenantId, dispatchId);
+        } catch {
+          // Ignore lookup error and fall through to 503 retry.
+        }
+        if (latest?.superseded === true) {
+          for (let retry = 1; retry <= 2; retry++) {
+            try {
+              await store.recordRefillPushSucceeded(tenantId, {
+                dispatchId,
+                leaseUntil: dispatch.leaseUntil,
+                ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
+                userId,
+                ...(flexDaily && { flexDaily }),
+                now: now(),
+              });
+              return;
+            } catch (retryError) {
+              logError(JSON.stringify({
+                event: 'waitlist_refill_dispatch_update_failed',
+                tenantId,
+                slotId,
+                ...describeError(retryError),
+              }));
+              if (isLeaseExpiredError(retryError)) {
+                hasRetryableFailure = true;
+                return;
+              }
+            }
+          }
+          let dailyConfirmed = !flexDaily;
+          if (flexDaily) {
+            try {
+              await store.confirmFlexDailyNotificationSent(tenantId, {
+                userId,
+                jstDate: flexDaily.jstDate,
+                dispatchId,
+                retryKey: flexDaily.retryKey,
+                now: now(),
+              });
+              dailyConfirmed = true;
+            } catch (confirmErr) {
+              logError(JSON.stringify({
+                event: 'waitlist_refill_mark_flex_notified_failed',
+                tenantId,
+                slotId,
+                ...describeError(confirmErr),
+              }));
+            }
+          }
+          try {
+            await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
+              userId,
+              failed: false,
+              ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
+            });
+          } catch {
+            // Best-effort marker for redelivery convergence.
+          }
+          if (!dailyConfirmed) {
+            hasUnsettledSupersededFailure = true;
+          }
+        }
         hasRetryableFailure = true;
       }
     };
@@ -1580,9 +1676,11 @@ export function createWaitlistRefill({
     }
 
     if (hasRetryableFailure) {
-      const latestAfterFailure = await store.getRefillDispatch(tenantId, dispatchId);
-      if (latestAfterFailure?.dispatchedAt && !latestAfterFailure.escalationPending) {
-        return;
+      if (!hasUnsettledSupersededFailure) {
+        const latestAfterFailure = await store.getRefillDispatch(tenantId, dispatchId);
+        if (latestAfterFailure?.dispatchedAt && !latestAfterFailure.escalationPending) {
+          return;
+        }
       }
       await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
       return 'retry';
@@ -1631,7 +1729,7 @@ export function createWaitlistRefill({
 export type NextRefillBatchResult =
   | { status: 'enqueued'; batchNumber: number }
   | { status: 'no_more_recipients' }
-  | { status: 'skipped'; reason: 'slot_not_open' | 'too_close' | 'has_active_application' };
+  | { status: 'skipped'; reason: 'slot_not_open' | 'too_close' | 'has_active_application' | 'already_advanced' };
 
 export function createNextRefillBatchTrigger({
   getStore,
@@ -1646,10 +1744,12 @@ export function createNextRefillBatchTrigger({
     tenantId,
     slotId,
     triggerApplicationId,
+    targetBatchNumber: providedTargetBatchNumber,
   }: {
     tenantId: string;
     slotId: string;
     triggerApplicationId?: string;
+    targetBatchNumber?: number;
   }): Promise<NextRefillBatchResult> => {
     const store = getStore();
     const slot = await store.getSlot(tenantId, slotId);
@@ -1661,24 +1761,32 @@ export function createNextRefillBatchTrigger({
     if (!hasRefillLeadTime(slot.startAt, currentNow)) {
       return { status: 'skipped', reason: 'too_close' };
     }
-    // Determine exact target batch number BEFORE superseding anything:
-    // when triggered by an exhausted rejection/timeout (slot.nextBatchTargetNumber is persisted atomically),
-    // redelivery after a transient clearSlotNextBatchPending failure must NEVER supersede the running
-    // target batch or advance to targetBatchNumber + 1.
+    // If this trigger is bound to a specific exhausted application whose pending marker was already
+    // cleared (e.g., by concurrent escalation launching the target batch) or superseded by a newer
+    // trigger, NEVER fall back to observedMaxBatch + 1 or supersede any running batch.
+    if (triggerApplicationId !== undefined && slot.nextBatchPendingTriggerId !== triggerApplicationId) {
+      return { status: 'skipped', reason: 'already_advanced' };
+    }
+
+    // Determine exact immutable target batch number BEFORE superseding anything:
+    // prefer the targetBatchNumber captured at exhaustion commit (providedTargetBatchNumber),
+    // falling back to slot.nextBatchTargetNumber, and never recomputing to observedMaxBatch + 1
+    // when a captured target already exists.
     const priorDispatchesBefore = await store.listRefillDispatchesBySlot(tenantId, slotId);
     let observedMaxBatch = slot.refillBatchSequence ?? 0;
     for (const d of priorDispatchesBefore) {
       observedMaxBatch = Math.max(observedMaxBatch, d.batchNumber ?? 1);
     }
 
+    const capturedTargetBatchNumber = providedTargetBatchNumber ?? slot.nextBatchTargetNumber;
     let targetBatchNumber: number;
-    if (slot.nextBatchTargetNumber !== undefined) {
-      targetBatchNumber = slot.nextBatchTargetNumber;
+    if (capturedTargetBatchNumber !== undefined) {
+      targetBatchNumber = capturedTargetBatchNumber;
       if (observedMaxBatch >= targetBatchNumber) {
         if (triggerApplicationId !== undefined) {
           await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
         }
-        return { status: 'enqueued', batchNumber: targetBatchNumber };
+        return { status: 'skipped', reason: 'already_advanced' };
       }
     } else {
       targetBatchNumber = observedMaxBatch + 1;
@@ -1700,11 +1808,11 @@ export function createNextRefillBatchTrigger({
     if (applications.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
       return { status: 'skipped', reason: 'has_active_application' };
     }
-    if (slot.nextBatchTargetNumber !== undefined && maxBatchNumber >= targetBatchNumber) {
+    if (capturedTargetBatchNumber !== undefined && maxBatchNumber >= targetBatchNumber) {
       if (triggerApplicationId !== undefined) {
         await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
       }
-      return { status: 'enqueued', batchNumber: targetBatchNumber };
+      return { status: 'skipped', reason: 'already_advanced' };
     }
     if (!slotId.trim()) return { status: 'no_more_recipients' };
 
@@ -1724,7 +1832,7 @@ export function createNextRefillBatchTrigger({
       return { status: 'no_more_recipients' };
     }
 
-    const batchNumber = slot.nextBatchTargetNumber !== undefined
+    const batchNumber = capturedTargetBatchNumber !== undefined
       ? targetBatchNumber
       : maxBatchNumber + 1;
     await enqueue({ tenantId, slotId, batchNumber });
@@ -1849,7 +1957,11 @@ export function createApplicationTimeoutProcessor({
 }: {
   getStore: () => FirestoreAdapter;
   enqueueTimeout?: (input: EnqueueApplicationTimeoutInput) => Promise<void>;
-  enqueueNextBatch?: (input: { tenantId: string; slotId: string }) => Promise<NextRefillBatchResult | void>;
+  enqueueNextBatch?: (input: {
+    tenantId: string;
+    slotId: string;
+    targetBatchNumber?: number;
+  }) => Promise<NextRefillBatchResult | void>;
   onPromoted?: (event: {
     tenantId: string;
     slotId: string;
@@ -1888,7 +2000,13 @@ export function createApplicationTimeoutProcessor({
         }
       } else if (result.exhausted && enqueueNextBatch) {
         try {
-          await enqueueNextBatch({ tenantId, slotId });
+          await enqueueNextBatch({
+            tenantId,
+            slotId,
+            ...(result.nextBatchTargetNumber !== undefined && {
+              targetBatchNumber: result.nextBatchTargetNumber,
+            }),
+          });
           await getStore().clearSlotNextBatchPending(tenantId, slotId, applicationId);
         } catch (error) {
           try {
@@ -1905,7 +2023,13 @@ export function createApplicationTimeoutProcessor({
       }
       if (result.nextBatchPending && enqueueNextBatch) {
         try {
-          await enqueueNextBatch({ tenantId, slotId });
+          await enqueueNextBatch({
+            tenantId,
+            slotId,
+            ...(result.nextBatchTargetNumber !== undefined && {
+              targetBatchNumber: result.nextBatchTargetNumber,
+            }),
+          });
           await getStore().clearSlotNextBatchPending(tenantId, slotId, applicationId);
         } catch (error) {
           try {

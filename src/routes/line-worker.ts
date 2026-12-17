@@ -78,8 +78,13 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
         scheduleTime: reviewDeadlineAt,
       });
     },
-    enqueueNextRefillBatch: async ({ tenantId, slotId, triggerApplicationId }) => {
-      await triggerNextBatch({ tenantId, slotId, triggerApplicationId });
+    enqueueNextRefillBatch: async ({ tenantId, slotId, triggerApplicationId, targetBatchNumber }) => {
+      await triggerNextBatch({
+        tenantId,
+        slotId,
+        triggerApplicationId,
+        ...(targetBatchNumber !== undefined && { targetBatchNumber }),
+      });
     },
     ...(reviewTimeoutMinutes !== undefined && { reviewTimeoutMinutes }),
     now,
