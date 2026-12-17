@@ -9,6 +9,10 @@ export function assertTenantId(tenantId: unknown): asserts tenantId is string {
 }
 
 export const MAX_AMOUNT_YEN = 1_000_000;
+export const MAX_MENU_NAME_LENGTH = 40;
+export const MIN_MENU_DURATION_MINUTES = 15;
+export const MAX_MENU_DURATION_MINUTES = 480;
+export const MAX_INITIAL_MENU_IMPORT_COUNT = 500;
 
 export function isAmountYen(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_AMOUNT_YEN;
@@ -28,6 +32,18 @@ export interface MenuUpdatePatch {
 
 export interface StoredMenu extends Menu {
   id: string;
+}
+
+export type InitialMenuImportErrorCode =
+  | 'tenant_not_found'
+  | 'menus_already_exist'
+  | 'empty_menus'
+  | 'too_many_menus'
+  | 'invalid_menu';
+
+export interface InitialMenuImportOptions {
+  /** Optional verifier for stores onboarded in GCP that do not have Firestore documents yet. */
+  tenantExists?: () => Promise<boolean> | boolean;
 }
 
 export type SlotCloseReason = 'staff_cancelled' | 'auto_closed';
