@@ -39,7 +39,12 @@ export interface OpenSlotSummary {
 export type OpenSlotFinderRepository = Partial<
   Pick<
     FirestoreAdapter,
-    'listSlotsByDate' | 'getMenu' | 'listMenus' | 'listApplicationsByUser' | 'listApplicationsBySlot'
+    | 'listSlotsByDate'
+    | 'listOpenSlots'
+    | 'getMenu'
+    | 'listMenus'
+    | 'listApplicationsByUser'
+    | 'listApplicationsBySlot'
   >
 >;
 
@@ -375,6 +380,10 @@ function shiftJstDate(jstDate: string, days: number): string {
   return new Date(Date.parse(`${jstDate}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 }
 
+function isBeforeFlexLeadTimeCutoff(startAt: Date, now: Date, leadMinutes: number): boolean {
+  return startAt.getTime() - now.getTime() > leadMinutes * 60_000;
+}
+
 export async function findOpenSlotsForFlexWaitlist({
   store,
   tenantId,
@@ -392,7 +401,9 @@ export async function findOpenSlotsForFlexWaitlist({
   if (!(now instanceof Date) || !Number.isFinite(now.getTime())) return [];
   if (!isValidLeadMinutes(leadMinutes)) return [];
   if (!Number.isInteger(maxOffsetDays) || maxOffsetDays < 0) return [];
-  if (typeof store.listSlotsByDate !== 'function') return [];
+  const hasListOpenSlots = typeof store.listOpenSlots === 'function';
+  const hasListSlotsByDate = typeof store.listSlotsByDate === 'function';
+  if (!hasListOpenSlots && !hasListSlotsByDate) return [];
 
   let normalizedBands: FlexWaitlistBand[];
   try {
@@ -444,68 +455,87 @@ export async function findOpenSlotsForFlexWaitlist({
     }
 
     const bandSet = new Set<FlexWaitlistBand>(normalizedBands);
-    let wantsWeekday = false;
-    let wantsHoliday = false;
-    for (const band of normalizedBands) {
-      if (FLEX_WAITLIST_BAND_META[band].dayType === 'holiday') {
-        wantsHoliday = true;
-      } else {
-        wantsWeekday = true;
-      }
-    }
-
     const minDate = jstDateString(now);
     const maxDate = shiftJstDate(minDate, maxOffsetDays);
-    const datesToFetch: string[] = [];
-    for (let offset = 0; offset <= maxOffsetDays; offset += 1) {
-      const candidateDate = shiftJstDate(minDate, offset);
-      const isHoliday = isHolidayJstDate(candidateDate);
-      if ((isHoliday && wantsHoliday) || (!isHoliday && wantsWeekday)) {
-        datesToFetch.push(candidateDate);
-      }
-    }
-
-    if (datesToFetch.length === 0) return [];
 
     const candidateById = new Map<string, CandidateSlot>();
-    let loggedListSlotsError = false;
+    const considerSlot = (slot: ScheduledSlot, expectedDate?: string): void => {
+      if (!slot || !isScheduleDocumentId(slot.id)) return;
+      if (slot.status !== 'open') return;
+      if (!(slot.startAt instanceof Date) || !Number.isFinite(slot.startAt.getTime())) return;
+      const slotDate = jstDateString(slot.startAt);
+      if (expectedDate !== undefined && slotDate !== expectedDate) return;
+      if (slotDate < minDate || slotDate > maxDate) return;
+      if (!bandSet.has(classifyFlexWaitlistBand(slot.startAt))) return;
+      const durationMinutes = effectiveSlotDuration(slot);
+      if (durationMinutes === undefined) return;
+      if (!isBeforeFlexLeadTimeCutoff(slot.startAt, now, leadMinutes)) return;
+      if (
+        requiredDurationMinutes !== undefined &&
+        requiredDurationMinutes > durationMinutes
+      ) {
+        return;
+      }
+      if (!candidateById.has(slot.id)) {
+        candidateById.set(slot.id, { slot, durationMinutes });
+      }
+    };
 
-    for (let i = 0; i < datesToFetch.length; i += SLOT_FETCH_CONCURRENCY) {
-      const batch = datesToFetch.slice(i, i + SLOT_FETCH_CONCURRENCY);
-      const batchResults = await Promise.all(
-        batch.map(async (targetDate) => {
-          try {
-            const slots = await store.listSlotsByDate!(tenantId, targetDate);
-            return { targetDate, slots: Array.isArray(slots) ? slots : [] };
-          } catch (error) {
-            if (!loggedListSlotsError) {
-              loggedListSlotsError = true;
-              logSafeError(logError, 'list_slots', tenantId, error);
+    if (hasListOpenSlots) {
+      let openSlots: ScheduledSlot[];
+      try {
+        const fetched = await store.listOpenSlots!(tenantId, { fromDate: minDate, toDate: maxDate });
+        openSlots = Array.isArray(fetched) ? fetched : [];
+      } catch (error) {
+        logSafeError(logError, 'list_open_slots', tenantId, error);
+        return [];
+      }
+      for (const slot of openSlots) {
+        considerSlot(slot);
+      }
+    } else {
+      let wantsWeekday = false;
+      let wantsHoliday = false;
+      for (const band of normalizedBands) {
+        if (FLEX_WAITLIST_BAND_META[band].dayType === 'holiday') {
+          wantsHoliday = true;
+        } else {
+          wantsWeekday = true;
+        }
+      }
+
+      const datesToFetch: string[] = [];
+      for (let offset = 0; offset <= maxOffsetDays; offset += 1) {
+        const candidateDate = shiftJstDate(minDate, offset);
+        const isHoliday = isHolidayJstDate(candidateDate);
+        if ((isHoliday && wantsHoliday) || (!isHoliday && wantsWeekday)) {
+          datesToFetch.push(candidateDate);
+        }
+      }
+
+      if (datesToFetch.length === 0) return [];
+
+      let loggedListSlotsError = false;
+      for (let i = 0; i < datesToFetch.length; i += SLOT_FETCH_CONCURRENCY) {
+        const batch = datesToFetch.slice(i, i + SLOT_FETCH_CONCURRENCY);
+        const batchResults = await Promise.all(
+          batch.map(async (targetDate) => {
+            try {
+              const slots = await store.listSlotsByDate!(tenantId, targetDate);
+              return { targetDate, slots: Array.isArray(slots) ? slots : [] };
+            } catch (error) {
+              if (!loggedListSlotsError) {
+                loggedListSlotsError = true;
+                logSafeError(logError, 'list_slots', tenantId, error);
+              }
+              return { targetDate, slots: [] as ScheduledSlot[] };
             }
-            return { targetDate, slots: [] as ScheduledSlot[] };
-          }
-        }),
-      );
+          }),
+        );
 
-      for (const { targetDate, slots } of batchResults) {
-        for (const slot of slots) {
-          if (!slot || !isScheduleDocumentId(slot.id)) continue;
-          if (slot.status !== 'open') continue;
-          if (!(slot.startAt instanceof Date) || !Number.isFinite(slot.startAt.getTime())) continue;
-          const slotDate = jstDateString(slot.startAt);
-          if (slotDate !== targetDate || slotDate < minDate || slotDate > maxDate) continue;
-          if (!bandSet.has(classifyFlexWaitlistBand(slot.startAt))) continue;
-          const durationMinutes = effectiveSlotDuration(slot);
-          if (durationMinutes === undefined) continue;
-          if (!hasRefillLeadTime(slot.startAt, now, leadMinutes)) continue;
-          if (
-            requiredDurationMinutes !== undefined &&
-            requiredDurationMinutes > durationMinutes
-          ) {
-            continue;
-          }
-          if (!candidateById.has(slot.id)) {
-            candidateById.set(slot.id, { slot, durationMinutes });
+        for (const { targetDate, slots } of batchResults) {
+          for (const slot of slots) {
+            considerSlot(slot, targetDate);
           }
         }
       }

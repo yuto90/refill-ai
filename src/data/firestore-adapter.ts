@@ -644,6 +644,24 @@ class TenantAdapter implements AdminRepository {
     }).sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.id.localeCompare(b.id));
   }
 
+  async listOpenSlots(
+    tenantId: string,
+    { fromDate, toDate }: { fromDate?: string; toDate?: string } = {},
+  ) {
+    if (fromDate !== undefined && !isScheduleDate(fromDate)) throw new TypeError('Invalid fromDate');
+    if (toDate !== undefined && !isScheduleDate(toDate)) throw new TypeError('Invalid toDate');
+    const path = collectionPath(tenantId, 'slots');
+    const rows = await this.store.query<'slots'>(path, 'status', 'open');
+    return rows.flatMap(({ id, data }) => {
+      const slot = readSlot(data);
+      if (!slot?.startAt || slot.status !== 'open') return [];
+      const slotDate = refillTargetDate(slot.startAt);
+      if (fromDate !== undefined && slotDate < fromDate) return [];
+      if (toDate !== undefined && slotDate > toDate) return [];
+      return [{ ...slot, id, startAt: slot.startAt }];
+    }).sort((a, b) => a.startAt.getTime() - b.startAt.getTime() || a.id.localeCompare(b.id));
+  }
+
   async getDailyScheduleSummary(tenantId: string, targetDate: string): Promise<DailyScheduleSummary> {
     if (!isScheduleDate(targetDate)) throw new TypeError('Invalid targetDate');
     const slots = await this.listSlotsByDate(tenantId, targetDate);
@@ -892,6 +910,55 @@ class TenantAdapter implements AdminRepository {
       };
       transaction.set(path, record);
       return record;
+    });
+  }
+
+  async saveProfileAndFlexWaitlist(
+    tenantId: string,
+    userId: string,
+    profileInput: WaitlistProfileInput,
+    bands: readonly FlexWaitlistBand[],
+    now?: Date,
+  ): Promise<{ profile: WaitlistProfile; flexWaitlist: FlexWaitlist }> {
+    const profilePath = documentPath(tenantId, 'waitlistProfiles', userId);
+    const flexPath = documentPath(tenantId, 'flexWaitlists', userId);
+    const customerName = normalizeCustomerName(profileInput.customerName);
+    if (!isCustomerVisitType(profileInput.visitType)) throw new TypeError('Invalid visitType');
+    const hasMenuId = profileInput.menuId !== undefined;
+    const hasFreeText = profileInput.freeTextMenu !== undefined;
+    if (hasMenuId === hasFreeText) {
+      throw new TypeError('Exactly one of menuId or freeTextMenu must be provided');
+    }
+    if (hasMenuId) documentPath(tenantId, 'menus', profileInput.menuId!);
+    const freeTextMenu = hasFreeText ? normalizeFreeTextMenu(profileInput.freeTextMenu) : undefined;
+    const normalizedBands = normalizeFlexWaitlistBands(bands);
+    const currentNow = resolveNow(now, this.now);
+    const nowIso = currentNow.toISOString();
+    const expiresAt = calculateFlexWaitlistExpiresAt(currentNow);
+
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readFlexWaitlist(await transaction.get(flexPath), tenantId, userId);
+      const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
+      const profile: WaitlistProfile = {
+        customerName,
+        visitType: profileInput.visitType,
+        ...(hasMenuId ? { menuId: profileInput.menuId } : { freeTextMenu }),
+        updatedAt: currentNow,
+      };
+      const flexWaitlist: FlexWaitlist = {
+        userId,
+        tenantId,
+        bands: normalizedBands,
+        createdAt: activeExisting ? activeExisting.createdAt : nowIso,
+        updatedAt: nowIso,
+        expiresAt,
+        ...(activeExisting?.lastNotifiedJstDate !== undefined && {
+          lastNotifiedJstDate: activeExisting.lastNotifiedJstDate,
+        }),
+      };
+      transaction.set(profilePath, profile);
+      transaction.set(flexPath, flexWaitlist);
+      return { profile, flexWaitlist };
     });
   }
 

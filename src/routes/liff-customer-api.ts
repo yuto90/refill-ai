@@ -83,7 +83,16 @@ export type LiffCustomerApiRepository = Pick<
   | 'getApplication'
   | 'listApplicationsBySlot'
   | 'closeSlot'
-> & Partial<Pick<FirestoreAdapter, 'listSlotsByDate' | 'listApplicationsByUser'>>;
+> & Partial<
+  Pick<
+    FirestoreAdapter,
+    | 'listSlotsByDate'
+    | 'listOpenSlots'
+    | 'listApplicationsByUser'
+    | 'deleteWaitlistProfile'
+    | 'saveProfileAndFlexWaitlist'
+  >
+>;
 
 export interface SerializedPublicMenu {
   id: string;
@@ -956,6 +965,7 @@ export function createLiffCustomerApi({
       let effectiveProfile: WaitlistProfile;
       let effectiveMenuName: string | undefined;
       let matchTarget: { menuId?: string; freeTextMenu?: string };
+      let savedFlex: FlexWaitlist;
 
       if (parsedBody.data.profile !== undefined) {
         if (!isPlainObject(parsedBody.data.profile)) {
@@ -965,15 +975,54 @@ export function createLiffCustomerApi({
         if (!validated.ok) {
           return jsonResponse(c, { error: validated.error }, 400);
         }
-        effectiveProfile = await store.upsertWaitlistProfile(
-          auth.tenantId,
-          auth.userId,
-          validated.input,
-        );
         effectiveMenuName = validated.menuName;
         matchTarget = validated.input.menuId !== undefined
           ? { menuId: validated.input.menuId }
           : { freeTextMenu: validated.input.freeTextMenu! };
+
+        if (typeof store.saveProfileAndFlexWaitlist === 'function') {
+          const saved = await store.saveProfileAndFlexWaitlist(
+            auth.tenantId,
+            auth.userId,
+            validated.input,
+            parsedBands.bands,
+            currentTime,
+          );
+          effectiveProfile = saved.profile;
+          savedFlex = saved.flexWaitlist;
+        } else {
+          effectiveProfile = await store.upsertWaitlistProfile(
+            auth.tenantId,
+            auth.userId,
+            validated.input,
+          );
+          try {
+            savedFlex = await store.saveFlexWaitlist(
+              auth.tenantId,
+              auth.userId,
+              parsedBands.bands,
+              currentTime,
+            );
+          } catch (saveError) {
+            try {
+              if (existingProfile) {
+                const previousInput: WaitlistProfileInput = {
+                  customerName: existingProfile.customerName,
+                  visitType: existingProfile.visitType,
+                  ...(existingProfile.menuId !== undefined
+                    ? { menuId: existingProfile.menuId }
+                    : { freeTextMenu: existingProfile.freeTextMenu }),
+                };
+                await store.upsertWaitlistProfile(auth.tenantId, auth.userId, previousInput);
+              } else if (typeof store.deleteWaitlistProfile === 'function') {
+                await store.deleteWaitlistProfile(auth.tenantId, auth.userId);
+              }
+            } catch (rollbackError) {
+              logSafeError('put_flex_waitlist_profile_rollback', auth.tenantId, rollbackError);
+            }
+            throw saveError;
+          }
+        }
       } else {
         const resolved = resolveFlexMenuTarget(existingProfile, allMenus, {
           requireActiveMenu: true,
@@ -984,14 +1033,13 @@ export function createLiffCustomerApi({
         effectiveProfile = existingProfile!;
         effectiveMenuName = resolved.menuName;
         matchTarget = resolved.target;
+        savedFlex = await store.saveFlexWaitlist(
+          auth.tenantId,
+          auth.userId,
+          parsedBands.bands,
+          currentTime,
+        );
       }
-
-      const savedFlex = await store.saveFlexWaitlist(
-        auth.tenantId,
-        auth.userId,
-        parsedBands.bands,
-        currentTime,
-      );
 
       const openSlots = await findOpenSlotsForFlexWaitlist({
         store,

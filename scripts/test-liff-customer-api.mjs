@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { inspect } from 'node:util';
 
-import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import {
+  createFirestoreAdapter,
+  createInMemoryFirestoreAdapter,
+} from '../dist/data/firestore-adapter.js';
 import { createLiffCustomerApi } from '../dist/routes/liff-customer-api.js';
 import {
   findOpenSlotsForDate,
@@ -869,6 +872,9 @@ test('error logs and error responses never leak customerName, freeTextMenu, user
     async listSlotsByDate() {
       throw new Error(leakedErrorMessage);
     },
+    async listOpenSlots() {
+      throw new Error(leakedErrorMessage);
+    },
     async closeSlot() {
       throw new Error(leakedErrorMessage);
     },
@@ -876,6 +882,9 @@ test('error logs and error responses never leak customerName, freeTextMenu, user
       throw new Error(leakedErrorMessage);
     },
     async saveFlexWaitlist() {
+      throw new Error(leakedErrorMessage);
+    },
+    async saveProfileAndFlexWaitlist() {
       throw new Error(leakedErrorMessage);
     },
     async extendFlexWaitlist() {
@@ -1249,6 +1258,12 @@ test('openSlots extraction failures fall back to [] without failing POST /waitli
   let failApps = false;
   const wrappedStore = new Proxy(baseStore, {
     get(target, prop, receiver) {
+      if (prop === 'listOpenSlots') {
+        return async (...args) => {
+          if (failSlots) throw new Error(leakedMsg);
+          return target.listOpenSlots(...args);
+        };
+      }
       if (prop === 'listSlotsByDate') {
         return async (...args) => {
           if (failSlots) throw new Error(leakedMsg);
@@ -1544,9 +1559,14 @@ test('PUT /flex-waitlist and GET /me return matching flexOpenSlots (excluding wr
   await h.store.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
 
   // User will choose: ['weekday_evening', 'holiday_morning']
-  // 1) Included: today (Thu 2026-12-17) 17:00 JST (weekday_evening, exact 60m lead, 60m duration)
-  await h.store.createSlot(SHOP_A, 'slot-thu-1700-ok', {
-    startAt: new Date('2026-12-17T08:00:00Z'), // 17:00 JST
+  // 1a) Excluded: today (Thu 2026-12-17) 17:00:00 JST (exact 60m00s lead boundary -> must be excluded for flex!)
+  await h.store.createSlot(SHOP_A, 'slot-thu-1700-exact-60m', {
+    startAt: new Date('2026-12-17T08:00:00Z'), // 17:00:00 JST (exact 60m ahead)
+    durationMinutes: 60,
+  });
+  // 1b) Included: today (Thu 2026-12-17) 17:00:01 JST (60m01s lead -> strictly > 60m, 60m duration)
+  await h.store.createSlot(SHOP_A, 'slot-thu-170001-ok', {
+    startAt: new Date('2026-12-17T08:00:01Z'), // 17:00:01 JST
     durationMinutes: 60,
   });
   // 2) Included: Saturday 2026-12-19 10:00 JST (holiday_morning, 90m >= 60m)
@@ -1658,7 +1678,7 @@ test('PUT /flex-waitlist and GET /me return matching flexOpenSlots (excluding wr
   assert.deepEqual(
     flexReg.json.openSlots.map((s) => s.slotId),
     [
-      'slot-thu-1700-ok',
+      'slot-thu-170001-ok',
       'slot-sat-1000-ok',
       'slot-jan1-1100-holiday-ok',
       'slot-day30-sat-0930-ok',
@@ -1678,14 +1698,14 @@ test('PUT /flex-waitlist and GET /me return matching flexOpenSlots (excluding wr
   assert.deepEqual(
     me.json.flexOpenSlots.map((s) => s.slotId),
     [
-      'slot-thu-1700-ok',
+      'slot-thu-170001-ok',
       'slot-sat-1000-ok',
       'slot-jan1-1100-holiday-ok',
       'slot-day30-sat-0930-ok',
     ],
   );
 
-  // Advance clock by 1 second -> slot-thu-1700-ok is now 59m59s away -> excluded!
+  // Advance clock by 1 second -> slot-thu-170001-ok is now exact 60m00s away -> excluded!
   h.setNow(new Date('2026-12-17T07:00:01Z'));
   const meAfter1s = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
   assert.equal(meAfter1s.status, 200);
@@ -1718,6 +1738,12 @@ test('flex-waitlist free-text store matches any slot duration and openSlots extr
   let failApps = false;
   const wrappedStore = new Proxy(baseStore, {
     get(target, prop, receiver) {
+      if (prop === 'listOpenSlots') {
+        return async (...args) => {
+          if (failSlots) throw new Error(leakedMsg);
+          return target.listOpenSlots(...args);
+        };
+      }
       if (prop === 'listSlotsByDate') {
         return async (...args) => {
           if (failSlots) throw new Error(leakedMsg);
@@ -1835,4 +1861,216 @@ test('findOpenSlotsForFlexWaitlist supports listApplicationsBySlot fallback and 
     now: nowDate,
   });
   assert.deepEqual(invalidBands, []);
+});
+
+test('findOpenSlotsForFlexWaitlist executes a single open-slot Firestore query even when all 6 bands are selected', async () => {
+  const nowDate = new Date('2026-12-17T07:00:00Z'); // Thu 16:00:00 JST
+  const docs = new Map();
+  const slotQueries = [];
+
+  function makeCollection(path) {
+    return {
+      async get() {
+        const prefix = `${path}/`;
+        const matched = [];
+        for (const [key, data] of docs.entries()) {
+          if (key.startsWith(prefix) && !key.slice(prefix.length).includes('/')) {
+            matched.push({ id: key.slice(prefix.length), data: () => structuredClone(data) });
+          }
+        }
+        return { docs: matched };
+      },
+      where(field, op, value) {
+        return {
+          async get() {
+            if (path.endsWith('/slots')) {
+              slotQueries.push({ path, field, op, value });
+            }
+            const prefix = `${path}/`;
+            const matched = [];
+            for (const [key, data] of docs.entries()) {
+              if (!key.startsWith(prefix) || key.slice(prefix.length).includes('/')) continue;
+              const fv = data[field];
+              const ok = op === 'array-contains'
+                ? Array.isArray(fv) && fv.includes(value)
+                : fv === value;
+              if (ok) {
+                matched.push({ id: key.slice(prefix.length), data: () => structuredClone(data) });
+              }
+            }
+            return { docs: matched };
+          },
+        };
+      },
+    };
+  }
+
+  const fakeFirestore = {
+    collection: (path) => makeCollection(path),
+    doc: (path) => ({
+      path,
+      async get() {
+        return { data: () => (docs.has(path) ? structuredClone(docs.get(path)) : undefined) };
+      },
+      async create(data) {
+        if (docs.has(path)) throw new Error('ALREADY_EXISTS');
+        docs.set(path, structuredClone(data));
+      },
+    }),
+    async runTransaction(fn) {
+      const staged = new Map();
+      const deleted = new Set();
+      const tx = {
+        async get(target) {
+          if (typeof target.get === 'function') return target.get();
+          const p = target.path;
+          return { data: () => (docs.has(p) ? structuredClone(docs.get(p)) : undefined) };
+        },
+        set(ref, data) {
+          deleted.delete(ref.path);
+          staged.set(ref.path, structuredClone(data));
+        },
+        create(ref, data) {
+          if (docs.has(ref.path) || staged.has(ref.path)) throw new Error('ALREADY_EXISTS');
+          staged.set(ref.path, structuredClone(data));
+        },
+        update(ref, patch) {
+          const prev = staged.get(ref.path) ?? docs.get(ref.path) ?? {};
+          staged.set(ref.path, { ...structuredClone(prev), ...structuredClone(patch) });
+        },
+        delete(ref) {
+          staged.delete(ref.path);
+          deleted.add(ref.path);
+        },
+      };
+      const result = await fn(tx);
+      for (const p of deleted) docs.delete(p);
+      for (const [p, v] of staged.entries()) docs.set(p, v);
+      return result;
+    },
+  };
+
+  const adapter = createFirestoreAdapter(fakeFirestore, () => nowDate);
+  await adapter.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await adapter.createSlot(SHOP_A, 'slot-open-ok', {
+    startAt: new Date('2026-12-19T01:00:00Z'), // Sat 10:00 JST
+    durationMinutes: 60,
+  });
+  await adapter.createSlot(SHOP_A, 'slot-exact-60m', {
+    startAt: new Date('2026-12-17T08:00:00Z'), // Thu 17:00:00 JST (exact 60m -> excluded)
+    durationMinutes: 60,
+  });
+  await adapter.createSlot(SHOP_A, 'slot-too-far', {
+    startAt: new Date('2027-01-17T01:00:00Z'), // +31d JST -> excluded
+    durationMinutes: 60,
+  });
+  await adapter.createSlot(SHOP_A, 'slot-blocked', {
+    startAt: new Date('2026-12-20T01:00:00Z'),
+    durationMinutes: 60,
+  });
+  await adapter.setSlotBlocked(SHOP_A, 'slot-blocked', true);
+
+  slotQueries.length = 0;
+  const results = await findOpenSlotsForFlexWaitlist({
+    store: adapter,
+    tenantId: SHOP_A,
+    userId: 'Uuser-a1',
+    bands: [
+      'weekday_morning',
+      'weekday_afternoon',
+      'weekday_evening',
+      'holiday_morning',
+      'holiday_afternoon',
+      'holiday_evening',
+    ],
+    menuId: 'cut',
+    now: nowDate,
+  });
+
+  assert.deepEqual(results.map((s) => s.slotId), ['slot-open-ok']);
+  assert.equal(slotQueries.length, 1, `Expected exactly 1 Firestore slot query for all 6 bands, got ${slotQueries.length}`);
+  assert.deepEqual(slotQueries[0], {
+    path: `tenants/${SHOP_A}/slots`,
+    field: 'status',
+    op: '==',
+    value: 'open',
+  });
+});
+
+test('PUT /flex-waitlist with inline profile is atomic on failure (no partial profile saved via transaction or rollback fallback)', async () => {
+  const nowDate = new Date('2026-12-17T01:00:00Z');
+
+  // Case 1: Real adapter with saveProfileAndFlexWaitlist failing in transaction -> neither profile nor flexWaitlist saved
+  const baseStore1 = createInMemoryFirestoreAdapter(() => nowDate);
+  await baseStore1.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  const txFailStore = new Proxy(baseStore1, {
+    get(target, prop, receiver) {
+      if (prop === 'saveProfileAndFlexWaitlist') {
+        return async () => {
+          throw new Error('Transaction boom');
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const h1 = createHarness({ nowDate, store: txFailStore });
+  const res1 = await h1.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      profile: { customerName: '新規太郎', visitType: 'new', menuId: 'cut' },
+    },
+  });
+  assert.equal(res1.status, 500);
+  assert.equal(await baseStore1.getWaitlistProfile(SHOP_A, 'Uuser-a1'), undefined);
+  assert.equal(await baseStore1.getFlexWaitlist(SHOP_A, 'Uuser-a1', nowDate), null);
+
+  // Case 2: Fallback store without saveProfileAndFlexWaitlist where saveFlexWaitlist throws -> rolls back new profile AND restores existing profile
+  const baseStore2 = createInMemoryFirestoreAdapter(() => nowDate);
+  await baseStore2.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await baseStore2.createMenu(SHOP_A, 'perm', { name: 'パーマ', durationMinutes: 90, active: true });
+  const fallbackStore = new Proxy(baseStore2, {
+    get(target, prop, receiver) {
+      if (prop === 'saveProfileAndFlexWaitlist') return undefined;
+      if (prop === 'saveFlexWaitlist') {
+        return async () => {
+          throw new Error('Flex write boom');
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const h2 = createHarness({ nowDate, store: fallbackStore });
+
+  // 2a) First-time user: newly created profile is rolled back via deleteWaitlistProfile
+  const res2a = await h2.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      profile: { customerName: 'ロールバック花子', visitType: 'new', menuId: 'cut' },
+    },
+  });
+  assert.equal(res2a.status, 500);
+  assert.equal(await baseStore2.getWaitlistProfile(SHOP_A, 'Uuser-a1'), undefined);
+
+  // 2b) Existing user: modified profile is restored to previous saved profile
+  await baseStore2.upsertWaitlistProfile(SHOP_A, 'Uuser-a1', {
+    customerName: '元の名前',
+    visitType: 'returning',
+    menuId: 'cut',
+  });
+  const res2b = await h2.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      profile: { customerName: '変更後の名前', visitType: 'new', menuId: 'perm' },
+    },
+  });
+  assert.equal(res2b.status, 500);
+  const restored = await baseStore2.getWaitlistProfile(SHOP_A, 'Uuser-a1');
+  assert.equal(restored?.customerName, '元の名前');
+  assert.equal(restored?.visitType, 'returning');
+  assert.equal(restored?.menuId, 'cut');
 });

@@ -1527,3 +1527,358 @@ test('Flex waitlist query parsing, 6-cell register UI, manage actions with dedup
   backBtn._listeners.get('click')({});
   assert.deepEqual(emptyStopNavs, [{ mode: 'customer', view: 'register', tab: 'register', flexStop: false }]);
 });
+
+test('Manage tab re-fetches /me on both tab click and programmatic transition, soft-handles /me errors after mutations, and locks flex inputs during submit', async (t) => {
+  function createFakeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const dataset = {};
+    const classSet = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      children: [],
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      readOnly: false,
+      required: false,
+      dataset,
+      classList: {
+        toggle(name, force) {
+          if (force) classSet.add(name);
+          else classSet.delete(name);
+        },
+        contains(name) {
+          return classSet.has(name);
+        },
+      },
+      get className() {
+        return [...classSet].join(' ');
+      },
+      set className(val) {
+        classSet.clear();
+        for (const token of String(val || '').split(/\s+/).filter(Boolean)) {
+          classSet.add(token);
+        }
+      },
+      get firstChild() {
+        return this.children[0] ?? null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        return child;
+      },
+      setAttribute(name, val) {
+        attrs.set(name, String(val));
+        if (name.startsWith('data-')) {
+          const camel = name
+            .slice(5)
+            .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          dataset[camel] = String(val);
+        }
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      addEventListener(event, fn) {
+        listeners.set(event, fn);
+      },
+      _attrs: attrs,
+      _listeners: listeners,
+    };
+  }
+
+  function collectNodes(rootNode) {
+    const out = [];
+    const visit = (n) => {
+      if (!n) return;
+      out.push(n);
+      if (Array.isArray(n.children)) {
+        for (const child of n.children) visit(child);
+      }
+    };
+    visit(rootNode);
+    return out;
+  }
+
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => createFakeNode(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text), children: [] }),
+  };
+  t.after(() => {
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+  });
+
+  // 1) Manage tab re-fetches /me on BOTH tab click AND programmatic transition ("登録済みのキャンセル待ちを確認")
+  let meFetchCount = 0;
+  let serverFlexOpenSlots = [];
+  const refreshRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: refreshRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return { tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] };
+        }
+        if (path === '/me') {
+          meFetchCount += 1;
+          return {
+            userId: 'U_REF_1',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: {
+              bands: ['holiday_morning'],
+              bandLabels: ['土日祝 午前'],
+              expiresAtDate: '2027-02-15',
+              expiresAtLabel: '2/15',
+            },
+            flexOpenSlots: serverFlexOpenSlots,
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+  assert.equal(meFetchCount, 1);
+
+  // Store adds slot-later-1 after initial mount -> user clicks 確認・解除 tab
+  serverFlexOpenSlots = [{
+    slotId: 'slot-later-1',
+    startAt: '2026-12-19T01:00:00.000Z',
+    endAt: '2026-12-19T02:00:00.000Z',
+    durationMinutes: 60,
+    timeRange: '12/19 10:00〜11:00',
+  }];
+  const manageTabBtn = collectNodes(refreshRoot).find(
+    (n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false',
+  );
+  assert.ok(manageTabBtn);
+  manageTabBtn._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(meFetchCount, 2, 'Clicking 確認・解除 tab must re-fetch /me');
+  assert.ok(
+    collectNodes(refreshRoot).some((n) => n.dataset?.openSlotId === 'slot-later-1'),
+    'Newly added slot must appear after clicking 確認・解除 tab',
+  );
+
+  // Switch back to register tab; store adds slot-later-2 -> click programmatic "登録済みのキャンセル待ちを確認" button
+  const regTabBtn = collectNodes(refreshRoot).find(
+    (n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.textContent === 'キャンセル待ち登録',
+  );
+  regTabBtn._listeners.get('click')({});
+  serverFlexOpenSlots = [
+    ...serverFlexOpenSlots,
+    {
+      slotId: 'slot-later-2',
+      startAt: '2026-12-20T01:00:00.000Z',
+      endAt: '2026-12-20T02:00:00.000Z',
+      durationMinutes: 60,
+      timeRange: '12/20 10:00〜11:00',
+    },
+  ];
+  const openManageBtn = collectNodes(refreshRoot).find(
+    (n) => n.tagName === 'BUTTON' && n.textContent === '登録済みのキャンセル待ちを確認',
+  );
+  assert.ok(openManageBtn);
+  openManageBtn._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(meFetchCount, 3, 'Programmatic openManage button must re-fetch /me');
+  assert.ok(
+    collectNodes(refreshRoot).some((n) => n.dataset?.openSlotId === 'slot-later-2'),
+    'Newly added slot must appear after programmatic switch to manage tab',
+  );
+
+  // 2) Mutation succeeds, then follow-up GET /me fails -> success state & banner preserved, NO error banner
+  let failSubsequentMe = false;
+  const softRoot = createFakeNode('div');
+  const returnedOpenSlot = {
+    slotId: 'slot-put-ok',
+    startAt: '2026-12-19T01:00:00.000Z',
+    endAt: '2026-12-19T02:00:00.000Z',
+    durationMinutes: 60,
+    timeRange: '12/19 10:00〜11:00',
+  };
+  await mountCustomerView({
+    root: softRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return { tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] };
+        }
+        if (path === '/me') {
+          if (failSubsequentMe) throw new Error('Transient /me failure');
+          return {
+            userId: 'U_SOFT_1',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: null,
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path, body) {
+        if (path === '/flex-waitlist') {
+          failSubsequentMe = true;
+          return {
+            flexWaitlist: {
+              bands: body.bands,
+              bandLabels: ['土日祝 午前'],
+              expiresAtDate: '2027-02-15',
+              expiresAtLabel: '2/15',
+            },
+            openSlots: [returnedOpenSlot],
+          };
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+      async post(path) {
+        if (path === '/flex-waitlist/extend') {
+          return {
+            flexWaitlist: {
+              bands: ['holiday_morning'],
+              bandLabels: ['土日祝 午前'],
+              expiresAtDate: '2027-03-01',
+              expiresAtLabel: '3/1',
+            },
+          };
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      },
+      async delete(path) {
+        if (path === '/flex-waitlist') {
+          return { deleted: true, status: 'deleted' };
+        }
+        throw new Error(`Unexpected DELETE ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // PUT /flex-waitlist succeeds while follow-up /me throws
+  collectNodes(softRoot).find((n) => n.dataset?.band === 'holiday_morning')._listeners.get('click')({});
+  collectNodes(softRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  const afterPutNodes = collectNodes(softRoot);
+  assert.ok(afterPutNodes.some((n) => n.classList?.contains('banner-success')));
+  assert.equal(afterPutNodes.some((n) => n.classList?.contains('banner-error')), false);
+  assert.ok(afterPutNodes.some((n) => n.dataset?.openSlotId === 'slot-put-ok'));
+
+  // Switch to manage tab (where /me also fails softly, keeping local flexWaitlist), then test extend & delete when /me fails
+  collectNodes(softRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(collectNodes(softRoot).some((n) => n.textContent === 'ゆる登録中：土日祝 午前（2/15 まで）'));
+
+  collectNodes(softRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '延長（今日から60日）')._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  const afterExtendNodes = collectNodes(softRoot);
+  assert.ok(afterExtendNodes.some((n) => n.classList?.contains('banner-success')));
+  assert.equal(afterExtendNodes.some((n) => n.classList?.contains('banner-error')), false);
+  assert.ok(afterExtendNodes.some((n) => n.textContent === 'ゆる登録中：土日祝 午前（3/1 まで）'));
+
+  collectNodes(softRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '解除')._listeners.get('click')({});
+  collectNodes(softRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '解除を確定')._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  const afterDelNodes = collectNodes(softRoot);
+  assert.ok(afterDelNodes.some((n) => n.classList?.contains('banner-success')));
+  assert.equal(afterDelNodes.some((n) => n.classList?.contains('banner-error')), false);
+  assert.equal(afterDelNodes.some((n) => n.dataset?.flexWaitlistCard === 'true'), false);
+
+  // 3) Submit lock prevents band toggles and double submit while PUT /flex-waitlist is in-flight
+  let putAttemptCount = 0;
+  let rejectPendingPut = null;
+  const lockRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: lockRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return { tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] };
+        }
+        if (path === '/me') {
+          return {
+            userId: 'U_LOCK_1',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: null,
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      put(path) {
+        if (path === '/flex-waitlist') {
+          putAttemptCount += 1;
+          return new Promise((_, reject) => {
+            rejectPendingPut = reject;
+          });
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  const lockNodes = collectNodes(lockRoot);
+  const lockBandBtns = lockNodes.filter((n) => Boolean(n.dataset?.band));
+  const lockHolidayMorning = lockBandBtns.find((n) => n.dataset.band === 'holiday_morning');
+  const lockWeekdayEvening = lockBandBtns.find((n) => n.dataset.band === 'weekday_evening');
+  const lockSubmitBtn = lockNodes.find((n) => n.tagName === 'BUTTON' && n.textContent === 'この内容で待つ');
+  const lockForm = lockNodes.find((n) => n.tagName === 'FORM');
+
+  lockHolidayMorning._listeners.get('click')({});
+  assert.equal(lockSubmitBtn.disabled, false);
+
+  // Fire submit -> PUT is now in-flight
+  lockForm._listeners.get('submit')({ preventDefault() {} });
+  assert.equal(putAttemptCount, 1);
+  assert.equal(lockSubmitBtn.disabled, true, 'Submit button must remain locked while PUT is in-flight');
+  for (const btn of lockBandBtns) {
+    assert.equal(btn.disabled, true, 'All 6 band toggle buttons must be disabled while PUT is in-flight');
+  }
+
+  // Tapping another band AND trying to submit again during in-flight PUT must have no effect
+  lockWeekdayEvening._listeners.get('click')({});
+  assert.equal(lockWeekdayEvening.getAttribute('aria-pressed'), 'false', 'Band must not toggle while submitting');
+  assert.equal(lockSubmitBtn.disabled, true, 'Submit button must stay disabled after band tap during submit');
+  lockForm._listeners.get('submit')({ preventDefault() {} });
+  assert.equal(putAttemptCount, 1, 'Double submission must be blocked while PUT is in-flight');
+
+  // Settle (reject) pending PUT -> lock releases cleanly
+  rejectPendingPut(new Error('Network error'));
+  await new Promise((r) => setTimeout(r, 10));
+  for (const btn of lockBandBtns) {
+    assert.equal(btn.disabled, false, 'Band buttons must unlock after submit finishes');
+  }
+  assert.equal(lockSubmitBtn.disabled, false, 'Submit button must unlock after submit finishes when bands remain selected');
+  assert.ok(collectNodes(lockRoot).some((n) => n.classList?.contains('banner-error')));
+});
