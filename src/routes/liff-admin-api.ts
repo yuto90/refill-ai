@@ -757,12 +757,46 @@ export function createLiffAdminApi({
           nextApplication: serializeApplication(result.nextApplication),
         });
       case 'exhausted':
+        if (result.nextBatchPending) {
+          return jsonResponse(
+            c,
+            {
+              error: 'refill_resume_retryable',
+              status: 'exhausted',
+              message: '次のご案内処理の登録に失敗しました。時間をおいて再度お試しください。',
+              application: serializeApplication(result.application),
+              nextBatchRequested: false,
+              nextBatchPending: true,
+            },
+            503,
+          );
+        }
         return jsonResponse(c, {
           status: 'exhausted',
           application: serializeApplication(result.application),
           nextBatchRequested: result.nextBatchRequested,
         });
       case 'already_decided':
+        if (result.nextBatchPending) {
+          return jsonResponse(
+            c,
+            {
+              error: 'refill_resume_retryable',
+              status: 'already_decided',
+              message: '次のご案内処理の登録に失敗しました。時間をおいて再度お試しください。',
+              currentStatus: result.currentStatus,
+              nextBatchPending: true,
+            },
+            503,
+          );
+        }
+        if (result.nextBatchRequested) {
+          return jsonResponse(c, {
+            status: 'already_decided',
+            currentStatus: result.currentStatus,
+            nextBatchRequested: true,
+          });
+        }
         return jsonResponse(
           c,
           {

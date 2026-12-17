@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import { refillCloudTaskId, refillTaskId } from '../dist/refill-task.js';
 import { createLiffAdminApi } from '../dist/routes/liff-admin-api.js';
+import { createRefillNotifyHandler } from '../dist/routes/refill-notify.js';
 import { createApplicationFlow } from '../dist/services/application-flow.js';
-import { LineMessagingError } from '../dist/services/line-messaging.js';
+import { createLineMessagingClient, LineMessagingError } from '../dist/services/line-messaging.js';
+import { createNextRefillBatchTrigger, createWaitlistRefill } from '../dist/services/waitlist-refill.js';
 
 const SHOP_A_LIFF_ID = '2001234567-ShopALiff';
 const SHOP_B_LIFF_ID = '2009876543-ShopBLiff';
@@ -1736,4 +1739,202 @@ test('PUT /admin/report-settings persists monthlyPushEnabled toggle and rejects 
   assert.equal(badJsonRes.status, 400);
   assertSecurityHeaders(badJsonRes);
   assert.equal((await badJsonRes.json()).error, 'invalid_json');
+});
+
+test('reject API (Round 19): returns 503 on initial and post-marker-clear resume enqueue failure, then 200 on recovery and settles paused Batch 1 via 409', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'shop-a';
+  const slotId = 'slot-r19-reject';
+  const queue = 'fixture';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, slotId, {
+    startAt: new Date('2026-03-07T02:00:00Z'), // 11:00 JST (holiday_morning)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r19-b1', { customerName: 'B1客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r19-b1', ['holiday_morning'], new Date(clock.getTime() + 1));
+  await store.upsertWaitlistProfile(tenantId, 'u-r19-b2', { customerName: 'B2客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r19-b2', ['holiday_morning'], new Date(clock.getTime() + 2));
+
+  const gateB1 = Promise.withResolvers();
+  const resumeB1 = Promise.withResolvers();
+  const seenKeys = new Map();
+  const httpCalls = [];
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SHOP_A: 'token-fixture' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init.body));
+      const retryKey = init.headers['X-Line-Retry-Key'];
+      httpCalls.push({ to: body.to, retryKey });
+      if (body.to === 'u-r19-b1' && !seenKeys.has(retryKey)) {
+        gateB1.resolve();
+        await resumeB1.promise;
+      }
+      if (seenKeys.has(retryKey)) {
+        return new Response(JSON.stringify({ message: 'Conflict' }), {
+          status: 409,
+          headers: { 'X-Line-Accepted-Request-Id': seenKeys.get(retryKey) },
+        });
+      }
+      seenKeys.set(retryKey, `req-${seenKeys.size + 1}`);
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  const enqueuedNotify = [];
+  let failResumeEnqueue = false;
+  const enqueueRefill = async (task) => {
+    if (failResumeEnqueue && task.resumeTriggerId !== undefined) {
+      throw new Error('transient Cloud Tasks enqueue failure');
+    }
+    enqueuedNotify.push(task);
+  };
+
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 1,
+    logError: () => {},
+    push: lineClient.pushMessage,
+  });
+  const notifyApp = createRefillNotifyHandler(queue, notify);
+  const triggerNext = createNextRefillBatchTrigger({ getStore: () => store, now, enqueue: enqueueRefill });
+  const adminApp = createLiffAdminApi({
+    getStore: () => store,
+    verifyToken: createVerifyToken(),
+    pushMessage: async () => {},
+    enqueueRefill,
+    now,
+    env: createEnv(),
+    logError: () => {},
+  });
+
+  const makeNotifyHeaders = (task) => ({
+    'X-CloudTasks-QueueName': queue,
+    'X-CloudTasks-TaskName': refillCloudTaskId(task),
+    'X-Refill-Tenant': task.tenantId,
+    'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
+    'X-Refill-Batch': String(task.batchNumber ?? 1),
+    ...(task.resumeTriggerId !== undefined && {
+      'X-Refill-Resume-Trigger': encodeURIComponent(task.resumeTriggerId),
+    }),
+  });
+
+  // 1. Batch 1 starts -> paused mid-push -> superseded by Batch 2 -> Batch 2 notifies u-r19-b2
+  const disp1Id = refillTaskId({ tenantId, slotId, batchNumber: 1 });
+  const pB1 = notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: makeNotifyHeaders({ tenantId, slotId, batchNumber: 1 }),
+  });
+  await gateB1.promise;
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r19-sup', slotId, userId: 'u-other-r19', customerName: '他応募', visitType: 'new', menuId: 'cut',
+  });
+  const rejSup = await store.rejectApplication(tenantId, { slotId, applicationId: 'app-r19-sup' });
+  assert.deepEqual(
+    await triggerNext({ tenantId, slotId, triggerApplicationId: 'app-r19-sup', targetBatchNumber: rejSup.nextBatchTargetNumber }),
+    { status: 'enqueued', batchNumber: 2 },
+  );
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: makeNotifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+
+  // 2. Batch 1 gets LINE 200 + total post-push DB outage -> HTTP 503
+  const origSuccess = store.recordRefillPushSucceeded.bind(store);
+  const origUpdate = store.updateRefillDispatch.bind(store);
+  const origConfirm = store.confirmFlexDailyNotificationSent.bind(store);
+  let outage = true;
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (outage && input.userId === 'u-r19-b1') throw new Error('total outage');
+    return origSuccess(t, input);
+  };
+  store.updateRefillDispatch = async (t, dId, lu, u) => {
+    if (outage && dId === disp1Id && 'userId' in u && u.userId === 'u-r19-b1') throw new Error('total outage');
+    return origUpdate(t, dId, lu, u);
+  };
+  store.confirmFlexDailyNotificationSent = async (t, input) => {
+    if (outage && input.userId === 'u-r19-b1') throw new Error('total outage');
+    return origConfirm(t, input);
+  };
+  resumeB1.resolve();
+  assert.equal((await pB1).status, 503);
+  outage = false;
+  store.recordRefillPushSucceeded = origSuccess;
+  store.updateRefillDispatch = origUpdate;
+  store.confirmFlexDailyNotificationSent = origConfirm;
+
+  // 3. Batch 2 applicant submits (reviewing) -> Batch 1 redelivers and parks as pausedForReview=true (204)
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r19-b2', slotId, userId: 'u-r19-b2', customerName: 'B2応募', visitType: 'new', menuId: 'cut',
+  });
+  clock = new Date(clock.getTime() + 30_000);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: makeNotifyHeaders({ tenantId, slotId, batchNumber: 1 }),
+  })).status, 204);
+  assert.equal((await store.getRefillDispatch(tenantId, disp1Id)).pausedForReview, true);
+
+  // 4. Initial reject via LIFF Admin API while resume enqueue fails -> MUST return HTTP 503 (NOT 200!)
+  enqueuedNotify.length = 0;
+  failResumeEnqueue = true;
+  const rejectUrl = `http://localhost/api/liff/${tenantId}/admin/slots/${slotId}/applications/app-r19-b2/reject`;
+  const rej1Res = await adminApp.fetch(new Request(rejectUrl, { method: 'POST', headers: authHeaders(TOKENS.staffA) }));
+  assert.equal(rej1Res.status, 503);
+  assertSecurityHeaders(rej1Res);
+  const rej1Body = await rej1Res.json();
+  assert.equal(rej1Body.error, 'refill_resume_retryable');
+  assert.equal(rej1Body.nextBatchPending, true);
+
+  // 5. Clear nextBatchPendingTriggerId and retry reject API while resume enqueue STILL fails -> MUST return HTTP 503 (NOT 409!)
+  await store.clearSlotNextBatchPending(tenantId, slotId, 'app-r19-b2');
+  assert.equal((await store.getSlot(tenantId, slotId)).nextBatchPendingTriggerId, undefined);
+  const rej2Res = await adminApp.fetch(new Request(rejectUrl, { method: 'POST', headers: authHeaders(TOKENS.staffA) }));
+  assert.equal(rej2Res.status, 503);
+  assertSecurityHeaders(rej2Res);
+  const rej2Body = await rej2Res.json();
+  assert.equal(rej2Body.error, 'refill_resume_retryable');
+  assert.equal(rej2Body.nextBatchPending, true);
+
+  // 6. Enqueue recovers -> retry reject API returns HTTP 200 and enqueues Batch 1 resume task!
+  failResumeEnqueue = false;
+  const rej3Res = await adminApp.fetch(new Request(rejectUrl, { method: 'POST', headers: authHeaders(TOKENS.staffA) }));
+  assert.equal(rej3Res.status, 200);
+  assertSecurityHeaders(rej3Res);
+  const rej3Body = await rej3Res.json();
+  assert.equal(rej3Body.nextBatchRequested, true);
+  assert.equal(enqueuedNotify.length, 1);
+  assert.deepEqual(enqueuedNotify[0], {
+    tenantId,
+    slotId,
+    batchNumber: 1,
+    resumeTriggerId: 'app-r19-b2',
+  });
+
+  // 7. Deliver resumed Batch 1 -> 409 already_accepted -> settles notifiedUserIds, owned_sent, lastNotifiedJstDate, closes Batch 1!
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: makeNotifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+  const settled = await store.getRefillDispatch(tenantId, disp1Id);
+  assert.ok(settled.dispatchedAt instanceof Date);
+  assert.equal(settled.pausedForReview, undefined);
+  assert.deepEqual(settled.notifiedUserIds, ['u-r19-b1']);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r19-b1', jstDate: '2026-03-07', dispatchId: disp1Id, slotId, retryKey: settled.recipients[0].retryKey,
+    }),
+    'owned_sent',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r19-b1', clock)).lastNotifiedJstDate, '2026-03-07');
+  const callsB1 = httpCalls.filter((c) => c.to === 'u-r19-b1');
+  assert.equal(callsB1.length, 2);
+  assert.equal(callsB1[0].retryKey, callsB1[1].retryKey);
+
+  // 8. Subsequent duplicate reject after Batch 1 is closed -> standard 409 already_decided
+  const rej4Res = await adminApp.fetch(new Request(rejectUrl, { method: 'POST', headers: authHeaders(TOKENS.staffA) }));
+  assert.equal(rej4Res.status, 409);
+  assert.equal((await rej4Res.json()).error, 'already_decided');
 });

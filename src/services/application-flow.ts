@@ -1195,10 +1195,32 @@ export function createApplicationFlow({
     }
 
     if (result.status === 'already_decided') {
-      if (
-        result.nextBatchPending
-        || (enqueueNextRefillBatch && await hasOpenPausedRefillDispatch(store, tenantId, slotId))
-      ) {
+      if (result.nextBatchBusy) {
+        return {
+          status: 'already_decided',
+          currentStatus: result.currentStatus,
+          nextBatchPending: true,
+        };
+      }
+      let hasPausedDispatch = false;
+      if (!result.nextBatchPending && enqueueNextRefillBatch) {
+        try {
+          hasPausedDispatch = await hasOpenPausedRefillDispatch(store, tenantId, slotId);
+        } catch (error) {
+          logError(JSON.stringify({
+            event: 'application_paused_dispatch_lookup_failed',
+            tenantId,
+            slotId,
+            ...describeError(error),
+          }));
+          return {
+            status: 'already_decided',
+            currentStatus: result.currentStatus,
+            nextBatchPending: true,
+          };
+        }
+      }
+      if (result.nextBatchPending || hasPausedDispatch) {
         const outcome = await triggerNextRefillBatch(
           store,
           tenantId,
