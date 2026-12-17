@@ -253,6 +253,7 @@ export interface RefillRecipient {
   menuName: string;
   source?: RefillNotificationSource;
   band?: FlexWaitlistBand;
+  claimedJstDate?: string;
 }
 
 export interface RefillDispatch {
@@ -436,7 +437,7 @@ export type AdvanceApplicationResult =
       nextApplication?: StoredApplication;
       exhausted: boolean;
     }
-  | { status: 'already_decided'; currentStatus: ApplicationStatus; nextBatchPending?: boolean }
+  | { status: 'already_decided'; currentStatus: ApplicationStatus; nextBatchPending?: boolean; nextBatchBusy?: boolean }
   | { status: 'not_due'; reviewDeadlineAt: Date }
   | { status: 'slot_closed' | 'not_found' };
 

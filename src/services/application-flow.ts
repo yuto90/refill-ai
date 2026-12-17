@@ -1285,6 +1285,9 @@ export function createApplicationFlow({
       case 'not_due':
         return { status: 'not_due', reviewDeadlineAt: result.reviewDeadlineAt };
       case 'already_decided': {
+        if (result.nextBatchBusy) {
+          return { status: 'retry' };
+        }
         if (result.nextBatchPending) {
           const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
           if (outcome === 'failed') {

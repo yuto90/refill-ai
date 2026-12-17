@@ -252,8 +252,16 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           dispatchId: 'disp-1',
           retryKey: '11111111-1111-4111-8111-111111111111',
         }],
-        clearSlotNextBatchPending: ['slot'],
-        releaseSlotNextBatchLease: ['slot'],
+        claimFlexDailyNotificationAndAddRecipient: [{
+          dispatchId: 'disp-1',
+          leaseUntil: new Date('2026-01-02T00:00:00Z'),
+          slotId: 'slot',
+          jstDate: '2026-01-02',
+          retryKey: '11111111-1111-4111-8111-111111111111',
+          recipient: { userId: 'user', menuId: '', menuName: 'Cut', source: 'flex', band: 'weekday_morning' },
+        }],
+        clearSlotNextBatchPending: ['slot', 'app-1'],
+        releaseSlotNextBatchLease: ['slot', 'app-1'],
         submitApplication: [{
           applicationId: 'app', slotId: 'slot', userId: 'user',
           customerName: 'Taro', visitType: 'new', freeTextMenu: 'Cut',
@@ -1410,6 +1418,59 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       // hasAnyActiveFlexWaitlist detects active flex waitlists across any band and ignores expired/other tenants
       assert.equal(await isolated.hasAnyActiveFlexWaitlist('salon-a', queryNow), true);
       assert.equal(await isolated.hasAnyActiveFlexWaitlist('salon-empty-flex', queryNow), false);
+
+      // Atomic claimFlexDailyNotificationAndAddRecipient rejects expired lease without leaving orphaned claim
+      await isolated.createSlot('salon-a', 'slot-atomic-claim', { startAt: new Date('2026-05-02T04:00:00Z'), durationMinutes: 30 });
+      const acq = await isolated.acquireRefillDispatch('salon-a', 'disp-atomic-1', {
+        slotId: 'slot-atomic-claim',
+        batchNumber: 1,
+        source: 'flex',
+        band: 'holiday_morning',
+        recipients: [],
+      });
+      assert.equal(typeof acq, 'object');
+      await assert.rejects(
+        isolated.claimFlexDailyNotificationAndAddRecipient('salon-a', {
+          dispatchId: 'disp-atomic-1',
+          leaseUntil: new Date(acq.leaseUntil.getTime() - 1),
+          slotId: 'slot-atomic-claim',
+          jstDate: '2026-05-02',
+          retryKey: retryKey1,
+          recipient: { userId: 'u-orphan-check', menuId: '', menuName: 'Cut', source: 'flex', band: 'holiday_morning' },
+        }),
+        /lease expired/,
+      );
+      assert.equal(await isolated.hasFlexDailyNotification('salon-a', 'u-orphan-check', '2026-05-02'), false);
+      assert.equal(
+        await isolated.claimFlexDailyNotificationAndAddRecipient('salon-a', {
+          dispatchId: 'disp-atomic-1',
+          leaseUntil: acq.leaseUntil,
+          slotId: 'slot-atomic-claim',
+          jstDate: '2026-05-02',
+          retryKey: retryKey1,
+          recipient: { userId: 'u-orphan-check', menuId: '', menuName: 'Cut', source: 'flex', band: 'holiday_morning' },
+        }),
+        'claimed',
+      );
+      const updatedAtomicDisp = await isolated.getRefillDispatch('salon-a', 'disp-atomic-1');
+      assert.deepEqual(updatedAtomicDisp.recipients.map((r) => r.userId), ['u-orphan-check']);
+      assert.equal(updatedAtomicDisp.recipients[0].claimedJstDate, '2026-05-02');
+
+      // Conditional CAS clearSlotNextBatchPending ignores stale triggerApplicationId
+      await isolated.submitApplication('salon-a', {
+        applicationId: 'app-cas-new',
+        slotId: 'slot-atomic-claim',
+        userId: 'u-cas',
+        customerName: 'CAS太郎',
+        visitType: 'new',
+        freeTextMenu: 'カット',
+      });
+      await isolated.rejectApplication('salon-a', { slotId: 'slot-atomic-claim', applicationId: 'app-cas-new' });
+      assert.equal((await isolated.getSlot('salon-a', 'slot-atomic-claim')).nextBatchPendingTriggerId, 'app-cas-new');
+      await isolated.clearSlotNextBatchPending('salon-a', 'slot-atomic-claim', 'app-cas-old');
+      assert.equal((await isolated.getSlot('salon-a', 'slot-atomic-claim')).nextBatchPendingTriggerId, 'app-cas-new');
+      await isolated.clearSlotNextBatchPending('salon-a', 'slot-atomic-claim', 'app-cas-new');
+      assert.equal((await isolated.getSlot('salon-a', 'slot-atomic-claim')).nextBatchPendingTriggerId, undefined);
 
       // Atomic flexWaitlists deletion inside approveApplication transaction (without calling deleteFlexWaitlist)
       await isolated.saveFlexWaitlist('salon-a', 'u-flex', ['holiday_morning'], queryNow);

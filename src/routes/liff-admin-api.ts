@@ -243,8 +243,8 @@ export function createLiffAdminApi({
         scheduleTime: reviewDeadlineAt,
       });
     },
-    enqueueNextRefillBatch: async ({ tenantId, slotId }) => {
-      await triggerNextBatch({ tenantId, slotId });
+    enqueueNextRefillBatch: async ({ tenantId, slotId, triggerApplicationId }) => {
+      await triggerNextBatch({ tenantId, slotId, triggerApplicationId });
     },
     ...(reviewTimeoutMinutes !== undefined && { reviewTimeoutMinutes }),
     now,

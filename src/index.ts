@@ -110,8 +110,8 @@ export function createPublicApp({
         scheduleTime: reviewDeadlineAt,
       });
     },
-    enqueueNextRefillBatch: async ({ tenantId, slotId }) => {
-      await triggerNextBatch({ tenantId, slotId });
+    enqueueNextRefillBatch: async ({ tenantId, slotId, triggerApplicationId }) => {
+      await triggerNextBatch({ tenantId, slotId, triggerApplicationId });
     },
     ...(effectiveReviewTimeoutMinutes !== undefined && {
       reviewTimeoutMinutes: effectiveReviewTimeoutMinutes,

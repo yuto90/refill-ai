@@ -1483,4 +1483,52 @@ test('persists nextBatchPending on exhaustion enqueue failure, retries cleanly o
     assert.equal(log.includes(secretName), false);
     assert.equal(log.includes(secretUserId), false);
   }
+
+  // 4. Crash right after timeoutApplication commits (nextBatchLeaseUntil active) -> redelivery returns 'retry' (HTTP 503),
+  // then after lease expires redelivery enqueues next batch and clears nextBatchPendingTriggerId!
+  await f.store.createSlot('salon-a', 'slot-crash-lease', { startAt: slotStart, durationMinutes: 30 });
+  const subCrash = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-crash-lease',
+    userId: 'U_CRASH_1',
+    profile: { customerName: 'クラッシュ 太郎', visitType: 'new', freeTextMenu: 'カット' },
+  });
+  assert.equal(subCrash.status, 'submitted');
+  f.advanceMinutes(15);
+
+  // Simulate worker crash immediately after Firestore commit (before enqueueNextRefillBatch)
+  const rawTimeout = await f.store.timeoutApplication('salon-a', {
+    slotId: 'slot-crash-lease',
+    applicationId: subCrash.application.id,
+    reviewTimeoutMinutes: 15,
+  });
+  assert.equal(rawTimeout.status, 'timed_out');
+  assert.equal(rawTimeout.exhausted, true);
+
+  // Redelivery 5s later while lease (25s) is STILL active -> MUST return 'retry' (503), NOT 204!
+  const callsBeforeCrashRetry = f.nextBatchCalls.length;
+  f.setClock(new Date(f.getClock().getTime() + 5_000));
+  const busyRes = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-crash-lease',
+    applicationId: subCrash.application.id,
+  });
+  assert.deepEqual(busyRes, { status: 'retry' });
+  assert.equal(f.nextBatchCalls.length, callsBeforeCrashRetry);
+  assert.equal((await f.store.getSlot('salon-a', 'slot-crash-lease')).nextBatchPendingTriggerId, subCrash.application.id);
+
+  // Redelivery after 25s lease expires -> acquires lease, enqueues next batch, clears nextBatchPendingTriggerId!
+  f.setClock(new Date(f.getClock().getTime() + 25_000));
+  const recoveredRes = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-crash-lease',
+    applicationId: subCrash.application.id,
+  });
+  assert.deepEqual(recoveredRes, {
+    status: 'already_decided',
+    currentStatus: 'timed_out',
+    nextBatchRequested: true,
+  });
+  assert.equal(f.nextBatchCalls.length, callsBeforeCrashRetry + 1);
+  assert.equal((await f.store.getSlot('salon-a', 'slot-crash-lease')).nextBatchPendingTriggerId, undefined);
 });
