@@ -5,6 +5,8 @@ export type LineMessage = { type: 'text'; text: string; [key: string]: unknown }
   [key: string]: unknown;
 };
 
+export type PushMessageResult = 'sent' | 'already_accepted';
+
 export interface LineMessagingOptions {
   fetch?: typeof fetch;
   baseUrl?: string;
@@ -48,7 +50,7 @@ export function createLineMessagingClient({
     toUserId: string,
     messages: readonly LineMessage[],
     retryKey?: string,
-  ): Promise<void> {
+  ): Promise<PushMessageResult | void> {
     try {
       assertTenantId(tenantId);
     } catch {
@@ -106,9 +108,13 @@ export function createLineMessagingClient({
 
     // The caller only needs the status. Never read or surface LINE response bodies.
     void response.body?.cancel().catch(() => {});
-    if (!response.ok && !(retryKey && response.status === 409 && response.headers.has('X-Line-Accepted-Request-Id'))) {
+    if (retryKey && response.status === 409 && response.headers.has('X-Line-Accepted-Request-Id')) {
+      return 'already_accepted';
+    }
+    if (!response.ok) {
       throw new LineMessagingError('http', response.status);
     }
+    return 'sent';
   }
 
   return {

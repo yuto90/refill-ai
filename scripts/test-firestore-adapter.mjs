@@ -273,6 +273,21 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           userId: 'user',
           flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
         }],
+        rolloverFlexDailyNotificationClaim: [{
+          dispatchId: 'disp-1',
+          leaseUntil: new Date('2026-01-02T00:00:00Z'),
+          slotId: 'slot',
+          userId: 'user',
+          fromJstDate: '2026-01-01',
+          toJstDate: '2026-01-02',
+          retryKey: '11111111-1111-4111-8111-111111111111',
+        }],
+        recordRefillPushPermanentFailure: [{
+          dispatchId: 'disp-1',
+          leaseUntil: new Date('2026-01-02T00:00:00Z'),
+          userId: 'user',
+          flexDaily: { jstDates: ['2026-01-02'], retryKey: '11111111-1111-4111-8111-111111111111' },
+        }],
         clearSlotNextBatchPending: ['slot', 'app-1'],
         releaseSlotNextBatchLease: ['slot', 'app-1'],
         submitApplication: [{
@@ -1433,6 +1448,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       assert.equal(await isolated.hasAnyActiveFlexWaitlist('salon-empty-flex', queryNow), false);
 
       // Atomic claimFlexDailyNotificationAndAddRecipient rejects expired lease without leaving orphaned claim
+      clock = new Date('2026-05-02T00:00:00Z');
       await isolated.createSlot('salon-a', 'slot-atomic-claim', { startAt: new Date('2026-05-02T04:00:00Z'), durationMinutes: 30 });
       const acq = await isolated.acquireRefillDispatch('salon-a', 'disp-atomic-1', {
         slotId: 'slot-atomic-claim',

@@ -254,6 +254,7 @@ export interface RefillRecipient {
   source?: RefillNotificationSource;
   band?: FlexWaitlistBand;
   claimedJstDate?: string;
+  priorClaimedJstDate?: string;
   pushAttempted?: boolean;
   permanentFailed?: boolean;
 }
@@ -300,7 +301,12 @@ export type BeginRefillPushAttemptResult =
   | { status: 'slot_unavailable' }
   | { status: 'has_active_application' }
   | { status: 'already_sent' }
-  | { status: 'claim_lost' };
+  | { status: 'claim_lost' }
+  | { status: 'date_rolled_over'; currentJstDate: string };
+
+export type RolloverFlexDailyNotificationResult =
+  | ClaimFlexDailyNotificationResult
+  | 'prior_owned_sent';
 
 export type ClaimFlexDailyNotificationResult =
   | 'claimed'

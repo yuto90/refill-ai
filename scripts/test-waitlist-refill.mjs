@@ -2604,7 +2604,15 @@ test('fault injection: LINE 400 permanent failure followed by claim release fail
   await store.upsertWaitlistProfile(tenantId, 'u-400-b', { customerName: '400客B', visitType: 'new', menuId: 'cut' });
   await store.saveFlexWaitlist(tenantId, 'u-400-b', ['holiday_morning'], new Date(+clock + 2));
 
-  // Fail claim release twice for u-400-a (on attempt 1 AND on first interrupted redelivery), and once for u-400-b!
+  // Simulate recordRefillPushPermanentFailure failing on attempt 1 so fallback releases daily claim;
+  // also fail claim release twice for u-400-a (attempt 1 AND first interrupted redelivery) and once for u-400-b!
+  const origRecordPermFail = store.recordRefillPushPermanentFailure.bind(store);
+  store.recordRefillPushPermanentFailure = async (t, input) => {
+    if (input.userId === 'u-400-a' || input.userId === 'u-400-b') {
+      throw new Error('simulated atomic permanent failure tx error');
+    }
+    return origRecordPermFail(t, input);
+  };
   let failReleaseACount = 2;
   let failReleaseBCount = 1;
   const origRelease = store.releaseFlexDailyNotificationClaim.bind(store);
@@ -2694,4 +2702,313 @@ test('fault injection: LINE 400 permanent failure followed by claim release fail
     headers: notifyHeaders({ tenantId, slotId: 'slot-400-other-2', batchNumber: 1 }),
   })).status, 204);
   assert.deepEqual(pushed, ['u-400-a', 'u-400-b']);
+});
+
+test('fault injection: live JST midnight rollover during execution triggers beginRefillPushAttempt rollover without day-2 duplicate send', async () => {
+  let clock = new Date('2026-03-07T14:59:59Z'); // Sat 2026-03-07 23:59:59 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-live-mid-1', { startAt: new Date('2026-03-08T01:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-live-mid-2', { startAt: new Date('2026-03-08T01:30:00Z'), durationMinutes: 45 });
+
+  await store.upsertWaitlistProfile(tenantId, 'u-live-mid', { customerName: '実行中跨ぎ客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-live-mid', ['holiday_morning'], new Date(+clock + 1));
+
+  // Cross JST midnight RIGHT inside the post-claim menu fetch (before beginRefillPushAttempt)!
+  let menuGets = 0;
+  const origGetMenu = store.getMenu.bind(store);
+  store.getMenu = async (t, menuId) => {
+    const res = await origGetMenu(t, menuId);
+    menuGets++;
+    if (menuGets === 2) {
+      clock = new Date('2026-03-07T15:00:01Z'); // Sun 2026-03-08 00:00:01 JST
+    }
+    return res;
+  };
+
+  const pushed = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    push: async (_t, user) => { pushed.push({ user, jstDate: jstDateString(clock) }); },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // slot-live-mid-1 claimed 2026-03-07, crossed midnight before push -> beginRefillPushAttempt detects date_rolled_over -> atomically rolls claim to 2026-03-08 and sends!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-live-mid-1', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(pushed, [{ user: 'u-live-mid', jstDate: '2026-03-08' }]);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-live-mid', '2026-03-07'), false);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-live-mid', '2026-03-08'), true);
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-live-mid', clock)).lastNotifiedJstDate, '2026-03-08');
+
+  // Another slot on 2026-03-08 MUST NOT send a second message!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-live-mid-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(pushed.length, 1);
+});
+
+test('fault injection: failed Day D -> Day D+1 rollover after Day D LINE 500 never marks Day D sent and still delivers on retry', async () => {
+  let clock = new Date('2026-03-07T14:59:00Z'); // Sat 2026-03-07 23:59 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-roll-fail-1', { startAt: new Date('2026-03-08T01:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-roll-fail-2', { startAt: new Date('2026-03-08T01:30:00Z'), durationMinutes: 45 });
+
+  await store.upsertWaitlistProfile(tenantId, 'u-roll-500', { customerName: '500ロール失敗客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-roll-500', ['holiday_morning'], new Date(+clock + 1));
+
+  let failRolloverOnce = true;
+  const origRollover = store.rolloverFlexDailyNotificationClaim.bind(store);
+  store.rolloverFlexDailyNotificationClaim = async (t, input) => {
+    if (failRolloverOnce) {
+      failRolloverOnce = false;
+      throw new Error('simulated transient Firestore failure during Day D -> Day D+1 rollover');
+    }
+    return origRollover(t, input);
+  };
+
+  let failFirstPushWith500 = true;
+  const pushed = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    logError: () => {},
+    push: async (_t, user, _messages, key) => {
+      if (failFirstPushWith500) {
+        failFirstPushWith500 = false;
+        throw new LineMessagingError('http', 500);
+      }
+      pushed.push({ user, key, jstDate: jstDateString(clock) });
+      return 'sent';
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // Attempt 1 (2026-03-07 23:59 JST): LINE 500 -> HTTP 503, Day D claim is claimed + pushAttempted=true
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-roll-fail-1', batchNumber: 1 }),
+  })).status, 503);
+
+  // Advance across JST midnight to 2026-03-08 00:01 JST
+  clock = new Date('2026-03-07T15:01:00Z');
+
+  // Attempt 2: rollover throws -> HTTP 503, Day D claim MUST NOT be marked sent!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-roll-fail-1', batchNumber: 1 }),
+  })).status, 503);
+  const dispId = refillTaskId({ tenantId, slotId: 'slot-roll-fail-1', batchNumber: 1 });
+  const keyBuf = createHash('sha256').update(JSON.stringify([dispId, 'u-roll-500'])).digest();
+  keyBuf[6] = (keyBuf[6] & 0x0f) | 0x40;
+  keyBuf[8] = (keyBuf[8] & 0x3f) | 0x80;
+  const kh = keyBuf.subarray(0, 16).toString('hex');
+  const expectedKey = `${kh.slice(0, 8)}-${kh.slice(8, 12)}-${kh.slice(12, 16)}-${kh.slice(16, 20)}-${kh.slice(20, 32)}`;
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-roll-500', jstDate: '2026-03-07', dispatchId: dispId, slotId: 'slot-roll-fail-1', retryKey: expectedKey,
+    }),
+    'owned_pending',
+    'failed rollover must NEVER falsely mark Day D claim as owned_sent',
+  );
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-roll-500', '2026-03-08'), false);
+
+  // Attempt 3: rollover succeeds -> actually delivers push on 2026-03-08 (NOT skipped!) -> Day D+1 owned_sent, Day D cleaned up!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-roll-fail-1', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(pushed, [{ user: 'u-roll-500', key: expectedKey, jstDate: '2026-03-08' }]);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-roll-500', '2026-03-07'), false);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-roll-500', jstDate: '2026-03-08', dispatchId: dispId, slotId: 'slot-roll-fail-1', retryKey: expectedKey,
+    }),
+    'owned_sent',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-roll-500', clock)).lastNotifiedJstDate, '2026-03-08');
+
+  // Another slot on 2026-03-08 MUST NOT double-send!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-roll-fail-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(pushed.length, 1);
+});
+
+test('fault injection: same X-Line-Retry-Key returning 409 Conflict on Day D+1 confirms Day D only and does NOT consume Day D+1 quota', async () => {
+  let clock = new Date('2026-03-07T14:59:00Z'); // Sat 2026-03-07 23:59 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-409-day1', { startAt: new Date('2026-03-08T01:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-409-day2', { startAt: new Date('2026-03-08T01:30:00Z'), durationMinutes: 45 });
+
+  await store.upsertWaitlistProfile(tenantId, 'u-409-day', { customerName: '409前日受理客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-409-day', ['holiday_morning'], new Date(+clock + 1));
+
+  // Real LINE Messaging client with simulated fetch: tracks accepted retry keys and returns 409 + X-Line-Accepted-Request-Id on duplicate retry!
+  const acceptedKeys = new Set();
+  const fetchCalls = [];
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_A: 'token-fixture' },
+    fetch: async (_url, init) => {
+      const retryHeader = init.headers['X-Line-Retry-Key'];
+      const payload = JSON.parse(init.body);
+      fetchCalls.push({ to: payload.to, retryKey: retryHeader, jstDate: jstDateString(clock) });
+      if (retryHeader && acceptedKeys.has(retryHeader)) {
+        return new Response(null, { status: 409, headers: { 'X-Line-Accepted-Request-Id': 'req-day-d' } });
+      }
+      if (retryHeader) acceptedKeys.add(retryHeader);
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  // Fail post-push Firestore write once after LINE 200 on Day D!
+  let failPostPushOnce = true;
+  const origRecord = store.recordRefillPushSucceeded.bind(store);
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (failPostPushOnce && input.userId === 'u-409-day') {
+      failPostPushOnce = false;
+      throw new Error('simulated Firestore failure after Day D LINE 200');
+    }
+    return origRecord(t, input);
+  };
+
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    logError: () => {},
+    push: lineClient.pushMessage,
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // Day D (2026-03-07 23:59 JST): LINE returns 200 OK (accepted!), then Firestore write fails -> HTTP 503
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-409-day1', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(fetchCalls.length, 1);
+
+  // Clock advances to Day D+1 (2026-03-08 00:01 JST)
+  clock = new Date('2026-03-07T15:01:00Z');
+
+  // Redelivery of slot-409-day1 sends same X-Line-Retry-Key -> LINE returns 409 (already_accepted on Day D!)
+  // Must confirm Day D as owned_sent AND release provisional Day D+1 claim without consuming Day D+1!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-409-day1', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[0].retryKey, fetchCalls[1].retryKey);
+  const disp1Id = refillTaskId({ tenantId, slotId: 'slot-409-day1', batchNumber: 1 });
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-409-day', jstDate: '2026-03-07', dispatchId: disp1Id, slotId: 'slot-409-day1', retryKey: fetchCalls[0].retryKey,
+    }),
+    'owned_sent',
+    'Day D claim must be confirmed owned_sent',
+  );
+  assert.equal(
+    await store.hasFlexDailyNotification(tenantId, 'u-409-day', '2026-03-08'),
+    false,
+    'Day D+1 quota must NOT be consumed by a 409 already-accepted retry from Day D',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-409-day', clock)).lastNotifiedJstDate, '2026-03-07');
+
+  // Another open slot on Day D+1 (2026-03-08) IMMEDIATELY notifies u-409-day!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-409-day2', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(fetchCalls.length, 3);
+  assert.equal(fetchCalls[2].to, 'u-409-day');
+  assert.equal(fetchCalls[2].jstDate, '2026-03-08');
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-409-day', clock)).lastNotifiedJstDate, '2026-03-08');
+});
+
+test('fault injection: LINE 400 with failing recordRefillPushPermanentFailure still releases daily claim via fallback so slot close never excludes user from another slot today', async () => {
+  const clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-400-txfail', { startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-400-txfail-other', { startAt: new Date('2026-03-07T02:30:00Z'), durationMinutes: 45 });
+
+  await store.upsertWaitlistProfile(tenantId, 'u-400-txfail', { customerName: '400書込失敗客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-400-txfail', ['holiday_morning'], new Date(+clock + 1));
+
+  // Simulate failure on BOTH atomic recordRefillPushPermanentFailure AND markPermanentFailedUserId dispatch write!
+  const origRecordPermFail = store.recordRefillPushPermanentFailure.bind(store);
+  store.recordRefillPushPermanentFailure = async (t, input) => {
+    if (input.userId === 'u-400-txfail') {
+      throw new Error('simulated Firestore dispatch write error after LINE 400');
+    }
+    return origRecordPermFail(t, input);
+  };
+  const origUpdateDispatch = store.updateRefillDispatch.bind(store);
+  store.updateRefillDispatch = async (t, id, lease, update) => {
+    if ('markPermanentFailedUserId' in update && update.markPermanentFailedUserId === 'u-400-txfail') {
+      throw new Error('simulated Firestore markPermanentFailedUserId failure');
+    }
+    return origUpdateDispatch(t, id, lease, update);
+  };
+
+  let failWith400 = true;
+  const pushed = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    logError: () => {},
+    push: async (_t, user) => {
+      if (failWith400) throw new LineMessagingError('http', 400);
+      pushed.push(user);
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // Attempt 1: LINE 400 -> recordRefillPushPermanentFailure throws -> fallback releases daily claim directly -> returns HTTP 503
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-400-txfail', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(
+    await store.hasFlexDailyNotification(tenantId, 'u-400-txfail', '2026-03-07'),
+    false,
+    'fallback must release daily claim immediately even when permanentFailed dispatch write fails',
+  );
+
+  // Slot closes BEFORE redelivery!
+  await store.closeSlot(tenantId, { slotId: 'slot-400-txfail', reason: 'staff_cancelled' });
+
+  // Redelivery runs interrupted cleanup -> must NOT mark claim owned_sent or set lastNotifiedJstDate!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-400-txfail', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-400-txfail', '2026-03-07'), false);
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-400-txfail', clock)).lastNotifiedJstDate, undefined);
+
+  // Undelivered user is still eligible and notified on another open slot today!
+  failWith400 = false;
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-400-txfail-other', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(pushed, ['u-400-txfail']);
 });
