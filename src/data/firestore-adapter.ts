@@ -833,12 +833,21 @@ class TenantAdapter implements AdminRepository {
       }
       const allowSupersededClearEscalation = ('escalationEnqueued' in update || 'clearEscalationPending' in update)
         && Boolean(dispatch && dispatch.dispatchedAt && dispatch.superseded === true);
+      const allowSameLeasePartialEscalationEnqueued = 'escalationEnqueued' in update
+        && update.keepOpen === true
+        && Boolean(
+          dispatch
+          && !dispatch.dispatchedAt
+          && update.leaseId !== undefined
+          && dispatch.leaseId === update.leaseId,
+        );
       if (
         !dispatch
         || (!this.isDispatchLeaseValid(dispatch, leaseUntil, now, update.leaseId, true)
           && !allowSupersededMarkPermFail
           && !allowSupersededMarkSent
-          && !allowSupersededClearEscalation)
+          && !allowSupersededClearEscalation
+          && !allowSameLeasePartialEscalationEnqueued)
       ) {
         throw new Error('Refill dispatch lease expired');
       }
@@ -967,7 +976,7 @@ class TenantAdapter implements AdminRepository {
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
       const now = this.now();
-      if (!dispatch || !this.isDispatchLeaseValid(dispatch, input.leaseUntil, now, input.leaseId)) {
+      if (!dispatch) {
         return { reserved: false, reason: 'stale_lease' };
       }
       if (dispatch.escalationEnqueued === true) {
@@ -975,6 +984,14 @@ class TenantAdapter implements AdminRepository {
       }
       if (dispatch.dispatchedAt !== undefined || dispatch.superseded === true) {
         return { reserved: false, reason: 'ineligible' };
+      }
+      // Fence strictly by leaseId when provided so a slow LINE response (>25s) can still
+      // pre-schedule escalation as long as no other worker has taken over the lease.
+      const leaseMatches = input.leaseId !== undefined
+        ? dispatch.leaseId === input.leaseId
+        : this.isDispatchLeaseValid(dispatch, input.leaseUntil, now);
+      if (!leaseMatches) {
+        return { reserved: false, reason: 'stale_lease' };
       }
       const hasNotifiedOrAttempted = dispatch.notifiedUserIds.length > 0
         || dispatch.recipients.some((r) => r.pushAttempted === true);

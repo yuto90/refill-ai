@@ -523,8 +523,8 @@ export function createWaitlistRefill({
     const reserveAndEnqueuePartialEscalation = async (
       dispatchLeaseUntil: Date,
       dispatchLeaseId?: string,
-    ): Promise<void> => {
-      if (!enqueueEscalation) return;
+    ): Promise<'enqueued' | 'already_enqueued' | 'skipped'> => {
+      if (!enqueueEscalation) return 'skipped';
       const scheduleAt = new Date(now().getTime() + delayMinutes * 60_000);
       const taskId = refillEscalationTaskId({ tenantId, slotId, batchNumber: resolvedBatchNumber });
       let reserved: ReserveRefillDispatchEscalationResult;
@@ -545,9 +545,11 @@ export function createWaitlistRefill({
           batchNumber: resolvedBatchNumber,
           ...describeError(error),
         }));
-        return;
+        return 'skipped';
       }
-      if (!reserved.reserved) return;
+      if (!reserved.reserved) {
+        return reserved.reason === 'already_enqueued' ? 'already_enqueued' : 'skipped';
+      }
       try {
         await enqueueEscalation({
           tenantId,
@@ -564,7 +566,7 @@ export function createWaitlistRefill({
           batchNumber: resolvedBatchNumber,
           ...describeError(error),
         }));
-        return;
+        return 'skipped';
       }
       try {
         await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, {
@@ -582,6 +584,7 @@ export function createWaitlistRefill({
           }));
         }
       }
+      return 'enqueued';
     };
 
     const releaseLeaseBestEffort = async (leaseUntil: Date, leaseId?: string): Promise<void> => {
@@ -970,6 +973,19 @@ export function createWaitlistRefill({
     let hasRetryableFailure = false;
     const unsettledPushSuccesses: { userId: string; flexDaily?: { jstDate: string; retryKey: string } }[] = [];
     let totalEffectiveRecipients = dispatch.recipients.length;
+    let partialEscalationEnqueued = dispatch.escalationEnqueued === true;
+    let partialEscalationTried = false;
+
+    const tryPreSchedulePartialEscalation = async (): Promise<void> => {
+      if (!enqueueEscalation || partialEscalationEnqueued || partialEscalationTried || dispatch.superseded === true) {
+        return;
+      }
+      partialEscalationTried = true;
+      const result = await reserveAndEnqueuePartialEscalation(dispatch.leaseUntil, dispatch.leaseId);
+      if (result === 'enqueued' || result === 'already_enqueued') {
+        partialEscalationEnqueued = true;
+      }
+    };
 
     const settleSupersededPushSuccess = async (
       entry: { userId: string; flexDaily?: { jstDate: string; retryKey: string } },
@@ -1224,7 +1240,8 @@ export function createWaitlistRefill({
     if (isFreshFlexBatch) {
       let claimedCount = 0;
       const defaultBand = dispatch.band ?? classifyFlexWaitlistBand(slot.startAt);
-      for (const candidate of flexCandidatePool) {
+      for (let candidateIdx = 0; candidateIdx < flexCandidatePool.length; candidateIdx++) {
+        const candidate = flexCandidatePool[candidateIdx]!;
         if (claimedCount >= limit) break;
         const stepNow = now();
         const liveCheck = await checkSlotOpenWithoutActiveApplications(store, tenantId, slotId, stepNow);
@@ -1278,6 +1295,9 @@ export function createWaitlistRefill({
 
         if (claim === 'owned_sent') {
           await recordPostPushSuccess(verified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
+          if ((claimedCount < limit && candidateIdx + 1 < flexCandidatePool.length) || hasRetryableFailure) {
+            await tryPreSchedulePartialEscalation();
+          }
           continue;
         }
 
@@ -1432,6 +1452,9 @@ export function createWaitlistRefill({
         }
         if (gate.status === 'already_sent') {
           await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
+          if ((claimedCount < limit && candidateIdx + 1 < flexCandidatePool.length) || hasRetryableFailure) {
+            await tryPreSchedulePartialEscalation();
+          }
           continue;
         }
         if (gate.status === 'recipient_invalid') {
@@ -1508,12 +1531,16 @@ export function createWaitlistRefill({
           pushSucceeded = true;
         } catch (error) {
           if (isRetryableLinePushError(error)) {
-            if (isExplicitRateLimit429Error(error)) {
+            const explicit429 = isExplicitRateLimit429Error(error);
+            if (explicit429) {
               // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted so
               // interruption/close releases the single daily claim and midnight rollover uses a fresh key.
               await clearPushAttemptOnRateLimit(prePushVerified.userId, activeClaimJstDate, activeRetryKey);
             }
             hasRetryableFailure = true;
+            if (!explicit429) {
+              await tryPreSchedulePartialEscalation();
+            }
           } else {
             await handleFlexPermanentPushFailure(prePushVerified.userId, activeClaimJstDate, activeRetryKey);
           }
@@ -1521,6 +1548,9 @@ export function createWaitlistRefill({
         if (!pushSucceeded) continue;
 
         await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
+        if ((claimedCount < limit && candidateIdx + 1 < flexCandidatePool.length) || hasRetryableFailure) {
+          await tryPreSchedulePartialEscalation();
+        }
       }
     } else {
       const converged = await convergeNotifiedFlexClaims(dispatch);
@@ -1543,7 +1573,9 @@ export function createWaitlistRefill({
           interruptedReason = liveCheck.reason;
         }
       }
-      for (const recipient of pendingRecipients) {
+      for (let recipientIdx = 0; recipientIdx < pendingRecipients.length; recipientIdx++) {
+        const recipient = pendingRecipients[recipientIdx]!;
+        const hasMoreRecipients = recipientIdx + 1 < pendingRecipients.length;
         const stepNow = now();
         const liveCheck = await checkSlotOpenWithoutActiveApplications(store, tenantId, slotId, stepNow);
         if (!liveCheck.ok) {
@@ -1727,6 +1759,9 @@ export function createWaitlistRefill({
           }
           if (gate.status === 'already_sent') {
             await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
+            if (hasMoreRecipients || hasRetryableFailure) {
+              await tryPreSchedulePartialEscalation();
+            }
             continue;
           }
           if (gate.status === 'claim_lost') {
@@ -1774,11 +1809,15 @@ export function createWaitlistRefill({
             pushSucceeded = true;
           } catch (error) {
             if (isRetryableLinePushError(error)) {
-              if (isExplicitRateLimit429Error(error) && !wasAlreadyAttempted) {
+              const clearedOn429 = isExplicitRateLimit429Error(error) && !wasAlreadyAttempted;
+              if (clearedOn429) {
                 // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted on single claim.
                 await clearPushAttemptOnRateLimit(userId, claimJstDate, flexRetryKey);
               }
               hasRetryableFailure = true;
+              if (!clearedOn429) {
+                await tryPreSchedulePartialEscalation();
+              }
             } else if (!wasAlreadyAttempted) {
               await handleFlexPermanentPushFailure(userId, claimJstDate, flexRetryKey);
             } else {
@@ -1790,6 +1829,9 @@ export function createWaitlistRefill({
 
           // Both 200 OK and 409 already_accepted unambiguously confirm the single claimJstDate.
           await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
+          if (hasMoreRecipients || hasRetryableFailure) {
+            await tryPreSchedulePartialEscalation();
+          }
         } else {
           const lineRetryKey = retryKey(dispatchId, userId);
           const verifiedDate = await revalidateDateRecipient(store, {
@@ -1830,6 +1872,9 @@ export function createWaitlistRefill({
           }
           if (gate.status === 'already_sent') {
             await recordPostPushSuccess(userId);
+            if (hasMoreRecipients || hasRetryableFailure) {
+              await tryPreSchedulePartialEscalation();
+            }
             continue;
           }
           if (gate.status === 'recipient_invalid') {
@@ -1855,6 +1900,7 @@ export function createWaitlistRefill({
           } catch (error) {
             if (isRetryableLinePushError(error)) {
               hasRetryableFailure = true;
+              await tryPreSchedulePartialEscalation();
             } else {
               await recordPermanentFailure(userId);
             }
@@ -1862,6 +1908,9 @@ export function createWaitlistRefill({
           if (!pushSucceeded) continue;
 
           await recordPostPushSuccess(userId);
+          if (hasMoreRecipients || hasRetryableFailure) {
+            await tryPreSchedulePartialEscalation();
+          }
         }
       }
     }
@@ -1937,6 +1986,8 @@ export function createWaitlistRefill({
       if (
         enqueueEscalation
         && didDispatchOpenSlot
+        && !partialEscalationEnqueued
+        && !partialEscalationTried
         && latestAfterFailure
         && latestAfterFailure.superseded !== true
         && !latestAfterFailure.dispatchedAt
@@ -1947,14 +1998,20 @@ export function createWaitlistRefill({
           || unsettledPushSuccesses.length > 0
         )
       ) {
-        await reserveAndEnqueuePartialEscalation(dispatch.leaseUntil, dispatch.leaseId);
+        await tryPreSchedulePartialEscalation();
       }
       await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
       return 'retry';
     }
 
     let shouldScheduleEscalation = false;
-    if (enqueueEscalation && didDispatchOpenSlot && totalEffectiveRecipients > 0 && dispatch.superseded !== true) {
+    if (
+      enqueueEscalation
+      && didDispatchOpenSlot
+      && totalEffectiveRecipients > 0
+      && dispatch.superseded !== true
+      && !partialEscalationEnqueued
+    ) {
       const latestBeforeComplete = await store.getRefillDispatch(tenantId, dispatchId);
       shouldScheduleEscalation = latestBeforeComplete?.superseded !== true
         && latestBeforeComplete?.escalationEnqueued !== true;
