@@ -5122,4 +5122,359 @@ test('fault injection (Round 15): Test A (superseded 200 + 1 record failure + 2 
   assert.equal(httpCalls.filter((c) => c.to === 'u-r15-b2').length, 1);
 });
 
+test('fault injection (Round 16 #1): paused rollover on superseded open Batch 1 cannot claim Day D+1 for trimmed recipient, letting Batch 2 notify them', async () => {
+  let clock = new Date('2026-03-07T14:59:00Z'); // Sat 23:59 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r16-1';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r16-roll', {
+    startAt: new Date('2026-03-08T02:00:00Z'), // Sun 11:00 JST (holiday_morning)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r16-1a', { customerName: '障害客A', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r16-1a', ['holiday_morning'], new Date(clock.getTime() + 1));
+  await store.upsertWaitlistProfile(tenantId, 'u-r16-1b', { customerName: '繰越客B', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r16-1b', ['holiday_morning'], new Date(clock.getTime() + 2));
+
+  const delivered = [];
+  let fail1a = true;
+  let fail1b429 = true;
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 2,
+    logError: () => {},
+    push: async (_t, user) => {
+      if (user === 'u-r16-1a' && fail1a) {
+        fail1a = false;
+        throw new LineMessagingError('http', 500);
+      }
+      if (user === 'u-r16-1b' && fail1b429) {
+        fail1b429 = false;
+        throw new LineMessagingError('http', 429);
+      }
+      delivered.push(user);
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+  const enqueued = [];
+  const triggerNext = createNextRefillBatchTrigger({
+    getStore: () => store,
+    now,
+    enqueue: async (task) => { enqueued.push(task); },
+  });
+
+  // Day D (23:59 JST): Batch 1 attempts u-r16-1a (500 -> pushAttempted=true) and u-r16-1b (429 -> unattempted Day D claim) -> 503
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-roll', batchNumber: 1 }),
+  })).status, 503);
+
+  // Advance across JST midnight to Day D+1 (2026-03-08 00:01 JST)
+  clock = new Date('2026-03-07T15:01:00Z');
+
+  // Pause Batch 1 right as it enters rolloverFlexDailyNotificationClaim for u-r16-1b!
+  const rolloverReached = Promise.withResolvers();
+  const resumeRollover = Promise.withResolvers();
+  let rolloverResult;
+  const origRollover = store.rolloverFlexDailyNotificationClaim.bind(store);
+  store.rolloverFlexDailyNotificationClaim = async (t, input) => {
+    if (input.userId === 'u-r16-1b') {
+      rolloverReached.resolve();
+      await resumeRollover.promise;
+      rolloverResult = await origRollover(t, input);
+      return rolloverResult;
+    }
+    return origRollover(t, input);
+  };
+
+  const pBatch1 = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-roll', batchNumber: 1 }),
+  });
+  await rolloverReached.promise;
+
+  // While Batch 1 is paused before rollover, another applicant is rejected -> triggerNext supersedes Batch 1
+  // (keeping Batch 1 OPEN due to unsettled u-r16-1a, trimming u-r16-1b, and releasing u-r16-1b's Day D claim) and enqueues Batch 2!
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r16-1', slotId: 'slot-r16-roll', userId: 'u-other-r16-1', customerName: '他応募', visitType: 'new', menuId: 'cut',
+  });
+  const rej = await store.rejectApplication(tenantId, { slotId: 'slot-r16-roll', applicationId: 'app-r16-1' });
+  assert.equal(rej.status, 'rejected');
+  assert.deepEqual(
+    await triggerNext({ tenantId, slotId: 'slot-r16-roll', triggerApplicationId: 'app-r16-1', targetBatchNumber: rej.nextBatchTargetNumber }),
+    { status: 'enqueued', batchNumber: 2 },
+  );
+
+  // Resume old Batch 1 rollover -> must atomically detect superseded/trimmed and NEVER claim Day D+1 for u-r16-1b!
+  resumeRollover.resolve();
+  assert.equal((await pBatch1).status, 204);
+  assert.equal(rolloverResult, 'superseded');
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r16-1b', '2026-03-08'), false);
+
+  // Batch 2 now runs and notifies u-r16-1b cleanly on Day D+1!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueued[0]),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r16-1b']);
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r16-1b', clock)).lastNotifiedJstDate, '2026-03-08');
+});
+
+test('fault injection (Round 16 #2): supersede during hasAnyActiveFlexWaitlist prevents stale Batch 1 escalation enqueue and returns 204 cleanly', async () => {
+  const clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r16-2';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r16-esc', {
+    startAt: new Date('2026-03-07T02:00:00Z'),
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.createWaitlist(tenantId, 'wl-r16-date', {
+    targetDate: '2026-03-07', userId: 'u-r16-date', menuId: 'cut', createdAt: new Date(clock.getTime() + 1),
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r16-flex', { customerName: 'ゆる客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r16-flex', ['holiday_morning'], new Date(clock.getTime() + 2));
+
+  const enqueuedEscalations = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 1,
+    logError: () => {},
+    enqueueEscalation: async (task) => { enqueuedEscalations.push(task); },
+    push: async () => {},
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+  const triggerNext = createNextRefillBatchTrigger({ getStore: () => store, now, enqueue: async () => {} });
+
+  // Pause Batch 1 inside hasAnyActiveFlexWaitlist!
+  const checkReached = Promise.withResolvers();
+  const resumeCheck = Promise.withResolvers();
+  const origHasAny = store.hasAnyActiveFlexWaitlist.bind(store);
+  store.hasAnyActiveFlexWaitlist = async (t, d) => {
+    checkReached.resolve();
+    await resumeCheck.promise;
+    return origHasAny(t, d);
+  };
+
+  const pBatch1 = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-esc', batchNumber: 1 }),
+  });
+  await checkReached.promise;
+
+  // While Batch 1 is paused in hasAnyActiveFlexWaitlist, rejection supersedes & closes Batch 1!
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r16-esc', slotId: 'slot-r16-esc', userId: 'u-r16-date', customerName: '日付客', visitType: 'new', menuId: 'cut',
+  });
+  const rej = await store.rejectApplication(tenantId, { slotId: 'slot-r16-esc', applicationId: 'app-r16-esc' });
+  assert.equal(rej.status, 'rejected');
+  await triggerNext({ tenantId, slotId: 'slot-r16-esc', triggerApplicationId: 'app-r16-esc', targetBatchNumber: rej.nextBatchTargetNumber });
+
+  // Resume Batch 1 -> must NOT enqueue stale Batch 1 escalation and must return 204 (never 503)!
+  resumeCheck.resolve();
+  assert.equal((await pBatch1).status, 204);
+  assert.deepEqual(enqueuedEscalations, []);
+  const disp1 = await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-r16-esc', batchNumber: 1 }));
+  assert.equal(disp1.superseded, true);
+  assert.ok(disp1.dispatchedAt instanceof Date);
+  assert.equal(disp1.escalationPending, undefined);
+});
+
+test('fault injection (Round 16 #3): superseded Batch 1 with unsettled pushAttempted stays open (503) during reviewing app, settles via 409 after rejection, and closes (204) after approval', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r16-3';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r16-3-rej', { startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 60, status: 'open', createdAt: clock });
+  await store.createSlot(tenantId, 'slot-r16-3-app', { startAt: new Date('2026-03-07T04:00:00Z'), durationMinutes: 60, status: 'open', createdAt: clock });
+
+  const setupUser = async (uid, band, offsetMs) => {
+    await store.upsertWaitlistProfile(tenantId, uid, { customerName: uid, visitType: 'new', menuId: 'cut' });
+    await store.saveFlexWaitlist(tenantId, uid, [band], new Date(clock.getTime() + offsetMs));
+  };
+  await setupUser('u-r16-3-a1', 'holiday_morning', 1);
+  await setupUser('u-r16-3-a2', 'holiday_morning', 2);
+  await setupUser('u-r16-3-b1', 'holiday_afternoon', 3);
+  await setupUser('u-r16-3-b2', 'holiday_afternoon', 4);
+
+  const gateA = Promise.withResolvers();
+  const resumeA = Promise.withResolvers();
+  const gateB = Promise.withResolvers();
+  const resumeB = Promise.withResolvers();
+  const seenKeys = new Map();
+  const httpCalls = [];
+
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R16_3: 'token-fixture' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init.body));
+      const retryKey = init.headers['X-Line-Retry-Key'];
+      httpCalls.push({ to: body.to, retryKey });
+      if (body.to === 'u-r16-3-a1' && !seenKeys.has(retryKey)) {
+        gateA.resolve();
+        await resumeA.promise;
+      }
+      if (body.to === 'u-r16-3-b1' && !seenKeys.has(retryKey)) {
+        gateB.resolve();
+        await resumeB.promise;
+      }
+      if (seenKeys.has(retryKey)) {
+        return new Response(JSON.stringify({ message: 'Conflict' }), {
+          status: 409,
+          headers: { 'X-Line-Accepted-Request-Id': seenKeys.get(retryKey) },
+        });
+      }
+      seenKeys.set(retryKey, `req-${seenKeys.size + 1}`);
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 1,
+    logError: () => {},
+    push: lineClient.pushMessage,
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+  const triggerNext = createNextRefillBatchTrigger({ getStore: () => store, now, enqueue: async () => {} });
+  const supersedeWhileInFlight = async (sId, appId) => {
+    await store.submitApplication(tenantId, {
+      applicationId: appId, slotId: sId, userId: `u-other-${appId}`, customerName: '他応募', visitType: 'new', menuId: 'cut',
+    });
+    const rej = await store.rejectApplication(tenantId, { slotId: sId, applicationId: appId });
+    assert.equal(rej.status, 'rejected');
+    return triggerNext({ tenantId, slotId: sId, triggerApplicationId: appId, targetBatchNumber: rej.nextBatchTargetNumber });
+  };
+
+  const origSuccess = store.recordRefillPushSucceeded.bind(store);
+  const origUpdate = store.updateRefillDispatch.bind(store);
+  const origConfirm = store.confirmFlexDailyNotificationSent.bind(store);
+
+  // Part A: reviewing during Batch 1 redelivery -> 503 (keeps Batch 1 open!) -> Batch 2 app rejected -> redelivery settles via 409!
+  const dispAId = refillTaskId({ tenantId, slotId: 'slot-r16-3-rej', batchNumber: 1 });
+  const pA = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-rej', batchNumber: 1 }),
+  });
+  await gateA.promise;
+  assert.deepEqual(await supersedeWhileInFlight('slot-r16-3-rej', 'app-r16-3-sup-a'), { status: 'enqueued', batchNumber: 2 });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-rej', batchNumber: 2 }),
+  })).status, 204);
+
+  let outageA = true;
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (outageA && input.userId === 'u-r16-3-a1') throw new Error('total outage A');
+    return origSuccess(t, input);
+  };
+  store.updateRefillDispatch = async (t, dId, lu, u) => {
+    if (outageA && dId === dispAId && 'userId' in u && u.userId === 'u-r16-3-a1') throw new Error('total outage A');
+    return origUpdate(t, dId, lu, u);
+  };
+  store.confirmFlexDailyNotificationSent = async (t, input) => {
+    if (outageA && input.userId === 'u-r16-3-a1') throw new Error('total outage A');
+    return origConfirm(t, input);
+  };
+  resumeA.resolve();
+  assert.equal((await pA).status, 503);
+  outageA = false;
+  store.recordRefillPushSucceeded = origSuccess;
+  store.updateRefillDispatch = origUpdate;
+  store.confirmFlexDailyNotificationSent = origConfirm;
+
+  // Batch 2 applicant submits -> reviewing while Batch 1 redelivery #1 arrives!
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r16-3-b2-rev', slotId: 'slot-r16-3-rej', userId: 'u-r16-3-a2', customerName: 'Batch2応募', visitType: 'new', menuId: 'cut',
+  });
+  clock = new Date(clock.getTime() + 30_000); // lease expired
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-rej', batchNumber: 1 }),
+  })).status, 503, 'superseded Batch 1 with unsettled pushAttempted must NOT permanently close during reviewing');
+  assert.equal((await store.getRefillDispatch(tenantId, dispAId)).dispatchedAt, undefined);
+
+  // Staff rejects Batch 2's reviewing app -> Batch 1 redelivery #2 settles cleanly via 409 already_accepted!
+  assert.equal((await store.rejectApplication(tenantId, { slotId: 'slot-r16-3-rej', applicationId: 'app-r16-3-b2-rev' })).status, 'rejected');
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-rej', batchNumber: 1 }),
+  })).status, 204);
+  const dA = await store.getRefillDispatch(tenantId, dispAId);
+  assert.ok(dA.dispatchedAt instanceof Date);
+  assert.deepEqual(dA.notifiedUserIds, ['u-r16-3-a1']);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r16-3-a1', jstDate: '2026-03-07', dispatchId: dispAId, slotId: 'slot-r16-3-rej', retryKey: dA.recipients[0].retryKey,
+    }),
+    'owned_sent',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r16-3-a1', clock)).lastNotifiedJstDate, '2026-03-07');
+  const callsA1 = httpCalls.filter((c) => c.to === 'u-r16-3-a1');
+  assert.equal(callsA1.length, 2);
+  assert.equal(callsA1[0].retryKey, callsA1[1].retryKey);
+
+  // Part B: reviewing -> APPROVED (slot becomes reserved/terminal) -> Batch 1 redelivery safely closes with 204!
+  const dispBId = refillTaskId({ tenantId, slotId: 'slot-r16-3-app', batchNumber: 1 });
+  const pB = app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-app', batchNumber: 1 }),
+  });
+  await gateB.promise;
+  assert.deepEqual(await supersedeWhileInFlight('slot-r16-3-app', 'app-r16-3-sup-b'), { status: 'enqueued', batchNumber: 2 });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-app', batchNumber: 2 }),
+  })).status, 204);
+
+  let outageB = true;
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (outageB && input.userId === 'u-r16-3-b1') throw new Error('total outage B');
+    return origSuccess(t, input);
+  };
+  store.updateRefillDispatch = async (t, dId, lu, u) => {
+    if (outageB && dId === dispBId && 'userId' in u && u.userId === 'u-r16-3-b1') throw new Error('total outage B');
+    return origUpdate(t, dId, lu, u);
+  };
+  store.confirmFlexDailyNotificationSent = async (t, input) => {
+    if (outageB && input.userId === 'u-r16-3-b1') throw new Error('total outage B');
+    return origConfirm(t, input);
+  };
+  resumeB.resolve();
+  assert.equal((await pB).status, 503);
+  outageB = false;
+  store.recordRefillPushSucceeded = origSuccess;
+  store.updateRefillDispatch = origUpdate;
+  store.confirmFlexDailyNotificationSent = origConfirm;
+
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r16-3-b2-app', slotId: 'slot-r16-3-app', userId: 'u-r16-3-b2', customerName: 'Batch2確定応募', visitType: 'new', menuId: 'cut',
+  });
+  clock = new Date(clock.getTime() + 30_000);
+  // While reviewing -> 503 (open)
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-app', batchNumber: 1 }),
+  })).status, 503);
+  // Staff approves -> slot is now reserved -> Batch 1 redelivery closes cleanly with 204 without falsely promoting owned_pending!
+  assert.equal((await store.approveApplication(tenantId, { slotId: 'slot-r16-3-app', applicationId: 'app-r16-3-b2-app' })).status, 'approved');
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r16-3-app', batchNumber: 1 }),
+  })).status, 204);
+  const dB = await store.getRefillDispatch(tenantId, dispBId);
+  assert.ok(dB.dispatchedAt instanceof Date);
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r16-3-b1', jstDate: '2026-03-07', dispatchId: dispBId, slotId: 'slot-r16-3-app', retryKey: dB.recipients[0].retryKey,
+    }),
+    'owned_pending',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r16-3-b1', clock)).lastNotifiedJstDate, undefined);
+});
+
 

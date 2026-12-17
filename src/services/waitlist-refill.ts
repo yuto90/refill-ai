@@ -570,7 +570,7 @@ export function createWaitlistRefill({
     const cleanupInterruptedDispatch = async (
       leasedDispatch: RefillDispatch,
       reason: 'has_active_application' | 'slot_unavailable',
-    ): Promise<void> => {
+    ): Promise<'closed' | 'retry'> => {
       const latest = await store.getRefillDispatch(tenantId, dispatchId);
       if (
         !latest
@@ -578,7 +578,7 @@ export function createWaitlistRefill({
         || (leasedDispatch.leaseId !== undefined && latest.leaseId !== leasedDispatch.leaseId)
       ) {
         // Dispatch was already superseded/finalized or lease taken by a newer worker: exit harmlessly.
-        return;
+        return 'closed';
       }
       // Only converge recipients confirmed as sent (notifiedUserIds).
       // Never write owned_sent/lastNotifiedJstDate for uncertain pushAttempted && !sent && !permanentFailed recipients;
@@ -611,10 +611,34 @@ export function createWaitlistRefill({
           });
         }
       }
+      const hasSameDayUnsettledPushAttempted = latest.recipients.some((r) => {
+        if (r.pushAttempted !== true) return false;
+        if (notifiedSet.has(r.userId) || failedSet.has(r.userId) || r.permanentFailed === true) return false;
+        const source = r.source ?? latest.source ?? 'date';
+        if (source === 'flex') {
+          return r.claimedJstDate === undefined || r.claimedJstDate === fallbackJstDate;
+        }
+        return true;
+      });
+      let deferCloseForSupersededRetry = false;
+      if (reason === 'has_active_application' && latest.superseded === true && hasSameDayUnsettledPushAttempted) {
+        const liveSlot = await store.getSlot(tenantId, slotId);
+        if (liveSlot?.status === 'open' && hasRefillLeadTime(liveSlot.startAt, now())) {
+          deferCloseForSupersededRetry = true;
+        }
+      }
       const hasKeptRecipient = latest.notifiedUserIds.length > 0
         || latest.failedUserIds.length > 0
         || latest.recipients.some((r) => r.pushAttempted === true || r.permanentFailed === true);
       try {
+        if (deferCloseForSupersededRetry) {
+          await store.updateRefillDispatch(tenantId, dispatchId, leasedDispatch.leaseUntil, {
+            trimRecipientsToProcessed: true,
+            keepOpen: true,
+            ...(leasedDispatch.leaseId !== undefined && { leaseId: leasedDispatch.leaseId }),
+          });
+          return 'retry';
+        }
         if (!hasKeptRecipient && reason === 'has_active_application') {
           await store.abortSuppressedRefillDispatch(
             tenantId,
@@ -630,10 +654,11 @@ export function createWaitlistRefill({
             ...(leasedDispatch.leaseId !== undefined && { leaseId: leasedDispatch.leaseId }),
           });
         }
+        return 'closed';
       } catch (error) {
         if (isLeaseExpiredError(error)) {
           const after = await store.getRefillDispatch(tenantId, dispatchId);
-          if (!after || after.dispatchedAt) return;
+          if (!after || after.dispatchedAt) return 'closed';
         }
         await releaseLeaseBestEffort(leasedDispatch.leaseUntil, leasedDispatch.leaseId);
         throw error;
@@ -788,7 +813,8 @@ export function createWaitlistRefill({
         });
         if (cleanupDispatch === 'busy') return 'busy';
         if (typeof cleanupDispatch === 'object' && !cleanupDispatch.dispatchedAt) {
-          await cleanupInterruptedDispatch(cleanupDispatch, dispatch);
+          const cleanupResult = await cleanupInterruptedDispatch(cleanupDispatch, dispatch);
+          if (cleanupResult === 'retry') return 'retry';
         }
       }
       return;
@@ -1243,6 +1269,10 @@ export function createWaitlistRefill({
             breakLoop = true;
             break;
           }
+          if (rolledClaim === 'superseded') {
+            breakLoop = true;
+            break;
+          }
           if (rolledClaim === 'prior_owned_sent') {
             await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
             skipCandidate = true;
@@ -1466,6 +1496,9 @@ export function createWaitlistRefill({
               hasRetryableFailure = true;
               break;
             }
+            if (rolled === 'superseded') {
+              break;
+            }
             if (rolled === 'prior_owned_sent') {
               await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
               continue;
@@ -1546,6 +1579,10 @@ export function createWaitlistRefill({
                 ...describeError(error),
               }));
               hasRetryableFailure = true;
+              breakLoop = true;
+              break;
+            }
+            if (rolled === 'superseded') {
               breakLoop = true;
               break;
             }
@@ -1738,8 +1775,8 @@ export function createWaitlistRefill({
           return 'retry';
         }
       }
-      await cleanupInterruptedDispatch(dispatch, interruptedReason);
-      return;
+      const cleanupResult = await cleanupInterruptedDispatch(dispatch, interruptedReason);
+      return cleanupResult === 'retry' ? 'retry' : undefined;
     }
 
     if (hasRetryableFailure) {
@@ -1808,33 +1845,36 @@ export function createWaitlistRefill({
       const completedAt = now();
       const scheduleAt = new Date(completedAt.getTime() + delayMinutes * 60_000);
       const taskId = refillEscalationTaskId({ tenantId, slotId, batchNumber: resolvedBatchNumber });
-      try {
-        await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
-          complete: true,
-          escalation: { scheduleAt, taskId },
-          ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
-        });
-      } catch (error) {
-        if (isLeaseExpiredError(error)) {
-          const after = await store.getRefillDispatch(tenantId, dispatchId);
-          if (after?.dispatchedAt && !after.escalationPending) return;
-        }
-        throw error;
+      const completion = await store.completeRefillDispatch(tenantId, {
+        dispatchId,
+        slotId,
+        batchNumber: resolvedBatchNumber,
+        leaseUntil: dispatch.leaseUntil,
+        ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
+        escalation: { scheduleAt, taskId },
+      });
+      if (!completion.applied) {
+        if (completion.reason === 'superseded_or_closed') return;
+        const after = await store.getRefillDispatch(tenantId, dispatchId);
+        if (after?.superseded === true || (after?.dispatchedAt && !after.escalationPending)) return;
+        throw new Error('Refill dispatch lease expired');
       }
+      if (!completion.escalationPending) return;
       return finalizePendingEscalation(dispatch.leaseUntil, scheduleAt, dispatch.leaseId);
     }
 
-    try {
-      await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
-        complete: true,
-        ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
-      });
-    } catch (error) {
-      if (isLeaseExpiredError(error)) {
-        const after = await store.getRefillDispatch(tenantId, dispatchId);
-        if (after?.dispatchedAt) return;
-      }
-      throw error;
+    const completion = await store.completeRefillDispatch(tenantId, {
+      dispatchId,
+      slotId,
+      batchNumber: resolvedBatchNumber,
+      leaseUntil: dispatch.leaseUntil,
+      ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
+    });
+    if (!completion.applied) {
+      if (completion.reason === 'superseded_or_closed') return;
+      const after = await store.getRefillDispatch(tenantId, dispatchId);
+      if (after?.superseded === true || after?.dispatchedAt) return;
+      throw new Error('Refill dispatch lease expired');
     }
   };
 }

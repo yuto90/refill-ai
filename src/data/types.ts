@@ -323,6 +323,10 @@ export type ClaimFlexDailyNotificationResult =
   | 'already_claimed'
   | 'superseded';
 
+export type CompleteRefillDispatchResult =
+  | { applied: true; escalationPending: boolean }
+  | { applied: false; reason: 'superseded_or_closed' | 'stale_lease' };
+
 export type CustomerVisitType = 'new' | 'returning';
 
 export function isCustomerVisitType(value: unknown): value is CustomerVisitType {

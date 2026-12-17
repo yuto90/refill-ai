@@ -36,6 +36,7 @@ import {
   type CancelWaitlistResult,
   type ClaimFlexDailyNotificationResult,
   type CloseSlotResult,
+  type CompleteRefillDispatchResult,
   type DailyScheduleSummary,
   type FlexDailyNotification,
   type FlexWaitlist,
@@ -786,7 +787,7 @@ class TenantAdapter implements AdminRepository {
       | { removeRecipientUserId: string }
       | { markPermanentFailedUserId: string }
       | { complete: true; escalation?: { scheduleAt: Date; taskId: string } }
-      | { trimRecipientsToProcessed: true }
+      | { trimRecipientsToProcessed: true; keepOpen?: boolean }
       | { escalationEnqueued: true }
       | { releaseLease: true }
     ) & { leaseId?: string },
@@ -808,6 +809,7 @@ class TenantAdapter implements AdminRepository {
           && this.isSupersededLastPushAttempt(dispatch, update.userId, update.leaseId),
         );
       const allowSupersededAlreadyComplete = 'complete' in update
+        && !update.escalation
         && Boolean(dispatch && dispatch.superseded === true && dispatch.dispatchedAt && !dispatch.escalationPending);
       if (allowSupersededAlreadyComplete) {
         return;
@@ -868,7 +870,12 @@ class TenantAdapter implements AdminRepository {
       }
       if ('trimRecipientsToProcessed' in update) {
         const { patch, deleteFields } = this.buildSupersededDispatchPatch(dispatch, now);
-        transaction.update(path, patch, deleteFields);
+        if (update.keepOpen === true) {
+          const { dispatchedAt: _omitDispatchedAt, ...openPatch } = patch;
+          transaction.update(path, { ...openPatch, leaseUntil: now }, ['leaseId']);
+        } else {
+          transaction.update(path, patch, deleteFields);
+        }
         return;
       }
       if ('complete' in update) {
@@ -888,6 +895,57 @@ class TenantAdapter implements AdminRepository {
           transaction.update(path, { [field]: [...dispatch[field], update.userId] });
         }
       }
+    });
+  }
+
+  async completeRefillDispatch(
+    tenantId: string,
+    input: {
+      dispatchId: string;
+      slotId: string;
+      batchNumber?: number;
+      leaseUntil: Date;
+      leaseId?: string;
+      escalation?: { scheduleAt: Date; taskId: string };
+    },
+  ): Promise<CompleteRefillDispatchResult> {
+    const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
+    const slotPath = documentPath(tenantId, 'slots', input.slotId);
+    return this.store.runTransaction(async (transaction) => {
+      const [rawDispatch, rawSlot] = await Promise.all([
+        transaction.get(dispatchPath),
+        input.escalation ? transaction.get(slotPath) : Promise.resolve(undefined),
+      ]);
+      const dispatch = this.readRefillDispatch(rawDispatch);
+      const now = this.now();
+      if (!dispatch) {
+        return { applied: false, reason: 'stale_lease' };
+      }
+      if (dispatch.superseded === true || dispatch.dispatchedAt !== undefined) {
+        return { applied: false, reason: 'superseded_or_closed' };
+      }
+      if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, now, input.leaseId)) {
+        return { applied: false, reason: 'stale_lease' };
+      }
+      if (input.escalation) {
+        const slot = readSlot(rawSlot);
+        const effectiveBatch = dispatch.batchNumber ?? input.batchNumber ?? 1;
+        const canEscalate = slot?.status === 'open'
+          && (slot.refillBatchSequence ?? 0) <= effectiveBatch;
+        if (!canEscalate) {
+          transaction.update(dispatchPath, { dispatchedAt: now }, ['leaseId']);
+          return { applied: true, escalationPending: false };
+        }
+        transaction.update(dispatchPath, {
+          dispatchedAt: now,
+          escalationPending: true,
+          escalationScheduleAt: input.escalation.scheduleAt,
+          escalationTaskId: input.escalation.taskId,
+        });
+        return { applied: true, escalationPending: true };
+      }
+      transaction.update(dispatchPath, { dispatchedAt: now }, ['leaseId']);
+      return { applied: true, escalationPending: false };
     });
   }
 
@@ -1303,28 +1361,48 @@ class TenantAdapter implements AdminRepository {
     }
     const fromDailyPath = flexDailyNotificationPath(tenantId, input.userId, input.fromJstDate);
     const toDailyPath = flexDailyNotificationPath(tenantId, input.userId, input.toJstDate);
-    if (input.fromJstDate === input.toJstDate) {
-      return this.claimFlexDailyNotification(tenantId, {
-        userId: input.userId,
-        jstDate: input.toJstDate,
-        dispatchId: input.dispatchId,
-        slotId: input.slotId,
-        retryKey: input.toRetryKey,
-      });
-    }
     const currentNow = resolveNow(input.now, this.now);
 
     return this.store.runTransaction(async (transaction) => {
       const [rawDispatch, rawFromDaily, rawToDaily] = await Promise.all([
         transaction.get(dispatchPath),
         transaction.get(fromDailyPath),
-        transaction.get(toDailyPath),
+        input.fromJstDate === input.toJstDate ? Promise.resolve(undefined) : transaction.get(toDailyPath),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
       if (!dispatch || !this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId)) {
         throw new Error('Refill dispatch lease expired');
       }
+      if (dispatch.superseded === true || dispatch.dispatchedAt !== undefined) {
+        return 'superseded';
+      }
+      const recipient = dispatch.recipients.find((r) => r.userId === input.userId);
+      if (
+        !recipient
+        || dispatch.notifiedUserIds.includes(input.userId)
+        || dispatch.failedUserIds.includes(input.userId)
+        || recipient.permanentFailed === true
+      ) {
+        return 'superseded';
+      }
       const fromDaily = readFlexDailyNotification(rawFromDaily);
+      if (input.fromJstDate === input.toJstDate) {
+        if (!fromDaily) {
+          transaction.create(fromDailyPath, {
+            jstDate: input.toJstDate,
+            dispatchId: input.dispatchId,
+            slotId: input.slotId,
+            retryKey: input.toRetryKey,
+            status: 'claimed',
+            claimedAt: currentNow,
+          });
+          return 'claimed';
+        }
+        if (fromDaily.dispatchId === input.dispatchId && fromDaily.retryKey === input.toRetryKey) {
+          return fromDaily.status === 'sent' ? 'owned_sent' : 'owned_pending';
+        }
+        return 'already_claimed';
+      }
       const toDaily = readFlexDailyNotification(rawToDaily);
       const ownedFrom = fromDaily
         && fromDaily.dispatchId === input.dispatchId
@@ -1334,8 +1412,7 @@ class TenantAdapter implements AdminRepository {
       if (ownedFrom?.status === 'sent') {
         return 'prior_owned_sent';
       }
-      const recipient = dispatch.recipients.find((r) => r.userId === input.userId);
-      const isFromAttempted = ownedFrom?.pushAttempted === true || recipient?.pushAttempted === true;
+      const isFromAttempted = ownedFrom?.pushAttempted === true || recipient.pushAttempted === true;
       if (isFromAttempted) {
         return 'prior_push_attempted';
       }
@@ -1345,7 +1422,6 @@ class TenantAdapter implements AdminRepository {
         transaction.delete(fromDailyPath);
       }
       const updateRecipientForNewDay = () => {
-        if (!recipient) return;
         const updatedRecipients = dispatch.recipients.map((r) => {
           if (r.userId !== input.userId) return r;
           const { pushAttempted: _staleAttempt, ...rest } = r;
@@ -1367,7 +1443,7 @@ class TenantAdapter implements AdminRepository {
         return 'claimed';
       }
       if (toDaily.dispatchId === input.dispatchId && toDaily.retryKey === input.toRetryKey) {
-        if (recipient && (recipient.claimedJstDate !== input.toJstDate || recipient.retryKey !== input.toRetryKey)) {
+        if (recipient.claimedJstDate !== input.toJstDate || recipient.retryKey !== input.toRetryKey) {
           updateRecipientForNewDay();
         }
         return toDaily.status === 'sent' ? 'owned_sent' : 'owned_pending';
