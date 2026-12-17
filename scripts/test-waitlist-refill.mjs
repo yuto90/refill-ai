@@ -96,6 +96,9 @@ function escalateHeaders(task) {
     'X-Refill-Tenant': task.tenantId,
     'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
     'X-Refill-Batch': String(task.batchNumber),
+    ...(task.scheduleAtMs !== undefined && {
+      'X-Refill-Escalation-At': String(task.scheduleAtMs),
+    }),
   };
 }
 
@@ -6926,8 +6929,9 @@ test('Round 24: transient UNAVAILABLE on early in-loop escalation retries before
   assert.equal(escalations.length, 0);
 
   // Attempt 3 (final Cloud Tasks attempt): A=200 (early Cloud Tasks create fails UNAVAILABLE once), B=9s 500 ->
-  // retry inside same attempt succeeds, clearing escalationPending and recording escalationEnqueued=true!
+  // retry inside same attempt succeeds, clearing escalationPending and recording escalationEnqueued=true anchored at A's delivery!
   clock = new Date(clock.getTime() + 5_000);
+  const tAttempt3 = clock.getTime();
   attemptNo = 3;
   assert.equal((await notifyApp.request('/internal/refill-notify', {
     method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r24', batchNumber: 1 }),
@@ -6939,7 +6943,7 @@ test('Round 24: transient UNAVAILABLE on early in-loop escalation retries before
     'Must retry escalation inside Attempt 3 after initial UNAVAILABLE failure',
   );
   assert.equal(escalations.length, 1, 'Exactly 1 escalation task must be registered after recovery');
-  assert.equal(escalations[0].scheduleTime.getTime(), tAttempt1 + 30 * 60_000);
+  assert.equal(escalations[0].scheduleTime.getTime(), tAttempt3 + 30 * 60_000);
 
   const batch1Id = refillTaskId({ tenantId, slotId: 'slot-r24', batchNumber: 1 });
   const d1 = await store.getRefillDispatch(tenantId, batch1Id);
@@ -6947,10 +6951,10 @@ test('Round 24: transient UNAVAILABLE on early in-loop escalation retries before
   assert.equal(d1.dispatchedAt, undefined);
   assert.equal(d1.escalationPending, false);
   assert.equal(d1.escalationEnqueued, true);
-  assert.equal(d1.escalationScheduleAt?.getTime(), tAttempt1 + 30 * 60_000);
+  assert.equal(d1.escalationScheduleAt?.getTime(), tAttempt3 + 30 * 60_000);
 
-  // At T+30m (open slot, 0 apps): scheduled escalation supersedes Batch 1 and launches Batch 2 for C!
-  clock = new Date(tAttempt1 + 30 * 60_000);
+  // At T+30m from A's actual delivery (open slot, 0 apps): scheduled escalation supersedes Batch 1 and launches Batch 2 for C!
+  clock = new Date(tAttempt3 + 30 * 60_000);
   assert.equal((await escalateApp.request('/internal/refill-escalate', {
     method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r24', batchNumber: 1 }),
   })).status, 204);
@@ -7407,6 +7411,136 @@ test('Round 26 #2: slow 27s batch (limit=3, A=200/D=200/B=429 each 9s) clears B 
     true,
   );
 });
+
+test('Round 27: 429->429->200 recovery at T+30s reschedules escalation to T+30m30s, suppresses T+30m00s with 204, and escalates to flex C at T+30m30s', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r27';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r27', {
+    startAt: new Date('2026-03-07T02:30:00Z'), // 11:30 JST (holiday_morning)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.createWaitlist(tenantId, 'wl-r27-b', {
+    targetDate: '2026-03-07', userId: 'u-r27-b', menuId: 'cut', createdAt: new Date(clock.getTime() + 1),
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r27-c', { customerName: 'ゆるC', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r27-c', ['holiday_morning'], new Date(clock.getTime() + 2));
+
+  const pushCalls = [];
+  const escalations = [];
+  const enqueuedNotify = [];
+  const bStatuses = [429, 429, 200];
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R27: 'test-token' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const status = body.to === 'u-r27-b' ? (bStatuses.shift() ?? 200) : 200;
+      pushCalls.push({ to: body.to, status });
+      return new Response(status === 200 ? '{}' : '{"message":"rate limit"}', { status });
+    },
+  });
+  const enqueueEscalation = async (task) => { escalations.push(task); };
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 2,
+    escalationDelayMinutes: 30,
+    logError: () => {},
+    enqueueEscalation,
+    push: lineClient.pushMessage,
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore: () => store,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+    enqueueEscalation,
+    escalationDelayMinutes: 30,
+    now,
+  });
+  const notifyApp = createRefillNotifyHandler(queue, notify);
+  const escalateApp = createRefillEscalationHandler(queue, escalate);
+
+  const t0 = clock.getTime();
+  // T+0s: B gets 429 -> fallback 30m escalation enqueued for T+30m00s
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r27', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(escalations.length, 1);
+  assert.equal(escalations[0].scheduleTime.getTime(), t0 + 30 * 60_000);
+  assert.equal(escalations[0].scheduleAtMs, undefined);
+
+  // T+10s: B gets 429 again -> no duplicate fallback escalation
+  clock = new Date(t0 + 10_000);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r27', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(escalations.length, 1);
+
+  // T+30s: B recovers with 200! Must reschedule escalation to T+30m30s with deterministic scheduleAtMs task ID!
+  clock = new Date(t0 + 30_000);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r27', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(escalations.length, 2, 'Recovery at T+30s must enqueue rescheduled escalation task for T+30m30s');
+  const rescheduledTask = escalations[1];
+  assert.equal(rescheduledTask.scheduleTime.getTime(), t0 + 30 * 60_000 + 30_000);
+  assert.equal(rescheduledTask.scheduleAtMs, t0 + 30 * 60_000 + 30_000);
+  assert.notEqual(
+    refillEscalationTaskId(escalations[0]),
+    refillEscalationTaskId(rescheduledTask),
+    'Rescheduled task must use distinct deterministic task ID including scheduleAtMs',
+  );
+
+  const d1 = await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-r27', batchNumber: 1 }));
+  assert.equal(d1.firstNotifiedAt?.getTime(), t0 + 30_000);
+  assert.equal(d1.escalationScheduleAt?.getTime(), t0 + 30 * 60_000 + 30_000);
+  assert.equal(d1.escalationScheduleAtMs, t0 + 30 * 60_000 + 30_000);
+  assert.equal(d1.escalationEnqueued, true);
+  assert.equal(d1.escalationPending, false);
+
+  // T+30m00s (only 29m30s after B was actually notified): old escalation task MUST NOT advance to C and returns 204!
+  clock = new Date(t0 + 30 * 60_000);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r27', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(enqueuedNotify.length, 0, 'Must NOT escalate to C at T+30m00s (29m30s after B delivery)');
+
+  // T+30m29.999s: rescheduled task arriving 1ms early still returns 503 not_due
+  clock = new Date(t0 + 30 * 60_000 + 30_000 - 1);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders(rescheduledTask),
+  })).status, 503);
+  assert.equal(enqueuedNotify.length, 0);
+
+  // T+30m30s (full 30m after B was notified): rescheduled task escalates cleanly to Batch 2 -> notifies flex C (no duplicate B)!
+  clock = new Date(t0 + 30 * 60_000 + 30_000);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders(rescheduledTask),
+  })).status, 204);
+  assert.deepEqual(enqueuedNotify, [{ tenantId, slotId: 'slot-r27', batchNumber: 2 }]);
+
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r27-c' && c.status === 200).length, 1);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r27-b' && c.status === 200).length, 1, 'B must NOT be double-notified');
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r27-c', clock)).lastNotifiedJstDate, '2026-03-07');
+
+  // Verify X-Refill-Escalation-At rejects malformed header with 400
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST',
+    headers: {
+      ...escalateHeaders(rescheduledTask),
+      'X-Refill-Escalation-At': '-1',
+    },
+  })).status, 400);
+});
+
 
 
 

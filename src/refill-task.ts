@@ -19,6 +19,7 @@ export interface RefillEscalationTask {
   tenantId: string;
   slotId: string;
   batchNumber: number;
+  scheduleAtMs?: number;
 }
 
 export interface EnqueueRefillEscalationInput extends RefillEscalationTask {
@@ -128,8 +129,21 @@ export function refillCloudTaskId({ tenantId, slotId, batchNumber, resumeTrigger
   ).digest('hex');
 }
 
-export function refillEscalationTaskId({ tenantId, slotId, batchNumber }: RefillEscalationTask): string {
+export function refillEscalationTaskId({
+  tenantId,
+  slotId,
+  batchNumber,
+  scheduleAtMs,
+}: RefillEscalationTask): string {
   const batch = normalizeBatchNumber(batchNumber);
+  if (scheduleAtMs !== undefined) {
+    if (!Number.isSafeInteger(scheduleAtMs) || scheduleAtMs < 0) {
+      throw new TypeError('scheduleAtMs must be a non-negative integer');
+    }
+    return 'refill-escalate-' + createHash('sha256').update(
+      JSON.stringify([tenantId, slotId, 'batch', batch, 'at', scheduleAtMs]),
+    ).digest('hex');
+  }
   return 'refill-escalate-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
 }
 
@@ -219,12 +233,20 @@ export async function enqueueRefillEscalation(input: EnqueueRefillEscalationInpu
     scheduleAt = new Date(base.getTime() + minutes * 60_000);
   }
   await enqueueWorkerTask({
-    taskId: refillEscalationTaskId({ tenantId: input.tenantId, slotId: input.slotId, batchNumber }),
+    taskId: refillEscalationTaskId({
+      tenantId: input.tenantId,
+      slotId: input.slotId,
+      batchNumber,
+      ...(input.scheduleAtMs !== undefined && { scheduleAtMs: input.scheduleAtMs }),
+    }),
     path: '/internal/refill-escalate',
     headers: {
       'X-Refill-Tenant': input.tenantId,
       'X-Refill-Slot-Id': encodeURIComponent(input.slotId),
       'X-Refill-Batch': String(batchNumber),
+      ...(input.scheduleAtMs !== undefined && {
+        'X-Refill-Escalation-At': String(input.scheduleAtMs),
+      }),
     },
     scheduleTime: scheduleAt,
   });

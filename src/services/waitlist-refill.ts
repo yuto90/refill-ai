@@ -458,6 +458,7 @@ export function createWaitlistRefill({
       dispatchLeaseUntil: Date,
       scheduleTime: Date,
       dispatchLeaseId?: string,
+      scheduleAtMs?: number,
     ): Promise<'retry' | void> => {
       const [latestDispatch, liveCheck, slotDispatches] = await Promise.all([
         store.getRefillDispatch(tenantId, dispatchId),
@@ -479,12 +480,14 @@ export function createWaitlistRefill({
         return;
       }
       if (enqueueEscalation) {
+        const effectiveScheduleAtMs = scheduleAtMs ?? latestDispatch.escalationScheduleAtMs;
         try {
           await enqueueEscalation({
             tenantId,
             slotId,
             batchNumber: resolvedBatchNumber,
             scheduleTime,
+            ...(effectiveScheduleAtMs !== undefined && { scheduleAtMs: effectiveScheduleAtMs }),
             delayMinutes,
           });
         } catch (error) {
@@ -535,7 +538,7 @@ export function createWaitlistRefill({
           batchNumber: resolvedBatchNumber,
           leaseUntil: dispatchLeaseUntil,
           ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
-          escalation: { scheduleAt, taskId },
+          escalation: { scheduleAt, taskId, delayMinutes },
         });
       } catch (error) {
         logError(JSON.stringify({
@@ -556,6 +559,7 @@ export function createWaitlistRefill({
           slotId,
           batchNumber: resolvedBatchNumber,
           scheduleTime: reserved.scheduleAt,
+          ...(reserved.scheduleAtMs !== undefined && { scheduleAtMs: reserved.scheduleAtMs }),
           delayMinutes,
         });
       } catch (error) {
@@ -826,7 +830,12 @@ export function createWaitlistRefill({
       if (typeof leased === 'string') return;
       const scheduleTime = leased.escalationScheduleAt
         ?? new Date((leased.dispatchedAt ?? now()).getTime() + delayMinutes * 60_000);
-      return finalizePendingEscalation(leased.leaseUntil, scheduleTime, leased.leaseId);
+      return finalizePendingEscalation(
+        leased.leaseUntil,
+        scheduleTime,
+        leased.leaseId,
+        leased.escalationScheduleAtMs,
+      );
     }
 
     const slot = await store.getSlot(tenantId, slotId);
@@ -931,7 +940,12 @@ export function createWaitlistRefill({
     if (dispatch.dispatchedAt && dispatch.escalationPending) {
       const scheduleTime = dispatch.escalationScheduleAt
         ?? new Date(dispatch.dispatchedAt.getTime() + delayMinutes * 60_000);
-      return finalizePendingEscalation(dispatch.leaseUntil, scheduleTime, dispatch.leaseId);
+      return finalizePendingEscalation(
+        dispatch.leaseUntil,
+        scheduleTime,
+        dispatch.leaseId,
+        dispatch.escalationScheduleAtMs,
+      );
     }
 
     const isFreshFlexBatch = needsCandidateSelection
@@ -974,14 +988,21 @@ export function createWaitlistRefill({
     const unsettledPushSuccesses: { userId: string; flexDaily?: { jstDate: string; retryKey: string } }[] = [];
     let totalEffectiveRecipients = dispatch.recipients.length;
     let partialEscalationEnqueued = dispatch.escalationEnqueued === true;
+    let partialEscalationAnchoredToNotified = dispatch.escalationEnqueued === true && dispatch.firstNotifiedAt !== undefined;
 
-    const tryPreSchedulePartialEscalation = async (): Promise<void> => {
-      if (!enqueueEscalation || partialEscalationEnqueued || dispatch.superseded === true) {
+    const tryPreSchedulePartialEscalation = async (hasNotified = false): Promise<void> => {
+      if (!enqueueEscalation || dispatch.superseded === true) {
+        return;
+      }
+      if (partialEscalationEnqueued && (!hasNotified || partialEscalationAnchoredToNotified)) {
         return;
       }
       const result = await reserveAndEnqueuePartialEscalation(dispatch.leaseUntil, dispatch.leaseId);
       if (result === 'enqueued' || result === 'already_enqueued') {
         partialEscalationEnqueued = true;
+        if (hasNotified) {
+          partialEscalationAnchoredToNotified = true;
+        }
       }
     };
 
@@ -1297,7 +1318,7 @@ export function createWaitlistRefill({
         if (claim === 'owned_sent') {
           await recordPostPushSuccess(verified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
           if ((claimedCount < limit && candidateIdx + 1 < flexCandidatePool.length) || hasRetryableFailure) {
-            await tryPreSchedulePartialEscalation();
+            await tryPreSchedulePartialEscalation(true);
           }
           continue;
         }
@@ -1454,7 +1475,7 @@ export function createWaitlistRefill({
         if (gate.status === 'already_sent') {
           await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
           if ((claimedCount < limit && candidateIdx + 1 < flexCandidatePool.length) || hasRetryableFailure) {
-            await tryPreSchedulePartialEscalation();
+            await tryPreSchedulePartialEscalation(true);
           }
           continue;
         }
@@ -1547,7 +1568,7 @@ export function createWaitlistRefill({
 
         await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
         if ((claimedCount < limit && candidateIdx + 1 < flexCandidatePool.length) || hasRetryableFailure) {
-          await tryPreSchedulePartialEscalation();
+          await tryPreSchedulePartialEscalation(true);
         }
       }
     } else {
@@ -1758,7 +1779,7 @@ export function createWaitlistRefill({
           if (gate.status === 'already_sent') {
             await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
             if (hasMoreRecipients || hasRetryableFailure) {
-              await tryPreSchedulePartialEscalation();
+              await tryPreSchedulePartialEscalation(true);
             }
             continue;
           }
@@ -1825,7 +1846,7 @@ export function createWaitlistRefill({
           // Both 200 OK and 409 already_accepted unambiguously confirm the single claimJstDate.
           await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
           if (hasMoreRecipients || hasRetryableFailure) {
-            await tryPreSchedulePartialEscalation();
+            await tryPreSchedulePartialEscalation(true);
           }
         } else {
           const wasAlreadyAttempted = recipient.pushAttempted === true;
@@ -1869,7 +1890,7 @@ export function createWaitlistRefill({
           if (gate.status === 'already_sent') {
             await recordPostPushSuccess(userId);
             if (hasMoreRecipients || hasRetryableFailure) {
-              await tryPreSchedulePartialEscalation();
+              await tryPreSchedulePartialEscalation(true);
             }
             continue;
           }
@@ -1910,7 +1931,7 @@ export function createWaitlistRefill({
 
           await recordPostPushSuccess(userId);
           if (hasMoreRecipients || hasRetryableFailure) {
-            await tryPreSchedulePartialEscalation();
+            await tryPreSchedulePartialEscalation(true);
           }
         }
       }
@@ -1984,21 +2005,28 @@ export function createWaitlistRefill({
       ) {
         return;
       }
+      const latestExistingScheduleMs = latestAfterFailure?.escalationScheduleAt?.getTime();
+      const latestRequiredNotifiedMs = latestAfterFailure?.firstNotifiedAt !== undefined
+        ? latestAfterFailure.firstNotifiedAt.getTime() + delayMinutes * 60_000
+        : undefined;
+      const needsPartialReschedule = latestExistingScheduleMs !== undefined
+        && latestRequiredNotifiedMs !== undefined
+        && latestRequiredNotifiedMs > latestExistingScheduleMs;
       if (
         enqueueEscalation
         && didDispatchOpenSlot
-        && !partialEscalationEnqueued
+        && (!partialEscalationEnqueued || needsPartialReschedule)
         && latestAfterFailure
         && latestAfterFailure.superseded !== true
         && !latestAfterFailure.dispatchedAt
-        && latestAfterFailure.escalationEnqueued !== true
+        && (latestAfterFailure.escalationEnqueued !== true || needsPartialReschedule)
         && (
           latestAfterFailure.recipients.length > 0
           || latestAfterFailure.notifiedUserIds.length > 0
           || unsettledPushSuccesses.length > 0
         )
       ) {
-        await tryPreSchedulePartialEscalation();
+        await tryPreSchedulePartialEscalation(latestAfterFailure.firstNotifiedAt !== undefined);
       }
       await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
       return 'retry';
@@ -2010,11 +2038,19 @@ export function createWaitlistRefill({
       && didDispatchOpenSlot
       && totalEffectiveRecipients > 0
       && dispatch.superseded !== true
-      && !partialEscalationEnqueued
     ) {
       const latestBeforeComplete = await store.getRefillDispatch(tenantId, dispatchId);
-      shouldScheduleEscalation = latestBeforeComplete?.superseded !== true
-        && latestBeforeComplete?.escalationEnqueued !== true;
+      if (latestBeforeComplete?.superseded !== true) {
+        const existingScheduleMs = latestBeforeComplete?.escalationScheduleAt?.getTime();
+        const requiredNotifiedMs = latestBeforeComplete?.firstNotifiedAt !== undefined
+          ? latestBeforeComplete.firstNotifiedAt.getTime() + delayMinutes * 60_000
+          : undefined;
+        const needsReschedule = existingScheduleMs !== undefined
+          && requiredNotifiedMs !== undefined
+          && requiredNotifiedMs > existingScheduleMs;
+        const needsInitial = !partialEscalationEnqueued && latestBeforeComplete?.escalationEnqueued !== true;
+        shouldScheduleEscalation = needsInitial || needsReschedule;
+      }
     }
 
     if (shouldScheduleEscalation) {
@@ -2027,7 +2063,7 @@ export function createWaitlistRefill({
         batchNumber: resolvedBatchNumber,
         leaseUntil: dispatch.leaseUntil,
         ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
-        escalation: { scheduleAt, taskId },
+        escalation: { scheduleAt, taskId, delayMinutes },
       });
       if (!completion.applied) {
         if (completion.reason === 'superseded_or_closed') return;
@@ -2040,6 +2076,7 @@ export function createWaitlistRefill({
         dispatch.leaseUntil,
         completion.escalationScheduleAt ?? scheduleAt,
         dispatch.leaseId,
+        completion.escalationScheduleAtMs,
       );
     }
 
@@ -2236,6 +2273,7 @@ export type RefillEscalationResult =
   | { status: 'enqueued'; batchNumber: number }
   | { status: 'no_more_recipients' }
   | { status: 'not_due'; escalateAt: Date }
+  | { status: 'rescheduled'; escalateAt: Date }
   | { status: 'busy' }
   | {
       status: 'skipped';
@@ -2252,18 +2290,20 @@ export type RefillEscalationResult =
 export function createRefillEscalationProcessor({
   getStore,
   enqueue,
+  enqueueEscalation,
   escalationDelayMinutes,
   now = () => new Date(),
   env = process.env,
 }: {
   getStore: () => FirestoreAdapter;
   enqueue: (task: RefillTask) => Promise<void>;
+  enqueueEscalation?: (input: EnqueueRefillEscalationInput) => Promise<void>;
   escalationDelayMinutes?: number;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
 }) {
   const delayMinutes = resolveRefillEscalationDelayMinutes(escalationDelayMinutes, env);
-  return async ({ tenantId, slotId, batchNumber }: RefillEscalationTask): Promise<RefillEscalationResult> => {
+  return async ({ tenantId, slotId, batchNumber, scheduleAtMs }: RefillEscalationTask): Promise<RefillEscalationResult> => {
     if (!Number.isSafeInteger(batchNumber) || batchNumber < 1) {
       throw new TypeError('batchNumber must be a positive integer');
     }
@@ -2298,11 +2338,55 @@ export function createRefillEscalationProcessor({
     }
 
     if (!isIncomplete || !slotAlreadyAdvanced) {
-      const escalateAt = dispatch.escalationScheduleAt
+      const notifiedAnchor = dispatch.notifiedUserIds.length > 0
+        ? (dispatch.firstNotifiedAt ?? dispatch.dispatchedAt)
+        : undefined;
+      const requiredEscalationAt = notifiedAnchor
+        ? new Date(notifiedAnchor.getTime() + delayMinutes * 60_000)
+        : undefined;
+      const baseEscalateAt = dispatch.escalationScheduleAt
         ?? (dispatch.dispatchedAt
           ? new Date(dispatch.dispatchedAt.getTime() + delayMinutes * 60_000)
           : new Date(dispatch.leaseUntil.getTime() + delayMinutes * 60_000));
+      const escalateAt = requiredEscalationAt && requiredEscalationAt.getTime() > baseEscalateAt.getTime()
+        ? requiredEscalationAt
+        : baseEscalateAt;
       if (currentNow.getTime() < escalateAt.getTime()) {
+        const hasLaterRescheduledTask = dispatch.escalationScheduleAtMs !== undefined
+          && scheduleAtMs !== dispatch.escalationScheduleAtMs;
+        const needsNewRescheduleTask = requiredEscalationAt !== undefined
+          && (
+            dispatch.escalationEnqueued !== true
+            || !dispatch.escalationScheduleAt
+            || dispatch.escalationScheduleAt.getTime() < requiredEscalationAt.getTime()
+          );
+        if (needsNewRescheduleTask && enqueueEscalation) {
+          const rescheduleAtMs = escalateAt.getTime();
+          const taskId = refillEscalationTaskId({
+            tenantId,
+            slotId,
+            batchNumber,
+            scheduleAtMs: rescheduleAtMs,
+          });
+          await enqueueEscalation({
+            tenantId,
+            slotId,
+            batchNumber,
+            scheduleTime: escalateAt,
+            scheduleAtMs: rescheduleAtMs,
+            delayMinutes,
+          });
+          await store.markRefillEscalationRescheduled(tenantId, {
+            dispatchId,
+            scheduleAt: escalateAt,
+            scheduleAtMs: rescheduleAtMs,
+            taskId,
+          });
+          return { status: 'rescheduled', escalateAt };
+        }
+        if (hasLaterRescheduledTask && dispatch.escalationEnqueued === true) {
+          return { status: 'rescheduled', escalateAt };
+        }
         return { status: 'not_due', escalateAt };
       }
     }

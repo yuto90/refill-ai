@@ -306,6 +306,12 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           leaseUntil: new Date('2026-01-02T00:00:00Z'),
           escalation: { scheduleAt: new Date('2026-01-02T00:30:00Z'), taskId: 'task-1' },
         }],
+        markRefillEscalationRescheduled: [{
+          dispatchId: 'disp-1',
+          scheduleAt: new Date('2026-01-02T00:30:30Z'),
+          scheduleAtMs: new Date('2026-01-02T00:30:30Z').getTime(),
+          taskId: 'task-2',
+        }],
         completeRefillDispatch: [{
           dispatchId: 'disp-1',
           slotId: 'slot-1',

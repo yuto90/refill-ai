@@ -106,6 +106,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   const escalate = createRefillEscalationProcessor({
     getStore,
     enqueue,
+    enqueueEscalation,
     ...(escalationDelayMinutes !== undefined && { escalationDelayMinutes }),
     now,
     env,

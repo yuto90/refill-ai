@@ -24,6 +24,13 @@ function readBatchNumber(header: string | undefined, required = false): number |
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
+function readNonNegativeInt(header: string | undefined): number | undefined {
+  if (header === undefined) return undefined;
+  if (!/^(0|[1-9]\d*)$/.test(header)) return undefined;
+  const parsed = Number(header);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
 function shouldRetry(result: unknown): boolean {
   if (result === 'busy' || result === 'retry' || result === 'not_due') return true;
   if (typeof result === 'object' && result !== null && 'status' in result) {
@@ -86,7 +93,15 @@ export function createRefillEscalationHandler(
       if (!slotId) return c.body(null, 400);
       const batchNumber = readBatchNumber(c.req.header('X-Refill-Batch'), true);
       if (batchNumber === undefined) return c.body(null, 400);
-      input = { tenantId, slotId, batchNumber };
+      const rawScheduleAtMs = c.req.header('X-Refill-Escalation-At');
+      const scheduleAtMs = rawScheduleAtMs === undefined ? undefined : readNonNegativeInt(rawScheduleAtMs);
+      if (rawScheduleAtMs !== undefined && scheduleAtMs === undefined) return c.body(null, 400);
+      input = {
+        tenantId,
+        slotId,
+        batchNumber,
+        ...(scheduleAtMs !== undefined && { scheduleAtMs }),
+      };
     } catch {
       return c.body(null, 400);
     }

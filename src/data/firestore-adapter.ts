@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
+import { refillEscalationTaskId } from '../refill-task.js';
 import {
   APPLICATION_TTL_DAYS,
   assertTenantId,
@@ -436,15 +437,17 @@ class TenantAdapter implements AdminRepository {
   }
 
   private readRefillDispatch(value: unknown): RefillDispatch | undefined {
-    const record = value as (Omit<RefillDispatch, 'leaseUntil' | 'dispatchedAt' | 'escalationScheduleAt'> & {
+    const record = value as (Omit<RefillDispatch, 'firstNotifiedAt' | 'leaseUntil' | 'dispatchedAt' | 'escalationScheduleAt'> & {
+      firstNotifiedAt?: Date | Timestamp;
       leaseUntil: Date | Timestamp;
       dispatchedAt?: Date | Timestamp;
       escalationScheduleAt?: Date | Timestamp;
     }) | undefined;
     if (!record) return undefined;
-    const { leaseUntil, dispatchedAt, escalationScheduleAt, ...data } = record;
+    const { firstNotifiedAt, leaseUntil, dispatchedAt, escalationScheduleAt, ...data } = record;
     return {
       ...data,
+      ...(firstNotifiedAt && { firstNotifiedAt: asDate(firstNotifiedAt) }),
       leaseUntil: asDate(leaseUntil),
       ...(dispatchedAt && { dispatchedAt: asDate(dispatchedAt) }),
       ...(escalationScheduleAt && { escalationScheduleAt: asDate(escalationScheduleAt) }),
@@ -954,7 +957,11 @@ class TenantAdapter implements AdminRepository {
       } else {
         const field = update.failed ? 'failedUserIds' : 'notifiedUserIds';
         if (!dispatch[field].includes(update.userId)) {
-          transaction.update(path, { [field]: [...dispatch[field], update.userId] });
+          const patch: Partial<RefillDispatch> = { [field]: [...dispatch[field], update.userId] };
+          if (!update.failed && !dispatch.firstNotifiedAt) {
+            patch.firstNotifiedAt = now;
+          }
+          transaction.update(path, patch);
         }
       }
     });
@@ -968,7 +975,7 @@ class TenantAdapter implements AdminRepository {
       batchNumber?: number;
       leaseUntil: Date;
       leaseId?: string;
-      escalation: { scheduleAt: Date; taskId: string };
+      escalation: { scheduleAt: Date; taskId: string; delayMinutes?: number };
     },
   ): Promise<ReserveRefillDispatchEscalationResult> {
     const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
@@ -987,14 +994,21 @@ class TenantAdapter implements AdminRepository {
       if (!dispatch) {
         return { reserved: false, reason: 'stale_lease' };
       }
-      if (dispatch.escalationEnqueued === true) {
-        return { reserved: false, reason: 'already_enqueued' };
-      }
       if (dispatch.dispatchedAt !== undefined || dispatch.superseded === true) {
         return { reserved: false, reason: 'ineligible' };
       }
       if (!this.isDispatchLeaseOwner(dispatch, input.leaseUntil, now, input.leaseId)) {
         return { reserved: false, reason: 'stale_lease' };
+      }
+      const existingScheduleAt = dispatch.escalationScheduleAt;
+      const notifiedRequiredAt = dispatch.firstNotifiedAt && input.escalation.delayMinutes !== undefined
+        ? new Date(dispatch.firstNotifiedAt.getTime() + input.escalation.delayMinutes * 60_000)
+        : undefined;
+      const needsReschedule = existingScheduleAt !== undefined
+        && notifiedRequiredAt !== undefined
+        && notifiedRequiredAt.getTime() > existingScheduleAt.getTime();
+      if (dispatch.escalationEnqueued === true && !needsReschedule) {
+        return { reserved: false, reason: 'already_enqueued' };
       }
       const hasEligibleRecipient = dispatch.recipients.length > 0
         || dispatch.notifiedUserIds.length > 0;
@@ -1020,13 +1034,61 @@ class TenantAdapter implements AdminRepository {
       if (slot.refillBatchSequence !== effectiveBatch || hasNewerBatch) {
         return { reserved: false, reason: 'ineligible' };
       }
-      const effectiveScheduleAt = dispatch.escalationScheduleAt ?? input.escalation.scheduleAt;
+      const effectiveScheduleAt = needsReschedule
+        ? notifiedRequiredAt
+        : (existingScheduleAt ?? notifiedRequiredAt ?? input.escalation.scheduleAt);
+      const effectiveScheduleAtMs = needsReschedule
+        ? effectiveScheduleAt.getTime()
+        : dispatch.escalationScheduleAtMs;
+      const effectiveTaskId = effectiveScheduleAtMs !== undefined
+        ? refillEscalationTaskId({
+            tenantId,
+            slotId: input.slotId,
+            batchNumber: effectiveBatch,
+            scheduleAtMs: effectiveScheduleAtMs,
+          })
+        : input.escalation.taskId;
       transaction.update(dispatchPath, {
         escalationPending: true,
+        ...(dispatch.escalationEnqueued === true && { escalationEnqueued: false }),
         escalationScheduleAt: effectiveScheduleAt,
-        escalationTaskId: input.escalation.taskId,
+        ...(effectiveScheduleAtMs !== undefined && { escalationScheduleAtMs: effectiveScheduleAtMs }),
+        escalationTaskId: effectiveTaskId,
       });
-      return { reserved: true, scheduleAt: effectiveScheduleAt };
+      return {
+        reserved: true,
+        scheduleAt: effectiveScheduleAt,
+        ...(effectiveScheduleAtMs !== undefined && { scheduleAtMs: effectiveScheduleAtMs }),
+      };
+    });
+  }
+
+  async markRefillEscalationRescheduled(
+    tenantId: string,
+    input: {
+      dispatchId: string;
+      scheduleAt: Date;
+      scheduleAtMs: number;
+      taskId: string;
+    },
+  ): Promise<void> {
+    const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
+    await this.store.runTransaction(async (transaction) => {
+      const dispatch = this.readRefillDispatch(await transaction.get(dispatchPath));
+      if (!dispatch || dispatch.superseded === true) return;
+      if (
+        dispatch.escalationScheduleAt !== undefined
+        && dispatch.escalationScheduleAt.getTime() > input.scheduleAt.getTime()
+      ) {
+        return;
+      }
+      transaction.update(dispatchPath, {
+        escalationPending: false,
+        escalationEnqueued: true,
+        escalationScheduleAt: input.scheduleAt,
+        escalationScheduleAtMs: input.scheduleAtMs,
+        escalationTaskId: input.taskId,
+      });
     });
   }
 
@@ -1038,7 +1100,7 @@ class TenantAdapter implements AdminRepository {
       batchNumber?: number;
       leaseUntil: Date;
       leaseId?: string;
-      escalation?: { scheduleAt: Date; taskId: string };
+      escalation?: { scheduleAt: Date; taskId: string; delayMinutes?: number };
     },
   ): Promise<CompleteRefillDispatchResult> {
     const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
@@ -1072,7 +1134,14 @@ class TenantAdapter implements AdminRepository {
         return { applied: true, escalationPending: false };
       }
       if (input.escalation) {
-        if (dispatch.escalationEnqueued === true) {
+        const existingScheduleAt = dispatch.escalationScheduleAt;
+        const notifiedRequiredAt = dispatch.firstNotifiedAt && input.escalation.delayMinutes !== undefined
+          ? new Date(dispatch.firstNotifiedAt.getTime() + input.escalation.delayMinutes * 60_000)
+          : undefined;
+        const needsReschedule = existingScheduleAt !== undefined
+          && notifiedRequiredAt !== undefined
+          && notifiedRequiredAt.getTime() > existingScheduleAt.getTime();
+        if (dispatch.escalationEnqueued === true && !needsReschedule) {
           transaction.update(
             dispatchPath,
             {
@@ -1100,18 +1169,38 @@ class TenantAdapter implements AdminRepository {
           );
           return { applied: true, escalationPending: false };
         }
-        const effectiveScheduleAt = dispatch.escalationScheduleAt ?? input.escalation.scheduleAt;
+        const effectiveScheduleAt = needsReschedule
+          ? notifiedRequiredAt
+          : (existingScheduleAt ?? notifiedRequiredAt ?? input.escalation.scheduleAt);
+        const effectiveScheduleAtMs = needsReschedule
+          ? effectiveScheduleAt.getTime()
+          : dispatch.escalationScheduleAtMs;
+        const effectiveTaskId = effectiveScheduleAtMs !== undefined
+          ? refillEscalationTaskId({
+              tenantId,
+              slotId: input.slotId,
+              batchNumber: effectiveBatch,
+              scheduleAtMs: effectiveScheduleAtMs,
+            })
+          : input.escalation.taskId;
         transaction.update(
           dispatchPath,
           {
             dispatchedAt: now,
             escalationPending: true,
+            ...(dispatch.escalationEnqueued === true && { escalationEnqueued: false }),
             escalationScheduleAt: effectiveScheduleAt,
-            escalationTaskId: input.escalation.taskId,
+            ...(effectiveScheduleAtMs !== undefined && { escalationScheduleAtMs: effectiveScheduleAtMs }),
+            escalationTaskId: effectiveTaskId,
           },
           ['pausedForReview'],
         );
-        return { applied: true, escalationPending: true, escalationScheduleAt: effectiveScheduleAt };
+        return {
+          applied: true,
+          escalationPending: true,
+          escalationScheduleAt: effectiveScheduleAt,
+          ...(effectiveScheduleAtMs !== undefined && { escalationScheduleAtMs: effectiveScheduleAtMs }),
+        };
       }
       transaction.update(
         dispatchPath,
@@ -1672,6 +1761,9 @@ class TenantAdapter implements AdminRepository {
         : [...dispatch.notifiedUserIds, input.userId];
       if (nextNotified !== dispatch.notifiedUserIds) {
         dispatchPatch.notifiedUserIds = nextNotified;
+        if (!dispatch.firstNotifiedAt) {
+          dispatchPatch.firstNotifiedAt = currentNow;
+        }
       }
       let nextRecipients = dispatch.recipients;
       if (input.flexDaily) {

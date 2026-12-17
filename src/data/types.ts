@@ -270,6 +270,7 @@ export interface RefillDispatch {
   recipients: RefillRecipient[];
   notifiedUserIds: string[];
   failedUserIds: string[];
+  firstNotifiedAt?: Date;
   leaseUntil: Date;
   leaseId?: string;
   dispatchedAt?: Date;
@@ -278,6 +279,7 @@ export interface RefillDispatch {
   escalationPending?: boolean;
   escalationEnqueued?: boolean;
   escalationScheduleAt?: Date;
+  escalationScheduleAtMs?: number;
   escalationTaskId?: string;
 }
 
@@ -326,11 +328,11 @@ export type ClaimFlexDailyNotificationResult =
   | 'superseded';
 
 export type CompleteRefillDispatchResult =
-  | { applied: true; escalationPending: boolean; escalationScheduleAt?: Date }
+  | { applied: true; escalationPending: boolean; escalationScheduleAt?: Date; escalationScheduleAtMs?: number }
   | { applied: false; reason: 'superseded_or_closed' | 'stale_lease' };
 
 export type ReserveRefillDispatchEscalationResult =
-  | { reserved: true; scheduleAt: Date }
+  | { reserved: true; scheduleAt: Date; scheduleAtMs?: number }
   | { reserved: false; reason: 'already_enqueued' | 'ineligible' | 'stale_lease' };
 
 export type CustomerVisitType = 'new' | 'returning';
