@@ -283,6 +283,8 @@ body {
 .btn:focus-visible,
 .pill-btn:focus-visible,
 .tab-btn:focus-visible,
+.mode-switch-btn:focus-visible,
+.flex-band-btn:focus-visible,
 .choice-card:focus-visible {
   outline: 2px solid var(--primary-dark);
   outline-offset: 2px;
@@ -1144,6 +1146,175 @@ body {
   color: var(--text);
 }
 
+/* Flex waitlist (ゆる登録) UI */
+.mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mode-switch-btn {
+  appearance: none;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  border-radius: var(--radius-sm);
+  min-height: 54px;
+  padding: 8px 10px;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  text-align: center;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.mode-switch-btn[aria-selected="true"],
+.mode-switch-btn.active {
+  border-color: var(--primary-dark);
+  background: var(--primary-soft);
+  color: #0b5d2b;
+  box-shadow: 0 1px 4px rgba(5, 168, 71, 0.12);
+}
+
+.mode-switch-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.mode-switch-sub {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  opacity: 0.85;
+}
+
+.flex-band-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.flex-band-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flex-band-day {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.flex-band-cells {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.flex-band-btn {
+  appearance: none;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  min-height: 60px;
+  padding: 8px 6px;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  text-align: center;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.flex-band-btn[aria-pressed="true"],
+.flex-band-btn.selected {
+  border-color: var(--primary-dark);
+  background: var(--primary-soft);
+  color: #0b5d2b;
+  box-shadow: inset 0 0 0 1px var(--primary-dark);
+}
+
+.flex-band-time {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.flex-band-range {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.flex-band-btn[aria-pressed="true"] .flex-band-range,
+.flex-band-btn.selected .flex-band-range {
+  color: #0b5d2b;
+}
+
+.flex-expiry-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+.flex-waitlist-card {
+  border-color: #cdeed9;
+}
+
+.flex-status-summary {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.flex-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.flex-action-row > .btn {
+  flex: 1 1 auto;
+  min-width: 96px;
+}
+
+@media (max-width: 360px) {
+  .mode-switch-title {
+    font-size: 12px;
+  }
+
+  .flex-band-cells {
+    gap: 6px;
+  }
+
+  .flex-band-btn {
+    padding: 8px 4px;
+  }
+
+  .flex-band-range {
+    font-size: 10px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .spinner {
     animation: none;
@@ -1151,6 +1322,8 @@ body {
 
   .tab-btn,
   .btn,
+  .mode-switch-btn,
+  .flex-band-btn,
   .report-trend-row,
   .report-bar-fill,
   .report-switch-track,
