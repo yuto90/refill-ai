@@ -40,7 +40,7 @@ function cloneContent() {
   return structuredClone(DEFAULT_LP_CONTENT);
 }
 
-test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections incl. flex-wait + 10 FAQs), single standard plan, © 2026 sagaraka, zero monitor copy, zero refill-ai, and zero competitor names', async () => {
+test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections incl. flex-wait + 11 FAQs), single standard plan, © 2026 sagaraka, zero monitor copy, zero AI auto-setup copy, zero refill-ai, and zero competitor names', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
@@ -110,6 +110,27 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
   }
   assert.equal(html.includes('lp-cta-limit-tag'), false, 'Hero CTA must not render lp-cta-limit-tag');
   assert.equal(html.includes('data-pricing-plan="monitor"'), false, 'Pricing must not render monitor plan card');
+
+  // Zero AI auto-setup claims anywhere in LP HTML (Issue #167 onboarding proxy copy rule)
+  for (const forbiddenAiTerm of [
+    'AIが自動設定',
+    'AI自動設定',
+    'AIで自動設定',
+    '写真1枚で自動',
+    '写真１枚で自動',
+    '自動設定',
+  ]) {
+    assert.equal(
+      html.includes(forbiddenAiTerm),
+      false,
+      `LP HTML must not contain AI auto-setup term: ${forbiddenAiTerm}`,
+    );
+  }
+  assert.equal(/(?<![A-Za-z])AI(?![A-Za-z])/.test(html), false, 'LP HTML must not contain standalone AI claim');
+
+  // Verify section count remains exactly 8 (no new section added)
+  const sectionMatches = [...html.matchAll(/<section\b/g)];
+  assert.equal(sectionMatches.length, 8, 'LP must render exactly 8 sections');
 
   // Verify single centered standard pricing card
   const pricingCardMatches = [...html.matchAll(/<article class="lp-plan-card\b/g)];
@@ -190,18 +211,34 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
     'weekend-evening': false,
   });
 
-  // Verify exactly 10 FAQ accordion items and insertion order
+  // Verify exactly 11 FAQ accordion items and insertion order
   const faqMatches = [...html.matchAll(/<details class="lp-faq-item">/g)];
-  assert.equal(faqMatches.length, 10, 'LP must render all 10 FAQ accordion items');
+  assert.equal(faqMatches.length, 11, 'LP must render all 11 FAQ accordion items');
   const faqQuestions = [...html.matchAll(/<span class="lp-faq-q-text">([^<]+)<\/span>/g)].map((m) => m[1]);
-  assert.equal(faqQuestions.length, 10, 'LP must render 10 FAQ question texts');
+  assert.equal(faqQuestions.length, 11, 'LP must render 11 FAQ question texts');
   assert.equal(faqQuestions[3], '複数メニューや所要時間の違いにも対応できますか？');
-  assert.equal(faqQuestions[4], 'お客さまは日付を決めないと登録できませんか？');
-  assert.equal(faqQuestions[5], '実際にどれくらい効果があったか分かりますか？');
+  assert.equal(faqQuestions[4], '最初のメニュー登録や初期設定は大変ですか？');
+  assert.equal(faqQuestions[5], 'お客さまは日付を決めないと登録できませんか？');
+  assert.equal(faqQuestions[6], '実際にどれくらい効果があったか分かりますか？');
   assert.equal(
     html.includes('希望日を登録した方へ少人数ずつ通知するため'),
     false,
     'Free plan FAQ answer must be updated to include weekday/time-of-day registration',
+  );
+  assert.equal(
+    html.includes('初期費用 0円（初期設定サポート込み）'),
+    false,
+    'Pricing details must be updated to onboarding proxy copy',
+  );
+  assert.equal(
+    html.includes('初期費用は0円。まずは15分の無料オンライン相談・画面デモから始められます。'),
+    false,
+    'Pricing lead must be updated to onboarding proxy copy',
+  );
+  assert.equal(
+    html.includes('入力1分の簡易フォーム。無理な営業はなく、オンライン15分相談から始められます。'),
+    false,
+    'Final CTA lead must be updated to onboarding proxy copy',
   );
 
   // Verify finalized copy across all 7 sections + header + footer
@@ -285,16 +322,18 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
     'データ移行も解約の縛りもなし',
     // 5. Pricing (Single Standard Plan)
     '空き枠1つで、数か月分をまかなえる料金。',
-    '初期費用は0円。まずは15分の無料オンライン相談・画面デモから始められます。',
+    '初期費用は0円。メニュー表を送るだけで、面倒な初期設定も運営が代行します。',
     'スタンダードプラン',
     '2,980円',
-    '初期費用 0円（初期設定サポート込み）／年払い 29,800円（税込）／いつでも解約OK・解約金なし',
-    // 6. FAQ (all 10 Q&As)
+    '初期費用 0円（メニュー登録などの初期設定も運営が無料で代行）／年払い 29,800円（税込）／いつでも解約OK・解約金なし',
+    // 6. FAQ (all 11 Q&As)
     '既存のLINE配信ツールや普段の1対1チャットを使っていても大丈夫ですか？',
     '普段の予約台帳と二重予約になりませんか？',
     '公式LINEの無料プラン（月200通）でも使えますか？',
     'はい、使えます。一斉配信ではなく希望日や希望の曜日・時間帯を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各店舗の公式LINEプラン枠を使用します）。',
     '複数メニューや所要時間の違いにも対応できますか？',
+    '最初のメニュー登録や初期設定は大変ですか？',
+    'いいえ、手作業で入力していただく必要はありません。普段お使いのメニュー表（写真・スクリーンショット・PDF・文章など、メニュー名と所要時間・料金がわかるもの）を送っていただければ、初期のメニュー登録や設定はすべて運営が無料で代行します。導入後にご自身で追加・修正することもできます。',
     'お客さまは日付を決めないと登録できませんか？',
     'いいえ。「土日祝の午前」「平日の夜」など曜日と時間帯だけでもゆるく登録できます。空きが出たときは、その日を指定して待っている方を優先して案内し、埋まらなければゆる登録の方へ少人数ずつ案内します。登録は60日で自動的に終わり、案内は1日1回までなので、通知が多すぎてブロックされる心配も抑えられます。',
     '実際にどれくらい効果があったか分かりますか？',
@@ -305,7 +344,7 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
     '料金はいくらですか？',
     // 7. Final CTA & Footer
     '次のキャンセルから、自動で埋め戻してみませんか？',
-    '入力1分の簡易フォーム。無理な営業はなく、オンライン15分相談から始められます。',
+    '入力1分の簡易フォーム。メニュー表を送るだけで初期設定は運営が代行し、オンライン15分相談から始められます。',
     '1分フォームで導入相談・デモを申し込む',
     '© 2026 sagaraka',
     'プライバシーポリシー',
