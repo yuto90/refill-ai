@@ -3,6 +3,7 @@ import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   APPLICATION_TTL_DAYS,
   assertTenantId,
+  calculateFlexWaitlistExpiresAt,
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
   DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
@@ -11,6 +12,7 @@ import {
   isBookableMenu,
   isCustomerVisitType,
   isDuration,
+  isFlexWaitlistBand,
   isScheduleDate,
   isScheduleDocumentId,
   isTenantId,
@@ -20,6 +22,7 @@ import {
   MAX_MENU_DURATION_MINUTES,
   MAX_MENU_NAME_LENGTH,
   MIN_MENU_DURATION_MINUTES,
+  normalizeFlexWaitlistBands,
   REFILL_LEAD_MINUTES,
   refillTargetDate,
   shiftYearMonth,
@@ -30,6 +33,8 @@ import {
   type CancelWaitlistResult,
   type CloseSlotResult,
   type DailyScheduleSummary,
+  type FlexWaitlist,
+  type FlexWaitlistBand,
   type InitialMenuImportErrorCode,
   type InitialMenuImportOptions,
   type Menu,
@@ -62,6 +67,7 @@ import {
 interface Collections {
   slots: Slot;
   waitlists: Waitlist;
+  flexWaitlists: FlexWaitlist;
   menus: Menu;
   refillDispatches: RefillDispatch;
   waitlistGuards: { operationId: string };
@@ -74,11 +80,16 @@ interface Collections {
 
 type RecordData = Collections[keyof Collections];
 type Collection = keyof Collections;
+type QueryOperator = '==' | 'array-contains';
 
 interface Reader {
   listMenus(path: string): Promise<StoredMenu[]>;
-  query<K extends Collection>(path: string, field: keyof Collections[K], value: string):
-    Promise<{ id: string; data: Collections[K] }[]>;
+  query<K extends Collection>(
+    path: string,
+    field: keyof Collections[K],
+    value: string,
+    operator?: QueryOperator,
+  ): Promise<{ id: string; data: Collections[K] }[]>;
   get(path: string): Promise<unknown>;
 }
 
@@ -279,6 +290,74 @@ function sortRecoveries(a: Recovery, b: Recovery): number {
   return a.startAt.getTime() - b.startAt.getTime()
     || a.approvedAt.getTime() - b.approvedAt.getTime()
     || a.slotId.localeCompare(b.slotId);
+}
+
+function resolveNow(now: Date | undefined, fallback: () => Date): Date {
+  const resolved = now === undefined ? fallback() : now;
+  if (!(resolved instanceof Date) || !Number.isFinite(resolved.getTime())) {
+    throw new TypeError('Invalid date');
+  }
+  return resolved;
+}
+
+function asIsoString(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.length > 0) return value;
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value.toISOString();
+  return undefined;
+}
+
+function readFlexWaitlist(
+  value: unknown,
+  fallbackTenantId: string,
+  fallbackUserId: string,
+): FlexWaitlist | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const record = value as Partial<Omit<FlexWaitlist, 'createdAt' | 'updatedAt' | 'expiresAt'>> & {
+    createdAt?: string | Date | Timestamp;
+    updatedAt?: string | Date | Timestamp;
+    expiresAt?: Date | Timestamp;
+  };
+  if (!(record.expiresAt instanceof Date || record.expiresAt instanceof Timestamp)) return undefined;
+  const expiresAt = asDate(record.expiresAt);
+  if (!Number.isFinite(expiresAt.getTime())) return undefined;
+  const createdAt = asIsoString(record.createdAt);
+  const updatedAt = asIsoString(record.updatedAt);
+  if (!createdAt || !updatedAt) return undefined;
+  if (!Array.isArray(record.bands) || record.bands.length === 0) return undefined;
+  let bands: FlexWaitlistBand[];
+  try {
+    bands = normalizeFlexWaitlistBands(record.bands);
+  } catch {
+    return undefined;
+  }
+  const userId = typeof record.userId === 'string' && record.userId.length > 0 ? record.userId : fallbackUserId;
+  const tenantId = typeof record.tenantId === 'string' && record.tenantId.length > 0 ? record.tenantId : fallbackTenantId;
+  const lastNotifiedJstDate = isScheduleDate(record.lastNotifiedJstDate)
+    ? record.lastNotifiedJstDate
+    : undefined;
+  return {
+    userId,
+    tenantId,
+    bands,
+    createdAt,
+    updatedAt,
+    expiresAt,
+    ...(lastNotifiedJstDate !== undefined && { lastNotifiedJstDate }),
+  };
+}
+
+function isFlexWaitlistActive(record: FlexWaitlist, now: Date): boolean {
+  return record.expiresAt.getTime() > now.getTime();
+}
+
+function sortFlexWaitlists(a: FlexWaitlist, b: FlexWaitlist): number {
+  const timeA = Date.parse(a.createdAt);
+  const timeB = Date.parse(b.createdAt);
+  if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+    return timeA - timeB;
+  }
+  return a.createdAt.localeCompare(b.createdAt) || a.userId.localeCompare(b.userId);
 }
 
 class TenantAdapter implements AdminRepository {
@@ -786,6 +865,109 @@ class TenantAdapter implements AdminRepository {
     });
   }
 
+  async saveFlexWaitlist(
+    tenantId: string,
+    userId: string,
+    bands: readonly FlexWaitlistBand[],
+    now?: Date,
+  ): Promise<FlexWaitlist> {
+    const path = documentPath(tenantId, 'flexWaitlists', userId);
+    const normalizedBands = normalizeFlexWaitlistBands(bands);
+    const currentNow = resolveNow(now, this.now);
+    const nowIso = currentNow.toISOString();
+    const expiresAt = calculateFlexWaitlistExpiresAt(currentNow);
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
+      const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
+      const record: FlexWaitlist = {
+        userId,
+        tenantId,
+        bands: normalizedBands,
+        createdAt: activeExisting ? activeExisting.createdAt : nowIso,
+        updatedAt: nowIso,
+        expiresAt,
+        ...(activeExisting?.lastNotifiedJstDate !== undefined && {
+          lastNotifiedJstDate: activeExisting.lastNotifiedJstDate,
+        }),
+      };
+      transaction.set(path, record);
+      return record;
+    });
+  }
+
+  async getFlexWaitlist(tenantId: string, userId: string, now?: Date): Promise<FlexWaitlist | null> {
+    const path = documentPath(tenantId, 'flexWaitlists', userId);
+    const currentNow = resolveNow(now, this.now);
+    const record = readFlexWaitlist(await this.store.get(path), tenantId, userId);
+    if (!record || !isFlexWaitlistActive(record, currentNow)) return null;
+    return record;
+  }
+
+  async extendFlexWaitlist(tenantId: string, userId: string, now?: Date): Promise<FlexWaitlist | null> {
+    const path = documentPath(tenantId, 'flexWaitlists', userId);
+    const currentNow = resolveNow(now, this.now);
+    const updatedAt = currentNow.toISOString();
+    const expiresAt = calculateFlexWaitlistExpiresAt(currentNow);
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
+      if (!existing || !isFlexWaitlistActive(existing, currentNow)) return null;
+      transaction.update(path, { updatedAt, expiresAt });
+      return { ...existing, updatedAt, expiresAt };
+    });
+  }
+
+  async deleteFlexWaitlist(tenantId: string, userId: string): Promise<boolean> {
+    const path = documentPath(tenantId, 'flexWaitlists', userId);
+    return this.store.runTransaction(async (transaction) => {
+      const existing = await transaction.get(path);
+      if (existing === undefined) return false;
+      transaction.delete(path);
+      return true;
+    });
+  }
+
+  async listActiveFlexWaitlistsByBand(
+    tenantId: string,
+    band: FlexWaitlistBand,
+    now?: Date,
+  ): Promise<FlexWaitlist[]> {
+    const path = collectionPath(tenantId, 'flexWaitlists');
+    if (!isFlexWaitlistBand(band)) {
+      throw new TypeError('Invalid flex waitlist band');
+    }
+    const currentNow = resolveNow(now, this.now);
+    const rows = await this.store.query<'flexWaitlists'>(path, 'bands', band, 'array-contains');
+    return rows
+      .flatMap(({ id, data }) => {
+        const record = readFlexWaitlist(data, tenantId, id);
+        if (!record || record.tenantId !== tenantId) return [];
+        if (!isFlexWaitlistActive(record, currentNow)) return [];
+        if (!record.bands.includes(band)) return [];
+        return [record];
+      })
+      .sort(sortFlexWaitlists);
+  }
+
+  async markFlexWaitlistNotified(
+    tenantId: string,
+    userId: string,
+    jstDate: string,
+    now?: Date,
+  ): Promise<FlexWaitlist | null> {
+    const path = documentPath(tenantId, 'flexWaitlists', userId);
+    if (!isScheduleDate(jstDate)) {
+      throw new TypeError('Invalid jstDate');
+    }
+    const currentNow = resolveNow(now, this.now);
+    const updatedAt = currentNow.toISOString();
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
+      if (!existing || !isFlexWaitlistActive(existing, currentNow)) return null;
+      transaction.update(path, { lastNotifiedJstDate: jstDate, updatedAt });
+      return { ...existing, lastNotifiedJstDate: jstDate, updatedAt };
+    });
+  }
+
   async submitApplication(
     tenantId: string, input: SubmitApplicationInput,
   ): Promise<SubmitApplicationResult> {
@@ -1274,8 +1456,13 @@ export function createFirestoreAdapter(
       const snapshot = await firestore.collection(path).get();
       return snapshot.docs.map((doc) => ({ ...doc.data() as Menu, id: doc.id }));
     },
-    async query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
-      const snapshot = await firestore.collection(path).where(String(field), '==', value).get();
+    async query<K extends Collection>(
+      path: string,
+      field: keyof Collections[K],
+      value: string,
+      operator: QueryOperator = '==',
+    ) {
+      const snapshot = await firestore.collection(path).where(String(field), operator, value).get();
       return snapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() as Collections[K] }));
     },
     async get(path) {
@@ -1297,8 +1484,13 @@ export function createFirestoreAdapter(
           const snapshot = await transaction.get(firestore.collection(path));
           return snapshot.docs.map((doc) => ({ ...doc.data() as Menu, id: doc.id }));
         },
-        async query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
-          const query = firestore.collection(path).where(String(field), '==', value);
+        async query<K extends Collection>(
+          path: string,
+          field: keyof Collections[K],
+          value: string,
+          operator: QueryOperator = '==',
+        ) {
+          const query = firestore.collection(path).where(String(field), operator, value);
           const snapshot = await transaction.get(query);
           return snapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() as Collections[K] }));
         },
@@ -1342,11 +1534,21 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
       : []);
   }
 
-  async function query<K extends Collection>(path: string, field: keyof Collections[K], value: string) {
+  async function query<K extends Collection>(
+    path: string,
+    field: keyof Collections[K],
+    value: string,
+    operator: QueryOperator = '==',
+  ) {
     const prefix = path + '/';
     return [...records].flatMap(([key, record]) => {
+      if (!key.startsWith(prefix)) return [];
       const data = record as Collections[K];
-      return key.startsWith(prefix) && data[field] === value
+      const fieldValue = data[field];
+      const matched = operator === 'array-contains'
+        ? Array.isArray(fieldValue) && fieldValue.includes(value as never)
+        : fieldValue === value;
+      return matched
         ? [{ id: key.slice(prefix.length), data: structuredClone(data) }]
         : [];
     });

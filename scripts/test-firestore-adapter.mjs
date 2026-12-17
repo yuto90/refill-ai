@@ -10,6 +10,7 @@ import {
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
   DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
+  FLEX_WAITLIST_TTL_DAYS,
   isAmountYen,
   isYearMonth,
   jstYearMonth,
@@ -40,6 +41,7 @@ function mockFirestore() {
   let records = new Map();
   let revision = 0;
   const paths = new Set();
+  const queries = [];
   const snapshot = (data) => ({
     data: () => data && Object.fromEntries(
       Object.entries(data).map(([key, value]) => [
@@ -54,6 +56,7 @@ function mockFirestore() {
 
   return {
     paths,
+    queries,
     records: () => records,
     collection(path) {
       const docs = () => [...records].flatMap(([key, data]) => key.startsWith(path + '/')
@@ -73,10 +76,18 @@ function mockFirestore() {
           return [...ids].map((id) => ({ id, path: `${path}/${id}` }));
         },
         where(field, operator, value) {
-          assert.equal(operator, '==');
+          assert.ok(operator === '==' || operator === 'array-contains', `Unsupported operator: ${operator}`);
+          queries.push({ path, field, operator, value });
           return {
             async get() {
-              return { docs: docs().filter((doc) => doc.data()[field] === value) };
+              return {
+                docs: docs().filter((doc) => {
+                  const fieldValue = doc.data()[field];
+                  return operator === 'array-contains'
+                    ? Array.isArray(fieldValue) && fieldValue.includes(value)
+                    : fieldValue === value;
+                }),
+              };
             },
           };
         },
@@ -213,6 +224,12 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         getWaitlistProfile: ['user'],
         upsertWaitlistProfile: ['user', { customerName: 'Taro', visitType: 'new', freeTextMenu: 'Cut' }],
         deleteWaitlistProfile: ['user'],
+        saveFlexWaitlist: ['user', ['weekday_morning']],
+        getFlexWaitlist: ['user'],
+        extendFlexWaitlist: ['user'],
+        deleteFlexWaitlist: ['user'],
+        listActiveFlexWaitlistsByBand: ['weekday_morning'],
+        markFlexWaitlistNotified: ['user', '2026-01-02'],
         submitApplication: [{
           applicationId: 'app', slotId: 'slot', userId: 'user',
           customerName: 'Taro', visitType: 'new', freeTextMenu: 'Cut',
@@ -1040,6 +1057,182 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       // listTenantIds returns unique sorted tenant IDs
       assert.deepEqual(await isolated.listTenantIds(), ['salon-a', 'salon-z']);
+    });
+
+    await t.test('manages tenant-isolated flexWaitlists with 60-day TTL, expiry filtering, and single-field band query', async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      let clock = new Date('2026-04-01T00:00:00Z');
+      const freshFirestore = mockFirestore();
+      const isolated = storage === 'in-memory'
+        ? createInMemoryFirestoreAdapter(() => clock)
+        : createFirestoreAdapter(freshFirestore, () => clock);
+
+      // Missing record returns null
+      assert.equal(await isolated.getFlexWaitlist('salon-a', 'u-1'), null);
+      assert.equal(await isolated.extendFlexWaitlist('salon-a', 'u-1'), null);
+      assert.equal(await isolated.markFlexWaitlistNotified('salon-a', 'u-1', '2026-04-01'), null);
+      assert.equal(await isolated.deleteFlexWaitlist('salon-a', 'u-1'), false);
+
+      // Initial save deduplicates and normalizes band order, sets 60-day TTL, omits lastNotifiedJstDate
+      const created = await isolated.saveFlexWaitlist('salon-a', 'u-1', [
+        'holiday_evening',
+        'weekday_morning',
+        'holiday_evening',
+      ]);
+      const expectedExpires1 = new Date(clock.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
+      assert.deepEqual(created, {
+        userId: 'u-1',
+        tenantId: 'salon-a',
+        bands: ['weekday_morning', 'holiday_evening'],
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+        expiresAt: expectedExpires1,
+      });
+      assert.equal(Object.hasOwn(created, 'lastNotifiedJstDate'), false);
+      assert.equal(Object.hasOwn(created, 'customerName'), false);
+      assert.equal(Object.hasOwn(created, 'menuId'), false);
+      assert.deepEqual(await isolated.getFlexWaitlist('salon-a', 'u-1'), created);
+      assert.equal(await isolated.getFlexWaitlist('salon-b', 'u-1'), null);
+
+      // Verify raw Firestore record stores expiresAt as a Date (serialized as native Timestamp for Firestore TTL)
+      if (storage === 'Firestore SDK mock') {
+        assert.ok(freshFirestore.paths.has('tenants/salon-a/flexWaitlists/u-1'));
+        const raw = freshFirestore.records().get('tenants/salon-a/flexWaitlists/u-1');
+        assert.ok(raw.expiresAt instanceof Date);
+        assert.equal(raw.expiresAt.getTime(), expectedExpires1.getTime());
+      }
+
+      // Mark notified preserves bands, createdAt, and expiresAt (does NOT extend TTL)
+      clock = new Date('2026-04-02T03:00:00Z'); // JST 2026-04-02 12:00
+      const notified = await isolated.markFlexWaitlistNotified('salon-a', 'u-1', '2026-04-02');
+      assert.deepEqual(notified, {
+        userId: 'u-1',
+        tenantId: 'salon-a',
+        bands: ['weekday_morning', 'holiday_evening'],
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-02T03:00:00.000Z',
+        expiresAt: expectedExpires1,
+        lastNotifiedJstDate: '2026-04-02',
+      });
+      assert.deepEqual(await isolated.getFlexWaitlist('salon-a', 'u-1'), notified);
+
+      // Updating bands preserves createdAt and lastNotifiedJstDate, refreshes updatedAt and expiresAt
+      clock = new Date('2026-04-10T01:00:00Z');
+      const expectedExpires2 = new Date(clock.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
+      const updated = await isolated.saveFlexWaitlist('salon-a', 'u-1', [
+        'weekday_afternoon',
+        'holiday_morning',
+      ]);
+      assert.deepEqual(updated, {
+        userId: 'u-1',
+        tenantId: 'salon-a',
+        bands: ['weekday_afternoon', 'holiday_morning'],
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-10T01:00:00.000Z',
+        expiresAt: expectedExpires2,
+        lastNotifiedJstDate: '2026-04-02',
+      });
+
+      // Extending refreshes expiresAt by 60 days from now and updates updatedAt while keeping bands/createdAt/lastNotifiedJstDate
+      const extendAt = new Date('2026-05-01T05:00:00Z');
+      const expectedExpires3 = new Date(extendAt.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
+      const extended = await isolated.extendFlexWaitlist('salon-a', 'u-1', extendAt);
+      assert.deepEqual(extended, {
+        userId: 'u-1',
+        tenantId: 'salon-a',
+        bands: ['weekday_afternoon', 'holiday_morning'],
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-05-01T05:00:00.000Z',
+        expiresAt: expectedExpires3,
+        lastNotifiedJstDate: '2026-04-02',
+      });
+
+      // Exact expiry boundary (expiresAt <= now) is treated as expired across get/extend/markNotified
+      assert.deepEqual(
+        await isolated.getFlexWaitlist('salon-a', 'u-1', new Date(expectedExpires3.getTime() - 1)),
+        extended,
+      );
+      assert.equal(await isolated.getFlexWaitlist('salon-a', 'u-1', expectedExpires3), null);
+      assert.equal(await isolated.extendFlexWaitlist('salon-a', 'u-1', expectedExpires3), null);
+      assert.equal(
+        await isolated.markFlexWaitlistNotified('salon-a', 'u-1', '2026-06-30', expectedExpires3),
+        null,
+      );
+
+      // Re-saving after expiry starts a fresh record (new createdAt, clears stale lastNotifiedJstDate)
+      const reRegisterAt = new Date(expectedExpires3.getTime() + 1_000);
+      const reRegistered = await isolated.saveFlexWaitlist(
+        'salon-a',
+        'u-1',
+        ['weekday_morning'],
+        reRegisterAt,
+      );
+      assert.deepEqual(reRegistered, {
+        userId: 'u-1',
+        tenantId: 'salon-a',
+        bands: ['weekday_morning'],
+        createdAt: reRegisterAt.toISOString(),
+        updatedAt: reRegisterAt.toISOString(),
+        expiresAt: new Date(reRegisterAt.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS),
+      });
+      assert.equal(Object.hasOwn(reRegistered, 'lastNotifiedJstDate'), false);
+
+      // listActiveFlexWaitlistsByBand: single array-contains query, expiry filtering, tenant isolation, deterministic sort
+      const baseTime = new Date('2026-06-01T00:00:00Z');
+      // u-expired: created early, expires at baseTime + 60d
+      await isolated.saveFlexWaitlist('salon-a', 'u-expired', ['weekday_evening'], baseTime);
+      // u-late: created at baseTime + 20d
+      await isolated.saveFlexWaitlist(
+        'salon-a',
+        'u-late',
+        ['weekday_evening', 'holiday_evening'],
+        new Date(baseTime.getTime() + 20 * DAY_MS),
+      );
+      // u-early-b and u-early-a: created at same timestamp (baseTime + 10d) -> tie-break by userId asc
+      const tieTime = new Date(baseTime.getTime() + 10 * DAY_MS);
+      await isolated.saveFlexWaitlist('salon-a', 'u-early-b', ['weekday_evening'], tieTime);
+      await isolated.saveFlexWaitlist('salon-a', 'u-early-a', ['weekday_evening'], tieTime);
+      // u-other-band: different band in same tenant
+      await isolated.saveFlexWaitlist('salon-a', 'u-other-band', ['holiday_morning'], tieTime);
+      // u-other-tenant: same band in different tenant
+      await isolated.saveFlexWaitlist('salon-b', 'u-other-tenant', ['weekday_evening'], tieTime);
+
+      // Query at baseTime + 60d (u-expired is now expired: expiresAt === queryNow, others are active)
+      const queryNow = new Date(baseTime.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
+      if (storage === 'Firestore SDK mock') {
+        freshFirestore.queries.length = 0;
+      }
+      const matched = await isolated.listActiveFlexWaitlistsByBand('salon-a', 'weekday_evening', queryNow);
+      assert.deepEqual(matched.map((r) => r.userId), ['u-early-a', 'u-early-b', 'u-late']);
+      if (storage === 'Firestore SDK mock') {
+        assert.deepEqual(freshFirestore.queries, [
+          {
+            path: 'tenants/salon-a/flexWaitlists',
+            field: 'bands',
+            operator: 'array-contains',
+            value: 'weekday_evening',
+          },
+        ]);
+      }
+
+      // Tenant B sees only its own record
+      const tenantBMatched = await isolated.listActiveFlexWaitlistsByBand('salon-b', 'weekday_evening', queryNow);
+      assert.deepEqual(tenantBMatched.map((r) => r.userId), ['u-other-tenant']);
+
+      // deleteFlexWaitlist is tenant-isolated and idempotent
+      assert.equal(await isolated.deleteFlexWaitlist('salon-b', 'u-early-a'), false);
+      assert.equal(await isolated.deleteFlexWaitlist('salon-a', 'u-early-a'), true);
+      assert.equal(await isolated.deleteFlexWaitlist('salon-a', 'u-early-a'), false);
+      assert.equal(await isolated.getFlexWaitlist('salon-a', 'u-early-a', queryNow), null);
+
+      // Validation errors reject cleanly without mutating storage
+      for (const badBands of [[], ['unknown_band'], ['weekday_morning', 'bad'], 'weekday_morning', null, undefined]) {
+        await assert.rejects(isolated.saveFlexWaitlist('salon-a', 'u-bad', badBands), TypeError);
+      }
+      await assert.rejects(isolated.saveFlexWaitlist('salon-a', 'bad/user', ['weekday_morning']), /Invalid document ID/);
+      await assert.rejects(isolated.listActiveFlexWaitlistsByBand('salon-a', 'invalid_band'), TypeError);
+      await assert.rejects(isolated.markFlexWaitlistNotified('salon-a', 'u-late', '2026-02-30', queryNow), TypeError);
+      await assert.rejects(isolated.getFlexWaitlist('salon-a', 'u-late', new Date('invalid')), TypeError);
     });
   });
 }
