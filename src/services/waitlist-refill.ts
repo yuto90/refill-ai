@@ -640,15 +640,17 @@ export function createWaitlistRefill({
       }
     };
 
-    const existing = await store.getRefillDispatch(tenantId, dispatchId);
-    if (existing?.dispatchedAt && existing.superseded === true) {
+    let existing = await store.getRefillDispatch(tenantId, dispatchId);
+    if (existing?.superseded === true) {
       // Reconcile any unsettled post-push outcomes recorded before an outage on a superseded dispatch.
-      // NEVER invoke LINE push on a superseded dispatch.
+      // Closed superseded dispatches never re-push; open superseded dispatches may continue only to
+      // settle remaining pushAttempted=true recipients via their existing X-Line-Retry-Key.
       if (existing.notifiedUserIds.length > 0) {
         await convergeNotifiedFlexClaims(existing, { throwOnError: true });
       }
       const notifiedSet = new Set(existing.notifiedUserIds);
       const fallbackJstDate = jstDateString(now());
+      let reconciledAny = false;
       for (const recipient of existing.recipients) {
         if (notifiedSet.has(recipient.userId)) continue;
         const source = recipient.source ?? existing.source ?? 'date';
@@ -657,21 +659,27 @@ export function createWaitlistRefill({
         const lineRetryKey = recipient.retryKey ?? retryKey(dispatchId, recipient.userId, claimJstDate);
         if (recipient.permanentFailed === true) {
           if (recipient.preserveClaimOnPermanentFailure === true) continue;
-          await store.reconcileSupersededPermanentFailure(tenantId, {
+          const changed = await store.reconcileSupersededPermanentFailure(tenantId, {
             dispatchId,
             userId: recipient.userId,
             flexDaily: { jstDate: claimJstDate, retryKey: lineRetryKey },
           });
+          if (changed) reconciledAny = true;
         } else if (recipient.pushAttempted === true) {
-          await store.reconcileSupersededSentFlexRecipient(tenantId, {
+          const changed = await store.reconcileSupersededSentFlexRecipient(tenantId, {
             dispatchId,
             userId: recipient.userId,
             flexDaily: { jstDate: claimJstDate, retryKey: lineRetryKey },
             now: now(),
           });
+          if (changed) reconciledAny = true;
         }
       }
-      if (!existing.escalationPending) return;
+      if (existing.dispatchedAt && !existing.escalationPending) return;
+      if (reconciledAny) {
+        existing = await store.getRefillDispatch(tenantId, dispatchId);
+        if (existing?.dispatchedAt && !existing.escalationPending) return;
+      }
     }
     if (existing?.dispatchedAt && !existing.escalationPending) return;
     if (existing?.dispatchedAt && existing.escalationPending) {
@@ -735,7 +743,7 @@ export function createWaitlistRefill({
     let selectedSource: RefillNotificationSource | undefined;
     let selectedBand: FlexWaitlistBand | undefined;
     const needsCandidateSelection = !existing
-      || (!existing.dispatchedAt && existing.recipients.length === 0);
+      || (!existing.dispatchedAt && existing.superseded !== true && existing.recipients.length === 0);
     if (needsCandidateSelection) {
       const { excluded } = await collectExcludedUsersForSlot(store, tenantId, slotId, dispatchId, slot);
       const selected = await selectRefillCandidates(store, {
@@ -926,15 +934,16 @@ export function createWaitlistRefill({
           hasRetryableFailure = true;
           return;
         }
-        // If dispatch was superseded while push was in-flight, Cloud Tasks redelivery will not re-push:
-        // retry settlement immediately (pushAttemptLeaseId-fenced), with fallback convergence on outage.
+        // If dispatch was superseded while push was in-flight (or lookup fails and cannot rule out supersede),
+        // retry recordRefillPushSucceeded directly without blocking on getRefillDispatch, with fallback convergence.
         let latest: RefillDispatch | undefined;
+        let lookupFailed = false;
         try {
           latest = await store.getRefillDispatch(tenantId, dispatchId);
         } catch {
-          // Lookup failed: keep entry in unsettledPushSuccesses so end-of-loop reconciliation retries or returns 503.
+          lookupFailed = true;
         }
-        if (latest?.superseded === true) {
+        if (lookupFailed || latest?.superseded === true) {
           const outcome = await settleSupersededPushSuccess({ userId, flexDaily });
           if (outcome === 'settled') return;
           if (outcome === 'unsettled') {
@@ -1130,6 +1139,7 @@ export function createWaitlistRefill({
           hasRetryableFailure = true;
           break;
         }
+        if (claim === 'superseded') break;
         if (claim === 'already_claimed') continue;
 
         claimedCount++;
@@ -1280,6 +1290,7 @@ export function createWaitlistRefill({
           hasRetryableFailure = true;
           break;
         }
+        if (gate.status === 'superseded_unattempted') break;
         if (gate.status === 'slot_unavailable' || gate.status === 'has_active_application') {
           interruptedReason = gate.status;
           break;
@@ -1381,7 +1392,14 @@ export function createWaitlistRefill({
       if (!converged) hasRetryableFailure = true;
 
       const processed = new Set([...dispatch.notifiedUserIds, ...dispatch.failedUserIds]);
-      const pendingRecipients = dispatch.recipients.filter(({ userId }) => !processed.has(userId));
+      const pendingRecipients = dispatch.recipients.filter((recipient) => {
+        if (processed.has(recipient.userId)) return false;
+        // Superseded dispatches must never push unattempted recipients.
+        if (dispatch.superseded === true && recipient.pushAttempted !== true && recipient.permanentFailed !== true) {
+          return false;
+        }
+        return true;
+      });
       if (pendingRecipients.length === 0) {
         const liveCheck = await checkSlotOpenWithoutActiveApplications(store, tenantId, slotId, now());
         if (liveCheck.ok) {
@@ -1560,6 +1578,7 @@ export function createWaitlistRefill({
             hasRetryableFailure = true;
             break;
           }
+          if (gate.status === 'superseded_unattempted') break;
           if (gate.status === 'slot_unavailable' || gate.status === 'has_active_application') {
             interruptedReason = gate.status;
             break;
@@ -1662,6 +1681,7 @@ export function createWaitlistRefill({
             hasRetryableFailure = true;
             break;
           }
+          if (gate.status === 'superseded_unattempted') break;
           if (gate.status === 'slot_unavailable' || gate.status === 'has_active_application') {
             interruptedReason = gate.status;
             break;
@@ -1761,7 +1781,15 @@ export function createWaitlistRefill({
           await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
           return 'retry';
         }
-      } else if (latestAfterFailure?.dispatchedAt && !latestAfterFailure.escalationPending) {
+      } else if (
+        latestAfterFailure
+        && (
+          (latestAfterFailure.dispatchedAt && !latestAfterFailure.escalationPending)
+          || (latestAfterFailure.superseded === true
+            && dispatch.leaseId !== undefined
+            && latestAfterFailure.leaseId !== dispatch.leaseId)
+        )
+      ) {
         return;
       }
       await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
@@ -1769,8 +1797,11 @@ export function createWaitlistRefill({
     }
 
     let shouldScheduleEscalation = false;
-    if (enqueueEscalation && didDispatchOpenSlot && totalEffectiveRecipients > 0) {
-      shouldScheduleEscalation = await store.hasAnyActiveFlexWaitlist(tenantId, now());
+    if (enqueueEscalation && didDispatchOpenSlot && totalEffectiveRecipients > 0 && dispatch.superseded !== true) {
+      const latestBeforeComplete = await store.getRefillDispatch(tenantId, dispatchId);
+      if (latestBeforeComplete?.superseded !== true) {
+        shouldScheduleEscalation = await store.hasAnyActiveFlexWaitlist(tenantId, now());
+      }
     }
 
     if (shouldScheduleEscalation) {

@@ -308,6 +308,7 @@ export type BeginRefillPushAttemptResult =
   | { status: 'already_sent' }
   | { status: 'claim_lost' }
   | { status: 'recipient_invalid' }
+  | { status: 'superseded_unattempted' }
   | { status: 'date_rolled_over'; currentJstDate: string };
 
 export type RolloverFlexDailyNotificationResult =
@@ -319,7 +320,8 @@ export type ClaimFlexDailyNotificationResult =
   | 'claimed'
   | 'owned_pending'
   | 'owned_sent'
-  | 'already_claimed';
+  | 'already_claimed'
+  | 'superseded';
 
 export type CustomerVisitType = 'new' | 'returning';
 

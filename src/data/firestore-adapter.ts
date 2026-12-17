@@ -499,11 +499,26 @@ class TenantAdapter implements AdminRepository {
     return out;
   }
 
+  private hasUnsettledPushAttempted(
+    recipients: RefillRecipient[],
+    notifiedUserIds: string[],
+    failedUserIds: string[],
+  ): boolean {
+    const notified = new Set(notifiedUserIds);
+    const failed = new Set(failedUserIds);
+    return recipients.some(
+      (r) => r.pushAttempted === true
+        && !notified.has(r.userId)
+        && !failed.has(r.userId)
+        && r.permanentFailed !== true,
+    );
+  }
+
   private buildSupersededDispatchPatch(
     dispatch: RefillDispatch,
     now: Date,
     markSuperseded = false,
-  ): Partial<RefillDispatch> {
+  ): { patch: Partial<RefillDispatch>; deleteFields: string[] } {
     const processed = new Set([...dispatch.notifiedUserIds, ...dispatch.failedUserIds]);
     const nextFailed = new Set(dispatch.failedUserIds);
     for (const r of dispatch.recipients) {
@@ -511,16 +526,33 @@ class TenantAdapter implements AdminRepository {
         nextFailed.add(r.userId);
       }
     }
+    const keptRecipients = dispatch.recipients.filter(
+      (r) => processed.has(r.userId)
+        || r.pushAttempted === true
+        || r.permanentFailed === true,
+    );
+    const nextFailedList = [...nextFailed];
+    const hasUnsettled = markSuperseded
+      && this.hasUnsettledPushAttempted(keptRecipients, dispatch.notifiedUserIds, nextFailedList);
+    if (hasUnsettled) {
+      return {
+        patch: {
+          recipients: keptRecipients,
+          ...(nextFailed.size !== dispatch.failedUserIds.length && { failedUserIds: nextFailedList }),
+          superseded: true,
+        },
+        deleteFields: [],
+      };
+    }
     return {
-      recipients: dispatch.recipients.filter(
-        (r) => processed.has(r.userId)
-          || r.pushAttempted === true
-          || r.permanentFailed === true,
-      ),
-      ...(nextFailed.size !== dispatch.failedUserIds.length && { failedUserIds: [...nextFailed] }),
-      dispatchedAt: now,
-      leaseUntil: now,
-      ...(markSuperseded && { superseded: true }),
+      patch: {
+        recipients: keptRecipients,
+        ...(nextFailed.size !== dispatch.failedUserIds.length && { failedUserIds: nextFailedList }),
+        dispatchedAt: now,
+        leaseUntil: now,
+        ...(markSuperseded && { superseded: true }),
+      },
+      deleteFields: ['leaseId'],
     };
   }
 
@@ -583,11 +615,8 @@ class TenantAdapter implements AdminRepository {
         }
       }
       for (const entry of inProgress) {
-        transaction.update(
-          entry.path,
-          this.buildSupersededDispatchPatch(entry.dispatch, now, true),
-          ['leaseId'],
-        );
+        const { patch, deleteFields } = this.buildSupersededDispatchPatch(entry.dispatch, now, true);
+        transaction.update(entry.path, patch, deleteFields);
       }
       return inProgress.length;
     });
@@ -680,11 +709,8 @@ class TenantAdapter implements AdminRepository {
           }
         }
         for (const entry of priorToSupersede) {
-          transaction.update(
-            entry.path,
-            this.buildSupersededDispatchPatch(entry.dispatch, now, true),
-            ['leaseId'],
-          );
+          const { patch, deleteFields } = this.buildSupersededDispatchPatch(entry.dispatch, now, true);
+          transaction.update(entry.path, patch, deleteFields);
         }
         transaction.update(slotPath, { refillBatchSequence: nextBatchSequence });
       }
@@ -692,6 +718,7 @@ class TenantAdapter implements AdminRepository {
       if (
         current
         && options.replaceEmptyRecipients
+        && current.superseded !== true
         && current.recipients.length === 0
         && current.notifiedUserIds.length === 0
         && current.failedUserIds.length === 0
@@ -780,6 +807,11 @@ class TenantAdapter implements AdminRepository {
           dispatch
           && this.isSupersededLastPushAttempt(dispatch, update.userId, update.leaseId),
         );
+      const allowSupersededAlreadyComplete = 'complete' in update
+        && Boolean(dispatch && dispatch.superseded === true && dispatch.dispatchedAt && !dispatch.escalationPending);
+      if (allowSupersededAlreadyComplete) {
+        return;
+      }
       if (
         !dispatch
         || (!this.isDispatchLeaseValid(dispatch, leaseUntil, now, update.leaseId, true)
@@ -801,6 +833,9 @@ class TenantAdapter implements AdminRepository {
         throw new Error('Refill dispatch lease expired');
       }
       if ('addRecipient' in update) {
+        if (dispatch.superseded === true) {
+          throw new Error('Refill dispatch lease expired');
+        }
         if (!dispatch.recipients.some((r) => r.userId === update.addRecipient.userId)) {
           transaction.update(path, { recipients: [...dispatch.recipients, update.addRecipient] });
         }
@@ -832,11 +867,12 @@ class TenantAdapter implements AdminRepository {
         return;
       }
       if ('trimRecipientsToProcessed' in update) {
-        transaction.update(path, this.buildSupersededDispatchPatch(dispatch, now), ['leaseId']);
+        const { patch, deleteFields } = this.buildSupersededDispatchPatch(dispatch, now);
+        transaction.update(path, patch, deleteFields);
         return;
       }
       if ('complete' in update) {
-        if (update.escalation) {
+        if (update.escalation && dispatch.superseded !== true) {
           transaction.update(path, {
             dispatchedAt: now,
             escalationPending: true,
@@ -887,6 +923,9 @@ class TenantAdapter implements AdminRepository {
       const now = this.now();
       if (!dispatch || !this.isDispatchLeaseValid(dispatch, input.leaseUntil, now, input.leaseId)) {
         throw new Error('Refill dispatch lease expired');
+      }
+      if (dispatch.superseded === true) {
+        return 'superseded';
       }
       const upsertRecipientDate = () => {
         const existingIdx = dispatch.recipients.findIndex((r) => r.userId === recipientWithDate.userId);
@@ -1029,6 +1068,9 @@ class TenantAdapter implements AdminRepository {
       }
       if (dispatch.notifiedUserIds.includes(input.userId)) {
         return { status: 'already_sent' };
+      }
+      if (dispatch.superseded === true && recipient?.pushAttempted !== true) {
+        return { status: 'superseded_unattempted' };
       }
       const slot = readSlot(rawSlot);
       const durationMinutes = effectiveSlotDuration(slot);
@@ -1193,7 +1235,21 @@ class TenantAdapter implements AdminRepository {
       }
       if (dispatch.notifiedUserIds.includes(input.userId)) return;
       const idx = dispatch.recipients.findIndex((r) => r.userId === input.userId);
-      if (
+      const isSuperseded = dispatch.superseded === true;
+      if (isSuperseded) {
+        // Dispatch is superseded and this in-flight initial attempt got explicit 429 (guaranteed not delivered):
+        // atomically remove recipient, release owned_pending daily claim, and close dispatch if no unsettled attempts remain.
+        const updatedRecipients = dispatch.recipients.filter((r) => r.userId !== input.userId);
+        const shouldClose = !dispatch.dispatchedAt
+          && !this.hasUnsettledPushAttempted(updatedRecipients, dispatch.notifiedUserIds, dispatch.failedUserIds);
+        const dispatchPatch: Partial<RefillDispatch> = {
+          ...(idx !== -1 && { recipients: updatedRecipients }),
+          ...(shouldClose && { dispatchedAt: currentNow, leaseUntil: currentNow }),
+        };
+        if (Object.keys(dispatchPatch).length > 0) {
+          transaction.update(dispatchPath, dispatchPatch, shouldClose ? ['leaseId'] : []);
+        }
+      } else if (
         idx !== -1
         && (dispatch.recipients[idx].pushAttempted === true || dispatch.recipients[idx].pushAttemptLeaseId !== undefined)
       ) {
@@ -1212,9 +1268,7 @@ class TenantAdapter implements AdminRepository {
           && daily.dispatchId === input.dispatchId
           && daily.retryKey === input.flexDaily.retryKey
         ) {
-          if (supersededLast) {
-            // Dispatch is already superseded (no future worker will retry it) and this in-flight
-            // initial attempt got explicit 429: atomically release the owned_pending daily claim.
+          if (isSuperseded) {
             transaction.delete(dailyPath);
           } else if (daily.pushAttempted === true) {
             transaction.update(dailyPath, {}, ['pushAttempted']);
@@ -1360,19 +1414,31 @@ class TenantAdapter implements AdminRepository {
         throw new Error('Refill dispatch lease expired');
       }
       const dispatchPatch: Partial<RefillDispatch> = {};
-      if (!dispatch.notifiedUserIds.includes(input.userId)) {
-        dispatchPatch.notifiedUserIds = [...dispatch.notifiedUserIds, input.userId];
+      const nextNotified = dispatch.notifiedUserIds.includes(input.userId)
+        ? dispatch.notifiedUserIds
+        : [...dispatch.notifiedUserIds, input.userId];
+      if (nextNotified !== dispatch.notifiedUserIds) {
+        dispatchPatch.notifiedUserIds = nextNotified;
       }
+      let nextRecipients = dispatch.recipients;
       if (input.flexDaily) {
         const target = dispatch.recipients.find((r) => r.userId === input.userId);
         if (target && target.claimedJstDate !== input.flexDaily.jstDate) {
-          dispatchPatch.recipients = dispatch.recipients.map((r) =>
+          nextRecipients = dispatch.recipients.map((r) =>
             r.userId === input.userId ? { ...r, claimedJstDate: input.flexDaily!.jstDate } : r,
           );
+          dispatchPatch.recipients = nextRecipients;
         }
       }
+      const shouldCloseSuperseded = dispatch.superseded === true
+        && !dispatch.dispatchedAt
+        && !this.hasUnsettledPushAttempted(nextRecipients, nextNotified, dispatch.failedUserIds);
+      if (shouldCloseSuperseded) {
+        dispatchPatch.dispatchedAt = currentNow;
+        dispatchPatch.leaseUntil = currentNow;
+      }
       if (Object.keys(dispatchPatch).length > 0) {
-        transaction.update(dispatchPath, dispatchPatch);
+        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId'] : []);
       }
       if (dailyPath && flexPath && input.flexDaily) {
         const daily = readFlexDailyNotification(rawDaily);
@@ -1431,17 +1497,21 @@ class TenantAdapter implements AdminRepository {
       }
       if (supersededLast && dispatch.notifiedUserIds.includes(input.userId)) return;
       const dispatchPatch: Partial<RefillDispatch> = {};
-      if (!dispatch.failedUserIds.includes(input.userId)) {
-        dispatchPatch.failedUserIds = [...dispatch.failedUserIds, input.userId];
+      const nextFailed = dispatch.failedUserIds.includes(input.userId)
+        ? dispatch.failedUserIds
+        : [...dispatch.failedUserIds, input.userId];
+      if (nextFailed !== dispatch.failedUserIds) {
+        dispatchPatch.failedUserIds = nextFailed;
       }
       const idx = dispatch.recipients.findIndex((r) => r.userId === input.userId);
       const preserveClaim = input.flexDaily === undefined;
+      let nextRecipients = dispatch.recipients;
       if (
         idx !== -1
         && (dispatch.recipients[idx].permanentFailed !== true
           || (preserveClaim && dispatch.recipients[idx].preserveClaimOnPermanentFailure !== true))
       ) {
-        dispatchPatch.recipients = dispatch.recipients.map((r) =>
+        nextRecipients = dispatch.recipients.map((r) =>
           r.userId === input.userId
             ? {
                 ...r,
@@ -1450,9 +1520,17 @@ class TenantAdapter implements AdminRepository {
               }
             : r,
         );
+        dispatchPatch.recipients = nextRecipients;
+      }
+      const shouldCloseSuperseded = dispatch.superseded === true
+        && !dispatch.dispatchedAt
+        && !this.hasUnsettledPushAttempted(nextRecipients, dispatch.notifiedUserIds, nextFailed);
+      if (shouldCloseSuperseded) {
+        dispatchPatch.dispatchedAt = currentNow;
+        dispatchPatch.leaseUntil = currentNow;
       }
       if (Object.keys(dispatchPatch).length > 0) {
-        transaction.update(dispatchPath, dispatchPatch);
+        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId'] : []);
       }
       if (dailyPath && input.flexDaily) {
         const daily = readFlexDailyNotification(rawDaily);
@@ -1515,10 +1593,17 @@ class TenantAdapter implements AdminRepository {
         transaction.delete(dailyPath);
         changed = true;
       }
-      if (!dispatch.failedUserIds.includes(input.userId)) {
-        transaction.update(dispatchPath, {
-          failedUserIds: [...dispatch.failedUserIds, input.userId],
-        });
+      const nextFailed = dispatch.failedUserIds.includes(input.userId)
+        ? dispatch.failedUserIds
+        : [...dispatch.failedUserIds, input.userId];
+      const shouldCloseSuperseded = !dispatch.dispatchedAt
+        && !this.hasUnsettledPushAttempted(dispatch.recipients, dispatch.notifiedUserIds, nextFailed);
+      const dispatchPatch: Partial<RefillDispatch> = {
+        ...(nextFailed !== dispatch.failedUserIds && { failedUserIds: nextFailed }),
+        ...(shouldCloseSuperseded && { dispatchedAt: this.now(), leaseUntil: this.now() }),
+      };
+      if (Object.keys(dispatchPatch).length > 0) {
+        transaction.update(dispatchPath, dispatchPatch, shouldCloseSuperseded ? ['leaseId'] : []);
         changed = true;
       }
       return changed;
@@ -1567,9 +1652,17 @@ class TenantAdapter implements AdminRepository {
       ) {
         return false;
       }
-      transaction.update(dispatchPath, {
-        notifiedUserIds: [...dispatch.notifiedUserIds, input.userId],
-      });
+      const nextNotified = [...dispatch.notifiedUserIds, input.userId];
+      const shouldCloseSuperseded = !dispatch.dispatchedAt
+        && !this.hasUnsettledPushAttempted(dispatch.recipients, nextNotified, dispatch.failedUserIds);
+      transaction.update(
+        dispatchPath,
+        {
+          notifiedUserIds: nextNotified,
+          ...(shouldCloseSuperseded && { dispatchedAt: currentNow, leaseUntil: currentNow }),
+        },
+        shouldCloseSuperseded ? ['leaseId'] : [],
+      );
       const flex = readFlexWaitlist(rawFlex, tenantId, input.userId);
       if (
         flex
