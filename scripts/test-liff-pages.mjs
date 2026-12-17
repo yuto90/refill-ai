@@ -2443,9 +2443,10 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
   const afterPut2SubmitBtn = collectNodes(seqRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === 'この内容で待つ');
   assert.equal(afterPut2SubmitBtn.disabled, false);
 
-  // 2) Delayed PUT response arriving AFTER DELETE succeeds must NOT resurrect deleted flexWaitlist
+  // 2) Delayed PUT response arriving AFTER DELETE succeeds must NOT resurrect deleted flexWaitlist or cause profile/banner/re-fetch side effects
   let resolveDelayedPut = null;
   let serverDeleted = false;
+  let delRaceMeCalls = 0;
   const delRaceRoot = createFakeNode('div');
   await mountCustomerView({
     root: delRaceRoot,
@@ -2456,6 +2457,7 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
           return { tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] };
         }
         if (path === '/me') {
+          delRaceMeCalls += 1;
           return {
             userId: 'U_DELRACE_1',
             isStaff: false,
@@ -2503,9 +2505,11 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(collectNodes(delRaceRoot).some((n) => n.dataset?.flexWaitlistCard === 'true'), false);
 
-  // Now the delayed PUT #1 finally resolves with activeFlex -> MUST be discarded!
+  // Now the delayed PUT #1 finally resolves with activeFlex + echoed stale profile -> MUST be discarded with ZERO side effects!
+  const meCallsBeforeDelayedPut = delRaceMeCalls;
   resolveDelayedPut({
     flexWaitlist: activeFlex,
+    profile: { customerName: '古い名前', visitType: 'new', menuId: 'cut', menuName: 'カット' },
     openSlots: [{
       slotId: 'slot-ghost',
       startAt: '2026-12-19T01:00:00.000Z',
@@ -2515,15 +2519,34 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
     }],
   });
   await new Promise((r) => setTimeout(r, 10));
+  const afterDelayedPutNodes = collectNodes(delRaceRoot);
   assert.equal(
-    collectNodes(delRaceRoot).some((n) => n.dataset?.flexWaitlistCard === 'true'),
+    afterDelayedPutNodes.some((n) => n.dataset?.flexWaitlistCard === 'true'),
     false,
     'Delayed PUT arriving after DELETE must not resurrect deleted flex waitlist card',
   );
   assert.equal(
-    collectNodes(delRaceRoot).some((n) => n.dataset?.openSlotId === 'slot-ghost'),
+    afterDelayedPutNodes.some((n) => n.dataset?.openSlotId === 'slot-ghost'),
     false,
     'Delayed PUT arriving after DELETE must not resurrect flex openSlots',
+  );
+  assert.equal(
+    delRaceMeCalls,
+    meCallsBeforeDelayedPut,
+    'Delayed PUT arriving after DELETE must not trigger an extra GET /me refresh',
+  );
+  assert.ok(
+    afterDelayedPutNodes.some((n) => n.classList?.contains('banner-success') && n.textContent === 'ゆる登録を解除しました。'),
+    'Success banner must remain the DELETE confirmation and not be overwritten by delayed PUT',
+  );
+  assert.equal(
+    afterDelayedPutNodes.some((n) => n.textContent === '古い名前'),
+    false,
+    'Delayed PUT must not overwrite profile display',
+  );
+  assert.ok(
+    afterDelayedPutNodes.some((n) => n.textContent === '山田花子'),
+    'Existing profile display must remain intact',
   );
 
   // 3) Profile save initiated on register tab completes AFTER user switched to manage tab -> manage tab re-renders new menu openSlots
@@ -2625,4 +2648,263 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
     afterCrossTabProfNodes.some((n) => n.dataset?.openSlotId === 'slot-90m-fresh'),
     'New 90m open slot must render on manage tab once cross-tab profile save finishes',
   );
+
+  // 4) Bands-only PUT /flex-waitlist echoing old profile must NOT invalidate a concurrent PUT /profile
+  let resolveBandsOnlyPut = null;
+  let resolveConcurrentProfilePut = null;
+  let concurrentProfileMenuId = 'cut30';
+  const concurrentRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: concurrentRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return {
+            tenantId: 'demo-salon',
+            hasMenus: true,
+            menus: [
+              { id: 'cut30', name: '前髪カット', durationMinutes: 30 },
+              { id: 'perm90', name: 'パーマ', durationMinutes: 90 },
+            ],
+          };
+        }
+        if (path === '/me') {
+          return {
+            userId: 'U_CONC_1',
+            isStaff: false,
+            profile: {
+              customerName: '山田花子',
+              visitType: 'returning',
+              menuId: concurrentProfileMenuId,
+              menuName: concurrentProfileMenuId === 'perm90' ? 'パーマ' : '前髪カット',
+            },
+            waitlists: [],
+            flexWaitlist: activeFlex,
+            flexOpenSlots: concurrentProfileMenuId === 'perm90' ? [slot90m] : [slot30m],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      put(path, body) {
+        if (path === '/flex-waitlist') {
+          return new Promise((resolve) => {
+            resolveBandsOnlyPut = () => resolve({
+              flexWaitlist: activeFlex,
+              profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut30', menuName: '前髪カット' },
+              openSlots: [slot30m],
+            });
+          });
+        }
+        if (path === '/profile') {
+          return new Promise((resolve) => {
+            resolveConcurrentProfilePut = () => {
+              concurrentProfileMenuId = body.menuId;
+              resolve({
+                profile: {
+                  ...body,
+                  menuName: body.menuId === 'perm90' ? 'パーマ' : '前髪カット',
+                },
+              });
+            };
+          });
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Start bands-only PUT /flex-waitlist
+  collectNodes(concurrentRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  assert.ok(resolveBandsOnlyPut);
+
+  // Switch to manage tab and start concurrent PUT /profile (cut30 -> perm90)
+  collectNodes(concurrentRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  collectNodes(concurrentRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '変更')._listeners.get('click')({});
+  collectNodes(concurrentRoot).find((n) => n.dataset?.menuId === 'perm90')._listeners.get('click')({});
+  collectNodes(concurrentRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  assert.ok(resolveConcurrentProfilePut);
+
+  // Bands-only PUT /flex-waitlist resolves FIRST (echoing old cut30 profile), THEN PUT /profile resolves with perm90
+  resolveBandsOnlyPut();
+  await new Promise((r) => setTimeout(r, 10));
+  resolveConcurrentProfilePut();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const afterConcurrentNodes = collectNodes(concurrentRoot);
+  assert.ok(
+    afterConcurrentNodes.some((n) => n.textContent === 'パーマ'),
+    'Concurrent PUT /profile result must NOT be invalidated by bands-only PUT /flex-waitlist',
+  );
+  assert.ok(
+    afterConcurrentNodes.some((n) => n.dataset?.openSlotId === 'slot-90m-fresh'),
+    'Open slots must reflect the newly saved perm90 profile',
+  );
+
+  // 5) Soft /me refresh while editing profile in manage tab preserves form DOM & unsaved inputs while updating flex openSlots
+  let editPreserveMeCalls = 0;
+  let resolveEditPreserveMe = null;
+  const savedProfilePayloads = [];
+  const editPreserveRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: editPreserveRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      get(path) {
+        if (path === '/config') {
+          return Promise.resolve({
+            tenantId: 'demo-salon',
+            hasMenus: true,
+            menus: [
+              { id: 'cut30', name: '前髪カット', durationMinutes: 30 },
+              { id: 'perm90', name: 'パーマ', durationMinutes: 90 },
+            ],
+          });
+        }
+        if (path === '/me') {
+          editPreserveMeCalls += 1;
+          if (editPreserveMeCalls === 1) {
+            return Promise.resolve({
+              userId: 'U_EDIT_1',
+              isStaff: false,
+              profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut30', menuName: '前髪カット' },
+              waitlists: [],
+              flexWaitlist: activeFlex,
+              flexOpenSlots: [],
+            });
+          }
+          if (editPreserveMeCalls === 2) {
+            return new Promise((resolve) => {
+              resolveEditPreserveMe = resolve;
+            });
+          }
+          return Promise.resolve({
+            userId: 'U_EDIT_1',
+            isStaff: false,
+            profile: { customerName: '編集中のお名前', visitType: 'returning', menuId: 'perm90', menuName: 'パーマ' },
+            waitlists: [],
+            flexWaitlist: activeFlex,
+            flexOpenSlots: [slot90m],
+          });
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path, body) {
+        if (path === '/profile') {
+          savedProfilePayloads.push(body);
+          return { profile: { ...body, menuName: 'パーマ' } };
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Switch to manage tab -> triggers pending GET /me #2
+  collectNodes(editPreserveRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  assert.ok(resolveEditPreserveMe);
+
+  // User opens profile edit form and types unsaved edits BEFORE GET /me #2 completes
+  collectNodes(editPreserveRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '変更')._listeners.get('click')({});
+  const originalNameInput = collectNodes(editPreserveRoot).find((n) => n.getAttribute?.('id') === 'profile-customer-name');
+  const originalPermBtn = collectNodes(editPreserveRoot).find((n) => n.dataset?.menuId === 'perm90');
+  assert.ok(originalNameInput && originalPermBtn);
+  originalNameInput.value = '編集中のお名前';
+  originalNameInput._listeners.get('input')({ target: { value: '編集中のお名前' } });
+  originalPermBtn._listeners.get('click')({});
+
+  // Pending soft /me #2 resolves with a new open slot -> must preserve edit form DOM/input AND render the new open slot
+  resolveEditPreserveMe({
+    userId: 'U_EDIT_1',
+    isStaff: false,
+    profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut30', menuName: '前髪カット' },
+    waitlists: [],
+    flexWaitlist: activeFlex,
+    flexOpenSlots: [slot90m],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const afterSoftMeNodes = collectNodes(editPreserveRoot);
+  const currentNameInput = afterSoftMeNodes.find((n) => n.getAttribute?.('id') === 'profile-customer-name');
+  const currentPermBtn = afterSoftMeNodes.find((n) => n.dataset?.menuId === 'perm90');
+  assert.equal(currentNameInput, originalNameInput, 'Profile edit input DOM node must not be destroyed by soft /me refresh');
+  assert.equal(currentNameInput.value, '編集中のお名前', 'Unsaved customerName input must survive soft /me refresh');
+  assert.equal(currentPermBtn.getAttribute('aria-pressed'), 'true', 'Unsaved menu selection must survive soft /me refresh');
+  assert.ok(
+    afterSoftMeNodes.some((n) => n.dataset?.openSlotId === 'slot-90m-fresh'),
+    'Dynamic flex openSlots section must still update during soft /me refresh',
+  );
+
+  // Submitting the preserved edit form sends the user's unsaved edits cleanly
+  afterSoftMeNodes.find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(savedProfilePayloads, [{
+    customerName: '編集中のお名前',
+    visitType: 'returning',
+    menuId: 'perm90',
+  }]);
+
+  // 6) Saving flex waitlist and switching to manage tab displays newly matching openSlots with apply link
+  let savedFlexOpenSlotVisible = false;
+  const flexToManageRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: flexToManageRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return { tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] };
+        }
+        if (path === '/me') {
+          return {
+            userId: 'U_F2M_1',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: savedFlexOpenSlotVisible ? activeFlex : null,
+            flexOpenSlots: savedFlexOpenSlotVisible ? [slot90m] : [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path) {
+        if (path === '/flex-waitlist') {
+          savedFlexOpenSlotVisible = true;
+          return { flexWaitlist: activeFlex, openSlots: [slot90m] };
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  collectNodes(flexToManageRoot).find((n) => n.dataset?.band === 'holiday_morning')._listeners.get('click')({});
+  collectNodes(flexToManageRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  collectNodes(flexToManageRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.textContent === '登録済みのキャンセル待ちを確認')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+
+  const f2mManageNodes = collectNodes(flexToManageRoot);
+  assert.ok(f2mManageNodes.some((n) => n.dataset?.flexWaitlistCard === 'true'));
+  assert.ok(f2mManageNodes.some((n) => n.dataset?.openSlotId === 'slot-90m-fresh'));
+  const f2mApplyLink = f2mManageNodes.find((n) => n.tagName === 'A' && n.textContent === 'この枠に応募する');
+  assert.ok(f2mApplyLink);
+  assert.equal(f2mApplyLink.getAttribute('href'), '?view=apply&slotId=slot-90m-fresh');
 });
