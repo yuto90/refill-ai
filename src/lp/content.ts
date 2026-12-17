@@ -1,10 +1,3 @@
-export interface TextSegment {
-  text: string;
-  strong?: boolean;
-}
-
-export type RichText = readonly TextSegment[];
-
 export type DemoMediaMode = 'mock' | 'video' | 'gif';
 
 export interface DemoMediaConfig {
@@ -155,7 +148,6 @@ export interface LpContent {
     };
     catchLines: readonly string[];
     subCopyLines: readonly string[];
-    ctaLimitTag: string;
     ctaNote: string;
     visual: HeroVisualContent;
     demoMedia: DemoMediaConfig;
@@ -194,12 +186,6 @@ export interface LpContent {
       priceAmount: string;
       priceTax: string;
       details: string;
-    };
-    monitor: {
-      name: string;
-      offerHeadline: string;
-      noteLine1: string;
-      noteLine2: RichText;
     };
   };
   faq: {
@@ -246,7 +232,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   seo: {
     lpTitle: 'アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。',
     lpDescription:
-      '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム「アキウメ」。急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。月額2,980円（税込）・初期費用0円。先着3店舗限定で3か月無料モニター募集中。',
+      '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム「アキウメ」。急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。月額2,980円（税込）・初期費用0円。まずは15分の無料オンライン相談・画面デモから始められます。',
     privacyTitle: 'プライバシーポリシー｜アキウメ',
     privacyDescription:
       'アキウメにおける個人情報の取り扱い方針（プライバシーポリシー）をご案内します。',
@@ -262,9 +248,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   cta: {
     // 外部相談フォーム（Google フォーム／Tally）を作成したら、ここか環境変数 LP_CONSULT_FORM_URL に設定します。
     defaultConsultFormUrl: '',
-    headerLabel: '無料モニター相談',
-    mainLabel: '先着3店舗・3か月無料モニターに相談する',
-    finalLabel: '1分フォームで無料モニターに相談する',
+    headerLabel: '無料で導入相談',
+    mainLabel: '無料で導入相談・デモを申し込む',
+    finalLabel: '1分フォームで導入相談・デモを申し込む',
     pendingLabel: '相談フォーム準備中',
     pendingNote: '相談フォームの公開準備を進めています。公開までしばらくお待ちください。',
     externalLinkAriaSuffix: '（新しいタブで開く）',
@@ -305,7 +291,6 @@ export const DEFAULT_LP_CONTENT: LpContent = {
       '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム。',
       '急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。',
     ],
-    ctaLimitTag: '【先着3店舗限定】',
     ctaNote: '既存の予約台帳・配信ツールと100%共存 ／ 合わなければURLを消すだけ',
     visual: {
       ariaLabel: '公式LINE通知・スタッフ承認・当日予約タイムラインの画面イメージ',
@@ -432,22 +417,13 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   },
   pricing: {
     heading: '空き枠1つで、数か月分をまかなえる料金。',
-    lead: '初期費用は0円。まずは無料モニターで、実際に空き枠が埋まる手応えを試せます。',
+    lead: '初期費用は0円。まずは15分の無料オンライン相談・画面デモから始められます。',
     standard: {
-      name: '通常プラン',
+      name: 'スタンダードプラン',
       pricePrefix: '月額',
       priceAmount: '2,980円',
       priceTax: '（税込）',
-      details: '初期費用 0円・年払い 29,800円（税込）・いつでも解約OK',
-    },
-    monitor: {
-      name: '先着3店舗モニター',
-      offerHeadline: '3か月無料 ＋ 初期設定代行',
-      noteLine1: 'カード登録なし・自動課金なし',
-      noteLine2: [
-        { text: '続ける場合も ' },
-        { text: 'ずっと月額 1,980円（税込）', strong: true },
-      ],
+      details: '初期費用 0円（初期設定サポート込み）／年払い 29,800円（税込）／いつでも解約OK・解約金なし',
     },
   },
   faq: {
@@ -489,9 +465,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
           'はい。リッチメニューやSNSに置いたURLを外すだけで元の状態に戻せます。違約金や解約手続きの縛りもありません。',
       },
       {
-        question: '3か月無料モニターが終わったら自動で課金されますか？',
+        question: 'まずは話だけ聞いたり、実際の画面を見せてもらうこともできますか？',
         answer:
-          'いいえ、自動課金は一切ありません。無料期間中はカード登録も不要です。3か月使ってみて継続したいと感じていただけた場合のみ、お支払い手続きのご案内をお送りします。合わなければURLを外して終了できます。',
+          'はい、もちろんです。オンラインで15分ほど実際のスマホ画面をお見せしながら、現在の公式LINE環境で問題なく併用できるか一緒に確認できます。相談だけで終わっても問題なく、無理な営業は一切ありません。',
       },
       {
         question: '料金はいくらですか？',

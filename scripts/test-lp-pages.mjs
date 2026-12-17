@@ -40,11 +40,11 @@ function cloneContent() {
   return structuredClone(DEFAULT_LP_CONTENT);
 }
 
-test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 9 FAQs), pricing, © 2026 sagaraka, zero refill-ai, and zero competitor names', async () => {
+test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 9 FAQs), single standard plan, © 2026 sagaraka, zero monitor copy, zero refill-ai, and zero competitor names', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
-      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-monitor',
+      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-consult',
     },
   });
 
@@ -95,13 +95,47 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     assert.equal(html.includes(forbiddenTypo), false, `LP HTML must not contain typo or non-generic term: ${forbiddenTypo}`);
   }
 
+  // Zero monitor-campaign terms anywhere in rendered / HTML (meta, aria-label, body, footer)
+  for (const forbiddenMonitorTerm of [
+    'モニター',
+    '先着3店舗',
+    '3か月無料',
+    '1,980',
+  ]) {
+    assert.equal(
+      html.includes(forbiddenMonitorTerm),
+      false,
+      `LP HTML must not contain monitor campaign term: ${forbiddenMonitorTerm}`,
+    );
+  }
+  assert.equal(html.includes('lp-cta-limit-tag'), false, 'Hero CTA must not render lp-cta-limit-tag');
+  assert.equal(html.includes('data-pricing-plan="monitor"'), false, 'Pricing must not render monitor plan card');
+
+  // Verify single centered standard pricing card
+  const pricingCardMatches = [...html.matchAll(/<article class="lp-plan-card\b/g)];
+  assert.equal(pricingCardMatches.length, 1, 'LP pricing must render exactly 1 standard plan card');
+  assert.ok(html.includes('data-pricing-plan="standard"'), 'LP pricing must render standard plan card');
+
+  // Verify CTA aria-labels match updated copy
+  assert.ok(
+    html.includes('aria-label="無料で導入相談（新しいタブで開く）"'),
+    'Header CTA aria-label must match updated label',
+  );
+  assert.ok(
+    html.includes('aria-label="無料で導入相談・デモを申し込む（新しいタブで開く）"'),
+    'Hero CTA aria-label must match updated label',
+  );
+  assert.ok(
+    html.includes('aria-label="1分フォームで導入相談・デモを申し込む（新しいタブで開く）"'),
+    'Final CTA aria-label must match updated label',
+  );
+
   // Hero visual impact & structure verification (PC & mobile unified)
   assert.ok(html.includes('lp-hero-bg-pc'), 'Hero must render PC multi-layer wave backdrop SVG');
   assert.ok(html.includes('lp-hero-bg-sp'), 'Hero must render mobile multi-layer wave backdrop SVG');
   assert.ok(html.includes('lp-hero-bottom-wave'), 'Hero must render smooth white bottom wave transition SVG');
   assert.ok(html.includes('<span class="lp-hero-accent-word">キャンセル枠</span>だけ、'), 'Hero H1 line 2 must highlight キャンセル枠 in emerald');
   assert.ok(html.includes('<span class="lp-hero-marker">自動で埋める。</span>'), 'Hero H1 line 3 must apply yellow marker to 自動で埋める。');
-  assert.ok(html.includes('<span class="lp-cta-limit-tag">【先着3店舗限定】</span>'), 'Hero CTA must display 【先着3店舗限定】 micro-tag');
   assert.ok(html.includes('lp-float-alert') && html.includes('lp-float-check') && html.includes('lp-float-line'), 'Hero phone stage must render floating glass accents');
 
   // Verify Step 03 timeline is strictly in ascending order: 11:00 -> 13:00 -> 15:00 予約確定・満席 -> 17:00
@@ -127,16 +161,15 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     // 0. Header
     'アキウメ',
     'akiume',
-    '無料モニター相談',
+    '無料で導入相談',
     // 1. FV
     '既存のLINEはそのまま！自動で枠が埋まる',
     'LINE自動予約補充システム',
     '今の公式LINEはそのまま。',
     'キャンセル枠だけ、自動で埋める。',
-    '【先着3店舗限定】',
     '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム。',
     '急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。',
-    '先着3店舗・3か月無料モニターに相談する',
+    '無料で導入相談・デモを申し込む',
     '既存の予約台帳・配信ツールと100%共存 ／ 合わなければURLを消すだけ',
     '本日 15:00〜（90分）に',
     '空き枠が出ました！',
@@ -180,16 +213,12 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     '今の台帳もLINE配信もそのまま使える',
     '合わなければURLを消すだけ',
     'データ移行も解約の縛りもなし',
-    // 5. Pricing & Monitor
+    // 5. Pricing (Single Standard Plan)
     '空き枠1つで、数か月分をまかなえる料金。',
-    '初期費用は0円。まずは無料モニターで、実際に空き枠が埋まる手応えを試せます。',
-    '通常プラン',
+    '初期費用は0円。まずは15分の無料オンライン相談・画面デモから始められます。',
+    'スタンダードプラン',
     '2,980円',
-    '初期費用 0円・年払い 29,800円（税込）・いつでも解約OK',
-    '先着3店舗モニター',
-    '3か月無料 ＋ 初期設定代行',
-    'カード登録なし・自動課金なし',
-    'ずっと月額 1,980円（税込）',
+    '初期費用 0円（初期設定サポート込み）／年払い 29,800円（税込）／いつでも解約OK・解約金なし',
     // 6. FAQ (all 9 Q&As)
     '既存のLINE配信ツールや普段の1対1チャットを使っていても大丈夫ですか？',
     '普段の予約台帳と二重予約になりませんか？',
@@ -198,12 +227,13 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     '実際にどれくらい効果があったか分かりますか？',
     'どんな業種でも導入できますか？',
     '試してみて合わなかったらすぐやめられますか？',
-    '3か月無料モニターが終わったら自動で課金されますか？',
+    'まずは話だけ聞いたり、実際の画面を見せてもらうこともできますか？',
+    'はい、もちろんです。オンラインで15分ほど実際のスマホ画面をお見せしながら、現在の公式LINE環境で問題なく併用できるか一緒に確認できます。相談だけで終わっても問題なく、無理な営業は一切ありません。',
     '料金はいくらですか？',
     // 7. Final CTA & Footer
     '次のキャンセルから、自動で埋め戻してみませんか？',
     '入力1分の簡易フォーム。無理な営業はなく、オンライン15分相談から始められます。',
-    '1分フォームで無料モニターに相談する',
+    '1分フォームで導入相談・デモを申し込む',
     '© 2026 sagaraka',
     'プライバシーポリシー',
     'お問い合わせ',
@@ -339,10 +369,18 @@ test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -
 
   const pendingApp = createLpPagesApp({ env: {} });
   const pendingHtml = await (await pendingApp.request('https://staging.example.com/')).text();
-  assert.ok(
-    pendingHtml.includes('<span class="lp-cta-limit-tag">【先着3店舗限定】</span>'),
-    'Pending hero CTA must retain 【先着3店舗限定】 micro-tag cleanly',
+  assert.equal(
+    pendingHtml.includes('lp-cta-limit-tag'),
+    false,
+    'Pending hero CTA must not render removed lp-cta-limit-tag',
   );
+  for (const forbiddenMonitorTerm of ['モニター', '先着3店舗', '3か月無料', '1,980']) {
+    assert.equal(
+      pendingHtml.includes(forbiddenMonitorTerm),
+      false,
+      `Pending LP HTML must not contain monitor term: ${forbiddenMonitorTerm}`,
+    );
+  }
   for (const slot of ['header', 'hero', 'final']) {
     const pattern = new RegExp(
       `<button\\b[^>]*disabled[^>]*data-cta="${slot}"[^>]*data-cta-state="pending"[^>]*>相談フォーム準備中</button>`,
@@ -454,19 +492,22 @@ test('SEO, OGP, Twitter card, favicon, LP_SITE_URL, and LP_PUBLIC_BASE_URL absol
   const res = await app.request('http://127.0.0.1:8080/');
   const html = await res.text();
 
-  assert.ok(html.includes('<meta name="description" content="'));
+  const expectedDescription =
+    '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム「アキウメ」。急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。月額2,980円（税込）・初期費用0円。まずは15分の無料オンライン相談・画面デモから始められます。';
+  assert.ok(html.includes(`<meta name="description" content="${expectedDescription}">`));
   assert.ok(html.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/">'));
   assert.ok(html.includes('<link rel="icon" type="image/svg+xml" href="/lp/assets/favicon.svg">'));
   assert.ok(html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/lp/assets/apple-touch-icon.png">'));
   assert.ok(
     html.includes('<meta property="og:title" content="アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。">'),
   );
-  assert.ok(html.includes('<meta property="og:description" content="'));
+  assert.ok(html.includes(`<meta property="og:description" content="${expectedDescription}">`));
   assert.ok(html.includes('<meta property="og:type" content="website">'));
   assert.ok(html.includes('<meta property="og:url" content="https://akiume.sagaraka.jp/">'));
   assert.ok(html.includes('<meta property="og:image" content="https://akiume.sagaraka.jp/lp/assets/og-image.png">'));
   assert.ok(html.includes('<meta property="og:site_name" content="アキウメ">'));
   assert.ok(html.includes('<meta name="twitter:card" content="summary_large_image">'));
+  assert.ok(html.includes(`<meta name="twitter:description" content="${expectedDescription}">`));
   assert.ok(html.includes('<meta name="twitter:image" content="https://akiume.sagaraka.jp/lp/assets/og-image.png">'));
 
   // LP_PUBLIC_BASE_URL fallback when LP_SITE_URL is unset
@@ -555,9 +596,11 @@ test('GET /privacy renders required privacy policy sections, akiume.sagaraka.jp,
     '取得する情報',
     'LINE ユーザー ID',
     '利用目的',
+    '無料モニター・導入相談への回答、ご案内、および初期設定サポートの提供のため',
     '第三者提供',
     '外部サービスの利用',
     'Google Cloud',
+    '外部フォームサービス（Google フォーム／Tally 等：導入相談・無料モニター申込の受付）',
     '開示・訂正・削除等の請求窓口',
   ]) {
     assert.ok(html.includes(required), `/privacy must contain: ${required}`);
@@ -938,9 +981,13 @@ test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs
   assert.equal(svg.includes('M10 26L20 6'), false, 'OGP image must not retain legacy slash mark');
   assert.ok(svg.includes('今の公式LINEはそのまま。'));
   assert.ok(svg.includes('キャンセル枠だけ、'));
+  assert.ok(svg.includes('月額2,980円(税込)・初期費用0円 ／ オンライン15分・無料導入相談'));
   assert.ok(svg.includes('90分コース'));
   assert.equal(/refill-ai|AkiUme/i.test(svg.replaceAll('akiume', '')), false);
   assert.equal(/Lステップ|ホットペッパー|サロンボード|カット＋カラー/.test(svg), false);
+  for (const forbiddenMonitorTerm of ['モニター', '先着3店舗', '3か月無料', '1,980']) {
+    assert.equal(svg.includes(forbiddenMonitorTerm), false, `OGP SVG must not contain monitor term: ${forbiddenMonitorTerm}`);
+  }
 
   const generated = generateOgImagePng();
   assert.equal(generated.width, OG_IMAGE_WIDTH);
