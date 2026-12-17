@@ -18,6 +18,201 @@ import {
 const MAX_CUSTOMER_NAME_LENGTH = 100;
 const MAX_FREE_TEXT_MENU_LENGTH = 200;
 
+const FLEX_BAND_ORDER = [
+  'weekday_morning',
+  'weekday_afternoon',
+  'weekday_evening',
+  'holiday_morning',
+  'holiday_afternoon',
+  'holiday_evening',
+];
+
+const FLEX_BAND_LABELS = {
+  weekday_morning: '平日 午前',
+  weekday_afternoon: '平日 午後',
+  weekday_evening: '平日 夜',
+  holiday_morning: '土日祝 午前',
+  holiday_afternoon: '土日祝 午後',
+  holiday_evening: '土日祝 夜',
+};
+
+const FLEX_BAND_ROWS = [
+  {
+    dayType: 'weekday',
+    dayLabel: '平日',
+    cells: [
+      { band: 'weekday_morning', timeLabel: '午前', timeRange: '〜12時' },
+      { band: 'weekday_afternoon', timeLabel: '午後', timeRange: '12〜17時' },
+      { band: 'weekday_evening', timeLabel: '夜', timeRange: '17時〜' },
+    ],
+  },
+  {
+    dayType: 'holiday',
+    dayLabel: '土日祝',
+    cells: [
+      { band: 'holiday_morning', timeLabel: '午前', timeRange: '〜12時' },
+      { band: 'holiday_afternoon', timeLabel: '午後', timeRange: '12〜17時' },
+      { band: 'holiday_evening', timeLabel: '夜', timeRange: '17時〜' },
+    ],
+  },
+];
+
+const jstMonthDayFmt = new Intl.DateTimeFormat('en-US', {
+  month: 'numeric',
+  day: 'numeric',
+  timeZone: 'Asia/Tokyo',
+});
+
+export function parseFlexQueryOptions(search = '', route = null) {
+  if (route?.flexStop === true || route?.flex === 'stop') {
+    return { flexStop: true, registerMode: 'flex' };
+  }
+  if (route?.flexStop === false) {
+    return {
+      flexStop: false,
+      registerMode: route?.registerMode === 'flex' || route?.modeParam === 'flex' ? 'flex' : 'date',
+    };
+  }
+  if (route?.registerMode === 'flex' || route?.modeParam === 'flex') {
+    return { flexStop: false, registerMode: 'flex' };
+  }
+  if (route?.registerMode === 'date') {
+    return { flexStop: false, registerMode: 'date' };
+  }
+
+  const params = new URLSearchParams(search || '');
+  let flex = params.get('flex') || '';
+  let modeParam = params.get('mode') || '';
+  if (!flex && !modeParam && params.has('liff.state')) {
+    const rawState = params.get('liff.state') || '';
+    const queryPart = rawState.includes('?')
+      ? rawState.slice(rawState.indexOf('?') + 1)
+      : rawState.replace(/^\/+/, '');
+    const stateParams = new URLSearchParams(queryPart);
+    flex = stateParams.get('flex') || '';
+    modeParam = stateParams.get('mode') || '';
+  }
+
+  return {
+    flexStop: flex === 'stop',
+    registerMode: modeParam === 'flex' ? 'flex' : 'date',
+  };
+}
+
+function normalizeSelectedBands(rawBands) {
+  if (!Array.isArray(rawBands)) return [];
+  const validSet = new Set(rawBands.filter((band) => typeof band === 'string' && Object.prototype.hasOwnProperty.call(FLEX_BAND_LABELS, band)));
+  return FLEX_BAND_ORDER.filter((band) => validSet.has(band));
+}
+
+function formatFlexBandLabels(flexWaitlist) {
+  if (!flexWaitlist) return '';
+  if (Array.isArray(flexWaitlist.bandLabels) && flexWaitlist.bandLabels.length > 0) {
+    return flexWaitlist.bandLabels.join('・');
+  }
+  const bands = normalizeSelectedBands(flexWaitlist.bands);
+  return bands.map((band) => FLEX_BAND_LABELS[band] || band).join('・');
+}
+
+function formatFlexExpiryLabel(flexWaitlist) {
+  if (!flexWaitlist) return '';
+  if (typeof flexWaitlist.expiresAtLabel === 'string' && flexWaitlist.expiresAtLabel.trim()) {
+    return flexWaitlist.expiresAtLabel.trim();
+  }
+  if (typeof flexWaitlist.expiresAtDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(flexWaitlist.expiresAtDate)) {
+    const [, m, d] = flexWaitlist.expiresAtDate.split('-');
+    return `${Number(m)}/${Number(d)}`;
+  }
+  if (flexWaitlist.expiresAt) {
+    const dt = new Date(flexWaitlist.expiresAt);
+    if (Number.isFinite(dt.getTime())) {
+      const parts = Object.fromEntries(jstMonthDayFmt.formatToParts(dt).map((p) => [p.type, p.value]));
+      return `${Number(parts.month)}/${Number(parts.day)}`;
+    }
+  }
+  return '60日後';
+}
+
+function buildFlexBandSelector({ initialBands = [], onChange } = {}) {
+  const selected = new Set(normalizeSelectedBands(initialBands));
+  const buttons = [];
+  let locked = false;
+
+  const getBands = () => FLEX_BAND_ORDER.filter((band) => selected.has(band));
+
+  const syncButtons = () => {
+    for (const btn of buttons) {
+      const active = selected.has(btn.dataset.band);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.classList.toggle('selected', active);
+      btn.disabled = locked;
+    }
+  };
+
+  const rows = FLEX_BAND_ROWS.map((row) => {
+    const cellNodes = row.cells.map((cell) => {
+      const active = selected.has(cell.band);
+      const btn = el(
+        'button',
+        {
+          type: 'button',
+          className: `flex-band-btn${active ? ' selected' : ''}`,
+          'data-band': cell.band,
+          'aria-pressed': String(active),
+          'aria-label': `${row.dayLabel} ${cell.timeLabel}（${cell.timeRange}）`,
+          onClick: () => {
+            if (locked) return;
+            if (selected.has(cell.band)) {
+              selected.delete(cell.band);
+            } else {
+              selected.add(cell.band);
+            }
+            syncButtons();
+            if (typeof onChange === 'function') {
+              onChange(getBands());
+            }
+          },
+        },
+        el('span', { className: 'flex-band-time', textContent: cell.timeLabel }),
+        el('span', { className: 'flex-band-range', textContent: cell.timeRange }),
+      );
+      buttons.push(btn);
+      return btn;
+    });
+
+    return el(
+      'div',
+      { className: 'flex-band-row', role: 'group', 'aria-label': row.dayLabel },
+      el('div', { className: 'flex-band-day', textContent: row.dayLabel }),
+      el('div', { className: 'flex-band-cells' }, ...cellNodes),
+    );
+  });
+
+  const node = el(
+    'div',
+    { className: 'form-group' },
+    el('span', { className: 'form-label', textContent: 'ご希望の曜日・時間帯（複数選択可）' }),
+    el('div', { className: 'flex-band-grid' }, ...rows),
+    el('p', { className: 'form-help', textContent: 'タップで ON / OFF を切り替えられます（1 つ以上選択してください）。' }),
+  );
+
+  return {
+    node,
+    getBands,
+    setDisabled(nextDisabled) {
+      locked = Boolean(nextDisabled);
+      syncButtons();
+    },
+    validate() {
+      const bands = getBands();
+      if (bands.length === 0) {
+        return { ok: false, message: '曜日・時間帯を 1 つ以上選択してください。' };
+      }
+      return { ok: true, bands };
+    },
+  };
+}
+
 function extractActiveMenus(config) {
   const raw = Array.isArray(config?.menus)
     ? config.menus
@@ -338,9 +533,17 @@ function buildApplyHref(slotId) {
   return `?view=apply&slotId=${encodeURIComponent(slotId)}`;
 }
 
-function buildOpenSlotsGuidance(openSlots, { targetDate, navigate, compact = false } = {}) {
+function buildOpenSlotsGuidance(
+  openSlots,
+  { targetDate, navigate, compact = false, heading, description } = {},
+) {
   const validSlots = normalizeOpenSlots(openSlots);
   if (validSlots.length === 0) return null;
+
+  const resolvedHeading = heading || 'この日に募集中の空き枠があります';
+  const resolvedDescription = description || (targetDate
+    ? `${formatDateJa(targetDate)} にすぐ応募できるキャンセル枠があります。`
+    : 'すぐ応募できるキャンセル枠があります。');
 
   const slotItems = validSlots.map((slot) => {
     const slotId = slot.slotId.trim();
@@ -376,21 +579,19 @@ function buildOpenSlotsGuidance(openSlots, { targetDate, navigate, compact = fal
   if (compact) {
     return el(
       'div',
-      { className: 'open-slots-panel', role: 'region', 'aria-label': 'この日に募集中の空き枠' },
-      el('p', { className: 'open-slots-heading', textContent: 'この日に募集中の空き枠があります' }),
+      { className: 'open-slots-panel', role: 'region', 'aria-label': resolvedHeading },
+      el('p', { className: 'open-slots-heading', textContent: resolvedHeading }),
       el('div', { className: 'open-slots-list' }, ...slotItems),
     );
   }
 
   return el(
     'section',
-    { className: 'card open-slots-card', role: 'region', 'aria-label': 'この日に募集中の空き枠' },
-    el('h2', { className: 'card-title open-slots-title', textContent: 'この日に募集中の空き枠があります' }),
+    { className: 'card open-slots-card', role: 'region', 'aria-label': resolvedHeading },
+    el('h2', { className: 'card-title open-slots-title', textContent: resolvedHeading }),
     el('p', {
       className: 'card-desc',
-      textContent: targetDate
-        ? `${formatDateJa(targetDate)} にすぐ応募できるキャンセル枠があります。`
-        : 'すぐ応募できるキャンセル枠があります。',
+      textContent: resolvedDescription,
     }),
     el('div', { className: 'open-slots-list' }, ...slotItems),
   );
@@ -415,7 +616,7 @@ function renderHeader(root, { title, subtitle }) {
   );
 }
 
-async function mountCustomerTabs(ctx, activeTab) {
+async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
   const { root, api, navigate } = ctx;
   const [config, me] = await Promise.all([
     api.get('/config', { auth: false }),
@@ -426,25 +627,259 @@ async function mountCustomerTabs(ctx, activeTab) {
   const storeHasMenus = hasAnyRegisteredMenus(config, activeMenus);
 
   let currentTab = activeTab === 'manage' ? 'manage' : 'register';
+  let registerMode = initialRegisterMode === 'flex' ? 'flex' : 'date';
   let currentProfile = me?.profile || null;
   let currentWaitlists = Array.isArray(me?.waitlists) ? me.waitlists : [];
+  let currentFlexWaitlist = me?.flexWaitlist || null;
+  let currentFlexOpenSlots = normalizeOpenSlots(me?.flexOpenSlots);
   let editingProfile = false;
   let bannerState = null;
   let recentRegistration = null;
+  let recentFlexRegistration = null;
+  let manageRefreshToken = 0;
+  let stateVersion = 0;
+  let latestMeSeq = 0;
+  let flexSubmitSeq = 0;
+  let activeFlexSubmitSeq = 0;
+  let latestFlexMutationSeq = 0;
+  let latestProfileMutationSeq = 0;
+  let activeFlexMutationOps = 0;
+  let activeFlexControls = null;
+  let manageTabBtnNode = null;
+  let manageDynamicUpdater = null;
+  let flexConflictPending = false;
+  let conflictRefreshed = false;
+
+  const replaceUrl = (query) => {
+    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+      history.replaceState(null, '', query);
+    }
+  };
+
+  const captureFlexCas = (flex) => {
+    if (!flex) {
+      return { requireAbsent: true, requireExisting: false };
+    }
+    return {
+      requireAbsent: false,
+      requireExisting: true,
+      ...(Number.isInteger(flex.version) && flex.version >= 1 ? { expectedVersion: flex.version } : {}),
+      ...(typeof flex.revisionToken === 'string' && flex.revisionToken.trim()
+        ? { expectedRevisionToken: flex.revisionToken.trim() }
+        : {}),
+      ...(typeof flex.updatedAt === 'string' && flex.updatedAt.trim()
+        ? { expectedUpdatedAt: flex.updatedAt.trim() }
+        : {}),
+    };
+  };
+
+  const captureProfileCas = (profile) => {
+    if (!profile) {
+      return {
+        requireProfileAbsent: true,
+        expectedProfileRevisionToken: null,
+      };
+    }
+    return {
+      requireProfileAbsent: false,
+      ...(typeof profile.revisionToken === 'string' && profile.revisionToken.trim()
+        ? { expectedProfileRevisionToken: profile.revisionToken.trim() }
+        : {}),
+      ...(typeof profile.updatedAt === 'string' && profile.updatedAt.trim()
+        ? { expectedProfileUpdatedAt: profile.updatedAt.trim() }
+        : {}),
+    };
+  };
+
+  const buildFlexPutPayload = ({ bands, profile = null, flexCas = null, profileCas = null }) => {
+    const payload = { bands };
+    if (profile) {
+      payload.profile = profile;
+      if (profileCas) {
+        if (profileCas.requireProfileAbsent) {
+          payload.requireProfileAbsent = true;
+          payload.expectedProfileRevisionToken = null;
+        } else {
+          if (typeof profileCas.expectedProfileRevisionToken === 'string' && profileCas.expectedProfileRevisionToken) {
+            payload.expectedProfileRevisionToken = profileCas.expectedProfileRevisionToken;
+          }
+          if (typeof profileCas.expectedProfileUpdatedAt === 'string' && profileCas.expectedProfileUpdatedAt) {
+            payload.expectedProfileUpdatedAt = profileCas.expectedProfileUpdatedAt;
+          }
+        }
+      }
+    }
+    if (flexCas) {
+      if (flexCas.requireAbsent) {
+        payload.requireAbsent = true;
+      } else if (flexCas.requireExisting) {
+        payload.requireExisting = true;
+        if (Number.isInteger(flexCas.expectedVersion) && flexCas.expectedVersion >= 1) {
+          payload.expectedVersion = flexCas.expectedVersion;
+        }
+        if (typeof flexCas.expectedRevisionToken === 'string' && flexCas.expectedRevisionToken) {
+          payload.expectedRevisionToken = flexCas.expectedRevisionToken;
+        }
+        if (typeof flexCas.expectedUpdatedAt === 'string' && flexCas.expectedUpdatedAt) {
+          payload.expectedUpdatedAt = flexCas.expectedUpdatedAt;
+        }
+      }
+    }
+    return payload;
+  };
+
+  const getActiveWaitlists = () => currentWaitlists
+    .filter((w) => !w.status || w.status === 'waiting')
+    .slice()
+    .sort((a, b) => String(a.targetDate || '').localeCompare(String(b.targetDate || '')));
+
+  const updateManageTabBadge = () => {
+    if (!manageTabBtnNode) return;
+    const totalManageCount = getActiveWaitlists().length + (currentFlexWaitlist ? 1 : 0);
+    clearEl(manageTabBtnNode);
+    manageTabBtnNode.appendChild(document.createTextNode('確認・解除'));
+    if (totalManageCount > 0) {
+      manageTabBtnNode.appendChild(el('span', { className: 'tab-count', textContent: String(totalManageCount) }));
+    }
+  };
+
+  const applySoftRefreshView = () => {
+    if (editingProfile || flexConflictPending) {
+      updateManageTabBadge();
+      if (currentTab === 'manage' && typeof manageDynamicUpdater === 'function') {
+        manageDynamicUpdater();
+      }
+      return;
+    }
+    render();
+  };
+
+  const markMutationStart = () => {
+    stateVersion += 1;
+    manageRefreshToken += 1;
+  };
+
+  const beginFlexMutation = () => {
+    markMutationStart();
+    latestFlexMutationSeq += 1;
+    return latestFlexMutationSeq;
+  };
+
+  const beginProfileMutation = () => {
+    markMutationStart();
+    latestProfileMutationSeq += 1;
+    return latestProfileMutationSeq;
+  };
+
+  const isFlexSubmitLocked = () => activeFlexSubmitSeq !== 0 || activeFlexMutationOps > 0;
+
+  const syncActiveFlexControls = () => {
+    if (activeFlexControls) {
+      activeFlexControls.setDisabled(isFlexSubmitLocked());
+      activeFlexControls.syncSubmitState();
+    }
+  };
+
+  const registerFlexControls = (controls) => {
+    activeFlexControls = controls;
+    syncActiveFlexControls();
+  };
+
+  const beginFlexSubmit = () => {
+    const seq = ++flexSubmitSeq;
+    activeFlexSubmitSeq = seq;
+    syncActiveFlexControls();
+    return seq;
+  };
+
+  const endFlexSubmit = (seq) => {
+    if (activeFlexSubmitSeq !== seq) return;
+    activeFlexSubmitSeq = 0;
+    syncActiveFlexControls();
+  };
+
+  const beginFlexMutationOp = () => {
+    activeFlexMutationOps += 1;
+    syncActiveFlexControls();
+  };
+
+  const endFlexMutationOp = () => {
+    if (activeFlexMutationOps > 0) activeFlexMutationOps -= 1;
+    syncActiveFlexControls();
+  };
 
   const refreshMe = async () => {
+    const requestSeq = ++latestMeSeq;
+    const expectedVersion = stateVersion;
     const latest = await api.get('/me');
+    if (requestSeq !== latestMeSeq || expectedVersion !== stateVersion) {
+      return false;
+    }
     currentProfile = latest?.profile || null;
     currentWaitlists = Array.isArray(latest?.waitlists) ? latest.waitlists : [];
+    currentFlexWaitlist = latest?.flexWaitlist || null;
+    currentFlexOpenSlots = normalizeOpenSlots(latest?.flexOpenSlots);
+    return true;
+  };
+
+  const trySoftRefreshMe = async () => {
+    try {
+      return await refreshMe();
+    } catch {
+      return false;
+    }
+  };
+
+  const scheduleSoftRefreshAndRender = () => {
+    void trySoftRefreshMe().then((refreshed) => {
+      if (refreshed) {
+        applySoftRefreshView();
+      }
+    });
+  };
+
+  const openManageTab = () => {
+    currentTab = 'manage';
+    bannerState = null;
+    recentRegistration = null;
+    recentFlexRegistration = null;
+    editingProfile = false;
+    flexConflictPending = false;
+    conflictRefreshed = false;
+    replaceUrl('?tab=manage');
+    render();
+
+    const token = ++manageRefreshToken;
+    const expectedVersion = stateVersion;
+    void refreshMe()
+      .then((applied) => {
+        if (!applied || token !== manageRefreshToken || expectedVersion !== stateVersion || currentTab !== 'manage') {
+          return;
+        }
+        applySoftRefreshView();
+      })
+      .catch(() => {
+        if (token !== manageRefreshToken || expectedVersion !== stateVersion || currentTab !== 'manage') {
+          return;
+        }
+        bannerState = {
+          type: 'warning',
+          message: '最新情報の再取得に失敗しました。しばらくしてから再度お試しください。',
+        };
+        if (!editingProfile) {
+          render();
+        }
+      });
   };
 
   const render = () => {
+    activeFlexControls = null;
+    manageTabBtnNode = null;
+    manageDynamicUpdater = null;
     clearEl(root);
 
-    const activeWaitlists = currentWaitlists
-      .filter((w) => !w.status || w.status === 'waiting')
-      .slice()
-      .sort((a, b) => String(a.targetDate || '').localeCompare(String(b.targetDate || '')));
+    const activeWaitlists = getActiveWaitlists();
+    const totalManageCount = activeWaitlists.length + (currentFlexWaitlist ? 1 : 0);
 
     renderHeader(root, {
       title: 'キャンセル待ち',
@@ -452,6 +887,19 @@ async function mountCustomerTabs(ctx, activeTab) {
     });
 
     const main = el('main', { className: 'container' });
+
+    manageTabBtnNode = el(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        className: `tab-btn${currentTab === 'manage' ? ' active' : ''}`,
+        'aria-selected': String(currentTab === 'manage'),
+        onClick: openManageTab,
+      },
+      '確認・解除',
+      totalManageCount > 0 ? el('span', { className: 'tab-count', textContent: String(totalManageCount) }) : null,
+    );
 
     const tabBar = el(
       'nav',
@@ -463,37 +911,19 @@ async function mountCustomerTabs(ctx, activeTab) {
         'aria-selected': String(currentTab === 'register'),
         textContent: 'キャンセル待ち登録',
         onClick: () => {
+          manageRefreshToken += 1;
           currentTab = 'register';
           bannerState = null;
           recentRegistration = null;
+          recentFlexRegistration = null;
           editingProfile = false;
-          if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-            history.replaceState(null, '', '?tab=register');
-          }
+          flexConflictPending = false;
+          conflictRefreshed = false;
+          replaceUrl(registerMode === 'flex' ? '?tab=register&mode=flex' : '?tab=register');
           render();
         },
       }),
-      el(
-        'button',
-        {
-          type: 'button',
-          role: 'tab',
-          className: `tab-btn${currentTab === 'manage' ? ' active' : ''}`,
-          'aria-selected': String(currentTab === 'manage'),
-          onClick: () => {
-            currentTab = 'manage';
-            bannerState = null;
-            recentRegistration = null;
-            editingProfile = false;
-            if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-              history.replaceState(null, '', '?tab=manage');
-            }
-            render();
-          },
-        },
-        '確認・解除',
-        activeWaitlists.length > 0 ? el('span', { className: 'tab-count', textContent: String(activeWaitlists.length) }) : null,
-      ),
+      manageTabBtnNode,
     );
     main.appendChild(tabBar);
 
@@ -507,44 +937,166 @@ async function mountCustomerTabs(ctx, activeTab) {
         navigate,
         activeMenus,
         storeHasMenus,
+        registerMode,
         currentProfile,
+        currentFlexWaitlist,
         editingProfile,
         recentRegistration,
+        recentFlexRegistration,
+        getFlexSubmitting: isFlexSubmitLocked,
+        getLatestFlexMutationSeq: () => latestFlexMutationSeq,
+        getProfileMutationSeq: () => latestProfileMutationSeq,
+        beginFlexSubmit,
+        endFlexSubmit,
+        registerFlexControls,
+        markMutationStart,
+        beginFlexMutation,
+        beginProfileMutation,
+        captureFlexCas,
+        captureProfileCas,
+        buildFlexPutPayload,
+        onFlexWaitlistConflict: (message) => {
+          flexConflictPending = true;
+          conflictRefreshed = false;
+          bannerState = {
+            type: 'error',
+            message: message || '別の操作で内容が更新または解除されました。最新状態を確認してからやり直してください。',
+          };
+          void trySoftRefreshMe().then((refreshed) => {
+            if (!refreshed) return;
+            conflictRefreshed = true;
+            updateManageTabBadge();
+            if (currentTab === 'manage' && typeof manageDynamicUpdater === 'function') {
+              manageDynamicUpdater();
+            }
+          });
+        },
+        onReloadLatestFlexForm: () => {
+          flexConflictPending = false;
+          bannerState = null;
+          recentRegistration = null;
+          recentFlexRegistration = null;
+          const needsRefresh = !conflictRefreshed;
+          conflictRefreshed = false;
+          render();
+          if (needsRefresh) {
+            scheduleSoftRefreshAndRender();
+          }
+        },
+        setRegisterMode: (nextMode) => {
+          registerMode = nextMode === 'flex' ? 'flex' : 'date';
+          bannerState = null;
+          recentRegistration = null;
+          recentFlexRegistration = null;
+          flexConflictPending = false;
+          conflictRefreshed = false;
+          replaceUrl(registerMode === 'flex' ? '?tab=register&mode=flex' : '?tab=register');
+          render();
+        },
         setEditingProfile: (val) => {
           editingProfile = val;
-          if (val) recentRegistration = null;
+          flexConflictPending = false;
+          conflictRefreshed = false;
+          if (val) {
+            recentRegistration = null;
+            recentFlexRegistration = null;
+          }
           render();
         },
         setBanner: (next) => {
           bannerState = next;
           recentRegistration = null;
+          recentFlexRegistration = null;
           render();
         },
-        onProfileSaved: (saved) => {
+        onProfileSaved: (saved, { showBannerMessage = null, refreshAfter = false, profileMutationSeq = null } = {}) => {
+          if (profileMutationSeq !== null && profileMutationSeq !== latestProfileMutationSeq) {
+            return;
+          }
+          stateVersion += 1;
           currentProfile = saved;
           editingProfile = false;
+          currentFlexOpenSlots = [];
+          recentRegistration = null;
+          recentFlexRegistration = null;
+          if (showBannerMessage) {
+            bannerState = { type: 'success', message: showBannerMessage };
+          }
+          if (showBannerMessage || currentTab === 'manage') {
+            render();
+          }
+          if (refreshAfter) {
+            scheduleSoftRefreshAndRender();
+          }
         },
-        onWaitlistRegistered: async (targetDate, registeredOpenSlots) => {
-          await refreshMe();
+        onWaitlistRegistered: (targetDate, registeredOpenSlots, createdWaitlist = null) => {
+          stateVersion += 1;
           const normalizedOpenSlots = normalizeOpenSlots(registeredOpenSlots);
+          if (createdWaitlist && typeof createdWaitlist.id === 'string') {
+            const existingIdx = currentWaitlists.findIndex((w) => w.id === createdWaitlist.id);
+            const nextEntry = { ...createdWaitlist, openSlots: normalizedOpenSlots };
+            if (existingIdx >= 0) {
+              currentWaitlists = currentWaitlists.map((w, idx) => (idx === existingIdx ? nextEntry : w));
+            } else {
+              currentWaitlists = [...currentWaitlists, nextEntry];
+            }
+          }
           recentRegistration = normalizedOpenSlots.length > 0
             ? { targetDate, openSlots: normalizedOpenSlots }
             : null;
+          recentFlexRegistration = null;
           bannerState = {
             type: 'success',
             message: `${formatDateJa(targetDate)} のキャンセル待ちを登録しました。空きが出たら LINE でお知らせします。`,
           };
           render();
+          scheduleSoftRefreshAndRender();
         },
-        onOpenManage: () => {
-          currentTab = 'manage';
-          bannerState = null;
-          recentRegistration = null;
-          if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-            history.replaceState(null, '', '?tab=manage');
+        onFlexWaitlistSaved: (
+          savedFlex,
+          savedOpenSlots,
+          savedProfile = null,
+          mutationSeq = null,
+          profileMutationSeq = null,
+          profileMutationSeqAtStart = null,
+        ) => {
+          if (mutationSeq !== null && mutationSeq !== latestFlexMutationSeq) {
+            return;
           }
-          render();
+          stateVersion += 1;
+          const profileStale = savedProfile !== null
+            ? (profileMutationSeq !== null && profileMutationSeq !== latestProfileMutationSeq)
+            : (profileMutationSeqAtStart !== null && profileMutationSeqAtStart !== latestProfileMutationSeq);
+          if (savedProfile && !profileStale) {
+            currentProfile = savedProfile;
+            editingProfile = false;
+          }
+          if (savedFlex) {
+            currentFlexWaitlist = savedFlex;
+          }
+          const effectiveOpenSlots = profileStale
+            ? []
+            : normalizeOpenSlots(savedOpenSlots);
+          currentFlexOpenSlots = effectiveOpenSlots;
+          const effectiveFlex = savedFlex || currentFlexWaitlist;
+          recentRegistration = null;
+          recentFlexRegistration = effectiveOpenSlots.length > 0
+            ? { openSlots: effectiveOpenSlots }
+            : null;
+          const bandSummary = formatFlexBandLabels(effectiveFlex);
+          const expiryLabel = formatFlexExpiryLabel(effectiveFlex);
+          bannerState = {
+            type: 'success',
+            message: bandSummary
+              ? `ゆる登録を保存しました（${bandSummary}・${expiryLabel} まで）。空きが出たら LINE でお知らせします。`
+              : 'ゆる登録を保存しました。空きが出たら LINE でお知らせします。',
+          };
+          flexConflictPending = false;
+          conflictRefreshed = false;
+          applySoftRefreshView();
+          scheduleSoftRefreshAndRender();
         },
+        onOpenManage: openManageTab,
       });
     } else {
       renderManageTab(main, {
@@ -553,8 +1105,21 @@ async function mountCustomerTabs(ctx, activeTab) {
         activeMenus,
         storeHasMenus,
         currentProfile,
-        activeWaitlists,
+        getDynamicState: () => ({
+          activeWaitlists: getActiveWaitlists(),
+          currentFlexWaitlist,
+          currentFlexOpenSlots,
+        }),
+        registerDynamicUpdater: (fn) => {
+          manageDynamicUpdater = fn;
+        },
         editingProfile,
+        isFlexBusy: isFlexSubmitLocked,
+        beginFlexMutationOp,
+        endFlexMutationOp,
+        markMutationStart,
+        beginFlexMutation,
+        beginProfileMutation,
         setEditingProfile: (val) => {
           editingProfile = val;
           render();
@@ -563,23 +1128,79 @@ async function mountCustomerTabs(ctx, activeTab) {
           bannerState = next;
           render();
         },
-        onProfileSaved: (saved) => {
+        onProfileSaved: (saved, profileMutationSeq = null) => {
+          if (profileMutationSeq !== null && profileMutationSeq !== latestProfileMutationSeq) {
+            return;
+          }
+          stateVersion += 1;
           currentProfile = saved;
           editingProfile = false;
+          currentFlexOpenSlots = [];
+          recentRegistration = null;
+          recentFlexRegistration = null;
           bannerState = { type: 'success', message: 'プロフィールを更新しました。' };
           render();
+          scheduleSoftRefreshAndRender();
         },
-        onWaitlistCancelled: async () => {
-          await refreshMe();
+        onWaitlistCancelled: (cancelledId) => {
+          stateVersion += 1;
+          if (cancelledId) {
+            currentWaitlists = currentWaitlists.filter((w) => w.id !== cancelledId);
+          }
           bannerState = { type: 'success', message: 'キャンセル待ちを解除しました。' };
           render();
+          scheduleSoftRefreshAndRender();
         },
-        onOpenRegister: () => {
-          currentTab = 'register';
-          bannerState = null;
-          if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-            history.replaceState(null, '', '?tab=register');
+        onFlexWaitlistExtended: (extendedFlex, mutationSeq = null) => {
+          if (mutationSeq !== null && mutationSeq !== latestFlexMutationSeq) {
+            return;
           }
+          stateVersion += 1;
+          if (extendedFlex) {
+            currentFlexWaitlist = extendedFlex;
+          }
+          const expiryLabel = formatFlexExpiryLabel(extendedFlex || currentFlexWaitlist);
+          bannerState = {
+            type: 'success',
+            message: `ゆる登録の有効期限を ${expiryLabel} まで延長しました。`,
+          };
+          render();
+          scheduleSoftRefreshAndRender();
+        },
+        onFlexWaitlistDeleted: (mutationSeq = null) => {
+          if (mutationSeq !== null && mutationSeq !== latestFlexMutationSeq) {
+            return;
+          }
+          stateVersion += 1;
+          currentFlexWaitlist = null;
+          currentFlexOpenSlots = [];
+          bannerState = { type: 'success', message: 'ゆる登録を解除しました。' };
+          render();
+          scheduleSoftRefreshAndRender();
+        },
+        onEditFlexBands: () => {
+          manageRefreshToken += 1;
+          currentTab = 'register';
+          registerMode = 'flex';
+          bannerState = null;
+          recentRegistration = null;
+          recentFlexRegistration = null;
+          editingProfile = false;
+          flexConflictPending = false;
+          conflictRefreshed = false;
+          replaceUrl('?tab=register&mode=flex');
+          render();
+        },
+        onOpenRegister: (targetMode = 'date') => {
+          manageRefreshToken += 1;
+          currentTab = 'register';
+          registerMode = targetMode === 'flex' ? 'flex' : 'date';
+          bannerState = null;
+          recentRegistration = null;
+          recentFlexRegistration = null;
+          flexConflictPending = false;
+          conflictRefreshed = false;
+          replaceUrl(registerMode === 'flex' ? '?tab=register&mode=flex' : '?tab=register');
           render();
         },
       });
@@ -591,19 +1212,75 @@ async function mountCustomerTabs(ctx, activeTab) {
   render();
 }
 
+function buildRegisterModeSwitcher(registerMode, onSelectMode) {
+  return el(
+    'div',
+    { className: 'mode-switch', role: 'tablist', 'aria-label': '待ち方の切替' },
+    el(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        className: `mode-switch-btn${registerMode === 'date' ? ' active' : ''}`,
+        'data-register-mode': 'date',
+        'aria-selected': String(registerMode === 'date'),
+        onClick: () => {
+          if (registerMode !== 'date') onSelectMode('date');
+        },
+      },
+      el('span', { className: 'mode-switch-title', textContent: '日付で待つ' }),
+      el('span', { className: 'mode-switch-sub', textContent: '（今まで通り）' }),
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        className: `mode-switch-btn${registerMode === 'flex' ? ' active' : ''}`,
+        'data-register-mode': 'flex',
+        'aria-selected': String(registerMode === 'flex'),
+        onClick: () => {
+          if (registerMode !== 'flex') onSelectMode('flex');
+        },
+      },
+      el('span', { className: 'mode-switch-title', textContent: '曜日・時間帯でゆるく待つ' }),
+      el('span', { className: 'mode-switch-sub', textContent: '日付を決めずに待つ' }),
+    ),
+  );
+}
+
 function renderRegisterTab(main, opts) {
   const {
     api,
     navigate,
     activeMenus,
     storeHasMenus,
+    registerMode,
     currentProfile,
+    currentFlexWaitlist,
     editingProfile,
     recentRegistration,
+    recentFlexRegistration,
+    getFlexSubmitting,
+    getLatestFlexMutationSeq,
+    getProfileMutationSeq,
+    beginFlexSubmit,
+    endFlexSubmit,
+    registerFlexControls,
+    markMutationStart,
+    beginFlexMutation,
+    beginProfileMutation,
+    captureFlexCas,
+    captureProfileCas,
+    buildFlexPutPayload,
+    onFlexWaitlistConflict,
+    onReloadLatestFlexForm,
+    setRegisterMode,
     setEditingProfile,
     setBanner,
     onProfileSaved,
     onWaitlistRegistered,
+    onFlexWaitlistSaved,
     onOpenManage,
   } = opts;
 
@@ -624,6 +1301,10 @@ function renderRegisterTab(main, opts) {
     return;
   }
 
+  if (!editingProfile) {
+    main.appendChild(buildRegisterModeSwitcher(registerMode, setRegisterMode));
+  }
+
   if (showProfileForm) {
     const profileForm = buildProfileFields({
       initialProfile: currentProfile,
@@ -631,14 +1312,44 @@ function renderRegisterTab(main, opts) {
       storeHasMenus,
     });
     const isFirstTime = !currentProfile;
-    const dateSelector = isFirstTime ? buildDateSelector({ initialDate: bounds.min, bounds }) : null;
+    const isFlexInitial = (isFirstTime || needsProfileRepair) && !editingProfile && registerMode === 'flex';
+    const editingFlexCas = isFlexInitial ? captureFlexCas(currentFlexWaitlist) : null;
+    const editingProfileCas = isFlexInitial ? captureProfileCas(currentProfile) : null;
+    const dateSelector = isFirstTime && registerMode === 'date'
+      ? buildDateSelector({ initialDate: bounds.min, bounds })
+      : null;
     const errorBox = el('div');
 
     const submitBtn = el('button', {
       type: 'submit',
       className: 'btn btn-primary btn-full',
-      textContent: isFirstTime ? 'この内容でキャンセル待ちを登録' : 'プロフィールを保存する',
+      textContent: isFlexInitial
+        ? 'この内容で待つ'
+        : (isFirstTime ? 'この内容でキャンセル待ちを登録' : 'プロフィールを保存する'),
     });
+
+    let flexSelector = null;
+    const syncFlexSubmitState = () => {
+      if (flexSelector) {
+        submitBtn.disabled = getFlexSubmitting() || flexSelector.getBands().length === 0;
+      }
+    };
+
+    flexSelector = isFlexInitial
+      ? buildFlexBandSelector({
+          initialBands: currentFlexWaitlist?.bands || [],
+          onChange: () => {
+            syncFlexSubmitState();
+          },
+        })
+      : null;
+
+    if (flexSelector) {
+      registerFlexControls({
+        setDisabled: (disabled) => flexSelector.setDisabled(disabled),
+        syncSubmitState: syncFlexSubmitState,
+      });
+    }
 
     const form = el(
       'form',
@@ -647,43 +1358,117 @@ function renderRegisterTab(main, opts) {
         noValidate: true,
         onSubmit: (e) => {
           e.preventDefault();
+          if (isFlexInitial && getFlexSubmitting()) return;
           void withSubmitLock(submitBtn, async () => {
-            clearEl(errorBox);
-            const validatedProfile = profileForm.validateAndBuildPayload();
-            if (!validatedProfile.ok) {
-              errorBox.appendChild(renderBanner('error', validatedProfile.message));
-              return;
-            }
-            let targetDate = null;
-            if (isFirstTime && dateSelector) {
-              const validatedDate = dateSelector.validate();
-              if (!validatedDate.ok) {
-                errorBox.appendChild(renderBanner('error', validatedDate.message));
+            const submitSeq = isFlexInitial ? beginFlexSubmit() : 0;
+            try {
+              clearEl(errorBox);
+              const validatedProfile = profileForm.validateAndBuildPayload();
+              if (!validatedProfile.ok) {
+                errorBox.appendChild(renderBanner('error', validatedProfile.message));
                 return;
               }
-              targetDate = validatedDate.targetDate;
-            }
-
-            try {
-              const savedRes = await api.put('/profile', validatedProfile.payload);
-              const savedProfile = savedRes?.profile || savedRes || validatedProfile.payload;
-              onProfileSaved(savedProfile);
-
-              if (isFirstTime && targetDate) {
-                const regRes = await api.post('/waitlists', { targetDate });
-                await onWaitlistRegistered(targetDate, regRes?.openSlots);
-              } else {
-                setBanner({ type: 'success', message: 'プロフィールを保存しました。ご希望日を選択して登録できます。' });
+              if (isFlexInitial && flexSelector) {
+                const validatedBands = flexSelector.validate();
+                if (!validatedBands.ok) {
+                  errorBox.appendChild(renderBanner('error', validatedBands.message));
+                  return;
+                }
+                const mutationSeq = beginFlexMutation();
+                const profileMutationSeq = beginProfileMutation();
+                const putPayload = buildFlexPutPayload({
+                  bands: validatedBands.bands,
+                  profile: validatedProfile.payload,
+                  flexCas: editingFlexCas,
+                  profileCas: editingProfileCas,
+                });
+                try {
+                  const res = await api.put('/flex-waitlist', putPayload);
+                  const savedProfile = res?.profile || validatedProfile.payload;
+                  endFlexSubmit(submitSeq);
+                  onFlexWaitlistSaved(
+                    res?.flexWaitlist,
+                    res?.openSlots,
+                    savedProfile,
+                    mutationSeq,
+                    profileMutationSeq,
+                  );
+                } catch (err) {
+                  if (mutationSeq !== getLatestFlexMutationSeq()) {
+                    return;
+                  }
+                  const isConflict =
+                    err?.status === 409 ||
+                    err?.code === 'flex_waitlist_conflict' ||
+                    err?.code === 'profile_conflict';
+                  const errMsg = isConflict
+                    ? (err instanceof Error && err.message
+                      ? err.message
+                      : '別の操作で内容が更新または解除されました。最新状態を確認してからやり直してください。')
+                    : (err instanceof Error ? err.message : '保存に失敗しました。');
+                  errorBox.appendChild(renderBanner('error', errMsg));
+                  if (isConflict) {
+                    errorBox.appendChild(
+                      el('button', {
+                        type: 'button',
+                        className: 'btn btn-secondary btn-full',
+                        'data-flex-reload': 'true',
+                        textContent: '最新の状態でやり直す',
+                        onClick: onReloadLatestFlexForm,
+                      }),
+                    );
+                    onFlexWaitlistConflict(errMsg);
+                  }
+                }
+                return;
               }
-            } catch (err) {
-              errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '保存に失敗しました。'));
+
+              let targetDate = null;
+              if (isFirstTime && dateSelector) {
+                const validatedDate = dateSelector.validate();
+                if (!validatedDate.ok) {
+                  errorBox.appendChild(renderBanner('error', validatedDate.message));
+                  return;
+                }
+                targetDate = validatedDate.targetDate;
+              }
+
+              const profileMutationSeq = beginProfileMutation();
+              try {
+                const savedRes = await api.put('/profile', validatedProfile.payload);
+                const savedProfile = savedRes?.profile || savedRes || validatedProfile.payload;
+
+                if (isFirstTime && targetDate) {
+                  onProfileSaved(savedProfile, { refreshAfter: false, profileMutationSeq });
+                  const regRes = await api.post('/waitlists', { targetDate });
+                  onWaitlistRegistered(targetDate, regRes?.openSlots, regRes?.waitlist);
+                } else {
+                  onProfileSaved(savedProfile, {
+                    showBannerMessage: registerMode === 'flex'
+                      ? 'プロフィールを保存しました。曜日・時間帯を選択して登録できます。'
+                      : 'プロフィールを保存しました。ご希望日を選択して登録できます。',
+                    refreshAfter: true,
+                    profileMutationSeq,
+                  });
+                }
+              } catch (err) {
+                errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '保存に失敗しました。'));
+              }
+            } finally {
+              if (isFlexInitial) {
+                endFlexSubmit(submitSeq);
+              }
             }
+          }).finally(() => {
+            syncFlexSubmitState();
           });
         },
       },
       el('h2', {
         className: 'card-title',
-        textContent: isFirstTime ? '初回登録（プロフィール＆ご希望日）' : 'プロフィールを変更',
+        textContent: isFlexInitial
+          ? (isFirstTime ? '初回登録（プロフィール＆曜日・時間帯）' : 'プロフィール再確認＆曜日・時間帯')
+          : (isFirstTime ? '初回登録（プロフィール＆ご希望日）' : 'プロフィールを変更'),
       }),
       needsProfileRepair
         ? renderBanner('warning', '店舗のメニュー設定が更新されました。お手数ですが内容を再確認して保存してください。')
@@ -692,6 +1477,11 @@ function renderRegisterTab(main, opts) {
       profileForm.container,
       dateSelector ? el('hr', { className: 'divider' }) : null,
       dateSelector ? dateSelector.node : null,
+      flexSelector ? el('hr', { className: 'divider' }) : null,
+      flexSelector ? flexSelector.node : null,
+      flexSelector
+        ? el('p', { className: 'flex-expiry-note', textContent: '有効期限：60日後まで（期限が来ると自動で終了します）' })
+        : null,
       submitBtn,
       !isFirstTime && !needsProfileRepair
         ? el('button', {
@@ -707,7 +1497,144 @@ function renderRegisterTab(main, opts) {
     return;
   }
 
-  // Returning user with valid saved profile: show open slots card (if just registered), summary + quick date registration.
+  if (registerMode === 'flex') {
+    if (recentFlexRegistration && recentFlexRegistration.openSlots.length > 0) {
+      const openSlotsCard = buildOpenSlotsGuidance(recentFlexRegistration.openSlots, {
+        navigate,
+        heading: '条件に合う募集中の空き枠があります',
+        description: 'ゆる登録の条件に合う、すぐ応募できるキャンセル枠があります。',
+      });
+      if (openSlotsCard) {
+        main.appendChild(openSlotsCard);
+      }
+    }
+
+    main.appendChild(
+      buildProfileSummaryCard(currentProfile, activeMenus, storeHasMenus, {
+        title: 'ご登録プロフィール',
+        onEdit: () => setEditingProfile(true),
+      }),
+    );
+
+    const errorBox = el('div');
+    const editingFlexCas = captureFlexCas(currentFlexWaitlist);
+    const initialBands = currentFlexWaitlist?.bands || [];
+    const submitBtn = el('button', {
+      type: 'submit',
+      className: 'btn btn-primary btn-full',
+      textContent: 'この内容で待つ',
+      disabled: getFlexSubmitting() || initialBands.length === 0,
+    });
+    let flexSelector = null;
+    const syncFlexSubmitState = () => {
+      submitBtn.disabled = getFlexSubmitting() || !flexSelector || flexSelector.getBands().length === 0;
+    };
+    flexSelector = buildFlexBandSelector({
+      initialBands,
+      onChange: () => {
+        syncFlexSubmitState();
+      },
+    });
+    registerFlexControls({
+      setDisabled: (disabled) => flexSelector.setDisabled(disabled),
+      syncSubmitState: syncFlexSubmitState,
+    });
+
+    const expiryNoteText = currentFlexWaitlist
+      ? `有効期限：60日後まで（現在の期限：${formatFlexExpiryLabel(currentFlexWaitlist)} まで・保存すると今日から60日後に更新されます）`
+      : '有効期限：60日後まで（期限が来ると自動で終了します）';
+
+    main.appendChild(
+      el(
+        'form',
+        {
+          className: 'card',
+          noValidate: true,
+          onSubmit: (e) => {
+            e.preventDefault();
+            if (getFlexSubmitting()) return;
+            void withSubmitLock(submitBtn, async () => {
+              const submitSeq = beginFlexSubmit();
+              try {
+                clearEl(errorBox);
+                const validated = flexSelector.validate();
+                if (!validated.ok) {
+                  errorBox.appendChild(renderBanner('error', validated.message));
+                  return;
+                }
+                const mutationSeq = beginFlexMutation();
+                const profileMutationSeqAtStart = getProfileMutationSeq();
+                const putPayload = buildFlexPutPayload({
+                  bands: validated.bands,
+                  flexCas: editingFlexCas,
+                });
+                try {
+                  const res = await api.put('/flex-waitlist', putPayload);
+                  endFlexSubmit(submitSeq);
+                  onFlexWaitlistSaved(
+                    res?.flexWaitlist,
+                    res?.openSlots,
+                    null,
+                    mutationSeq,
+                    null,
+                    profileMutationSeqAtStart,
+                  );
+                } catch (err) {
+                  if (mutationSeq !== getLatestFlexMutationSeq()) {
+                    return;
+                  }
+                  const isConflict =
+                    err?.status === 409 ||
+                    err?.code === 'flex_waitlist_conflict' ||
+                    err?.code === 'profile_conflict';
+                  const errMsg = isConflict
+                    ? (err instanceof Error && err.message
+                      ? err.message
+                      : '別の操作で内容が更新または解除されました。最新状態を確認してからやり直してください。')
+                    : (err instanceof Error ? err.message : '登録に失敗しました。');
+                  errorBox.appendChild(renderBanner('error', errMsg));
+                  if (isConflict) {
+                    errorBox.appendChild(
+                      el('button', {
+                        type: 'button',
+                        className: 'btn btn-secondary btn-full',
+                        'data-flex-reload': 'true',
+                        textContent: '最新の状態でやり直す',
+                        onClick: onReloadLatestFlexForm,
+                      }),
+                    );
+                    onFlexWaitlistConflict(errMsg);
+                  }
+                }
+              } finally {
+                endFlexSubmit(submitSeq);
+              }
+            }).finally(() => {
+              syncFlexSubmitState();
+            });
+          },
+        },
+        el('h2', { className: 'card-title', textContent: '曜日・時間帯でゆるく待つ' }),
+        el('p', {
+          className: 'card-desc',
+          textContent: '日付を決めずに、ご都合のよい曜日・時間帯に空きが出たら LINE でお知らせします。',
+        }),
+        errorBox,
+        flexSelector.node,
+        el('p', { className: 'flex-expiry-note', textContent: expiryNoteText }),
+        submitBtn,
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-full',
+          textContent: '登録済みのキャンセル待ちを確認',
+          onClick: onOpenManage,
+        }),
+      ),
+    );
+    return;
+  }
+
+  // Returning user with valid saved profile (date mode): show open slots card (if just registered), summary + quick date registration.
   if (recentRegistration && recentRegistration.openSlots.length > 0) {
     const openSlotsCard = buildOpenSlotsGuidance(recentRegistration.openSlots, {
       targetDate: recentRegistration.targetDate,
@@ -749,12 +1676,13 @@ function renderRegisterTab(main, opts) {
               return;
             }
             try {
+              markMutationStart();
               const res = await api.post('/waitlists', { targetDate: validated.targetDate });
               if (res?.status === 'already_waiting') {
                 setBanner({ type: 'info', message: `${formatDateJa(validated.targetDate)} はすでにキャンセル待ち登録済みです。` });
                 return;
               }
-              await onWaitlistRegistered(validated.targetDate, res?.openSlots);
+              await onWaitlistRegistered(validated.targetDate, res?.openSlots, res?.waitlist);
             } catch (err) {
               errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '登録に失敗しました。'));
             }
@@ -782,11 +1710,21 @@ function renderManageTab(main, opts) {
     activeMenus,
     storeHasMenus,
     currentProfile,
-    activeWaitlists,
+    getDynamicState,
+    registerDynamicUpdater,
     editingProfile,
+    isFlexBusy,
+    beginFlexMutationOp,
+    endFlexMutationOp,
+    markMutationStart,
+    beginFlexMutation,
+    beginProfileMutation,
     setEditingProfile,
     onProfileSaved,
     onWaitlistCancelled,
+    onFlexWaitlistExtended,
+    onFlexWaitlistDeleted,
+    onEditFlexBands,
     onOpenRegister,
   } = opts;
 
@@ -819,8 +1757,9 @@ function renderManageTab(main, opts) {
                 return;
               }
               try {
+                const profileMutationSeq = beginProfileMutation();
                 const res = await api.put('/profile', validated.payload);
-                onProfileSaved(res?.profile || res || validated.payload);
+                onProfileSaved(res?.profile || res || validated.payload, profileMutationSeq);
               } catch (err) {
                 errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '保存に失敗しました。'));
               }
@@ -848,94 +1787,345 @@ function renderManageTab(main, opts) {
     );
   }
 
-  const listCard = el(
-    'section',
-    { className: 'card' },
-    el('h2', { className: 'card-title', textContent: `登録中のキャンセル待ち（${activeWaitlists.length}件）` }),
-  );
+  const dynamicContainer = el('div', { className: 'list-stack', 'data-manage-dynamic': 'true' });
 
-  if (activeWaitlists.length === 0) {
-    listCard.appendChild(
-      el(
-        'div',
-        { className: 'empty-state' },
-        el('p', { textContent: '現在登録中のキャンセル待ちはありません。' }),
-        el('button', {
-          type: 'button',
-          className: 'btn btn-primary btn-full',
-          textContent: 'キャンセル待ちを登録する',
-          onClick: onOpenRegister,
-        }),
-      ),
-    );
-    main.appendChild(listCard);
-    return;
-  }
+  const renderDynamicLists = () => {
+    clearEl(dynamicContainer);
+    const { activeWaitlists, currentFlexWaitlist, currentFlexOpenSlots } = getDynamicState();
 
-  const listStack = el('div', { className: 'list-stack' });
-  for (const entry of activeWaitlists) {
-    const treatmentText = entry.menuId
-      ? resolveMenuName(entry.menuId, activeMenus, entry.menuName)
-      : (normalizeInlineText(entry.freeTextMenu) || 'ご希望の施術');
+    // Flex waitlist card (when active)
+    if (currentFlexWaitlist) {
+      const bandSummary = formatFlexBandLabels(currentFlexWaitlist);
+      const expiryLabel = formatFlexExpiryLabel(currentFlexWaitlist);
+      const confirmSlot = el('div');
+      const errorSlot = el('div');
 
-    const confirmSlot = el('div');
-    const errorSlot = el('div');
+      const dateDisplayedSlotIds = new Set();
+      for (const entry of activeWaitlists) {
+        for (const slot of normalizeOpenSlots(entry.openSlots)) {
+          dateDisplayedSlotIds.add(slot.slotId.trim());
+        }
+      }
+      const dedupedFlexOpenSlots = normalizeOpenSlots(currentFlexOpenSlots).filter(
+        (slot) => !dateDisplayedSlotIds.has(slot.slotId.trim()),
+      );
 
-    const cancelTriggerBtn = el('button', {
-      type: 'button',
-      className: 'btn btn-sm btn-danger-outline',
-      textContent: '解除する',
-      onClick: () => {
-        clearEl(confirmSlot);
-        confirmSlot.appendChild(
-          createInlineConfirm({
-            message: `${formatDateJa(entry.targetDate)} のキャンセル待ちを解除しますか？`,
-            confirmLabel: '解除を確定',
-            onCancel: () => clearEl(confirmSlot),
-            onConfirm: async () => {
-              clearEl(errorSlot);
-              try {
-                await api.delete(`/waitlists/${encodeURIComponent(entry.id)}`);
-                await onWaitlistCancelled();
-              } catch (err) {
-                errorSlot.appendChild(renderBanner('error', err instanceof Error ? err.message : '解除に失敗しました。'));
-              }
-            },
+      const changeBandsBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-sm btn-secondary',
+        textContent: 'マスを変える',
+        onClick: onEditFlexBands,
+      });
+
+      const extendBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-sm btn-secondary',
+        textContent: '延長（今日から60日）',
+        onClick: () => {
+          if (isFlexBusy()) return;
+          void withSubmitLock(extendBtn, async () => {
+            clearEl(errorSlot);
+            clearEl(confirmSlot);
+            beginFlexMutationOp();
+            try {
+              const mutationSeq = beginFlexMutation();
+              const res = await api.post('/flex-waitlist/extend');
+              onFlexWaitlistExtended(res?.flexWaitlist, mutationSeq);
+            } catch (err) {
+              errorSlot.appendChild(renderBanner('error', err instanceof Error ? err.message : '延長に失敗しました。'));
+            } finally {
+              endFlexMutationOp();
+            }
+          });
+        },
+      });
+
+      const deleteTriggerBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-sm btn-danger-outline',
+        textContent: '解除',
+        onClick: () => {
+          clearEl(confirmSlot);
+          confirmSlot.appendChild(
+            createInlineConfirm({
+              message: 'ゆる登録を解除しますか？',
+              confirmLabel: '解除を確定',
+              onCancel: () => clearEl(confirmSlot),
+              onConfirm: async () => {
+                clearEl(errorSlot);
+                beginFlexMutationOp();
+                try {
+                  const mutationSeq = beginFlexMutation();
+                  await api.delete('/flex-waitlist');
+                  onFlexWaitlistDeleted(mutationSeq);
+                } catch (err) {
+                  errorSlot.appendChild(renderBanner('error', err instanceof Error ? err.message : '解除に失敗しました。'));
+                } finally {
+                  endFlexMutationOp();
+                }
+              },
+            }),
+          );
+        },
+      });
+
+      const flexOpenSlotsPanel = buildOpenSlotsGuidance(dedupedFlexOpenSlots, {
+        navigate,
+        compact: true,
+        heading: '条件に合う募集中の空き枠があります',
+      });
+
+      dynamicContainer.appendChild(
+        el(
+          'section',
+          { className: 'card flex-waitlist-card', 'data-flex-waitlist-card': 'true' },
+          el(
+            'div',
+            { className: 'list-item-header' },
+            el('h2', { className: 'card-title', textContent: 'ゆる登録（曜日・時間帯）' }),
+            el('span', { className: 'badge badge-active', textContent: '登録中' }),
+          ),
+          el('p', {
+            className: 'flex-status-summary',
+            textContent: `ゆる登録中：${bandSummary}（${expiryLabel} まで）`,
           }),
-        );
+          el('div', { className: 'flex-action-row' }, changeBandsBtn, extendBtn, deleteTriggerBtn),
+          errorSlot,
+          confirmSlot,
+          flexOpenSlotsPanel,
+        ),
+      );
+    }
+
+    const listCard = el(
+      'section',
+      { className: 'card' },
+      el('h2', { className: 'card-title', textContent: `登録中のキャンセル待ち（${activeWaitlists.length}件）` }),
+    );
+
+    if (activeWaitlists.length === 0) {
+      listCard.appendChild(
+        el(
+          'div',
+          { className: 'empty-state' },
+          el('p', {
+            textContent: currentFlexWaitlist
+              ? '現在登録中の日付指定キャンセル待ちはありません。'
+              : '現在登録中のキャンセル待ちはありません。',
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-primary btn-full',
+            textContent: currentFlexWaitlist ? '日付を指定して登録する' : 'キャンセル待ちを登録する',
+            onClick: () => onOpenRegister('date'),
+          }),
+        ),
+      );
+      dynamicContainer.appendChild(listCard);
+      return;
+    }
+
+    const listStack = el('div', { className: 'list-stack' });
+    for (const entry of activeWaitlists) {
+      const treatmentText = entry.menuId
+        ? resolveMenuName(entry.menuId, activeMenus, entry.menuName)
+        : (normalizeInlineText(entry.freeTextMenu) || 'ご希望の施術');
+
+      const confirmSlot = el('div');
+      const errorSlot = el('div');
+
+      const cancelTriggerBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-sm btn-danger-outline',
+        textContent: '解除する',
+        onClick: () => {
+          clearEl(confirmSlot);
+          confirmSlot.appendChild(
+            createInlineConfirm({
+              message: `${formatDateJa(entry.targetDate)} のキャンセル待ちを解除しますか？`,
+              confirmLabel: '解除を確定',
+              onCancel: () => clearEl(confirmSlot),
+              onConfirm: async () => {
+                clearEl(errorSlot);
+                try {
+                  markMutationStart();
+                  await api.delete(`/waitlists/${encodeURIComponent(entry.id)}`);
+                  onWaitlistCancelled(entry.id);
+                } catch (err) {
+                  errorSlot.appendChild(renderBanner('error', err instanceof Error ? err.message : '解除に失敗しました。'));
+                }
+              },
+            }),
+          );
+        },
+      });
+
+      const openSlotsPanel = buildOpenSlotsGuidance(entry.openSlots, {
+        targetDate: entry.targetDate,
+        navigate,
+        compact: true,
+      });
+
+      listStack.appendChild(
+        el(
+          'article',
+          { className: 'list-item' },
+          el(
+            'div',
+            { className: 'list-item-header' },
+            el(
+              'div',
+              null,
+              el('h3', { className: 'list-item-title', textContent: formatDateJa(entry.targetDate) }),
+              el('p', { className: 'list-item-sub', textContent: treatmentText }),
+            ),
+            cancelTriggerBtn,
+          ),
+          openSlotsPanel,
+          errorSlot,
+          confirmSlot,
+        ),
+      );
+    }
+
+    listCard.appendChild(listStack);
+    dynamicContainer.appendChild(listCard);
+  };
+
+  renderDynamicLists();
+  registerDynamicUpdater(renderDynamicLists);
+  main.appendChild(dynamicContainer);
+}
+
+async function mountFlexStopView(ctx) {
+  const { root, api, navigate, closeWindow, liff } = ctx;
+  const me = await api.get('/me');
+
+  let flexWaitlist = me?.flexWaitlist || null;
+  let stopState = flexWaitlist ? 'confirm' : 'empty'; // 'confirm' | 'stopped' | 'empty'
+  let errorMessage = '';
+
+  const render = () => {
+    clearEl(root);
+    renderHeader(root, {
+      title: 'ゆる登録の停止',
+      subtitle: 'ゆる登録からの空き枠案内を止められます',
+    });
+
+    const main = el('main', { className: 'container' });
+    const canClose = typeof liff?.isInClient === 'function' && liff.isInClient();
+
+    if (errorMessage) {
+      main.appendChild(renderBanner('error', errorMessage));
+    }
+
+    if (stopState === 'empty') {
+      main.appendChild(
+        el(
+          'section',
+          { className: 'card', 'data-flex-stop-view': 'empty' },
+          el('h2', { className: 'card-title', textContent: 'ゆる登録の確認' }),
+          renderBanner('info', '現在、ゆる登録はありません。'),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-primary btn-full',
+            textContent: 'キャンセル待ち画面を開く',
+            onClick: () => navigate({ mode: 'customer', view: 'register', tab: 'register', flexStop: false }),
+          }),
+          canClose
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-full',
+                textContent: '画面を閉じる',
+                onClick: () => closeWindow(),
+              })
+            : null,
+        ),
+      );
+      root.appendChild(main);
+      return;
+    }
+
+    if (stopState === 'stopped') {
+      main.appendChild(
+        el(
+          'section',
+          { className: 'card', 'data-flex-stop-view': 'stopped' },
+          el('h2', { className: 'card-title', textContent: 'ゆる登録を止めました' }),
+          renderBanner('success', 'ゆる登録を解除しました。ゆる登録からの空き枠案内は届かなくなります。'),
+          canClose
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-primary btn-full',
+                textContent: '画面を閉じる',
+                onClick: () => closeWindow(),
+              })
+            : null,
+          el('button', {
+            type: 'button',
+            className: canClose ? 'btn btn-secondary btn-full' : 'btn btn-primary btn-full',
+            textContent: 'キャンセル待ち画面を開く',
+            onClick: () => navigate({ mode: 'customer', view: 'register', tab: 'register', flexStop: false }),
+          }),
+        ),
+      );
+      root.appendChild(main);
+      return;
+    }
+
+    const bandSummary = formatFlexBandLabels(flexWaitlist);
+    const expiryLabel = formatFlexExpiryLabel(flexWaitlist);
+    const stopBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-danger btn-full',
+      textContent: '止める',
+      onClick: () => {
+        void withSubmitLock(stopBtn, async () => {
+          errorMessage = '';
+          try {
+            const res = await api.delete('/flex-waitlist');
+            flexWaitlist = null;
+            stopState = res?.deleted === false ? 'empty' : 'stopped';
+            render();
+          } catch (err) {
+            errorMessage = err instanceof Error ? err.message : 'ゆる登録の停止に失敗しました。';
+            render();
+          }
+        });
       },
     });
 
-    const openSlotsPanel = buildOpenSlotsGuidance(entry.openSlots, {
-      targetDate: entry.targetDate,
-      navigate,
-      compact: true,
-    });
-
-    listStack.appendChild(
+    main.appendChild(
       el(
-        'article',
-        { className: 'list-item' },
+        'section',
+        { className: 'card', 'data-flex-stop-view': 'confirm' },
+        el('h2', { className: 'card-title', textContent: 'ゆる登録を止めますか？' }),
         el(
-          'div',
-          { className: 'list-item-header' },
-          el(
-            'div',
-            null,
-            el('h3', { className: 'list-item-title', textContent: formatDateJa(entry.targetDate) }),
-            el('p', { className: 'list-item-sub', textContent: treatmentText }),
-          ),
-          cancelTriggerBtn,
+          'dl',
+          { className: 'summary-dl' },
+          el('dt', { textContent: '登録中の時間帯' }),
+          el('dd', { textContent: bandSummary || '未設定' }),
+          el('dt', { textContent: '有効期限' }),
+          el('dd', { textContent: `${expiryLabel} まで` }),
         ),
-        openSlotsPanel,
-        errorSlot,
-        confirmSlot,
+        el('p', {
+          className: 'card-desc',
+          textContent: '「止める」を押すと、ゆる登録からの空き枠案内が届かなくなります。日付指定のキャンセル待ちには影響しません。',
+        }),
+        stopBtn,
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-full',
+          textContent: '通常画面へ戻る',
+          onClick: () => navigate({ mode: 'customer', view: 'manage', tab: 'manage', flexStop: false }),
+        }),
       ),
     );
-  }
 
-  listCard.appendChild(listStack);
-  main.appendChild(listCard);
+    root.appendChild(main);
+  };
+
+  render();
 }
 
 async function mountApplyView(ctx) {
@@ -1242,7 +2432,15 @@ export async function mountCustomerView(ctx) {
     await mountApplyView(ctx);
     return;
   }
-  await mountCustomerTabs(ctx, ctx.route.tab);
+  const search = typeof ctx.search === 'string'
+    ? ctx.search
+    : (typeof window !== 'undefined' && window.location ? window.location.search : '');
+  const flexQuery = parseFlexQueryOptions(search, ctx.route);
+  if (flexQuery.flexStop) {
+    await mountFlexStopView(ctx);
+    return;
+  }
+  await mountCustomerTabs(ctx, ctx.route.tab, flexQuery.registerMode);
 }
 
 registerView('customer', mountCustomerView);

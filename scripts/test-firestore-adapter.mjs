@@ -403,27 +403,33 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         visitType: 'new',
         menuId: 'cut',
       });
+      assert.equal(typeof saved.revisionToken, 'string');
+      assert.ok(saved.revisionToken.length > 0);
       assert.deepEqual(saved, {
         customerName: 'Yamada Hanako',
         visitType: 'new',
         menuId: 'cut',
         updatedAt: clock,
+        revisionToken: saved.revisionToken,
       });
       assert.deepEqual(await isolated.getWaitlistProfile('salon-a', 'user-1'), saved);
       assert.equal(await isolated.getWaitlistProfile('salon-b', 'user-1'), undefined);
 
-      // Overwriting switches cleanly from menuId to freeTextMenu without leaving stale keys.
+      // Overwriting switches cleanly from menuId to freeTextMenu without leaving stale keys and rotates revisionToken.
       clock = new Date('2026-02-01T02:00:00Z');
       const switched = await isolated.upsertWaitlistProfile('salon-a', 'user-1', {
         customerName: 'Yamada Hanako',
         visitType: 'returning',
         freeTextMenu: '  カットとカラー相談  ',
       });
+      assert.equal(typeof switched.revisionToken, 'string');
+      assert.notEqual(switched.revisionToken, saved.revisionToken);
       assert.deepEqual(switched, {
         customerName: 'Yamada Hanako',
         visitType: 'returning',
         freeTextMenu: 'カットとカラー相談',
         updatedAt: clock,
+        revisionToken: switched.revisionToken,
       });
       const reloaded = await isolated.getWaitlistProfile('salon-a', 'user-1');
       assert.deepEqual(reloaded, switched);
@@ -449,6 +455,21 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         assert.ok(freshFirestore.paths.has('tenants/salon-a/waitlistProfiles/user-1'));
+        // Backward compatibility: legacy profile doc without revisionToken reads cleanly with revisionToken omitted
+        freshFirestore.records().set('tenants/salon-a/waitlistProfiles/legacy-user', {
+          customerName: '旧プロフィール',
+          visitType: 'returning',
+          menuId: 'cut',
+          updatedAt: clock,
+        });
+        const legacyProfile = await isolated.getWaitlistProfile('salon-a', 'legacy-user');
+        assert.deepEqual(legacyProfile, {
+          customerName: '旧プロフィール',
+          visitType: 'returning',
+          menuId: 'cut',
+          updatedAt: clock,
+        });
+        assert.equal(Object.hasOwn(legacyProfile, 'revisionToken'), false);
       }
     });
 
@@ -1080,6 +1101,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         'holiday_evening',
       ]);
       const expectedExpires1 = new Date(clock.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
+      assert.equal(typeof created.revisionToken, 'string');
+      assert.ok(created.revisionToken.length > 0);
       assert.deepEqual(created, {
         userId: 'u-1',
         tenantId: 'salon-a',
@@ -1087,6 +1110,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: '2026-04-01T00:00:00.000Z',
         updatedAt: '2026-04-01T00:00:00.000Z',
         expiresAt: expectedExpires1,
+        version: 1,
+        revisionToken: created.revisionToken,
       });
       assert.equal(Object.hasOwn(created, 'lastNotifiedJstDate'), false);
       assert.equal(Object.hasOwn(created, 'customerName'), false);
@@ -1112,6 +1137,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: '2026-04-01T00:00:00.000Z',
         updatedAt: '2026-04-02T03:00:00.000Z',
         expiresAt: expectedExpires1,
+        version: 1,
+        revisionToken: created.revisionToken,
         lastNotifiedJstDate: '2026-04-02',
       });
       assert.deepEqual(await isolated.getFlexWaitlist('salon-a', 'u-1'), notified);
@@ -1123,6 +1150,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         'weekday_afternoon',
         'holiday_morning',
       ]);
+      assert.equal(typeof updated.revisionToken, 'string');
+      assert.notEqual(updated.revisionToken, created.revisionToken);
       assert.deepEqual(updated, {
         userId: 'u-1',
         tenantId: 'salon-a',
@@ -1130,6 +1159,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: '2026-04-01T00:00:00.000Z',
         updatedAt: '2026-04-10T01:00:00.000Z',
         expiresAt: expectedExpires2,
+        version: 2,
+        revisionToken: updated.revisionToken,
         lastNotifiedJstDate: '2026-04-02',
       });
 
@@ -1137,6 +1168,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       const extendAt = new Date('2026-05-01T05:00:00Z');
       const expectedExpires3 = new Date(extendAt.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
       const extended = await isolated.extendFlexWaitlist('salon-a', 'u-1', extendAt);
+      assert.equal(typeof extended.revisionToken, 'string');
+      assert.notEqual(extended.revisionToken, updated.revisionToken);
       assert.deepEqual(extended, {
         userId: 'u-1',
         tenantId: 'salon-a',
@@ -1144,6 +1177,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: '2026-04-01T00:00:00.000Z',
         updatedAt: '2026-05-01T05:00:00.000Z',
         expiresAt: expectedExpires3,
+        version: 3,
+        revisionToken: extended.revisionToken,
         lastNotifiedJstDate: '2026-04-02',
       });
 
@@ -1167,6 +1202,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         ['weekday_morning'],
         reRegisterAt,
       );
+      assert.equal(typeof reRegistered.revisionToken, 'string');
+      assert.notEqual(reRegistered.revisionToken, extended.revisionToken);
       assert.deepEqual(reRegistered, {
         userId: 'u-1',
         tenantId: 'salon-a',
@@ -1174,6 +1211,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: reRegisterAt.toISOString(),
         updatedAt: reRegisterAt.toISOString(),
         expiresAt: new Date(reRegisterAt.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS),
+        version: 1,
+        revisionToken: reRegistered.revisionToken,
       });
       assert.equal(Object.hasOwn(reRegistered, 'lastNotifiedJstDate'), false);
 
@@ -1233,6 +1272,104 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       await assert.rejects(isolated.listActiveFlexWaitlistsByBand('salon-a', 'invalid_band'), TypeError);
       await assert.rejects(isolated.markFlexWaitlistNotified('salon-a', 'u-late', '2026-02-30', queryNow), TypeError);
       await assert.rejects(isolated.getFlexWaitlist('salon-a', 'u-late', new Date('invalid')), TypeError);
+
+      // saveProfileAndFlexWaitlist enforces profile CAS atomically (including same-ms updates and requireProfileAbsent)
+      const casNow = new Date('2026-07-01T00:00:00.123Z');
+      const initialCasSave = await isolated.saveProfileAndFlexWaitlist(
+        'salon-a',
+        'u-cas-profile',
+        { customerName: '初期ユーザー', visitType: 'new', menuId: 'cut30' },
+        ['weekday_morning'],
+        casNow,
+        { requireProfileAbsent: true, expectedProfileRevisionToken: null },
+      );
+      assert.equal(initialCasSave.status, 'saved');
+      assert.equal(typeof initialCasSave.profile.revisionToken, 'string');
+      const profileRev1 = initialCasSave.profile.revisionToken;
+
+      // Duplicate requireProfileAbsent now conflicts with reason: 'profile' without mutating either doc
+      const absentConflict = await isolated.saveProfileAndFlexWaitlist(
+        'salon-a',
+        'u-cas-profile',
+        { customerName: '上書き禁止', visitType: 'returning', menuId: 'perm90' },
+        ['holiday_evening'],
+        casNow,
+        { requireProfileAbsent: true, expectedProfileRevisionToken: null },
+      );
+      assert.deepEqual(absentConflict, { status: 'conflict', reason: 'profile' });
+
+      // Newer upsertWaitlistProfile at the EXACT SAME millisecond rotates revisionToken
+      clock = casNow;
+      const newerProfile = await isolated.upsertWaitlistProfile('salon-a', 'u-cas-profile', {
+        customerName: '最新プロフィール',
+        visitType: 'returning',
+        menuId: 'perm90',
+      });
+      assert.equal(newerProfile.updatedAt.getTime(), casNow.getTime());
+      assert.notEqual(newerProfile.revisionToken, profileRev1);
+
+      // Stale saveProfileAndFlexWaitlist with old expectedProfileRevisionToken conflicts and does NOT roll back profile or mutate flex
+      const staleProfileSave = await isolated.saveProfileAndFlexWaitlist(
+        'salon-a',
+        'u-cas-profile',
+        { customerName: '古いプロフィール', visitType: 'new', menuId: 'cut30' },
+        ['holiday_morning'],
+        casNow,
+        {
+          requireExisting: true,
+          expectedRevisionToken: initialCasSave.flexWaitlist.revisionToken,
+          expectedProfileRevisionToken: profileRev1,
+        },
+      );
+      assert.deepEqual(staleProfileSave, { status: 'conflict', reason: 'profile' });
+      const storedAfterConflict = await isolated.getWaitlistProfile('salon-a', 'u-cas-profile');
+      assert.equal(storedAfterConflict?.customerName, '最新プロフィール');
+      assert.equal(storedAfterConflict?.menuId, 'perm90');
+      assert.equal(storedAfterConflict?.revisionToken, newerProfile.revisionToken);
+      const flexAfterConflict = await isolated.getFlexWaitlist('salon-a', 'u-cas-profile', casNow);
+      assert.deepEqual(flexAfterConflict?.bands, ['weekday_morning']);
+
+      // requireAbsent: true rejects when an active flex record exists, but allows creating a fresh record when absent or expired
+      const activeAbsentConflict = await isolated.saveFlexWaitlistWithCondition(
+        'salon-a',
+        'u-cas-profile',
+        ['holiday_evening'],
+        { requireAbsent: true, now: casNow },
+      );
+      assert.deepEqual(activeAbsentConflict, { status: 'conflict' });
+      const activeBundledAbsentConflict = await isolated.saveProfileAndFlexWaitlist(
+        'salon-a',
+        'u-cas-profile',
+        { customerName: '別端末上書き禁止', visitType: 'new', menuId: 'cut30' },
+        ['holiday_evening'],
+        casNow,
+        { requireAbsent: true },
+      );
+      assert.deepEqual(activeBundledAbsentConflict, { status: 'conflict', reason: 'flex_waitlist' });
+      assert.equal((await isolated.getWaitlistProfile('salon-a', 'u-cas-profile'))?.customerName, '最新プロフィール');
+      assert.deepEqual((await isolated.getFlexWaitlist('salon-a', 'u-cas-profile', casNow))?.bands, ['weekday_morning']);
+
+      // Once expired (expiresAt <= now), requireAbsent: true succeeds and creates a fresh version: 1 record
+      const expiredNow = new Date(casNow.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
+      const afterExpiryAbsent = await isolated.saveFlexWaitlistWithCondition(
+        'salon-a',
+        'u-cas-profile',
+        ['holiday_evening'],
+        { requireAbsent: true, now: expiredNow },
+      );
+      assert.equal(afterExpiryAbsent.status, 'saved');
+      assert.equal(afterExpiryAbsent.flexWaitlist.version, 1);
+      assert.deepEqual(afterExpiryAbsent.flexWaitlist.bands, ['holiday_evening']);
+
+      // Mutually exclusive requireAbsent + requireExisting throws TypeError
+      await assert.rejects(
+        isolated.saveFlexWaitlistWithCondition('salon-a', 'u-cas-profile', ['weekday_morning'], {
+          requireAbsent: true,
+          requireExisting: true,
+          now: expiredNow,
+        }),
+        TypeError,
+      );
     });
   });
 }
