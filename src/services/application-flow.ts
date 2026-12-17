@@ -482,6 +482,7 @@ export function createApplicationFlow({
         const flex = await store.getFlexWaitlist(tenantId, userId, now());
         if (flex !== null) return 'flex';
       }
+      return 'date';
     } catch (error) {
       logError(JSON.stringify({
         event: 'application_source_lookup_failed',
@@ -489,8 +490,8 @@ export function createApplicationFlow({
         slotId,
         ...describeError(error),
       }));
+      return undefined;
     }
-    return undefined;
   }
 
   async function pushCustomerSafely(
@@ -928,7 +929,7 @@ export function createApplicationFlow({
       ...(profileInput.menuId !== undefined
         ? { menuId: profileInput.menuId, ...(menuName !== undefined && { menuName }) }
         : { freeTextMenu: profileInput.freeTextMenu }),
-      ...(source === 'flex' && { source }),
+      ...(source !== undefined && { source }),
       reviewTimeoutMinutes: timeoutMinutes,
       leadMinutes,
     });
@@ -1001,19 +1002,6 @@ export function createApplicationFlow({
     const result = await store.approveApplication(tenantId, { slotId, applicationId });
     if (result.status !== 'approved') {
       return result;
-    }
-
-    if (store.deleteFlexWaitlist) {
-      try {
-        await store.deleteFlexWaitlist(tenantId, result.application.userId);
-      } catch (error) {
-        logError(JSON.stringify({
-          event: 'application_flex_waitlist_delete_failed',
-          tenantId,
-          slotId,
-          ...describeError(error),
-        }));
-      }
     }
 
     const durationMinutes = effectiveSlotDuration(result.slot) ?? DEFAULT_SLOT_DURATION_MINUTES;

@@ -17,6 +17,7 @@ import {
   type StoredApplication,
 } from '../data/types.js';
 import {
+  refillEscalationTaskId,
   refillTaskId,
   resolveApplicationTimeoutMinutes,
   resolveRefillEscalationDelayMinutes,
@@ -158,13 +159,14 @@ async function collectExcludedUsersForSlot(
   tenantId: string,
   slotId: string,
   currentDispatchId?: string,
+  slot?: Slot,
 ): Promise<{ excluded: Set<string>; maxBatchNumber: number; applications: StoredApplication[] }> {
   const [priorDispatches, applications] = await Promise.all([
     store.listRefillDispatchesBySlot(tenantId, slotId),
     store.listApplicationsBySlot(tenantId, slotId),
   ]);
   const excluded = new Set<string>();
-  let maxBatchNumber = 0;
+  let maxBatchNumber = slot?.refillBatchSequence ?? 0;
   for (const dispatch of priorDispatches) {
     maxBatchNumber = Math.max(maxBatchNumber, dispatch.batchNumber ?? 1);
     if (dispatch.id === currentDispatchId) continue;
@@ -257,10 +259,11 @@ async function selectRefillCandidates(
     if (excluded.has(userId)) continue;
     if (dateUserSet.has(userId)) continue;
     if (record.lastNotifiedJstDate === todayJst) continue;
+    if (await store.hasFlexDailyNotification(tenantId, userId, todayJst)) continue;
 
     const profile = await store.getWaitlistProfile(tenantId, userId);
-    if (hasStoreMenus) {
-      if (!profile?.menuId) continue;
+    if (!profile) continue;
+    if (profile.menuId !== undefined) {
       const menu = menuById.get(profile.menuId) ?? await store.getMenu(tenantId, profile.menuId);
       if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > slotDuration) continue;
       flexRecipients.push({
@@ -271,13 +274,13 @@ async function selectRefillCandidates(
         band,
       });
     } else {
-      const freeLabel = profile?.freeTextMenu?.trim();
-      const fallbackMenuName = profile?.menuId ? menuById.get(profile.menuId)?.name?.trim() : undefined;
-      const menuName = freeLabel || fallbackMenuName || 'ご希望のメニュー';
+      if (hasStoreMenus) continue;
+      const freeLabel = profile.freeTextMenu?.trim();
+      if (!freeLabel) continue;
       flexRecipients.push({
         userId,
         menuId: '',
-        menuName,
+        menuName: freeLabel,
         source: 'flex',
         band,
       });
@@ -314,7 +317,7 @@ export function createWaitlistRefill({
 }) {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
   const delayMinutes = resolveRefillEscalationDelayMinutes(escalationDelayMinutes, env);
-  return async (input: RefillTask): Promise<'busy' | void> => {
+  return async (input: RefillTask): Promise<'busy' | 'retry' | void> => {
     const { tenantId, slotId, batchNumber } = input;
     const resolvedBatchNumber = batchNumber ?? 1;
     if (!Number.isSafeInteger(resolvedBatchNumber) || resolvedBatchNumber < 1) {
@@ -322,8 +325,55 @@ export function createWaitlistRefill({
     }
     const store = getStore();
     const dispatchId = refillTaskId({ tenantId, slotId, batchNumber: resolvedBatchNumber });
+
+    const finalizePendingEscalation = async (
+      dispatchLeaseUntil: Date,
+      scheduleTime: Date,
+    ): Promise<'retry' | void> => {
+      if (enqueueEscalation) {
+        try {
+          await enqueueEscalation({
+            tenantId,
+            slotId,
+            batchNumber: resolvedBatchNumber,
+            scheduleTime,
+            delayMinutes,
+          });
+        } catch (error) {
+          logError(JSON.stringify({
+            event: 'waitlist_refill_escalation_schedule_failed',
+            tenantId,
+            slotId,
+            batchNumber: resolvedBatchNumber,
+            ...describeError(error),
+          }));
+          try {
+            await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, { releaseLease: true });
+          } catch {
+            // Lease will expire naturally if release fails.
+          }
+          return 'retry';
+        }
+      }
+      await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, { escalationEnqueued: true });
+    };
+
     const existing = await store.getRefillDispatch(tenantId, dispatchId);
-    if (existing?.dispatchedAt) return;
+    if (existing?.dispatchedAt && !existing.escalationPending) return;
+    if (existing?.dispatchedAt && existing.escalationPending) {
+      const leased = await store.acquireRefillDispatch(tenantId, dispatchId, {
+        slotId,
+        recipients: existing.recipients,
+        batchNumber: resolvedBatchNumber,
+      });
+      if (leased === 'complete') return;
+      if (leased === 'busy') return 'busy';
+      if (typeof leased === 'string') return;
+      const scheduleTime = leased.escalationScheduleAt
+        ?? new Date((leased.dispatchedAt ?? now()).getTime() + delayMinutes * 60_000);
+      return finalizePendingEscalation(leased.leaseUntil, scheduleTime);
+    }
+
     const slot = await store.getSlot(tenantId, slotId);
     const slotDuration = effectiveSlotDuration(slot);
     const currentNow = now();
@@ -357,7 +407,7 @@ export function createWaitlistRefill({
     let selectedSource: RefillNotificationSource | undefined;
     let selectedBand: FlexWaitlistBand | undefined;
     if (!existing) {
-      const { excluded } = await collectExcludedUsersForSlot(store, tenantId, slotId, dispatchId);
+      const { excluded } = await collectExcludedUsersForSlot(store, tenantId, slotId, dispatchId, slot);
       const selected = await selectRefillCandidates(store, {
         tenantId,
         slotId,
@@ -380,9 +430,16 @@ export function createWaitlistRefill({
       batchNumber: resolvedBatchNumber,
       ...(selectedSource !== undefined && { source: selectedSource }),
       ...(selectedBand !== undefined && { band: selectedBand }),
+    }, {
+      requireOpenWithoutActiveApplications: true,
     });
-    if (dispatch === 'complete') return;
+    if (dispatch === 'complete' || dispatch === 'slot_unavailable' || dispatch === 'has_active_application') return;
     if (dispatch === 'busy') return 'busy';
+    if (dispatch.dispatchedAt && dispatch.escalationPending) {
+      const scheduleTime = dispatch.escalationScheduleAt
+        ?? new Date(dispatch.dispatchedAt.getTime() + delayMinutes * 60_000);
+      return finalizePendingEscalation(dispatch.leaseUntil, scheduleTime);
+    }
 
     const hasFlexRecipient = dispatch.source === 'flex'
       || dispatch.recipients.some((recipient) => recipient.source === 'flex');
@@ -417,12 +474,14 @@ export function createWaitlistRefill({
     const currentDuration = effectiveSlotDuration(currentSlot);
     const dispatchNow = now();
     let didDispatchOpenSlot = false;
+    let currentStartAt: Date | undefined;
     if (
       currentSlot?.status === 'open'
       && hasRefillLeadTime(currentSlot.startAt, dispatchNow)
       && currentDuration !== undefined
     ) {
       didDispatchOpenSlot = true;
+      currentStartAt = currentSlot.startAt;
       const startAt = currentSlot.startAt;
       const todayJst = jstDateString(dispatchNow);
       const processed = new Set([...dispatch.notifiedUserIds, ...dispatch.failedUserIds]);
@@ -438,22 +497,51 @@ export function createWaitlistRefill({
               ...(effectiveBand !== undefined && { band: effectiveBand }),
             }),
           };
+          const lineRetryKey = retryKey(dispatchId, userId);
+
+          if (effectiveSource === 'flex') {
+            const claim = await store.claimFlexDailyNotification(tenantId, {
+              userId,
+              jstDate: todayJst,
+              dispatchId,
+              slotId,
+              retryKey: lineRetryKey,
+            });
+            if (claim === 'already_claimed') {
+              return { userId, failed: true, confirmDaily: false as const };
+            }
+            if (claim === 'owned_sent') {
+              return { userId, failed: false, confirmDaily: false as const };
+            }
+            try {
+              await push(
+                tenantId,
+                userId,
+                [buildRefillOfferCard(
+                  startAt,
+                  currentDuration,
+                  applyUri,
+                  normalizedRecipient,
+                  { flexStopUri },
+                )],
+                lineRetryKey,
+              );
+              return { userId, failed: false, confirmDaily: true as const, retryKey: lineRetryKey };
+            } catch {
+              return { userId, failed: true, confirmDaily: false as const };
+            }
+          }
+
           try {
             await push(
               tenantId,
               userId,
-              [buildRefillOfferCard(
-                startAt,
-                currentDuration,
-                applyUri,
-                normalizedRecipient,
-                effectiveSource === 'flex' ? { flexStopUri } : undefined,
-              )],
-              retryKey(dispatchId, userId),
+              [buildRefillOfferCard(startAt, currentDuration, applyUri, normalizedRecipient)],
+              lineRetryKey,
             );
-            return { userId, failed: false, source: effectiveSource };
+            return { userId, failed: false, confirmDaily: false as const };
           } catch {
-            return { userId, failed: true, source: effectiveSource };
+            return { userId, failed: true, confirmDaily: false as const };
           }
         }));
       for (const outcome of outcomes) {
@@ -461,9 +549,15 @@ export function createWaitlistRefill({
           userId: outcome.userId,
           failed: outcome.failed,
         });
-        if (!outcome.failed && outcome.source === 'flex') {
+        if (outcome.confirmDaily) {
           try {
-            await store.markFlexWaitlistNotified(tenantId, outcome.userId, todayJst, now());
+            await store.confirmFlexDailyNotificationSent(tenantId, {
+              userId: outcome.userId,
+              jstDate: todayJst,
+              dispatchId,
+              retryKey: outcome.retryKey,
+              now: now(),
+            });
           } catch (error) {
             logError(JSON.stringify({
               event: 'waitlist_refill_mark_flex_notified_failed',
@@ -475,29 +569,26 @@ export function createWaitlistRefill({
         }
       }
     }
-    await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, { complete: true });
 
-    if (didDispatchOpenSlot && dispatch.recipients.length > 0 && enqueueEscalation) {
-      const completedAt = now();
-      const scheduleTime = new Date(completedAt.getTime() + delayMinutes * 60_000);
-      try {
-        await enqueueEscalation({
-          tenantId,
-          slotId,
-          batchNumber: resolvedBatchNumber,
-          scheduleTime,
-          delayMinutes,
-        });
-      } catch (error) {
-        logError(JSON.stringify({
-          event: 'waitlist_refill_escalation_schedule_failed',
-          tenantId,
-          slotId,
-          batchNumber: resolvedBatchNumber,
-          ...describeError(error),
-        }));
-      }
+    let shouldScheduleEscalation = false;
+    if (enqueueEscalation && didDispatchOpenSlot && currentStartAt !== undefined && dispatch.recipients.length > 0) {
+      const band = dispatch.band ?? classifyFlexWaitlistBand(currentStartAt);
+      const activeFlexForBand = await store.listActiveFlexWaitlistsByBand(tenantId, band, dispatchNow);
+      shouldScheduleEscalation = activeFlexForBand.length > 0;
     }
+
+    if (shouldScheduleEscalation) {
+      const completedAt = now();
+      const scheduleAt = new Date(completedAt.getTime() + delayMinutes * 60_000);
+      const taskId = refillEscalationTaskId({ tenantId, slotId, batchNumber: resolvedBatchNumber });
+      await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
+        complete: true,
+        escalation: { scheduleAt, taskId },
+      });
+      return finalizePendingEscalation(dispatch.leaseUntil, scheduleAt);
+    }
+
+    await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, { complete: true });
   };
 }
 
@@ -526,7 +617,13 @@ export function createNextRefillBatchTrigger({
     if (!hasRefillLeadTime(slot.startAt, currentNow)) {
       return { status: 'skipped', reason: 'too_close' };
     }
-    const { excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(store, tenantId, slotId);
+    const { excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(
+      store,
+      tenantId,
+      slotId,
+      undefined,
+      slot,
+    );
     if (applications.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
       return { status: 'skipped', reason: 'has_active_application' };
     }
@@ -604,7 +701,13 @@ export function createRefillEscalationProcessor({
       return { status: 'not_due', escalateAt };
     }
 
-    const { excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(store, tenantId, slotId);
+    const { excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(
+      store,
+      tenantId,
+      slotId,
+      undefined,
+      slot,
+    );
     if (maxBatchNumber > batchNumber) {
       return { status: 'skipped', reason: 'already_advanced' };
     }

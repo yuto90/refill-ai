@@ -228,7 +228,9 @@ test('wires full LIFF-driven gap-filler lifecycle end-to-end across public app a
   assert.equal(f.autoCloseQueue[0].startAt.toISOString(), '2026-03-02T05:00:00.000Z');
 
   // 4. Worker delivers batch-1 /internal/refill-notify -> pushes LIFF URI Flex card to U_C1 & U_C2 (limit=2)
+  // Date-only store (0 flex waitlists) must NOT schedule 30-minute escalation timer!
   assert.equal((await f.deliverRefillNotify(f.refillQueue[0])).status, 204);
+  assert.equal(f.escalationQueue.length, 0);
   const batch1Pushes = f.pushes.filter((p) => p.userId.startsWith('U_C'));
   assert.deepEqual(batch1Pushes.map((p) => p.userId), ['U_C1', 'U_C2']);
   const applyAction = collectActions(batch1Pushes[0].messages[0].contents)[0];

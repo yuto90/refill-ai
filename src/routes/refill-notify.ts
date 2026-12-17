@@ -34,7 +34,7 @@ function shouldRetry(result: unknown): boolean {
 }
 
 export function createRefillNotifyHandler(
-  queue: string | undefined, notify: (task: RefillTask) => Promise<'busy' | void>,
+  queue: string | undefined, notify: (task: RefillTask) => Promise<'busy' | 'retry' | void>,
 ) {
   if (!queue) throw new Error('LINE_TASK_QUEUE is required on the refill worker');
   const app = new Hono();

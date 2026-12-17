@@ -54,6 +54,7 @@ export interface Slot {
   label?: string;
   durationMinutes?: number;
   applicationSequence?: number;
+  refillBatchSequence?: number;
   reviewingApplicationId?: string;
   approvedApplicationId?: string;
   closedReason?: SlotCloseReason;
@@ -262,11 +263,37 @@ export interface RefillDispatch {
   failedUserIds: string[];
   leaseUntil: Date;
   dispatchedAt?: Date;
+  escalationPending?: boolean;
+  escalationScheduleAt?: Date;
+  escalationTaskId?: string;
 }
 
 export interface StoredRefillDispatch extends RefillDispatch {
   id: string;
 }
+
+export type AcquireRefillDispatchResult =
+  | RefillDispatch
+  | 'busy'
+  | 'complete'
+  | 'slot_unavailable'
+  | 'has_active_application';
+
+export interface FlexDailyNotification {
+  jstDate: string;
+  dispatchId: string;
+  slotId: string;
+  retryKey: string;
+  status: 'claimed' | 'sent';
+  claimedAt: Date;
+  sentAt?: Date;
+}
+
+export type ClaimFlexDailyNotificationResult =
+  | 'claimed'
+  | 'owned_pending'
+  | 'owned_sent'
+  | 'already_claimed';
 
 export type CustomerVisitType = 'new' | 'returning';
 

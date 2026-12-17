@@ -1266,3 +1266,103 @@ test('auto-deletes flex waitlist on approval regardless of source, labels flex s
   });
   assert.equal(badUriCard.contents.footer, undefined);
 });
+
+test('persists source="date" on queued applications so cancelling date waitlist before promotion never mislabels staff card as flex, and deletes flexWaitlist atomically inside approve transaction', async () => {
+  const f = createFixture({
+    initialTime: '2026-12-19T00:00:00Z', // Sat 09:00 JST
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1' },
+  });
+  const slotStart = new Date('2026-12-19T02:00:00Z'); // Sat 11:00 JST (holiday_morning)
+  await f.store.createMenu('salon-a', 'cut', { name: 'カット', durationMinutes: 45 });
+  await f.store.createSlot('salon-a', 'slot-promote-src', { startAt: slotStart, durationMinutes: 45 });
+
+  // First applicant enters reviewing
+  const subFirst = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-promote-src',
+    userId: 'U_FIRST',
+    profile: { customerName: '先着 太郎', visitType: 'new', menuId: 'cut' },
+  });
+  assert.equal(subFirst.status, 'submitted');
+  assert.equal(subFirst.application.source, 'date');
+
+  // Second applicant has BOTH waiting date waitlist AND active flex waitlist -> applies via date path (queued)
+  await f.store.createWaitlist('salon-a', 'wl-queued-date', {
+    targetDate: '2026-12-19',
+    userId: 'U_QUEUED_DATE',
+    menuId: 'cut',
+  });
+  await f.store.saveFlexWaitlist('salon-a', 'U_QUEUED_DATE', ['holiday_morning'], f.getClock());
+
+  const subSecond = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-promote-src',
+    userId: 'U_QUEUED_DATE',
+    profile: { customerName: '日付待機 花子', visitType: 'returning', menuId: 'cut' },
+  });
+  assert.equal(subSecond.status, 'submitted');
+  assert.equal(subSecond.promotedToReview, false);
+  assert.equal(subSecond.application.source, 'date');
+
+  // While still queued, U_QUEUED_DATE cancels their date waitlist (leaving only active flex waitlist!)
+  assert.equal(
+    (await f.store.cancelWaitlist('salon-a', { waitlistId: 'wl-queued-date', userId: 'U_QUEUED_DATE' })).status,
+    'cancelled',
+  );
+
+  // Reject U_FIRST -> U_QUEUED_DATE promoted to reviewing -> staff card MUST NOT show "ゆる登録から"
+  const rej = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-promote-src',
+    applicationId: subFirst.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(rej.status, 'promoted');
+  const promotedCard = f.staffPushes('salon-a').at(-1).messages[0];
+  assert.equal(JSON.stringify(promotedCard).includes('ゆる登録から'), false);
+
+  // Approve U_QUEUED_DATE -> flex waitlist is deleted atomically inside store.approveApplication
+  // even if a separate deleteFlexWaitlist method is never called!
+  const deleteCalls = [];
+  const origDelete = f.store.deleteFlexWaitlist.bind(f.store);
+  f.store.deleteFlexWaitlist = async (...args) => {
+    deleteCalls.push(args);
+    return origDelete(...args);
+  };
+  const approved = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-promote-src',
+    applicationId: subSecond.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(approved.status, 'approved');
+  assert.equal(deleteCalls.length, 0, 'approval must delete flexWaitlist atomically inside approveApplication transaction');
+  assert.equal(await f.store.getFlexWaitlist('salon-a', 'U_QUEUED_DATE', f.getClock()), null);
+
+  // Legacy application with source=undefined still falls back to resolveApplicationSource on promotion
+  await f.store.createSlot('salon-a', 'slot-legacy-src', { startAt: slotStart, durationMinutes: 45 });
+  await f.store.saveFlexWaitlist('salon-a', 'U_LEGACY_FLEX', ['holiday_morning'], f.getClock());
+  await f.store.submitApplication('salon-a', {
+    applicationId: 'app-leg-1',
+    slotId: 'slot-legacy-src',
+    userId: 'U_LEG_1',
+    customerName: 'レガシー1',
+    visitType: 'new',
+    menuId: 'cut',
+  });
+  await f.store.submitApplication('salon-a', {
+    applicationId: 'app-leg-2',
+    slotId: 'slot-legacy-src',
+    userId: 'U_LEGACY_FLEX',
+    customerName: 'レガシーゆる',
+    visitType: 'returning',
+    menuId: 'cut',
+  });
+  await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-legacy-src',
+    applicationId: 'app-leg-1',
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(JSON.stringify(f.staffPushes('salon-a').at(-1).messages[0]).includes('ゆる登録から'), true);
+});

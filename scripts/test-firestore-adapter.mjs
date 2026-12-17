@@ -231,6 +231,20 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         deleteFlexWaitlist: ['user'],
         listActiveFlexWaitlistsByBand: ['weekday_morning'],
         markFlexWaitlistNotified: ['user', '2026-01-02'],
+        hasFlexDailyNotification: ['user', '2026-01-02'],
+        claimFlexDailyNotification: [{
+          userId: 'user',
+          jstDate: '2026-01-02',
+          dispatchId: 'disp-1',
+          slotId: 'slot',
+          retryKey: '11111111-1111-4111-8111-111111111111',
+        }],
+        confirmFlexDailyNotificationSent: [{
+          userId: 'user',
+          jstDate: '2026-01-02',
+          dispatchId: 'disp-1',
+          retryKey: '11111111-1111-4111-8111-111111111111',
+        }],
         submitApplication: [{
           applicationId: 'app', slotId: 'slot', userId: 'user',
           customerName: 'Taro', visitType: 'new', freeTextMenu: 'Cut',
@@ -320,7 +334,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
 
       if (storage === 'Firestore SDK mock') {
         for (const path of firestore.paths) {
-          assert.match(path, /^tenants\/(?:salon-[ab]|other-store|admin-store)\/(slots|waitlists|menus|applications|waitlistGuards|recoveries|monthlyStats|settings)\/[^/]+$/);
+          assert.match(path, /^tenants\/(?:salon-[ab]|other-store|admin-store)\/(slots|waitlists|flexWaitlists|flexDailyNotifications|menus|applications|waitlistGuards|recoveries|monthlyStats|settings)\/[^/]+$/);
         }
         for (const collection of ['slots', 'waitlists']) {
           assert.ok([...firestore.paths].some((path) => path.startsWith(`tenants/salon-a/${collection}/`)));
@@ -1292,6 +1306,85 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         }),
         TypeError,
       );
+
+      // Atomic flexDailyNotifications claim / retry ownership / cross-slot isolation / tenant isolation
+      const retryKey1 = '11111111-1111-4111-8111-111111111111';
+      const retryKey2 = '22222222-2222-4222-8222-222222222222';
+      assert.equal(await isolated.hasFlexDailyNotification('salon-a', 'u-daily', '2026-05-02'), false);
+      const concurrentClaims = await Promise.all([
+        isolated.claimFlexDailyNotification('salon-a', {
+          userId: 'u-daily',
+          jstDate: '2026-05-02',
+          dispatchId: 'disp-1',
+          slotId: 'slot-1',
+          retryKey: retryKey1,
+        }),
+        isolated.claimFlexDailyNotification('salon-a', {
+          userId: 'u-daily',
+          jstDate: '2026-05-02',
+          dispatchId: 'disp-2',
+          slotId: 'slot-2',
+          retryKey: retryKey2,
+        }),
+      ]);
+      assert.deepEqual([...concurrentClaims].sort(), ['already_claimed', 'claimed']);
+      assert.equal(await isolated.hasFlexDailyNotification('salon-a', 'u-daily', '2026-05-02'), true);
+      assert.equal(await isolated.hasFlexDailyNotification('salon-b', 'u-daily', '2026-05-02'), false);
+
+      // Winning dispatch retry sees owned_pending -> after confirm sees owned_sent
+      const winning = concurrentClaims[0] === 'claimed'
+        ? { dispatchId: 'disp-1', slotId: 'slot-1', retryKey: retryKey1 }
+        : { dispatchId: 'disp-2', slotId: 'slot-2', retryKey: retryKey2 };
+      assert.equal(
+        await isolated.claimFlexDailyNotification('salon-a', { userId: 'u-daily', jstDate: '2026-05-02', ...winning }),
+        'owned_pending',
+      );
+      await isolated.saveFlexWaitlist('salon-a', 'u-daily', ['holiday_morning'], queryNow);
+      await isolated.confirmFlexDailyNotificationSent('salon-a', {
+        userId: 'u-daily',
+        jstDate: '2026-05-02',
+        dispatchId: winning.dispatchId,
+        retryKey: winning.retryKey,
+        now: queryNow,
+      });
+      assert.equal(
+        await isolated.claimFlexDailyNotification('salon-a', { userId: 'u-daily', jstDate: '2026-05-02', ...winning }),
+        'owned_sent',
+      );
+      assert.equal((await isolated.getFlexWaitlist('salon-a', 'u-daily', queryNow))?.lastNotifiedJstDate, '2026-05-02');
+      // Deleting & re-registering flexWaitlist does NOT clear flexDailyNotifications!
+      await isolated.deleteFlexWaitlist('salon-a', 'u-daily');
+      await isolated.saveFlexWaitlist('salon-a', 'u-daily', ['holiday_morning'], queryNow);
+      assert.equal(await isolated.hasFlexDailyNotification('salon-a', 'u-daily', '2026-05-02'), true);
+
+      // Atomic flexWaitlists deletion inside approveApplication transaction (without calling deleteFlexWaitlist)
+      await isolated.saveFlexWaitlist('salon-a', 'u-flex', ['holiday_morning'], queryNow);
+      await isolated.saveFlexWaitlist('salon-b', 'u-flex', ['holiday_morning'], queryNow);
+      await isolated.saveFlexWaitlist('salon-a', 'u-other-keep', ['holiday_morning'], queryNow);
+      const approveAtomic = await isolated.approveApplication('salon-a', {
+        slotId: 'slot-flex-1',
+        applicationId: 'app-flex-1',
+      });
+      assert.equal(approveAtomic.status, 'approved');
+      assert.equal(await isolated.getFlexWaitlist('salon-a', 'u-flex', queryNow), null);
+      assert.notEqual(await isolated.getFlexWaitlist('salon-b', 'u-flex', queryNow), null);
+      assert.notEqual(await isolated.getFlexWaitlist('salon-a', 'u-other-keep', queryNow), null);
+
+      // Approving an applicant who has NO flexWaitlist succeeds cleanly in transaction
+      await isolated.createSlot('salon-a', 'slot-no-flex', { startAt: new Date('2026-05-02T03:00:00Z'), durationMinutes: 30 });
+      await isolated.submitApplication('salon-a', {
+        applicationId: 'app-no-flex',
+        slotId: 'slot-no-flex',
+        userId: 'u-never-flex',
+        customerName: '通常太郎',
+        visitType: 'new',
+        freeTextMenu: 'カット',
+        source: 'date',
+      });
+      assert.equal((await isolated.approveApplication('salon-a', {
+        slotId: 'slot-no-flex',
+        applicationId: 'app-no-flex',
+      })).status, 'approved');
     });
   });
 }
