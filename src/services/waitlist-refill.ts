@@ -120,6 +120,18 @@ function isRetryableLinePushError(error: unknown): boolean {
   return false;
 }
 
+function isDefinitiveRetryableLineRejection(error: unknown): boolean {
+  if (error instanceof LineMessagingError) {
+    return error.kind === 'http'
+      && (error.status === 429 || (typeof error.status === 'number' && error.status >= 500));
+  }
+  if (typeof error === 'object' && error !== null) {
+    const record = error as { status?: unknown };
+    return typeof record.status === 'number' && (record.status === 429 || record.status >= 500);
+  }
+  return false;
+}
+
 export function buildRefillOfferCard(
   startAt: Date,
   slotDuration: number,
@@ -169,9 +181,11 @@ export function buildRefillOfferCard(
   };
 }
 
-function retryKey(dispatchId: string, userId: string): string {
-  const bytes = createHash('sha256').update(JSON.stringify([dispatchId, userId])).digest();
-  // LINE requires a UUID. Keep the key stable if delivery resumes after a crash.
+function retryKey(dispatchId: string, userId: string, claimJstDate?: string): string {
+  const payload = claimJstDate !== undefined ? [dispatchId, userId, claimJstDate] : [dispatchId, userId];
+  const bytes = createHash('sha256').update(JSON.stringify(payload)).digest();
+  // LINE requires a UUID. Keep the key stable if delivery resumes after a crash,
+  // and unique per claimJstDate for flex notifications so 409 maps unambiguously to one JST date.
   bytes[6] = (bytes[6]! & 0x0f) | 0x40;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = bytes.subarray(0, 16).toString('hex');
@@ -496,53 +510,38 @@ export function createWaitlistRefill({
 
     const convergeNotifiedFlexClaims = async (
       leasedDispatch: RefillDispatch,
-      options: { throwOnError?: boolean; includePushAttempted?: boolean } = {},
+      options: { throwOnError?: boolean } = {},
     ): Promise<boolean> => {
       const notifiedSet = new Set(leasedDispatch.notifiedUserIds);
+      if (notifiedSet.size === 0) return true;
       let ok = true;
       const fallbackJstDate = jstDateString(now());
       for (const recipient of leasedDispatch.recipients) {
+        if (!notifiedSet.has(recipient.userId)) continue;
         const source = recipient.source ?? leasedDispatch.source ?? 'date';
         if (source !== 'flex') continue;
-        const datesToConverge: string[] = [];
-        const isNotified = notifiedSet.has(recipient.userId);
-        const isActiveAttempted = options.includePushAttempted === true
-          && recipient.pushAttempted === true
-          && recipient.permanentFailed !== true;
-        if (isNotified || isActiveAttempted) {
-          datesToConverge.push(recipient.claimedJstDate ?? fallbackJstDate);
-        }
-        if (
-          options.includePushAttempted === true
-          && recipient.priorClaimedJstDate !== undefined
-          && recipient.permanentFailed !== true
-        ) {
-          datesToConverge.push(recipient.priorClaimedJstDate);
-        }
-        if (datesToConverge.length === 0) continue;
-        const lineRetryKey = retryKey(dispatchId, recipient.userId);
-        for (const claimJstDate of new Set(datesToConverge)) {
-          try {
-            await store.confirmFlexDailyNotificationSent(tenantId, {
-              userId: recipient.userId,
-              jstDate: claimJstDate,
-              dispatchId,
-              retryKey: lineRetryKey,
-              now: now(),
-            });
-          } catch (error) {
-            logError(JSON.stringify({
-              event: 'waitlist_refill_mark_flex_notified_failed',
-              tenantId,
-              slotId,
-              ...describeError(error),
-            }));
-            if (options.throwOnError) {
-              await releaseLeaseBestEffort(leasedDispatch.leaseUntil);
-              throw error;
-            }
-            ok = false;
+        const claimJstDate = recipient.claimedJstDate ?? fallbackJstDate;
+        const lineRetryKey = recipient.retryKey ?? retryKey(dispatchId, recipient.userId, claimJstDate);
+        try {
+          await store.confirmFlexDailyNotificationSent(tenantId, {
+            userId: recipient.userId,
+            jstDate: claimJstDate,
+            dispatchId,
+            retryKey: lineRetryKey,
+            now: now(),
+          });
+        } catch (error) {
+          logError(JSON.stringify({
+            event: 'waitlist_refill_mark_flex_notified_failed',
+            tenantId,
+            slotId,
+            ...describeError(error),
+          }));
+          if (options.throwOnError) {
+            await releaseLeaseBestEffort(leasedDispatch.leaseUntil);
+            throw error;
           }
+          ok = false;
         }
       }
       return ok;
@@ -553,9 +552,12 @@ export function createWaitlistRefill({
       reason: 'has_active_application' | 'slot_unavailable',
     ): Promise<void> => {
       const latest = await store.getRefillDispatch(tenantId, dispatchId) ?? leasedDispatch;
+      // Only converge recipients confirmed as sent (notifiedUserIds).
+      // Never write owned_sent/lastNotifiedJstDate for uncertain pushAttempted && !sent && !permanentFailed recipients;
+      // leaving their claim as owned_pending preserves at-most-once protection without false sent attribution.
       await convergeNotifiedFlexClaims(
         { ...latest, leaseUntil: leasedDispatch.leaseUntil },
-        { throwOnError: true, includePushAttempted: true },
+        { throwOnError: true },
       );
       const notifiedSet = new Set(latest.notifiedUserIds);
       const processedSet = new Set([...latest.notifiedUserIds, ...latest.failedUserIds]);
@@ -567,22 +569,15 @@ export function createWaitlistRefill({
         const isPermanentFailed = recipient.permanentFailed === true;
         const isUnattempted = !processedSet.has(recipient.userId) && recipient.pushAttempted !== true;
         if (!isPermanentFailed && !isUnattempted) continue;
-        const lineRetryKey = retryKey(dispatchId, recipient.userId);
-        const datesToRelease = new Set<string>([recipient.claimedJstDate ?? fallbackJstDate]);
-        if (isPermanentFailed && recipient.priorClaimedJstDate) {
-          datesToRelease.add(recipient.priorClaimedJstDate);
-        }
-        for (const claimJstDate of datesToRelease) {
-          await releaseDailyOrThrow(recipient.userId, claimJstDate, lineRetryKey, leasedDispatch.leaseUntil, {
-            allowPushAttempted: isPermanentFailed,
-          });
-        }
+        const claimJstDate = recipient.claimedJstDate ?? fallbackJstDate;
+        const lineRetryKey = recipient.retryKey ?? retryKey(dispatchId, recipient.userId, claimJstDate);
+        await releaseDailyOrThrow(recipient.userId, claimJstDate, lineRetryKey, leasedDispatch.leaseUntil, {
+          allowPushAttempted: isPermanentFailed,
+        });
       }
       const hasKeptRecipient = latest.notifiedUserIds.length > 0
         || latest.failedUserIds.length > 0
-        || latest.recipients.some(
-          (r) => r.pushAttempted === true || r.permanentFailed === true || r.priorClaimedJstDate !== undefined,
-        );
+        || latest.recipients.some((r) => r.pushAttempted === true || r.permanentFailed === true);
       try {
         if (!hasKeptRecipient && reason === 'has_active_application') {
           await store.abortSuppressedRefillDispatch(
@@ -764,7 +759,7 @@ export function createWaitlistRefill({
 
     const recordPostPushSuccess = async (
       userId: string,
-      flexDaily?: { jstDate: string; retryKey: string; releaseJstDate?: string },
+      flexDaily?: { jstDate: string; retryKey: string },
     ): Promise<void> => {
       try {
         await store.recordRefillPushSucceeded(tenantId, {
@@ -802,18 +797,27 @@ export function createWaitlistRefill({
       }
     };
 
+    const recordRetryablePushFailure = async (userId: string): Promise<void> => {
+      try {
+        await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
+          markRetryableFailedUserId: userId,
+        });
+      } catch {
+        // Best-effort marker; retry will still safely reuse existing retryKey if unmarked.
+      }
+    };
+
     const handleFlexPermanentPushFailure = async (
       userId: string,
-      jstDates: string[],
+      jstDate: string,
       lineRetryKey: string,
     ): Promise<void> => {
-      const uniqueDates = [...new Set(jstDates)];
       try {
         await store.recordRefillPushPermanentFailure(tenantId, {
           dispatchId,
           leaseUntil: dispatch.leaseUntil,
           userId,
-          flexDaily: { jstDates: uniqueDates, retryKey: lineRetryKey },
+          flexDaily: { jstDate, retryKey: lineRetryKey },
           now: now(),
         });
         return;
@@ -826,26 +830,24 @@ export function createWaitlistRefill({
         }));
         // Fallback: attempt BOTH direct claim release AND permanentFailed marker independently
         // so neither a dispatch-write failure nor a claim-release failure can leave an undelivered
-        // user converted into owned_sent if the slot closes before retry.
+        // user excluded on retry/close.
         let releaseError: unknown;
-        for (const jstDate of uniqueDates) {
-          try {
-            await store.releaseFlexDailyNotificationClaim(tenantId, {
-              userId,
-              jstDate,
-              dispatchId,
-              retryKey: lineRetryKey,
-              allowPushAttempted: true,
-            });
-          } catch (err) {
-            logError(JSON.stringify({
-              event: 'waitlist_refill_release_flex_claim_failed',
-              tenantId,
-              slotId,
-              ...describeError(err),
-            }));
-            releaseError = err;
-          }
+        try {
+          await store.releaseFlexDailyNotificationClaim(tenantId, {
+            userId,
+            jstDate,
+            dispatchId,
+            retryKey: lineRetryKey,
+            allowPushAttempted: true,
+          });
+        } catch (err) {
+          logError(JSON.stringify({
+            event: 'waitlist_refill_release_flex_claim_failed',
+            tenantId,
+            slotId,
+            ...describeError(err),
+          }));
+          releaseError = err;
         }
         try {
           await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
@@ -888,15 +890,16 @@ export function createWaitlistRefill({
         });
         if (!verified) continue;
 
-        const lineRetryKey = retryKey(dispatchId, verified.userId);
+        let activeClaimJstDate = todayJst;
+        let activeRetryKey = retryKey(dispatchId, verified.userId, activeClaimJstDate);
         let claim: ClaimFlexDailyNotificationResult;
         try {
           claim = await store.claimFlexDailyNotificationAndAddRecipient(tenantId, {
             dispatchId,
             leaseUntil: dispatch.leaseUntil,
             slotId,
-            jstDate: todayJst,
-            retryKey: lineRetryKey,
+            jstDate: activeClaimJstDate,
+            retryKey: activeRetryKey,
             recipient: verified,
           });
         } catch (error) {
@@ -915,12 +918,11 @@ export function createWaitlistRefill({
         totalEffectiveRecipients = claimedCount;
 
         if (claim === 'owned_sent') {
-          await recordPostPushSuccess(verified.userId, { jstDate: todayJst, retryKey: lineRetryKey });
+          await recordPostPushSuccess(verified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
           continue;
         }
 
         // Revalidate flex waitlist & menu before the final transactional push gate.
-        let activeClaimJstDate = todayJst;
         const prePushNow = now();
         const prePushVerified = await revalidateFlexRecipient(store, {
           tenantId,
@@ -932,7 +934,7 @@ export function createWaitlistRefill({
           currentNow: prePushNow,
         });
         if (!prePushVerified) {
-          await releaseDailyOrThrow(verified.userId, activeClaimJstDate, lineRetryKey, dispatch.leaseUntil);
+          await releaseDailyOrThrow(verified.userId, activeClaimJstDate, activeRetryKey, dispatch.leaseUntil);
           try {
             await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
               removeRecipientUserId: verified.userId,
@@ -953,7 +955,7 @@ export function createWaitlistRefill({
         }
 
         // Final transactional gate immediately before LINE push:
-        // verifies slot open + 0 active applications + live JST date match and persists pushAttempted=true atomically.
+        // evaluates live `now()` INSIDE the Firestore transaction to detect JST midnight rollovers.
         let gate: BeginRefillPushAttemptResult | undefined;
         let skipCandidate = false;
         let breakLoop = false;
@@ -964,8 +966,8 @@ export function createWaitlistRefill({
               leaseUntil: dispatch.leaseUntil,
               slotId,
               userId: prePushVerified.userId,
-              flexDaily: { jstDate: activeClaimJstDate, retryKey: lineRetryKey },
-              now: now(),
+              flexDaily: { jstDate: activeClaimJstDate, retryKey: activeRetryKey },
+              now,
             });
           } catch (error) {
             logError(JSON.stringify({
@@ -979,7 +981,8 @@ export function createWaitlistRefill({
             break;
           }
           if (gate.status !== 'date_rolled_over') break;
-          // Clock crossed JST midnight before pushAttempted was set: atomically roll claim from Day D -> Day D+1.
+          // Clock crossed JST midnight before pushAttempted was set: atomically roll single claim Day D -> Day D+1 with new retryKey.
+          const nextRetryKey = retryKey(dispatchId, prePushVerified.userId, gate.currentJstDate);
           let rolledClaim: RolloverFlexDailyNotificationResult;
           try {
             rolledClaim = await store.rolloverFlexDailyNotificationClaim(tenantId, {
@@ -988,8 +991,9 @@ export function createWaitlistRefill({
               slotId,
               userId: prePushVerified.userId,
               fromJstDate: activeClaimJstDate,
+              fromRetryKey: activeRetryKey,
               toJstDate: gate.currentJstDate,
-              retryKey: lineRetryKey,
+              toRetryKey: nextRetryKey,
               now: now(),
             });
           } catch (error) {
@@ -1004,11 +1008,11 @@ export function createWaitlistRefill({
             break;
           }
           if (rolledClaim === 'prior_owned_sent') {
-            await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: lineRetryKey });
+            await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
             skipCandidate = true;
             break;
           }
-          if (rolledClaim === 'already_claimed') {
+          if (rolledClaim === 'already_claimed' || rolledClaim === 'prior_push_attempted') {
             try {
               await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
                 removeRecipientUserId: prePushVerified.userId,
@@ -1030,8 +1034,9 @@ export function createWaitlistRefill({
             break;
           }
           activeClaimJstDate = gate.currentJstDate;
+          activeRetryKey = nextRetryKey;
           if (rolledClaim === 'owned_sent') {
-            await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: lineRetryKey });
+            await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
             skipCandidate = true;
             break;
           }
@@ -1047,7 +1052,7 @@ export function createWaitlistRefill({
           break;
         }
         if (gate.status === 'already_sent') {
-          await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: lineRetryKey });
+          await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
           continue;
         }
         if (gate.status === 'claim_lost') {
@@ -1082,19 +1087,22 @@ export function createWaitlistRefill({
               prePushVerified,
               { flexStopUri },
             )],
-            lineRetryKey,
+            activeRetryKey,
           );
           pushSucceeded = true;
         } catch (error) {
           if (isRetryableLinePushError(error)) {
+            if (isDefinitiveRetryableLineRejection(error)) {
+              await recordRetryablePushFailure(prePushVerified.userId);
+            }
             hasRetryableFailure = true;
           } else {
-            await handleFlexPermanentPushFailure(prePushVerified.userId, [activeClaimJstDate], lineRetryKey);
+            await handleFlexPermanentPushFailure(prePushVerified.userId, activeClaimJstDate, activeRetryKey);
           }
         }
         if (!pushSucceeded) continue;
 
-        await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: lineRetryKey });
+        await recordPostPushSuccess(prePushVerified.userId, { jstDate: activeClaimJstDate, retryKey: activeRetryKey });
       }
     } else {
       const converged = await convergeNotifiedFlexClaims(dispatch);
@@ -1120,79 +1128,103 @@ export function createWaitlistRefill({
         didDispatchOpenSlot = true;
         const { userId } = recipient;
         const effectiveSource: RefillNotificationSource = recipient.source ?? dispatch.source ?? 'date';
-        const lineRetryKey = retryKey(dispatchId, userId);
 
         if (effectiveSource === 'flex') {
           const todayJst = jstDateString(stepNow);
           let claimJstDate = recipient.claimedJstDate ?? todayJst;
-          let priorClaimJstDate = recipient.priorClaimedJstDate;
+          let flexRetryKey = recipient.retryKey ?? retryKey(dispatchId, userId, claimJstDate);
+          let settlePriorAttemptedDate = false;
           if (recipient.permanentFailed === true) {
-            const datesToRelease = [claimJstDate, ...(priorClaimJstDate ? [priorClaimJstDate] : [])];
-            await handleFlexPermanentPushFailure(userId, datesToRelease, lineRetryKey);
+            await handleFlexPermanentPushFailure(userId, claimJstDate, flexRetryKey);
             continue;
           }
 
           let claim: ClaimFlexDailyNotificationResult;
           if (claimJstDate !== todayJst) {
-            const preservePrior = recipient.pushAttempted === true;
-            const staleDate = claimJstDate;
-            let rolled: RolloverFlexDailyNotificationResult;
-            try {
-              rolled = await store.rolloverFlexDailyNotificationClaim(tenantId, {
-                dispatchId,
-                leaseUntil: dispatch.leaseUntil,
-                slotId,
-                userId,
-                fromJstDate: staleDate,
-                toJstDate: todayJst,
-                retryKey: lineRetryKey,
-                preserveFromOnPushAttempted: preservePrior,
-                now: now(),
-              });
-            } catch (error) {
-              logError(JSON.stringify({
-                event: 'waitlist_refill_claim_add_failed',
-                tenantId,
-                slotId,
-                ...describeError(error),
-              }));
-              hasRetryableFailure = true;
-              break;
-            }
-            if (rolled === 'prior_owned_sent') {
-              await recordPostPushSuccess(userId, { jstDate: staleDate, retryKey: lineRetryKey });
-              continue;
-            }
-            if (rolled === 'already_claimed') {
-              if (preservePrior) {
-                try {
-                  await store.confirmFlexDailyNotificationSent(tenantId, {
-                    userId,
-                    jstDate: staleDate,
-                    dispatchId,
-                    retryKey: lineRetryKey,
-                    now: now(),
-                  });
-                } catch (error) {
-                  logError(JSON.stringify({
-                    event: 'waitlist_refill_mark_flex_notified_failed',
-                    tenantId,
-                    slotId,
-                    ...describeError(error),
-                  }));
-                  hasRetryableFailure = true;
-                  break;
-                }
+            const canRollover = recipient.pushAttempted !== true || recipient.retryablePushFailed === true;
+            if (canRollover) {
+              // Unaccepted Day D recipient (!pushAttempted or explicit LINE 5xx/429):
+              // atomically release Day D claim and claim Day D+1 with a fresh Day D+1 retryKey.
+              const nextRetryKey = retryKey(dispatchId, userId, todayJst);
+              let rolled: RolloverFlexDailyNotificationResult;
+              try {
+                rolled = await store.rolloverFlexDailyNotificationClaim(tenantId, {
+                  dispatchId,
+                  leaseUntil: dispatch.leaseUntil,
+                  slotId,
+                  userId,
+                  fromJstDate: claimJstDate,
+                  fromRetryKey: flexRetryKey,
+                  toJstDate: todayJst,
+                  toRetryKey: nextRetryKey,
+                  allowReleasePushAttemptedFrom: recipient.retryablePushFailed === true,
+                  now: now(),
+                });
+              } catch (error) {
+                logError(JSON.stringify({
+                  event: 'waitlist_refill_claim_add_failed',
+                  tenantId,
+                  slotId,
+                  ...describeError(error),
+                }));
+                hasRetryableFailure = true;
+                break;
               }
-              await recordPermanentFailure(userId);
-              continue;
+              if (rolled === 'prior_owned_sent') {
+                await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
+                continue;
+              }
+              if (rolled === 'prior_push_attempted') {
+                // Fallback to settling on Day D without touching Day D+1.
+                settlePriorAttemptedDate = true;
+                claim = 'owned_pending';
+              } else if (rolled === 'already_claimed') {
+                await recordPermanentFailure(userId);
+                continue;
+              } else {
+                claimJstDate = todayJst;
+                flexRetryKey = nextRetryKey;
+                recipient.pushAttempted = undefined;
+                recipient.retryablePushFailed = undefined;
+                claim = rolled;
+              }
+            } else {
+              // Unknown-result pushAttempted on Day D (e.g., Day D 200 + post-push Firestore failure or timeout):
+              // keep Day D claimJstDate & retryKey(D) intact and NEVER touch Day D+1 quota.
+              try {
+                claim = await store.claimFlexDailyNotification(tenantId, {
+                  userId,
+                  jstDate: claimJstDate,
+                  dispatchId,
+                  slotId,
+                  retryKey: flexRetryKey,
+                });
+              } catch (error) {
+                logError(JSON.stringify({
+                  event: 'waitlist_refill_claim_add_failed',
+                  tenantId,
+                  slotId,
+                  ...describeError(error),
+                }));
+                hasRetryableFailure = true;
+                break;
+              }
+              if (claim === 'owned_sent') {
+                await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
+                continue;
+              }
+              if (claim === 'already_claimed') {
+                await recordPermanentFailure(userId);
+                continue;
+              }
+              // If another slot already claimed/notified todayJst, skip pushing to prevent duplicate delivery on todayJst
+              // while keeping Day D claim untouched (never falsely marking Day D sent or rolling back lastNotifiedJstDate).
+              if (await store.hasFlexDailyNotification(tenantId, userId, todayJst)) {
+                await recordPermanentFailure(userId);
+                continue;
+              }
+              settlePriorAttemptedDate = true;
             }
-            if (preservePrior) {
-              priorClaimJstDate = priorClaimJstDate ?? staleDate;
-              recipient.pushAttempted = undefined;
-            }
-            claimJstDate = todayJst;
-            claim = rolled;
           } else {
             try {
               claim = await store.claimFlexDailyNotification(tenantId, {
@@ -1200,7 +1232,7 @@ export function createWaitlistRefill({
                 jstDate: claimJstDate,
                 dispatchId,
                 slotId,
-                retryKey: lineRetryKey,
+                retryKey: flexRetryKey,
               });
             } catch (error) {
               logError(JSON.stringify({
@@ -1218,7 +1250,7 @@ export function createWaitlistRefill({
             continue;
           }
           if (claim === 'owned_sent') {
-            await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: lineRetryKey });
+            await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
             continue;
           }
 
@@ -1236,33 +1268,13 @@ export function createWaitlistRefill({
           });
           if (!prePushVerified) {
             if (recipient.pushAttempted !== true) {
-              await releaseDailyOrThrow(userId, claimJstDate, lineRetryKey, dispatch.leaseUntil);
-            }
-            if (priorClaimJstDate) {
-              try {
-                await store.confirmFlexDailyNotificationSent(tenantId, {
-                  userId,
-                  jstDate: priorClaimJstDate,
-                  dispatchId,
-                  retryKey: lineRetryKey,
-                  now: now(),
-                });
-              } catch (error) {
-                logError(JSON.stringify({
-                  event: 'waitlist_refill_mark_flex_notified_failed',
-                  tenantId,
-                  slotId,
-                  ...describeError(error),
-                }));
-                hasRetryableFailure = true;
-                break;
-              }
+              await releaseDailyOrThrow(userId, claimJstDate, flexRetryKey, dispatch.leaseUntil);
             }
             await recordPermanentFailure(userId);
             continue;
           }
 
-          // Final transactional gate immediately before LINE push (verifies live JST date too).
+          // Final transactional gate immediately before LINE push (evaluates live `now()` inside transaction).
           let gate: BeginRefillPushAttemptResult | undefined;
           let skipRecipient = false;
           let breakLoop = false;
@@ -1273,8 +1285,12 @@ export function createWaitlistRefill({
                 leaseUntil: dispatch.leaseUntil,
                 slotId,
                 userId,
-                flexDaily: { jstDate: claimJstDate, retryKey: lineRetryKey },
-                now: now(),
+                flexDaily: {
+                  jstDate: claimJstDate,
+                  retryKey: flexRetryKey,
+                  ...(settlePriorAttemptedDate && { allowExistingPushAttemptedDate: true }),
+                },
+                now,
               });
             } catch (error) {
               logError(JSON.stringify({
@@ -1288,8 +1304,18 @@ export function createWaitlistRefill({
               break;
             }
             if (gate.status !== 'date_rolled_over') break;
-            const preservePrior = recipient.pushAttempted === true;
-            const staleDate = claimJstDate;
+            const canRollover = recipient.pushAttempted !== true || recipient.retryablePushFailed === true;
+            if (!canRollover) {
+              // Unknown-result pushAttempted on Day D crossed midnight right before gate: settle on Day D if today not already claimed.
+              if (await store.hasFlexDailyNotification(tenantId, userId, gate.currentJstDate)) {
+                await recordPermanentFailure(userId);
+                skipRecipient = true;
+                break;
+              }
+              settlePriorAttemptedDate = true;
+              continue;
+            }
+            const nextRetryKey = retryKey(dispatchId, userId, gate.currentJstDate);
             let rolled: RolloverFlexDailyNotificationResult;
             try {
               rolled = await store.rolloverFlexDailyNotificationClaim(tenantId, {
@@ -1297,10 +1323,11 @@ export function createWaitlistRefill({
                 leaseUntil: dispatch.leaseUntil,
                 slotId,
                 userId,
-                fromJstDate: staleDate,
+                fromJstDate: claimJstDate,
+                fromRetryKey: flexRetryKey,
                 toJstDate: gate.currentJstDate,
-                retryKey: lineRetryKey,
-                preserveFromOnPushAttempted: preservePrior,
+                toRetryKey: nextRetryKey,
+                allowReleasePushAttemptedFrom: recipient.retryablePushFailed === true,
                 now: now(),
               });
             } catch (error) {
@@ -1315,43 +1342,30 @@ export function createWaitlistRefill({
               break;
             }
             if (rolled === 'prior_owned_sent') {
-              await recordPostPushSuccess(userId, { jstDate: staleDate, retryKey: lineRetryKey });
+              await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
               skipRecipient = true;
               break;
             }
-            if (rolled === 'already_claimed') {
-              if (preservePrior) {
-                try {
-                  await store.confirmFlexDailyNotificationSent(tenantId, {
-                    userId,
-                    jstDate: staleDate,
-                    dispatchId,
-                    retryKey: lineRetryKey,
-                    now: now(),
-                  });
-                } catch (error) {
-                  logError(JSON.stringify({
-                    event: 'waitlist_refill_mark_flex_notified_failed',
-                    tenantId,
-                    slotId,
-                    ...describeError(error),
-                  }));
-                  hasRetryableFailure = true;
-                  breakLoop = true;
-                  break;
-                }
+            if (rolled === 'prior_push_attempted') {
+              if (await store.hasFlexDailyNotification(tenantId, userId, gate.currentJstDate)) {
+                await recordPermanentFailure(userId);
+                skipRecipient = true;
+                break;
               }
+              settlePriorAttemptedDate = true;
+              continue;
+            }
+            if (rolled === 'already_claimed') {
               await recordPermanentFailure(userId);
               skipRecipient = true;
               break;
             }
-            if (preservePrior) {
-              priorClaimJstDate = priorClaimJstDate ?? staleDate;
-              recipient.pushAttempted = undefined;
-            }
             claimJstDate = gate.currentJstDate;
+            flexRetryKey = nextRetryKey;
+            recipient.pushAttempted = undefined;
+            recipient.retryablePushFailed = undefined;
             if (rolled === 'owned_sent') {
-              await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: lineRetryKey });
+              await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
               skipRecipient = true;
               break;
             }
@@ -1367,7 +1381,7 @@ export function createWaitlistRefill({
             break;
           }
           if (gate.status === 'already_sent') {
-            await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: lineRetryKey });
+            await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
             continue;
           }
           if (gate.status === 'claim_lost') {
@@ -1376,9 +1390,8 @@ export function createWaitlistRefill({
           }
 
           let pushSucceeded = false;
-          let pushResult: Awaited<ReturnType<typeof push>> | undefined;
           try {
-            pushResult = await push(
+            await push(
               tenantId,
               userId,
               [buildRefillOfferCard(
@@ -1388,36 +1401,26 @@ export function createWaitlistRefill({
                 prePushVerified,
                 { flexStopUri },
               )],
-              lineRetryKey,
+              flexRetryKey,
             );
             pushSucceeded = true;
           } catch (error) {
             if (isRetryableLinePushError(error)) {
+              if (isDefinitiveRetryableLineRejection(error)) {
+                await recordRetryablePushFailure(userId);
+              }
               hasRetryableFailure = true;
             } else {
-              const datesToRelease = [claimJstDate, ...(priorClaimJstDate ? [priorClaimJstDate] : [])];
-              await handleFlexPermanentPushFailure(userId, datesToRelease, lineRetryKey);
+              await handleFlexPermanentPushFailure(userId, claimJstDate, flexRetryKey);
             }
           }
           if (!pushSucceeded) continue;
 
-          if (pushResult === 'already_accepted' && priorClaimJstDate) {
-            // 409 Conflict proved LINE had already accepted this retryKey on Day D:
-            // confirm Day D as owned_sent and release provisional Day D+1 claim without consuming Day D+1!
-            await recordPostPushSuccess(userId, {
-              jstDate: priorClaimJstDate,
-              retryKey: lineRetryKey,
-              releaseJstDate: claimJstDate,
-            });
-          } else {
-            // Newly delivered on claimJstDate (Day D+1): confirm claimJstDate and release any stale Day D claim.
-            await recordPostPushSuccess(userId, {
-              jstDate: claimJstDate,
-              retryKey: lineRetryKey,
-              ...(priorClaimJstDate && { releaseJstDate: priorClaimJstDate }),
-            });
-          }
+          // Because flexRetryKey is unique per claimJstDate, both 200 sent and 409 already_accepted
+          // unambiguously confirm claimJstDate without touching any other JST date.
+          await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
         } else {
+          const lineRetryKey = retryKey(dispatchId, userId);
           const verifiedDate = await revalidateDateRecipient(store, {
             tenantId,
             slotDuration: liveCheck.durationMinutes,
@@ -1436,7 +1439,7 @@ export function createWaitlistRefill({
               leaseUntil: dispatch.leaseUntil,
               slotId,
               userId,
-              now: now(),
+              now,
             });
           } catch (error) {
             logError(JSON.stringify({

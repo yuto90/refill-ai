@@ -254,8 +254,9 @@ export interface RefillRecipient {
   source?: RefillNotificationSource;
   band?: FlexWaitlistBand;
   claimedJstDate?: string;
-  priorClaimedJstDate?: string;
+  retryKey?: string;
   pushAttempted?: boolean;
+  retryablePushFailed?: boolean;
   permanentFailed?: boolean;
 }
 
@@ -306,7 +307,8 @@ export type BeginRefillPushAttemptResult =
 
 export type RolloverFlexDailyNotificationResult =
   | ClaimFlexDailyNotificationResult
-  | 'prior_owned_sent';
+  | 'prior_owned_sent'
+  | 'prior_push_attempted';
 
 export type ClaimFlexDailyNotificationResult =
   | 'claimed'

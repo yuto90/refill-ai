@@ -566,6 +566,7 @@ class TenantAdapter implements AdminRepository {
       | { addRecipient: RefillRecipient }
       | { removeRecipientUserId: string }
       | { markPermanentFailedUserId: string }
+      | { markRetryableFailedUserId: string }
       | { complete: true; escalation?: { scheduleAt: Date; taskId: string } }
       | { trimRecipientsToProcessed: true }
       | { escalationEnqueued: true }
@@ -612,8 +613,20 @@ class TenantAdapter implements AdminRepository {
       if ('markPermanentFailedUserId' in update) {
         const idx = dispatch.recipients.findIndex((r) => r.userId === update.markPermanentFailedUserId);
         if (idx !== -1 && dispatch.recipients[idx].permanentFailed !== true) {
+          const updatedRecipients = dispatch.recipients.map((r) => {
+            if (r.userId !== update.markPermanentFailedUserId) return r;
+            const { retryablePushFailed: _clearedRetryable, ...rest } = r;
+            return { ...rest, permanentFailed: true };
+          });
+          transaction.update(path, { recipients: updatedRecipients });
+        }
+        return;
+      }
+      if ('markRetryableFailedUserId' in update) {
+        const idx = dispatch.recipients.findIndex((r) => r.userId === update.markRetryableFailedUserId);
+        if (idx !== -1 && dispatch.recipients[idx].retryablePushFailed !== true) {
           const updatedRecipients = dispatch.recipients.map((r) =>
-            r.userId === update.markPermanentFailedUserId ? { ...r, permanentFailed: true } : r,
+            r.userId === update.markRetryableFailedUserId ? { ...r, retryablePushFailed: true } : r,
           );
           transaction.update(path, { recipients: updatedRecipients });
         }
@@ -631,8 +644,7 @@ class TenantAdapter implements AdminRepository {
           recipients: dispatch.recipients.filter(
             (r) => processed.has(r.userId)
               || r.pushAttempted === true
-              || r.permanentFailed === true
-              || r.priorClaimedJstDate !== undefined,
+              || r.permanentFailed === true,
           ),
           ...(nextFailed.size !== dispatch.failedUserIds.length && { failedUserIds: [...nextFailed] }),
           dispatchedAt: now,
@@ -679,6 +691,7 @@ class TenantAdapter implements AdminRepository {
     const recipientWithDate: RefillRecipient = {
       ...input.recipient,
       claimedJstDate: input.jstDate,
+      retryKey: input.retryKey,
     };
     return this.store.runTransaction(async (transaction) => {
       const [rawDispatch, rawDaily] = await Promise.all([
@@ -699,11 +712,14 @@ class TenantAdapter implements AdminRepository {
         const existingIdx = dispatch.recipients.findIndex((r) => r.userId === recipientWithDate.userId);
         if (existingIdx === -1) {
           transaction.update(dispatchPath, { recipients: [...dispatch.recipients, recipientWithDate] });
-        } else if (dispatch.recipients[existingIdx].claimedJstDate !== input.jstDate) {
+        } else if (
+          dispatch.recipients[existingIdx].claimedJstDate !== input.jstDate
+          || dispatch.recipients[existingIdx].retryKey !== input.retryKey
+        ) {
           const updatedRecipients = dispatch.recipients.map((r) => {
             if (r.userId !== recipientWithDate.userId) return r;
-            const { pushAttempted: _staleAttempt, ...rest } = r;
-            return { ...rest, claimedJstDate: input.jstDate };
+            const { pushAttempted: _staleAttempt, retryablePushFailed: _staleRetryable, ...rest } = r;
+            return { ...rest, claimedJstDate: input.jstDate, retryKey: input.retryKey };
           });
           transaction.update(dispatchPath, { recipients: updatedRecipients });
         }
@@ -751,9 +767,7 @@ class TenantAdapter implements AdminRepository {
       if (
         dispatch.notifiedUserIds.length > 0
         || dispatch.failedUserIds.length > 0
-        || dispatch.recipients.some(
-          (r) => r.pushAttempted === true || r.permanentFailed === true || r.priorClaimedJstDate !== undefined,
-        )
+        || dispatch.recipients.some((r) => r.pushAttempted === true || r.permanentFailed === true)
       ) {
         return false;
       }
@@ -776,8 +790,8 @@ class TenantAdapter implements AdminRepository {
       leaseUntil: Date;
       slotId: string;
       userId: string;
-      flexDaily?: { jstDate: string; retryKey: string };
-      now?: Date;
+      flexDaily?: { jstDate: string; retryKey: string; allowExistingPushAttemptedDate?: boolean };
+      now?: Date | (() => Date);
     },
   ): Promise<BeginRefillPushAttemptResult> {
     const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
@@ -792,17 +806,17 @@ class TenantAdapter implements AdminRepository {
       dailyPath = flexDailyNotificationPath(tenantId, input.userId, input.flexDaily.jstDate);
     }
     return this.store.runTransaction(async (transaction) => {
-      const currentNow = resolveNow(input.now, this.now);
-      const currentJstDate = jstDateString(currentNow);
-      if (input.flexDaily && input.flexDaily.jstDate !== currentJstDate) {
-        return { status: 'date_rolled_over', currentJstDate };
-      }
       const [rawDispatch, rawSlot, slotApps, rawDaily] = await Promise.all([
         transaction.get(dispatchPath),
         transaction.get(slotPath),
         transaction.query<'applications'>(appsPath, 'slotId', input.slotId),
         dailyPath ? transaction.get(dailyPath) : Promise.resolve(undefined),
       ]);
+      // Evaluate live clock INSIDE the transaction (after reads) so any JST midnight rollover
+      // right before commit is caught before setting pushAttempted or allowing LINE push.
+      const currentNow = typeof input.now === 'function' ? input.now() : resolveNow(input.now, this.now);
+      const currentJstDate = jstDateString(currentNow);
+
       const dispatch = this.readRefillDispatch(rawDispatch);
       if (
         !dispatch
@@ -834,15 +848,28 @@ class TenantAdapter implements AdminRepository {
         if (daily.status === 'sent') {
           return { status: 'already_sent' };
         }
+        const canUsePriorAttemptedDate = input.flexDaily.allowExistingPushAttemptedDate === true
+          && daily.pushAttempted === true;
+        if (input.flexDaily.jstDate !== currentJstDate && !canUsePriorAttemptedDate) {
+          return { status: 'date_rolled_over', currentJstDate };
+        }
         if (daily.pushAttempted !== true) {
           transaction.update(dailyPath, { pushAttempted: true });
         }
       }
       const recipientIdx = dispatch.recipients.findIndex((r) => r.userId === input.userId);
-      if (recipientIdx !== -1 && dispatch.recipients[recipientIdx].pushAttempted !== true) {
-        const updatedRecipients = dispatch.recipients.map((r) =>
-          r.userId === input.userId ? { ...r, pushAttempted: true } : r,
-        );
+      if (
+        recipientIdx !== -1
+        && (
+          dispatch.recipients[recipientIdx].pushAttempted !== true
+          || dispatch.recipients[recipientIdx].retryablePushFailed === true
+        )
+      ) {
+        const updatedRecipients = dispatch.recipients.map((r) => {
+          if (r.userId !== input.userId) return r;
+          const { retryablePushFailed: _clearedRetryable, ...rest } = r;
+          return { ...rest, pushAttempted: true };
+        });
         transaction.update(dispatchPath, { recipients: updatedRecipients });
       }
       return { status: 'ready', slot: slot as Slot & { startAt: Date }, durationMinutes };
@@ -857,16 +884,20 @@ class TenantAdapter implements AdminRepository {
       slotId: string;
       userId: string;
       fromJstDate: string;
+      fromRetryKey: string;
       toJstDate: string;
-      retryKey: string;
-      preserveFromOnPushAttempted?: boolean;
+      toRetryKey: string;
+      allowReleasePushAttemptedFrom?: boolean;
       now?: Date;
     },
   ): Promise<RolloverFlexDailyNotificationResult> {
     const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
     if (!isScheduleDocumentId(input.slotId)) throw new TypeError('Invalid slotId');
-    if (typeof input.retryKey !== 'string' || !input.retryKey.trim()) {
-      throw new TypeError('Invalid retryKey');
+    if (typeof input.fromRetryKey !== 'string' || !input.fromRetryKey.trim()) {
+      throw new TypeError('Invalid fromRetryKey');
+    }
+    if (typeof input.toRetryKey !== 'string' || !input.toRetryKey.trim()) {
+      throw new TypeError('Invalid toRetryKey');
     }
     const fromDailyPath = flexDailyNotificationPath(tenantId, input.userId, input.fromJstDate);
     const toDailyPath = flexDailyNotificationPath(tenantId, input.userId, input.toJstDate);
@@ -876,7 +907,7 @@ class TenantAdapter implements AdminRepository {
         jstDate: input.toJstDate,
         dispatchId: input.dispatchId,
         slotId: input.slotId,
-        retryKey: input.retryKey,
+        retryKey: input.toRetryKey,
       });
     }
     const currentNow = resolveNow(input.now, this.now);
@@ -898,7 +929,9 @@ class TenantAdapter implements AdminRepository {
       }
       const fromDaily = readFlexDailyNotification(rawFromDaily);
       const toDaily = readFlexDailyNotification(rawToDaily);
-      const ownedFrom = fromDaily && fromDaily.dispatchId === input.dispatchId && fromDaily.retryKey === input.retryKey
+      const ownedFrom = fromDaily
+        && fromDaily.dispatchId === input.dispatchId
+        && fromDaily.retryKey === input.fromRetryKey
         ? fromDaily
         : undefined;
       if (ownedFrom?.status === 'sent') {
@@ -906,61 +939,38 @@ class TenantAdapter implements AdminRepository {
       }
       const recipient = dispatch.recipients.find((r) => r.userId === input.userId);
       const isFromAttempted = ownedFrom?.pushAttempted === true || recipient?.pushAttempted === true;
-      const keepPriorDate = isFromAttempted && input.preserveFromOnPushAttempted === true;
-      const updateRecipientForNewDay = (priorDate?: string) => {
+      if (isFromAttempted && input.allowReleasePushAttemptedFrom !== true) {
+        return 'prior_push_attempted';
+      }
+
+      // Single-claim invariant: atomically release stale Day D claim and claim Day D+1 with its own retryKey.
+      if (ownedFrom && ownedFrom.status === 'claimed') {
+        transaction.delete(fromDailyPath);
+      }
+      const updateRecipientForNewDay = () => {
         if (!recipient) return;
         const updatedRecipients = dispatch.recipients.map((r) => {
           if (r.userId !== input.userId) return r;
-          const { pushAttempted: _staleAttempt, priorClaimedJstDate: _oldPrior, ...rest } = r;
-          return {
-            ...rest,
-            claimedJstDate: input.toJstDate,
-            ...(priorDate !== undefined && { priorClaimedJstDate: priorDate }),
-          };
+          const { pushAttempted: _staleAttempt, retryablePushFailed: _staleRetryable, ...rest } = r;
+          return { ...rest, claimedJstDate: input.toJstDate, retryKey: input.toRetryKey };
         });
         transaction.update(dispatchPath, { recipients: updatedRecipients });
       };
 
-      if (keepPriorDate) {
-        const effectivePriorDate = recipient?.priorClaimedJstDate ?? input.fromJstDate;
-        if (!toDaily) {
-          transaction.create(toDailyPath, {
-            jstDate: input.toJstDate,
-            dispatchId: input.dispatchId,
-            slotId: input.slotId,
-            retryKey: input.retryKey,
-            status: 'claimed',
-            claimedAt: currentNow,
-          });
-          updateRecipientForNewDay(effectivePriorDate);
-          return 'claimed';
-        }
-        if (toDaily.dispatchId === input.dispatchId && toDaily.retryKey === input.retryKey) {
-          if (recipient && (recipient.claimedJstDate !== input.toJstDate || recipient.priorClaimedJstDate !== effectivePriorDate)) {
-            updateRecipientForNewDay(effectivePriorDate);
-          }
-          return toDaily.status === 'sent' ? 'owned_sent' : 'owned_pending';
-        }
-        return 'already_claimed';
-      }
-
-      if (ownedFrom && ownedFrom.status === 'claimed') {
-        transaction.delete(fromDailyPath);
-      }
       if (!toDaily) {
         transaction.create(toDailyPath, {
           jstDate: input.toJstDate,
           dispatchId: input.dispatchId,
           slotId: input.slotId,
-          retryKey: input.retryKey,
+          retryKey: input.toRetryKey,
           status: 'claimed',
           claimedAt: currentNow,
         });
         updateRecipientForNewDay();
         return 'claimed';
       }
-      if (toDaily.dispatchId === input.dispatchId && toDaily.retryKey === input.retryKey) {
-        if (recipient && recipient.claimedJstDate !== input.toJstDate) {
+      if (toDaily.dispatchId === input.dispatchId && toDaily.retryKey === input.toRetryKey) {
+        if (recipient && (recipient.claimedJstDate !== input.toJstDate || recipient.retryKey !== input.toRetryKey)) {
           updateRecipientForNewDay();
         }
         return toDaily.status === 'sent' ? 'owned_sent' : 'owned_pending';
@@ -975,33 +985,28 @@ class TenantAdapter implements AdminRepository {
       dispatchId: string;
       leaseUntil: Date;
       userId: string;
-      flexDaily?: { jstDate: string; retryKey: string; releaseJstDate?: string };
+      flexDaily?: { jstDate: string; retryKey: string };
       now?: Date;
     },
   ): Promise<void> {
     const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
     if (!isScheduleDocumentId(input.userId)) throw new TypeError('Invalid userId');
     let dailyPath: string | undefined;
-    let releaseDailyPath: string | undefined;
     let flexPath: string | undefined;
     if (input.flexDaily) {
       if (typeof input.flexDaily.retryKey !== 'string' || !input.flexDaily.retryKey.trim()) {
         throw new TypeError('Invalid retryKey');
       }
       dailyPath = flexDailyNotificationPath(tenantId, input.userId, input.flexDaily.jstDate);
-      if (input.flexDaily.releaseJstDate && input.flexDaily.releaseJstDate !== input.flexDaily.jstDate) {
-        releaseDailyPath = flexDailyNotificationPath(tenantId, input.userId, input.flexDaily.releaseJstDate);
-      }
       flexPath = documentPath(tenantId, 'flexWaitlists', input.userId);
     }
     const currentNow = resolveNow(input.now, this.now);
     const updatedAt = currentNow.toISOString();
 
     await this.store.runTransaction(async (transaction) => {
-      const [rawDispatch, rawDaily, rawReleaseDaily, rawFlex] = await Promise.all([
+      const [rawDispatch, rawDaily, rawFlex] = await Promise.all([
         transaction.get(dispatchPath),
         dailyPath ? transaction.get(dailyPath) : Promise.resolve(undefined),
-        releaseDailyPath ? transaction.get(releaseDailyPath) : Promise.resolve(undefined),
         flexPath ? transaction.get(flexPath) : Promise.resolve(undefined),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
@@ -1017,15 +1022,13 @@ class TenantAdapter implements AdminRepository {
       if (!dispatch.notifiedUserIds.includes(input.userId)) {
         dispatchPatch.notifiedUserIds = [...dispatch.notifiedUserIds, input.userId];
       }
-      if (input.flexDaily) {
-        const target = dispatch.recipients.find((r) => r.userId === input.userId);
-        if (target && (target.claimedJstDate !== input.flexDaily.jstDate || target.priorClaimedJstDate !== undefined)) {
-          dispatchPatch.recipients = dispatch.recipients.map((r) => {
-            if (r.userId !== input.userId) return r;
-            const { priorClaimedJstDate: _clearedPrior, ...rest } = r;
-            return { ...rest, claimedJstDate: input.flexDaily!.jstDate };
-          });
-        }
+      const target = dispatch.recipients.find((r) => r.userId === input.userId);
+      if (target && target.retryablePushFailed === true) {
+        dispatchPatch.recipients = dispatch.recipients.map((r) => {
+          if (r.userId !== input.userId) return r;
+          const { retryablePushFailed: _cleared, ...rest } = r;
+          return rest;
+        });
       }
       if (Object.keys(dispatchPatch).length > 0) {
         transaction.update(dispatchPath, dispatchPatch);
@@ -1049,17 +1052,6 @@ class TenantAdapter implements AdminRepository {
           transaction.update(flexPath, { lastNotifiedJstDate: input.flexDaily.jstDate, updatedAt });
         }
       }
-      if (releaseDailyPath && input.flexDaily) {
-        const releaseDaily = readFlexDailyNotification(rawReleaseDaily);
-        if (
-          releaseDaily
-          && releaseDaily.status === 'claimed'
-          && releaseDaily.dispatchId === input.dispatchId
-          && releaseDaily.retryKey === input.flexDaily.retryKey
-        ) {
-          transaction.delete(releaseDailyPath);
-        }
-      }
     });
   }
 
@@ -1069,26 +1061,25 @@ class TenantAdapter implements AdminRepository {
       dispatchId: string;
       leaseUntil: Date;
       userId: string;
-      flexDaily?: { jstDates: string[]; retryKey: string };
+      flexDaily?: { jstDate: string; retryKey: string };
       now?: Date;
     },
   ): Promise<void> {
     const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
     if (!isScheduleDocumentId(input.userId)) throw new TypeError('Invalid userId');
-    let dailyPaths: string[] = [];
+    let dailyPath: string | undefined;
     if (input.flexDaily) {
       if (typeof input.flexDaily.retryKey !== 'string' || !input.flexDaily.retryKey.trim()) {
         throw new TypeError('Invalid retryKey');
       }
-      const uniqueDates = [...new Set(input.flexDaily.jstDates)];
-      dailyPaths = uniqueDates.map((jstDate) => flexDailyNotificationPath(tenantId, input.userId, jstDate));
+      dailyPath = flexDailyNotificationPath(tenantId, input.userId, input.flexDaily.jstDate);
     }
     const currentNow = resolveNow(input.now, this.now);
 
     await this.store.runTransaction(async (transaction) => {
-      const [rawDispatch, ...rawDailies] = await Promise.all([
+      const [rawDispatch, rawDaily] = await Promise.all([
         transaction.get(dispatchPath),
-        ...dailyPaths.map((p) => transaction.get(p)),
+        dailyPath ? transaction.get(dailyPath) : Promise.resolve(undefined),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
       if (
@@ -1104,25 +1095,25 @@ class TenantAdapter implements AdminRepository {
         dispatchPatch.failedUserIds = [...dispatch.failedUserIds, input.userId];
       }
       const idx = dispatch.recipients.findIndex((r) => r.userId === input.userId);
-      if (idx !== -1 && dispatch.recipients[idx].permanentFailed !== true) {
-        dispatchPatch.recipients = dispatch.recipients.map((r) =>
-          r.userId === input.userId ? { ...r, permanentFailed: true } : r,
-        );
+      if (idx !== -1 && (dispatch.recipients[idx].permanentFailed !== true || dispatch.recipients[idx].retryablePushFailed === true)) {
+        dispatchPatch.recipients = dispatch.recipients.map((r) => {
+          if (r.userId !== input.userId) return r;
+          const { retryablePushFailed: _cleared, ...rest } = r;
+          return { ...rest, permanentFailed: true };
+        });
       }
       if (Object.keys(dispatchPatch).length > 0) {
         transaction.update(dispatchPath, dispatchPatch);
       }
-      if (input.flexDaily) {
-        for (let i = 0; i < dailyPaths.length; i++) {
-          const daily = readFlexDailyNotification(rawDailies[i]);
-          if (
-            daily
-            && daily.status === 'claimed'
-            && daily.dispatchId === input.dispatchId
-            && daily.retryKey === input.flexDaily.retryKey
-          ) {
-            transaction.delete(dailyPaths[i]);
-          }
+      if (dailyPath && input.flexDaily) {
+        const daily = readFlexDailyNotification(rawDaily);
+        if (
+          daily
+          && daily.status === 'claimed'
+          && daily.dispatchId === input.dispatchId
+          && daily.retryKey === input.flexDaily.retryKey
+        ) {
+          transaction.delete(dailyPath);
         }
       }
     });
