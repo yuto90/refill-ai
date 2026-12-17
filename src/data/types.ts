@@ -268,6 +268,7 @@ export interface RefillDispatch {
   notifiedUserIds: string[];
   failedUserIds: string[];
   leaseUntil: Date;
+  leaseId?: string;
   dispatchedAt?: Date;
   escalationPending?: boolean;
   escalationScheduleAt?: Date;

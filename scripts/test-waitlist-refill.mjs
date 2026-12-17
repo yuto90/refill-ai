@@ -3615,4 +3615,418 @@ test('fault injection (Round 8): initial explicit LINE 429 clears pushAttempted 
   assert.deepEqual(pushed, ['u-r8-429-a', 'u-r8-429-b']);
 });
 
+test('fault injection (Round 11 #1): expired Worker 1 fallback claim release after initial 400 is ignored by lease fence while Worker 2 retries, preventing same-day duplicate send', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-fence-1', { startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-fence-2', { startAt: new Date('2026-03-07T02:30:00Z'), durationMinutes: 45 });
+  await store.upsertWaitlistProfile(tenantId, 'u-r11-fence', { customerName: 'リースフェンス客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r11-fence', ['holiday_morning'], new Date(+clock + 1));
+
+  // Worker 1: initial LINE 400 -> recordRefillPushPermanentFailure fails transiently -> pauses right before fallback releaseFlexDailyNotificationClaim!
+  let failPermFailOnce = true;
+  const origPermFail = store.recordRefillPushPermanentFailure.bind(store);
+  store.recordRefillPushPermanentFailure = async (t, input) => {
+    if (failPermFailOnce && input.userId === 'u-r11-fence') {
+      failPermFailOnce = false;
+      throw new Error('simulated transient Firestore failure on recordRefillPushPermanentFailure');
+    }
+    return origPermFail(t, input);
+  };
+
+  let releaseFallbackGateResolve;
+  const releaseFallbackReached = new Promise((resolve) => { releaseFallbackGateResolve = resolve; });
+  let allowWorker1FallbackResolve;
+  const allowWorker1Fallback = new Promise((resolve) => { allowWorker1FallbackResolve = resolve; });
+  let fallbackResult;
+  const origRelease = store.releaseFlexDailyNotificationClaim.bind(store);
+  store.releaseFlexDailyNotificationClaim = async (t, input) => {
+    releaseFallbackGateResolve();
+    await allowWorker1Fallback;
+    fallbackResult = await origRelease(t, input);
+    return fallbackResult;
+  };
+
+  let worker2MidPushResolve;
+  const worker2MidPush = new Promise((resolve) => { worker2MidPushResolve = resolve; });
+  let allowWorker2PushFinishResolve;
+  const allowWorker2PushFinish = new Promise((resolve) => { allowWorker2PushFinishResolve = resolve; });
+
+  let pushCall = 0;
+  const pushed = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    logError: () => {},
+    push: async (_t, user, _messages, key) => {
+      pushCall++;
+      if (pushCall === 1) {
+        throw new LineMessagingError('http', 400); // Worker 1 hits initial 400
+      }
+      if (pushCall === 2) {
+        // Worker 2 is actively mid-push while Worker 1's stale fallback runs!
+        worker2MidPushResolve();
+        await allowWorker2PushFinish;
+      }
+      pushed.push({ user, key, call: pushCall });
+      return 'sent';
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // Start Worker 1 -> pauses right before fallback releaseFlexDailyNotificationClaim
+  const worker1Promise = app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-fence-1', batchNumber: 1 }),
+  });
+  await releaseFallbackReached;
+
+  // Advance clock past Worker 1's 25s lease so Worker 2 acquires a fresh leaseId!
+  clock = new Date(clock.getTime() + 30_000);
+  const worker2Promise = app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-fence-1', batchNumber: 1 }),
+  });
+  await worker2MidPush;
+
+  // While Worker 2 is actively pushing, resume expired Worker 1's fallback claim release!
+  allowWorker1FallbackResolve();
+  const worker1Res = await worker1Promise;
+  assert.equal(worker1Res.status, 503);
+  assert.equal(fallbackResult, false, 'stale-leased Worker 1 fallback release MUST be ignored (false)');
+  assert.equal(
+    await store.hasFlexDailyNotification(tenantId, 'u-r11-fence', '2026-03-07'),
+    true,
+    'Worker 2 active daily claim must NOT be deleted by expired Worker 1 fallback',
+  );
+
+  // Finish Worker 2 push -> commits owned_sent cleanly!
+  allowWorker2PushFinishResolve();
+  const worker2Res = await worker2Promise;
+  assert.equal(worker2Res.status, 204);
+  assert.equal(pushed.length, 1);
+
+  // Another open slot today MUST NOT send a second flex notification!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-fence-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(pushed.length, 1, 'lease fence must prevent same-day duplicate send on another slot');
+});
+
+test('fault injection (Round 11 #2a & #2b): initial 429 transient reset failure recovers and releases on close, while 200+DB-fail or 500 followed by 429 never mis-releases', async () => {
+  const clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-429-rec', { startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-429-rec-other', { startAt: new Date('2026-03-07T02:15:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-200-429', { startAt: new Date('2026-03-07T04:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-500-429', { startAt: new Date('2026-03-07T04:15:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-aft-other', { startAt: new Date('2026-03-07T04:30:00Z'), durationMinutes: 45 });
+
+  // Morning user (Test 2a): initial 429 + 1 transient failure in clearRefillPushAttemptOnRateLimit -> subsequent 429s -> close -> released!
+  await store.upsertWaitlistProfile(tenantId, 'u-r11-429-rec', { customerName: '429回復客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r11-429-rec', ['holiday_morning'], new Date(+clock + 1));
+
+  // Afternoon users (Test 2b):
+  // - u-r11-200-429: Attempt 1 gets LINE 200 + DB fail, Attempt 2 gets LINE 429, then close -> claim MUST stay protected!
+  // - u-r11-500-429: Attempt 1 gets LINE 500, Attempt 2 gets LINE 429, then close -> claim MUST stay protected!
+  await store.upsertWaitlistProfile(tenantId, 'u-r11-200-429', { customerName: '200後429客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r11-200-429', ['holiday_afternoon'], new Date(+clock + 2));
+  await store.upsertWaitlistProfile(tenantId, 'u-r11-500-429', { customerName: '500後429客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r11-500-429', ['holiday_afternoon'], new Date(+clock + 3));
+
+  // Fail clearRefillPushAttemptOnRateLimit ONCE on u-r11-429-rec!
+  let failResetOnce = true;
+  let resetCalls = 0;
+  const origReset = store.clearRefillPushAttemptOnRateLimit.bind(store);
+  store.clearRefillPushAttemptOnRateLimit = async (t, input) => {
+    resetCalls++;
+    if (failResetOnce && input.userId === 'u-r11-429-rec') {
+      failResetOnce = false;
+      throw new Error('simulated transient tx error on initial 429 reset');
+    }
+    return origReset(t, input);
+  };
+
+  let fail200DbOnce = true;
+  const origRecord = store.recordRefillPushSucceeded.bind(store);
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (fail200DbOnce && input.userId === 'u-r11-200-429') {
+      fail200DbOnce = false;
+      throw new Error('simulated DB failure after LINE 200');
+    }
+    return origRecord(t, input);
+  };
+
+  let forceRec429 = true;
+  const callsByUser = new Map();
+  const delivered = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    logError: () => {},
+    push: async (_t, user) => {
+      const n = (callsByUser.get(user) ?? 0) + 1;
+      callsByUser.set(user, n);
+      if (user === 'u-r11-429-rec' && forceRec429) {
+        throw new LineMessagingError('http', 429);
+      }
+      if (user === 'u-r11-200-429') {
+        if (n === 1) {
+          delivered.push(user);
+          return 'sent';
+        }
+        throw new LineMessagingError('http', 429);
+      }
+      if (user === 'u-r11-500-429') {
+        throw new LineMessagingError('http', n === 1 ? 500 : 429);
+      }
+      delivered.push(user);
+      return 'sent';
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // Test 2a:
+  // Attempt 1: initial 429 -> reset fails once, immediate lease-fenced retry succeeds -> HTTP 503
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-429-rec', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(resetCalls, 2, 'clearPushAttemptOnRateLimit must immediately retry once after transient failure');
+  // Attempt 2: LINE still returns 429 -> still unattempted, resets cleanly -> HTTP 503
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-429-rec', batchNumber: 1 }),
+  })).status, 503);
+  // Slot closes while all LINE responses were explicit 429 -> redelivery MUST release daily claim!
+  await store.closeSlot(tenantId, { slotId: 'slot-r11-429-rec', reason: 'staff_cancelled' });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-429-rec', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r11-429-rec', '2026-03-07'), false, 'claim must NOT be stranded');
+  // Another open slot today notifies u-r11-429-rec cleanly!
+  forceRec429 = false;
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-429-rec-other', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r11-429-rec']);
+
+  // Test 2b:
+  // (i) u-r11-200-429: Attempt 1 gets 200 + DB fail -> HTTP 503; Attempt 2 gets 429 -> HTTP 503 -> slot close -> claim MUST stay held!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-200-429', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-200-429', batchNumber: 1 }),
+  })).status, 503);
+  await store.closeSlot(tenantId, { slotId: 'slot-r11-200-429', reason: 'staff_cancelled' });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-200-429', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r11-200-429', '2026-03-07'), true, '200+DB-fail then 429 must NEVER release claim');
+
+  // (ii) u-r11-500-429: Attempt 1 gets 500 -> HTTP 503; Attempt 2 gets 429 -> HTTP 503 -> slot close -> claim MUST stay held!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-500-429', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-500-429', batchNumber: 1 }),
+  })).status, 503);
+  await store.closeSlot(tenantId, { slotId: 'slot-r11-500-429', reason: 'staff_cancelled' });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-500-429', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r11-500-429', '2026-03-07'), true, '500 then 429 must NEVER release claim');
+
+  // Another afternoon slot today MUST NOT double-notify either protected user!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-aft-other', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r11-429-rec', 'u-r11-200-429']);
+});
+
+test('fault injection (Round 11 #3): rejection next-batch trigger racing ahead of interrupted Batch 1 cleanup never loses or double-notifies remaining date-specified recipient B', async () => {
+  const clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-race-interleave', { startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-race-precheck', { startAt: new Date('2026-03-08T02:15:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r11-race-normal', { startAt: new Date('2026-03-09T02:30:00Z'), durationMinutes: 45 });
+
+  // Subcase A: Batch 1 sends A -> A applies -> Batch 1 interrupted and PAUSED right before trimRecipientsToProcessed ->
+  // staff rejects A -> next-batch trigger supersedes Batch 1 & notifies B -> delayed Batch 1 cleanup resumes!
+  await store.createWaitlist(tenantId, 'wl-r11-a1', {
+    targetDate: '2026-03-07', userId: 'u-r11-a1', menuId: 'cut', createdAt: new Date(+clock + 1),
+  });
+  await store.createWaitlist(tenantId, 'wl-r11-b1', {
+    targetDate: '2026-03-07', userId: 'u-r11-b1', menuId: 'cut', createdAt: new Date(+clock + 2),
+  });
+
+  let cleanupReachedResolve;
+  const cleanupReached = new Promise((resolve) => { cleanupReachedResolve = resolve; });
+  let allowCleanupResumeResolve;
+  const allowCleanupResume = new Promise((resolve) => { allowCleanupResumeResolve = resolve; });
+
+  const origUpdateDispatch = store.updateRefillDispatch.bind(store);
+  store.updateRefillDispatch = async (t, id, lease, update) => {
+    if (id === refillTaskId({ tenantId, slotId: 'slot-r11-race-interleave', batchNumber: 1 }) && 'trimRecipientsToProcessed' in update) {
+      cleanupReachedResolve();
+      await allowCleanupResume;
+    }
+    return origUpdateDispatch(t, id, lease, update);
+  };
+
+  let preCheckPauseResolve;
+  const preCheckPaused = new Promise((resolve) => { preCheckPauseResolve = resolve; });
+  let allowPreCheckResumeResolve;
+  const allowPreCheckResume = new Promise((resolve) => { allowPreCheckResumeResolve = resolve; });
+
+  const pushedBySlot = new Map();
+  const enqueuedNext = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 2,
+    logError: () => {},
+    push: async (_t, user, messages) => {
+      const slotUri = messages[0].contents.body.contents.find((c) => c.type === 'button').action.uri;
+      const slotId = new URL(slotUri).searchParams.get('slotId');
+      const list = pushedBySlot.get(slotId) ?? [];
+      list.push(user);
+      pushedBySlot.set(slotId, list);
+      // Right after A is notified on interleave/normal slots, A immediately submits an application!
+      if (slotId === 'slot-r11-race-interleave' && user === 'u-r11-a1') {
+        await store.submitApplication(tenantId, {
+          applicationId: 'app-r11-a1',
+          slotId,
+          userId: 'u-r11-a1',
+          customerName: 'A1',
+          visitType: 'new',
+          menuId: 'cut',
+        });
+      }
+      if (slotId === 'slot-r11-race-precheck' && user === 'u-r11-a2') {
+        await store.submitApplication(tenantId, {
+          applicationId: 'app-r11-a2',
+          slotId,
+          userId: 'u-r11-a2',
+          customerName: 'A2',
+          visitType: 'new',
+          menuId: 'cut',
+        });
+        // Pause Batch 1 right after A2's push BEFORE it even checks B2!
+        preCheckPauseResolve();
+        await allowPreCheckResume;
+      }
+      if (slotId === 'slot-r11-race-normal' && user === 'u-r11-a3') {
+        await store.submitApplication(tenantId, {
+          applicationId: 'app-r11-a3',
+          slotId,
+          userId: 'u-r11-a3',
+          customerName: 'A3',
+          visitType: 'new',
+          menuId: 'cut',
+        });
+      }
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+  const triggerNext = createNextRefillBatchTrigger({
+    getStore: () => store,
+    now,
+    enqueue: async (task) => { enqueuedNext.push(task); },
+  });
+
+  // Start Subcase A Batch 1 -> notifies A1 -> A1 applies -> Batch 1 pauses before trimRecipientsToProcessed!
+  const batch1Promise = app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-race-interleave', batchNumber: 1 }),
+  });
+  await cleanupReached;
+
+  // Staff rejects A1 BEFORE Batch 1 cleanup finishes -> triggerNext MUST select B1 and enqueue Batch 2!
+  const rej1 = await store.rejectApplication(tenantId, { slotId: 'slot-r11-race-interleave', applicationId: 'app-r11-a1' });
+  assert.equal(rej1.status, 'rejected');
+  assert.equal(rej1.exhausted, true);
+  const nextRes1 = await triggerNext({ tenantId, slotId: 'slot-r11-race-interleave', triggerApplicationId: 'app-r11-a1' });
+  assert.deepEqual(nextRes1, { status: 'enqueued', batchNumber: 2 });
+
+  // Batch 2 runs and notifies B1!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-race-interleave', batchNumber: 2 }),
+  })).status, 204);
+
+  // Now delayed Batch 1 cleanup resumes -> exits harmlessly (204), B1 notified ONCE!
+  allowCleanupResumeResolve();
+  assert.equal((await batch1Promise).status, 204);
+  assert.deepEqual(pushedBySlot.get('slot-r11-race-interleave'), ['u-r11-a1', 'u-r11-b1']);
+
+  // Subcase B: Batch 1 paused right after A2's push BEFORE checking B2 -> A2 rejected -> Batch 2 runs -> Batch 1 resumes!
+  // Lease invalidation on supersession guarantees Batch 1 does NOT duplicate-send B2!
+  await store.createWaitlist(tenantId, 'wl-r11-a2', {
+    targetDate: '2026-03-08', userId: 'u-r11-a2', menuId: 'cut', createdAt: new Date(+clock + 3),
+  });
+  await store.createWaitlist(tenantId, 'wl-r11-b2', {
+    targetDate: '2026-03-08', userId: 'u-r11-b2', menuId: 'cut', createdAt: new Date(+clock + 4),
+  });
+  const preCheckBatch1 = app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-race-precheck', batchNumber: 1 }),
+  });
+  await preCheckPaused;
+  const rej2 = await store.rejectApplication(tenantId, { slotId: 'slot-r11-race-precheck', applicationId: 'app-r11-a2' });
+  assert.equal(rej2.status, 'rejected');
+  const nextRes2 = await triggerNext({ tenantId, slotId: 'slot-r11-race-precheck', triggerApplicationId: 'app-r11-a2' });
+  assert.deepEqual(nextRes2, { status: 'enqueued', batchNumber: 2 });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-race-precheck', batchNumber: 2 }),
+  })).status, 204);
+  allowPreCheckResumeResolve();
+  assert.equal((await preCheckBatch1).status, 204);
+  assert.deepEqual(pushedBySlot.get('slot-r11-race-precheck'), ['u-r11-a2', 'u-r11-b2'], 'B2 must be notified exactly once with zero duplicate send');
+
+  // Subcase C: Normal order (Batch 1 cleanup finishes BEFORE A3 is rejected) -> B3 still notified exactly once!
+  await store.createWaitlist(tenantId, 'wl-r11-a3', {
+    targetDate: '2026-03-09', userId: 'u-r11-a3', menuId: 'cut', createdAt: new Date(+clock + 5),
+  });
+  await store.createWaitlist(tenantId, 'wl-r11-b3', {
+    targetDate: '2026-03-09', userId: 'u-r11-b3', menuId: 'cut', createdAt: new Date(+clock + 6),
+  });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-race-normal', batchNumber: 1 }),
+  })).status, 204);
+  const rej3 = await store.rejectApplication(tenantId, { slotId: 'slot-r11-race-normal', applicationId: 'app-r11-a3' });
+  assert.equal(rej3.status, 'rejected');
+  const nextRes3 = await triggerNext({ tenantId, slotId: 'slot-r11-race-normal', triggerApplicationId: 'app-r11-a3' });
+  assert.deepEqual(nextRes3, { status: 'enqueued', batchNumber: 2 });
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r11-race-normal', batchNumber: 2 }),
+  })).status, 204);
+  assert.deepEqual(pushedBySlot.get('slot-r11-race-normal'), ['u-r11-a3', 'u-r11-b3']);
+});
+
 

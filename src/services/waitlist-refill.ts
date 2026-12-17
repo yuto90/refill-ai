@@ -131,6 +131,10 @@ function isExplicitRateLimit429Error(error: unknown): boolean {
   return false;
 }
 
+function isLeaseExpiredError(error: unknown): boolean {
+  return error instanceof Error && error.message === 'Refill dispatch lease expired';
+}
+
 export function buildRefillOfferCard(
   startAt: Date,
   slotDuration: number,
@@ -209,7 +213,11 @@ async function collectExcludedUsersForSlot(
     if (dispatch.id === currentDispatchId) continue;
     for (const userId of dispatch.notifiedUserIds) excluded.add(userId);
     for (const userId of dispatch.failedUserIds) excluded.add(userId);
-    for (const recipient of dispatch.recipients) excluded.add(recipient.userId);
+    for (const recipient of dispatch.recipients) {
+      if (recipient.pushAttempted === true || recipient.permanentFailed === true) {
+        excluded.add(recipient.userId);
+      }
+    }
   }
   for (const application of applications) {
     excluded.add(application.userId);
@@ -443,6 +451,7 @@ export function createWaitlistRefill({
     const finalizePendingEscalation = async (
       dispatchLeaseUntil: Date,
       scheduleTime: Date,
+      dispatchLeaseId?: string,
     ): Promise<'retry' | void> => {
       if (enqueueEscalation) {
         try {
@@ -462,19 +471,28 @@ export function createWaitlistRefill({
             ...describeError(error),
           }));
           try {
-            await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, { releaseLease: true });
+            await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, {
+              releaseLease: true,
+              ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
+            });
           } catch {
             // Lease will expire naturally if release fails.
           }
           return 'retry';
         }
       }
-      await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, { escalationEnqueued: true });
+      await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, {
+        escalationEnqueued: true,
+        ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
+      });
     };
 
-    const releaseLeaseBestEffort = async (leaseUntil: Date): Promise<void> => {
+    const releaseLeaseBestEffort = async (leaseUntil: Date, leaseId?: string): Promise<void> => {
       try {
-        await store.updateRefillDispatch(tenantId, dispatchId, leaseUntil, { releaseLease: true });
+        await store.updateRefillDispatch(tenantId, dispatchId, leaseUntil, {
+          releaseLease: true,
+          ...(leaseId !== undefined && { leaseId }),
+        });
       } catch {
         // Lease will expire naturally if release fails.
       }
@@ -485,7 +503,7 @@ export function createWaitlistRefill({
       jstDate: string,
       lineRetryKey: string,
       leaseUntil: Date,
-      options: { allowPushAttempted?: boolean } = {},
+      options: { allowPushAttempted?: boolean; leaseId?: string } = {},
     ): Promise<void> => {
       try {
         await store.releaseFlexDailyNotificationClaim(tenantId, {
@@ -493,6 +511,9 @@ export function createWaitlistRefill({
           jstDate,
           dispatchId,
           retryKey: lineRetryKey,
+          leaseUntil,
+          ...(options.leaseId !== undefined && { leaseId: options.leaseId }),
+          now: now(),
           ...(options.allowPushAttempted && { allowPushAttempted: true }),
         });
       } catch (error) {
@@ -502,7 +523,7 @@ export function createWaitlistRefill({
           slotId,
           ...describeError(error),
         }));
-        await releaseLeaseBestEffort(leaseUntil);
+        await releaseLeaseBestEffort(leaseUntil, options.leaseId);
         throw error;
       }
     };
@@ -537,7 +558,7 @@ export function createWaitlistRefill({
             ...describeError(error),
           }));
           if (options.throwOnError) {
-            await releaseLeaseBestEffort(leasedDispatch.leaseUntil);
+            await releaseLeaseBestEffort(leasedDispatch.leaseUntil, leasedDispatch.leaseId);
             throw error;
           }
           ok = false;
@@ -550,12 +571,20 @@ export function createWaitlistRefill({
       leasedDispatch: RefillDispatch,
       reason: 'has_active_application' | 'slot_unavailable',
     ): Promise<void> => {
-      const latest = await store.getRefillDispatch(tenantId, dispatchId) ?? leasedDispatch;
+      const latest = await store.getRefillDispatch(tenantId, dispatchId);
+      if (
+        !latest
+        || latest.dispatchedAt
+        || (leasedDispatch.leaseId !== undefined && latest.leaseId !== leasedDispatch.leaseId)
+      ) {
+        // Dispatch was already superseded/finalized or lease taken by a newer worker: exit harmlessly.
+        return;
+      }
       // Only converge recipients confirmed as sent (notifiedUserIds).
       // Never write owned_sent/lastNotifiedJstDate for uncertain pushAttempted && !sent && !permanentFailed recipients;
       // leaving their claim as owned_pending preserves at-most-once protection without false sent attribution.
       await convergeNotifiedFlexClaims(
-        { ...latest, leaseUntil: leasedDispatch.leaseUntil },
+        { ...latest, leaseUntil: leasedDispatch.leaseUntil, leaseId: leasedDispatch.leaseId },
         { throwOnError: true },
       );
       const notifiedSet = new Set(latest.notifiedUserIds);
@@ -577,6 +606,7 @@ export function createWaitlistRefill({
           const lineRetryKey = recipient.retryKey ?? retryKey(dispatchId, recipient.userId, claimJstDate);
           await releaseDailyOrThrow(recipient.userId, claimJstDate, lineRetryKey, leasedDispatch.leaseUntil, {
             allowPushAttempted: isPermanentFailed,
+            leaseId: leasedDispatch.leaseId,
           });
         }
       }
@@ -591,14 +621,20 @@ export function createWaitlistRefill({
             leasedDispatch.leaseUntil,
             slotId,
             resolvedBatchNumber,
+            leasedDispatch.leaseId,
           );
         } else {
           await store.updateRefillDispatch(tenantId, dispatchId, leasedDispatch.leaseUntil, {
             trimRecipientsToProcessed: true,
+            ...(leasedDispatch.leaseId !== undefined && { leaseId: leasedDispatch.leaseId }),
           });
         }
       } catch (error) {
-        await releaseLeaseBestEffort(leasedDispatch.leaseUntil);
+        if (isLeaseExpiredError(error)) {
+          const after = await store.getRefillDispatch(tenantId, dispatchId);
+          if (!after || after.dispatchedAt) return;
+        }
+        await releaseLeaseBestEffort(leasedDispatch.leaseUntil, leasedDispatch.leaseId);
         throw error;
       }
     };
@@ -616,7 +652,7 @@ export function createWaitlistRefill({
       if (typeof leased === 'string') return;
       const scheduleTime = leased.escalationScheduleAt
         ?? new Date((leased.dispatchedAt ?? now()).getTime() + delayMinutes * 60_000);
-      return finalizePendingEscalation(leased.leaseUntil, scheduleTime);
+      return finalizePendingEscalation(leased.leaseUntil, scheduleTime, leased.leaseId);
     }
 
     const slot = await store.getSlot(tenantId, slotId);
@@ -720,7 +756,7 @@ export function createWaitlistRefill({
     if (dispatch.dispatchedAt && dispatch.escalationPending) {
       const scheduleTime = dispatch.escalationScheduleAt
         ?? new Date(dispatch.dispatchedAt.getTime() + delayMinutes * 60_000);
-      return finalizePendingEscalation(dispatch.leaseUntil, scheduleTime);
+      return finalizePendingEscalation(dispatch.leaseUntil, scheduleTime, dispatch.leaseId);
     }
 
     const isFreshFlexBatch = needsCandidateSelection
@@ -770,6 +806,7 @@ export function createWaitlistRefill({
         await store.recordRefillPushSucceeded(tenantId, {
           dispatchId,
           leaseUntil: dispatch.leaseUntil,
+          ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
           userId,
           ...(flexDaily && { flexDaily }),
           now: now(),
@@ -790,6 +827,7 @@ export function createWaitlistRefill({
         await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
           userId,
           failed: true,
+          ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
         });
       } catch (error) {
         logError(JSON.stringify({
@@ -808,6 +846,7 @@ export function createWaitlistRefill({
         await store.recordRefillPushPermanentFailure(tenantId, {
           dispatchId,
           leaseUntil: dispatch.leaseUntil,
+          ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
           userId,
           now: now(),
         });
@@ -827,21 +866,29 @@ export function createWaitlistRefill({
       jstDate: string,
       lineRetryKey: string,
     ): Promise<void> => {
-      try {
-        await store.clearRefillPushAttemptOnRateLimit(tenantId, {
-          dispatchId,
-          leaseUntil: dispatch.leaseUntil,
-          userId,
-          flexDaily: { jstDate, retryKey: lineRetryKey },
-          now: now(),
-        });
-      } catch (error) {
-        logError(JSON.stringify({
-          event: 'waitlist_refill_dispatch_update_failed',
-          tenantId,
-          slotId,
-          ...describeError(error),
-        }));
+      // Initial explicit 429 guarantees LINE did not accept or deliver.
+      // Retry lease-fenced reset on transient DB errors so a single tx failure never strands the daily claim.
+      const maxAttempts = 3;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          await store.clearRefillPushAttemptOnRateLimit(tenantId, {
+            dispatchId,
+            leaseUntil: dispatch.leaseUntil,
+            ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
+            userId,
+            flexDaily: { jstDate, retryKey: lineRetryKey },
+            now: now(),
+          });
+          return;
+        } catch (error) {
+          logError(JSON.stringify({
+            event: 'waitlist_refill_dispatch_update_failed',
+            tenantId,
+            slotId,
+            ...describeError(error),
+          }));
+          if (isLeaseExpiredError(error)) return;
+        }
       }
     };
 
@@ -854,6 +901,7 @@ export function createWaitlistRefill({
         await store.recordRefillPushPermanentFailure(tenantId, {
           dispatchId,
           leaseUntil: dispatch.leaseUntil,
+          ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
           userId,
           flexDaily: { jstDate, retryKey: lineRetryKey },
           now: now(),
@@ -866,6 +914,10 @@ export function createWaitlistRefill({
           slotId,
           ...describeError(error),
         }));
+        if (isLeaseExpiredError(error)) {
+          hasRetryableFailure = true;
+          return;
+        }
         let releaseError: unknown;
         try {
           await store.releaseFlexDailyNotificationClaim(tenantId, {
@@ -874,6 +926,9 @@ export function createWaitlistRefill({
             dispatchId,
             retryKey: lineRetryKey,
             allowPushAttempted: true,
+            leaseUntil: dispatch.leaseUntil,
+            ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
+            now: now(),
           });
         } catch (err) {
           logError(JSON.stringify({
@@ -887,12 +942,13 @@ export function createWaitlistRefill({
         try {
           await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
             markPermanentFailedUserId: userId,
+            ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
           });
         } catch {
           // Best-effort marker; 503 retry will reconcile dispatch state (or gate returns claim_lost if released).
         }
         if (releaseError !== undefined) {
-          await releaseLeaseBestEffort(dispatch.leaseUntil);
+          await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
           throw releaseError;
         }
         hasRetryableFailure = true;
@@ -932,6 +988,7 @@ export function createWaitlistRefill({
           claim = await store.claimFlexDailyNotificationAndAddRecipient(tenantId, {
             dispatchId,
             leaseUntil: dispatch.leaseUntil,
+            ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
             slotId,
             jstDate: activeClaimJstDate,
             retryKey: activeRetryKey,
@@ -969,10 +1026,13 @@ export function createWaitlistRefill({
           currentNow: prePushNow,
         });
         if (!prePushVerified) {
-          await releaseDailyOrThrow(verified.userId, activeClaimJstDate, activeRetryKey, dispatch.leaseUntil);
+          await releaseDailyOrThrow(verified.userId, activeClaimJstDate, activeRetryKey, dispatch.leaseUntil, {
+            leaseId: dispatch.leaseId,
+          });
           try {
             await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
               removeRecipientUserId: verified.userId,
+              ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
             });
             claimedCount--;
             totalEffectiveRecipients = claimedCount;
@@ -999,6 +1059,7 @@ export function createWaitlistRefill({
             gate = await store.beginRefillPushAttempt(tenantId, {
               dispatchId,
               leaseUntil: dispatch.leaseUntil,
+              ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
               slotId,
               userId: prePushVerified.userId,
               flexDaily: { jstDate: activeClaimJstDate, retryKey: activeRetryKey, band: effectiveBand },
@@ -1026,6 +1087,7 @@ export function createWaitlistRefill({
             rolledClaim = await store.rolloverFlexDailyNotificationClaim(tenantId, {
               dispatchId,
               leaseUntil: dispatch.leaseUntil,
+              ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
               slotId,
               userId: prePushVerified.userId,
               fromJstDate: activeClaimJstDate,
@@ -1059,6 +1121,7 @@ export function createWaitlistRefill({
             try {
               await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
                 removeRecipientUserId: prePushVerified.userId,
+                ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
               });
               claimedCount--;
               totalEffectiveRecipients = claimedCount;
@@ -1100,10 +1163,13 @@ export function createWaitlistRefill({
           continue;
         }
         if (gate.status === 'recipient_invalid') {
-          await releaseDailyOrThrow(prePushVerified.userId, activeClaimJstDate, activeRetryKey, dispatch.leaseUntil);
+          await releaseDailyOrThrow(prePushVerified.userId, activeClaimJstDate, activeRetryKey, dispatch.leaseUntil, {
+            leaseId: dispatch.leaseId,
+          });
           try {
             await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
               removeRecipientUserId: prePushVerified.userId,
+              ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
             });
             claimedCount--;
             totalEffectiveRecipients = claimedCount;
@@ -1123,6 +1189,7 @@ export function createWaitlistRefill({
           try {
             await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
               removeRecipientUserId: prePushVerified.userId,
+              ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
             });
             claimedCount--;
             totalEffectiveRecipients = claimedCount;
@@ -1232,6 +1299,7 @@ export function createWaitlistRefill({
               rolled = await store.rolloverFlexDailyNotificationClaim(tenantId, {
                 dispatchId,
                 leaseUntil: dispatch.leaseUntil,
+                ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
                 slotId,
                 userId,
                 fromJstDate: claimJstDate,
@@ -1281,6 +1349,7 @@ export function createWaitlistRefill({
               gate = await store.beginRefillPushAttempt(tenantId, {
                 dispatchId,
                 leaseUntil: dispatch.leaseUntil,
+                ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
                 slotId,
                 userId,
                 flexDaily: { jstDate: claimJstDate, retryKey: flexRetryKey, band: effectiveBand },
@@ -1312,6 +1381,7 @@ export function createWaitlistRefill({
               rolled = await store.rolloverFlexDailyNotificationClaim(tenantId, {
                 dispatchId,
                 leaseUntil: dispatch.leaseUntil,
+                ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
                 slotId,
                 userId,
                 fromJstDate: claimJstDate,
@@ -1374,7 +1444,9 @@ export function createWaitlistRefill({
           }
           if (gate.status === 'recipient_invalid') {
             if (!wasAlreadyAttempted) {
-              await releaseDailyOrThrow(userId, claimJstDate, flexRetryKey, dispatch.leaseUntil);
+              await releaseDailyOrThrow(userId, claimJstDate, flexRetryKey, dispatch.leaseUntil, {
+                leaseId: dispatch.leaseId,
+              });
             }
             await recordPermanentFailure(userId);
             continue;
@@ -1445,6 +1517,7 @@ export function createWaitlistRefill({
             gate = await store.beginRefillPushAttempt(tenantId, {
               dispatchId,
               leaseUntil: dispatch.leaseUntil,
+              ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
               slotId,
               userId,
               now,
@@ -1507,7 +1580,11 @@ export function createWaitlistRefill({
     }
 
     if (hasRetryableFailure) {
-      await releaseLeaseBestEffort(dispatch.leaseUntil);
+      const latestAfterFailure = await store.getRefillDispatch(tenantId, dispatchId);
+      if (latestAfterFailure?.dispatchedAt && !latestAfterFailure.escalationPending) {
+        return;
+      }
+      await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
       return 'retry';
     }
 
@@ -1520,14 +1597,34 @@ export function createWaitlistRefill({
       const completedAt = now();
       const scheduleAt = new Date(completedAt.getTime() + delayMinutes * 60_000);
       const taskId = refillEscalationTaskId({ tenantId, slotId, batchNumber: resolvedBatchNumber });
-      await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
-        complete: true,
-        escalation: { scheduleAt, taskId },
-      });
-      return finalizePendingEscalation(dispatch.leaseUntil, scheduleAt);
+      try {
+        await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
+          complete: true,
+          escalation: { scheduleAt, taskId },
+          ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
+        });
+      } catch (error) {
+        if (isLeaseExpiredError(error)) {
+          const after = await store.getRefillDispatch(tenantId, dispatchId);
+          if (after?.dispatchedAt && !after.escalationPending) return;
+        }
+        throw error;
+      }
+      return finalizePendingEscalation(dispatch.leaseUntil, scheduleAt, dispatch.leaseId);
     }
 
-    await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, { complete: true });
+    try {
+      await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
+        complete: true,
+        ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
+      });
+    } catch (error) {
+      if (isLeaseExpiredError(error)) {
+        const after = await store.getRefillDispatch(tenantId, dispatchId);
+        if (after?.dispatchedAt) return;
+      }
+      throw error;
+    }
   };
 }
 
@@ -1564,6 +1661,10 @@ export function createNextRefillBatchTrigger({
     if (!hasRefillLeadTime(slot.startAt, currentNow)) {
       return { status: 'skipped', reason: 'too_close' };
     }
+    // Atomically supersede any prior interrupted/in-progress dispatch on this slot (when no active apps exist):
+    // invalidates its leaseId, trims unattempted recipients, and releases unattempted flex claims
+    // so rejection/timeout next-batch selection never loses unsent date or flex recipients.
+    await store.supersedeInProgressRefillDispatches(tenantId, slotId);
     const { excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(
       store,
       tenantId,

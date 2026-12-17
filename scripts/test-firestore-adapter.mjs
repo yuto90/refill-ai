@@ -295,6 +295,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           userId: 'user',
           flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
         }],
+        supersedeInProgressRefillDispatches: ['slot'],
         clearSlotNextBatchPending: ['slot', 'app-1'],
         releaseSlotNextBatchLease: ['slot', 'app-1'],
         submitApplication: [{
@@ -1571,6 +1572,21 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         }),
         false,
         'must NOT release pushAttempted claim without allowPushAttempted',
+      );
+      // Stale leaseId must NEVER delete the daily claim even when allowPushAttempted=true!
+      assert.equal(
+        await isolated.releaseFlexDailyNotificationClaim('salon-a', {
+          userId: 'u-orphan-check',
+          jstDate: '2026-05-02',
+          dispatchId: 'disp-atomic-1',
+          retryKey: retryKey1,
+          allowPushAttempted: true,
+          leaseUntil: acq.leaseUntil,
+          leaseId: 'stale-lease-id',
+          now: clock,
+        }),
+        false,
+        'stale leaseId must NOT release daily claim',
       );
       assert.equal(await isolated.hasFlexDailyNotification('salon-a', 'u-orphan-check', '2026-05-02'), true);
       await isolated.recordRefillPushSucceeded('salon-a', {
