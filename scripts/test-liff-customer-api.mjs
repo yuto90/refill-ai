@@ -1997,80 +1997,173 @@ test('findOpenSlotsForFlexWaitlist executes a single open-slot Firestore query e
   });
 });
 
-test('PUT /flex-waitlist with inline profile is atomic on failure (no partial profile saved via transaction or rollback fallback)', async () => {
+test('PUT /flex-waitlist with inline profile uses real FirestoreAdapter.saveProfileAndFlexWaitlist transaction atomically (0 docs on mid-tx or commit failure)', async () => {
   const nowDate = new Date('2026-12-17T01:00:00Z');
+  const docs = new Map();
+  let txCount = 0;
+  let failOnFlexWrite = false;
+  let failOnCommit = false;
 
-  // Case 1: Real adapter with saveProfileAndFlexWaitlist failing in transaction -> neither profile nor flexWaitlist saved
-  const baseStore1 = createInMemoryFirestoreAdapter(() => nowDate);
-  await baseStore1.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
-  const txFailStore = new Proxy(baseStore1, {
-    get(target, prop, receiver) {
-      if (prop === 'saveProfileAndFlexWaitlist') {
-        return async () => {
-          throw new Error('Transaction boom');
+  function makeCollection(path) {
+    return {
+      async get() {
+        const prefix = `${path}/`;
+        const matched = [];
+        for (const [key, data] of docs.entries()) {
+          if (key.startsWith(prefix) && !key.slice(prefix.length).includes('/')) {
+            matched.push({ id: key.slice(prefix.length), data: () => structuredClone(data) });
+          }
+        }
+        return { docs: matched };
+      },
+      where(field, op, value) {
+        return {
+          async get() {
+            const prefix = `${path}/`;
+            const matched = [];
+            for (const [key, data] of docs.entries()) {
+              if (!key.startsWith(prefix) || key.slice(prefix.length).includes('/')) continue;
+              const fv = data[field];
+              const ok = op === 'array-contains'
+                ? Array.isArray(fv) && fv.includes(value)
+                : fv === value;
+              if (ok) {
+                matched.push({ id: key.slice(prefix.length), data: () => structuredClone(data) });
+              }
+            }
+            return { docs: matched };
+          },
         };
+      },
+    };
+  }
+
+  const fakeFirestore = {
+    collection: (path) => makeCollection(path),
+    doc: (path) => ({
+      path,
+      async get() {
+        return { data: () => (docs.has(path) ? structuredClone(docs.get(path)) : undefined) };
+      },
+      async create(data) {
+        if (docs.has(path)) throw new Error('ALREADY_EXISTS');
+        docs.set(path, structuredClone(data));
+      },
+    }),
+    async runTransaction(fn) {
+      txCount += 1;
+      const staged = new Map();
+      const deleted = new Set();
+      const tx = {
+        async get(target) {
+          if (typeof target.get === 'function') return target.get();
+          const p = target.path;
+          return { data: () => (docs.has(p) ? structuredClone(docs.get(p)) : undefined) };
+        },
+        set(ref, data) {
+          if (failOnFlexWrite && ref.path.includes('/flexWaitlists/')) {
+            throw new Error('Mid-transaction flex write failed');
+          }
+          deleted.delete(ref.path);
+          staged.set(ref.path, structuredClone(data));
+        },
+        create(ref, data) {
+          if (docs.has(ref.path) || staged.has(ref.path)) throw new Error('ALREADY_EXISTS');
+          staged.set(ref.path, structuredClone(data));
+        },
+        update(ref, patch) {
+          const prev = staged.get(ref.path) ?? docs.get(ref.path) ?? {};
+          staged.set(ref.path, { ...structuredClone(prev), ...structuredClone(patch) });
+        },
+        delete(ref) {
+          staged.delete(ref.path);
+          deleted.add(ref.path);
+        },
+      };
+      const result = await fn(tx);
+      if (failOnCommit) {
+        throw new Error('Firestore transaction commit failed');
       }
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === 'function' ? value.bind(target) : value;
+      for (const p of deleted) docs.delete(p);
+      for (const [p, v] of staged.entries()) docs.set(p, v);
+      return result;
     },
-  });
-  const h1 = createHarness({ nowDate, store: txFailStore });
-  const res1 = await h1.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+  };
+
+  const adapter = createFirestoreAdapter(fakeFirestore, () => nowDate);
+  await adapter.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await adapter.createMenu(SHOP_A, 'perm', { name: 'パーマ', durationMinutes: 90, active: true });
+
+  const h = createHarness({ nowDate, store: adapter });
+
+  // 1) Mid-transaction failure on 2nd write (after profile write staged): 500 and 0 documents persisted
+  failOnFlexWrite = true;
+  txCount = 0;
+  const resMidFail = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
     token: 'tok-a-user1',
     body: {
       bands: ['holiday_morning'],
       profile: { customerName: '新規太郎', visitType: 'new', menuId: 'cut' },
     },
   });
-  assert.equal(res1.status, 500);
-  assert.equal(await baseStore1.getWaitlistProfile(SHOP_A, 'Uuser-a1'), undefined);
-  assert.equal(await baseStore1.getFlexWaitlist(SHOP_A, 'Uuser-a1', nowDate), null);
+  assert.equal(resMidFail.status, 500);
+  assert.equal(txCount, 1, 'Expected exactly 1 transaction attempt');
+  assert.equal(await adapter.getWaitlistProfile(SHOP_A, 'Uuser-a1'), undefined);
+  assert.equal(await adapter.getFlexWaitlist(SHOP_A, 'Uuser-a1', nowDate), null);
 
-  // Case 2: Fallback store without saveProfileAndFlexWaitlist where saveFlexWaitlist throws -> rolls back new profile AND restores existing profile
-  const baseStore2 = createInMemoryFirestoreAdapter(() => nowDate);
-  await baseStore2.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
-  await baseStore2.createMenu(SHOP_A, 'perm', { name: 'パーマ', durationMinutes: 90, active: true });
-  const fallbackStore = new Proxy(baseStore2, {
-    get(target, prop, receiver) {
-      if (prop === 'saveProfileAndFlexWaitlist') return undefined;
-      if (prop === 'saveFlexWaitlist') {
-        return async () => {
-          throw new Error('Flex write boom');
-        };
-      }
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-  const h2 = createHarness({ nowDate, store: fallbackStore });
-
-  // 2a) First-time user: newly created profile is rolled back via deleteWaitlistProfile
-  const res2a = await h2.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+  // 2) Transaction commit failure after both writes staged: 500 and 0 documents persisted
+  failOnFlexWrite = false;
+  failOnCommit = true;
+  txCount = 0;
+  const resCommitFail = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
     token: 'tok-a-user1',
     body: {
       bands: ['holiday_morning'],
-      profile: { customerName: 'ロールバック花子', visitType: 'new', menuId: 'cut' },
+      profile: { customerName: 'コミット失敗太郎', visitType: 'new', menuId: 'cut' },
     },
   });
-  assert.equal(res2a.status, 500);
-  assert.equal(await baseStore2.getWaitlistProfile(SHOP_A, 'Uuser-a1'), undefined);
+  assert.equal(resCommitFail.status, 500);
+  assert.equal(txCount, 1);
+  assert.equal(await adapter.getWaitlistProfile(SHOP_A, 'Uuser-a1'), undefined);
+  assert.equal(await adapter.getFlexWaitlist(SHOP_A, 'Uuser-a1', nowDate), null);
 
-  // 2b) Existing user: modified profile is restored to previous saved profile
-  await baseStore2.upsertWaitlistProfile(SHOP_A, 'Uuser-a1', {
+  // 3) Existing user: mid-transaction failure leaves original profile completely untouched
+  failOnCommit = false;
+  await adapter.upsertWaitlistProfile(SHOP_A, 'Uuser-a1', {
     customerName: '元の名前',
     visitType: 'returning',
     menuId: 'cut',
   });
-  const res2b = await h2.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+  failOnFlexWrite = true;
+  const resExistingFail = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
     token: 'tok-a-user1',
     body: {
       bands: ['holiday_morning'],
       profile: { customerName: '変更後の名前', visitType: 'new', menuId: 'perm' },
     },
   });
-  assert.equal(res2b.status, 500);
-  const restored = await baseStore2.getWaitlistProfile(SHOP_A, 'Uuser-a1');
-  assert.equal(restored?.customerName, '元の名前');
-  assert.equal(restored?.visitType, 'returning');
-  assert.equal(restored?.menuId, 'cut');
+  assert.equal(resExistingFail.status, 500);
+  const unchanged = await adapter.getWaitlistProfile(SHOP_A, 'Uuser-a1');
+  assert.equal(unchanged?.customerName, '元の名前');
+  assert.equal(unchanged?.visitType, 'returning');
+  assert.equal(unchanged?.menuId, 'cut');
+  assert.equal(await adapter.getFlexWaitlist(SHOP_A, 'Uuser-a1', nowDate), null);
+
+  // 4) Success path commits both profile and flexWaitlist in a single transaction
+  failOnFlexWrite = false;
+  txCount = 0;
+  const resOk = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      profile: { customerName: '確定花子', visitType: 'returning', menuId: 'perm' },
+    },
+  });
+  assert.equal(resOk.status, 200);
+  assert.equal(txCount, 1, 'Both profile and flexWaitlist must commit in a single transaction');
+  const savedProfile = await adapter.getWaitlistProfile(SHOP_A, 'Uuser-a1');
+  const savedFlex = await adapter.getFlexWaitlist(SHOP_A, 'Uuser-a1', nowDate);
+  assert.equal(savedProfile?.customerName, '確定花子');
+  assert.equal(savedProfile?.menuId, 'perm');
+  assert.deepEqual(savedFlex?.bands, ['holiday_morning']);
 });

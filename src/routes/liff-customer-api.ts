@@ -73,6 +73,7 @@ export type LiffCustomerApiRepository = Pick<
   | 'cancelWaitlist'
   | 'getFlexWaitlist'
   | 'saveFlexWaitlist'
+  | 'saveProfileAndFlexWaitlist'
   | 'extendFlexWaitlist'
   | 'deleteFlexWaitlist'
   | 'getSlot'
@@ -89,8 +90,6 @@ export type LiffCustomerApiRepository = Pick<
     | 'listSlotsByDate'
     | 'listOpenSlots'
     | 'listApplicationsByUser'
-    | 'deleteWaitlistProfile'
-    | 'saveProfileAndFlexWaitlist'
   >
 >;
 
@@ -980,49 +979,15 @@ export function createLiffCustomerApi({
           ? { menuId: validated.input.menuId }
           : { freeTextMenu: validated.input.freeTextMenu! };
 
-        if (typeof store.saveProfileAndFlexWaitlist === 'function') {
-          const saved = await store.saveProfileAndFlexWaitlist(
-            auth.tenantId,
-            auth.userId,
-            validated.input,
-            parsedBands.bands,
-            currentTime,
-          );
-          effectiveProfile = saved.profile;
-          savedFlex = saved.flexWaitlist;
-        } else {
-          effectiveProfile = await store.upsertWaitlistProfile(
-            auth.tenantId,
-            auth.userId,
-            validated.input,
-          );
-          try {
-            savedFlex = await store.saveFlexWaitlist(
-              auth.tenantId,
-              auth.userId,
-              parsedBands.bands,
-              currentTime,
-            );
-          } catch (saveError) {
-            try {
-              if (existingProfile) {
-                const previousInput: WaitlistProfileInput = {
-                  customerName: existingProfile.customerName,
-                  visitType: existingProfile.visitType,
-                  ...(existingProfile.menuId !== undefined
-                    ? { menuId: existingProfile.menuId }
-                    : { freeTextMenu: existingProfile.freeTextMenu }),
-                };
-                await store.upsertWaitlistProfile(auth.tenantId, auth.userId, previousInput);
-              } else if (typeof store.deleteWaitlistProfile === 'function') {
-                await store.deleteWaitlistProfile(auth.tenantId, auth.userId);
-              }
-            } catch (rollbackError) {
-              logSafeError('put_flex_waitlist_profile_rollback', auth.tenantId, rollbackError);
-            }
-            throw saveError;
-          }
-        }
+        const saved = await store.saveProfileAndFlexWaitlist(
+          auth.tenantId,
+          auth.userId,
+          validated.input,
+          parsedBands.bands,
+          currentTime,
+        );
+        effectiveProfile = saved.profile;
+        savedFlex = saved.flexWaitlist;
       } else {
         const resolved = resolveFlexMenuTarget(existingProfile, allMenus, {
           requireActiveMenu: true,
