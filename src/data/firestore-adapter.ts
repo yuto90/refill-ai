@@ -567,6 +567,7 @@ class TenantAdapter implements AdminRepository {
       | { addRecipient: RefillRecipient }
       | { removeRecipientUserId: string }
       | { markPermanentFailedUserId: string }
+      | { markConfirmed409: { userId: string; jstDate: string } }
       | { complete: true; escalation?: { scheduleAt: Date; taskId: string } }
       | { trimRecipientsToProcessed: true }
       | { escalationEnqueued: true }
@@ -616,6 +617,18 @@ class TenantAdapter implements AdminRepository {
           const updatedRecipients = dispatch.recipients.map((r) =>
             r.userId === update.markPermanentFailedUserId ? { ...r, permanentFailed: true } : r,
           );
+          transaction.update(path, { recipients: updatedRecipients });
+        }
+        return;
+      }
+      if ('markConfirmed409' in update) {
+        const idx = dispatch.recipients.findIndex((r) => r.userId === update.markConfirmed409.userId);
+        if (idx !== -1) {
+          const updatedRecipients = dispatch.recipients.map((r) => {
+            if (r.userId !== update.markConfirmed409.userId) return r;
+            const { provisionalClaimJstDate: _p, retriedOnJstDate: _r, ...rest } = r;
+            return { ...rest, confirmed409JstDate: update.markConfirmed409.jstDate };
+          });
           transaction.update(path, { recipients: updatedRecipients });
         }
         return;
@@ -973,6 +986,61 @@ class TenantAdapter implements AdminRepository {
     });
   }
 
+  async clearProvisionalCrossDayRetryOnRateLimit(
+    tenantId: string,
+    input: {
+      dispatchId: string;
+      leaseUntil: Date;
+      userId: string;
+      provisionalJstDate: string;
+      retryKey: string;
+      now?: Date;
+    },
+  ): Promise<void> {
+    const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
+    if (!isScheduleDocumentId(input.userId)) throw new TypeError('Invalid userId');
+    if (typeof input.retryKey !== 'string' || !input.retryKey.trim()) {
+      throw new TypeError('Invalid retryKey');
+    }
+    const provisionalDailyPath = flexDailyNotificationPath(tenantId, input.userId, input.provisionalJstDate);
+    const currentNow = resolveNow(input.now, this.now);
+
+    await this.store.runTransaction(async (transaction) => {
+      const [rawDispatch, rawProvisionalDaily] = await Promise.all([
+        transaction.get(dispatchPath),
+        transaction.get(provisionalDailyPath),
+      ]);
+      const dispatch = this.readRefillDispatch(rawDispatch);
+      if (
+        !dispatch
+        || dispatch.dispatchedAt
+        || dispatch.leaseUntil.getTime() !== input.leaseUntil.getTime()
+        || input.leaseUntil <= currentNow
+      ) {
+        throw new Error('Refill dispatch lease expired');
+      }
+      if (dispatch.notifiedUserIds.includes(input.userId)) return;
+      const target = dispatch.recipients.find((r) => r.userId === input.userId);
+      if (target && (target.provisionalClaimJstDate !== undefined || target.retriedOnJstDate !== undefined)) {
+        const updatedRecipients = dispatch.recipients.map((r) => {
+          if (r.userId !== input.userId) return r;
+          const { provisionalClaimJstDate: _p, retriedOnJstDate: _r, ...rest } = r;
+          return rest;
+        });
+        transaction.update(dispatchPath, { recipients: updatedRecipients });
+      }
+      const provDaily = readFlexDailyNotification(rawProvisionalDaily);
+      if (
+        provDaily
+        && provDaily.status === 'claimed'
+        && provDaily.dispatchId === input.dispatchId
+        && provDaily.retryKey === input.retryKey
+      ) {
+        transaction.delete(provisionalDailyPath);
+      }
+    });
+  }
+
   async claimProvisionalCrossDayRetry(
     tenantId: string,
     input: {
@@ -1031,6 +1099,11 @@ class TenantAdapter implements AdminRepository {
         transaction.update(dispatchPath, { recipients: updatedRecipients });
       };
       if (!provDaily) {
+        // If retriedOnJstDate already equals provisionalJstDate while provDaily is already deleted,
+        // a prior Day D+1 409 fallback already released Day D+1 -> do NOT re-consume Day D+1!
+        if (recipient?.retriedOnJstDate === input.provisionalJstDate) {
+          return { status: 'origin_409_recovered' };
+        }
         transaction.create(provisionalDailyPath, {
           jstDate: input.provisionalJstDate,
           dispatchId: input.dispatchId,
@@ -1042,7 +1115,7 @@ class TenantAdapter implements AdminRepository {
         markProvisional();
         return {
           status: 'claimed',
-          alreadyRetriedOnProvisionalDate: recipient?.retriedOnJstDate === input.provisionalJstDate,
+          alreadyRetriedOnProvisionalDate: false,
         };
       }
       if (provDaily.dispatchId === input.dispatchId && provDaily.retryKey === input.retryKey) {
@@ -1233,11 +1306,12 @@ class TenantAdapter implements AdminRepository {
             target.claimedJstDate !== input.flexDaily.jstDate
             || target.provisionalClaimJstDate !== undefined
             || target.retriedOnJstDate !== undefined
+            || target.confirmed409JstDate !== undefined
           )
         ) {
           dispatchPatch.recipients = dispatch.recipients.map((r) => {
             if (r.userId !== input.userId) return r;
-            const { provisionalClaimJstDate: _p, retriedOnJstDate: _r, ...rest } = r;
+            const { provisionalClaimJstDate: _p, retriedOnJstDate: _r, confirmed409JstDate: _c, ...rest } = r;
             return { ...rest, claimedJstDate: input.flexDaily!.jstDate };
           });
         }

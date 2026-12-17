@@ -256,6 +256,7 @@ export interface RefillRecipient {
   claimedJstDate?: string;
   provisionalClaimJstDate?: string;
   retriedOnJstDate?: string;
+  confirmed409JstDate?: string;
   retryKey?: string;
   pushAttempted?: boolean;
   permanentFailed?: boolean;
@@ -314,6 +315,7 @@ export type RolloverFlexDailyNotificationResult =
 export type ClaimProvisionalCrossDayRetryResult =
   | { status: 'claimed' | 'owned_pending'; alreadyRetriedOnProvisionalDate: boolean }
   | { status: 'origin_owned_sent' }
+  | { status: 'origin_409_recovered' }
   | { status: 'provisional_owned_sent' }
   | { status: 'already_claimed' };
 

@@ -832,6 +832,109 @@ export function createWaitlistRefill({
       }
     };
 
+    const clearProvisionalOnRateLimit = async (
+      userId: string,
+      provisionalJstDate: string,
+      lineRetryKey: string,
+    ): Promise<void> => {
+      try {
+        await store.clearProvisionalCrossDayRetryOnRateLimit(tenantId, {
+          dispatchId,
+          leaseUntil: dispatch.leaseUntil,
+          userId,
+          provisionalJstDate,
+          retryKey: lineRetryKey,
+          now: now(),
+        });
+      } catch (error) {
+        logError(JSON.stringify({
+          event: 'waitlist_refill_dispatch_update_failed',
+          tenantId,
+          slotId,
+          ...describeError(error),
+        }));
+        // Fallback: independently release provisional Day D+1 claim (throws 503 if release fails).
+        await releaseDailyOrThrow(userId, provisionalJstDate, lineRetryKey, dispatch.leaseUntil, {
+          allowPushAttempted: true,
+        });
+      }
+    };
+
+    const confirmCrossDayFirst409 = async (
+      userId: string,
+      originJstDate: string,
+      provisionalJstDate: string,
+      lineRetryKey: string,
+    ): Promise<void> => {
+      try {
+        await store.recordRefillPushSucceeded(tenantId, {
+          dispatchId,
+          leaseUntil: dispatch.leaseUntil,
+          userId,
+          flexDaily: {
+            jstDate: originJstDate,
+            retryKey: lineRetryKey,
+            releaseJstDate: provisionalJstDate,
+          },
+          now: now(),
+        });
+        return;
+      } catch (error) {
+        logError(JSON.stringify({
+          event: 'waitlist_refill_dispatch_update_failed',
+          tenantId,
+          slotId,
+          ...describeError(error),
+        }));
+        // Independent fallbacks so next redelivery NEVER re-consumes Day D+1 or releases Day D:
+        try {
+          await store.releaseFlexDailyNotificationClaim(tenantId, {
+            userId,
+            jstDate: provisionalJstDate,
+            dispatchId,
+            retryKey: lineRetryKey,
+            allowPushAttempted: true,
+          });
+        } catch (err) {
+          logError(JSON.stringify({
+            event: 'waitlist_refill_release_flex_claim_failed',
+            tenantId,
+            slotId,
+            ...describeError(err),
+          }));
+        }
+        try {
+          await store.updateRefillDispatch(tenantId, dispatchId, dispatch.leaseUntil, {
+            markConfirmed409: { userId, jstDate: originJstDate },
+          });
+        } catch (err) {
+          logError(JSON.stringify({
+            event: 'waitlist_refill_dispatch_update_failed',
+            tenantId,
+            slotId,
+            ...describeError(err),
+          }));
+        }
+        try {
+          await store.confirmFlexDailyNotificationSent(tenantId, {
+            userId,
+            jstDate: originJstDate,
+            dispatchId,
+            retryKey: lineRetryKey,
+            now: now(),
+          });
+        } catch (err) {
+          logError(JSON.stringify({
+            event: 'waitlist_refill_mark_flex_notified_failed',
+            tenantId,
+            slotId,
+            ...describeError(err),
+          }));
+        }
+        hasRetryableFailure = true;
+      }
+    };
+
     const handleFlexPermanentPushFailure = async (
       userId: string,
       jstDates: string[],
@@ -1186,6 +1289,14 @@ export function createWaitlistRefill({
             await handleFlexPermanentPushFailure(userId, datesToRelease, flexRetryKey);
             continue;
           }
+          if (recipient.confirmed409JstDate) {
+            await recordPostPushSuccess(userId, {
+              jstDate: recipient.confirmed409JstDate,
+              retryKey: flexRetryKey,
+              ...(provisionalClaimJstDate && { releaseJstDate: provisionalClaimJstDate }),
+            });
+            continue;
+          }
 
           let claim: ClaimFlexDailyNotificationResult;
           if (claimJstDate !== todayJst) {
@@ -1248,7 +1359,7 @@ export function createWaitlistRefill({
                   hasRetryableFailure = true;
                   break;
                 }
-                if (prov.status === 'origin_owned_sent') {
+                if (prov.status === 'origin_owned_sent' || prov.status === 'origin_409_recovered') {
                   await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
                   continue;
                 }
@@ -1299,7 +1410,7 @@ export function createWaitlistRefill({
                 hasRetryableFailure = true;
                 break;
               }
-              if (prov.status === 'origin_owned_sent') {
+              if (prov.status === 'origin_owned_sent' || prov.status === 'origin_409_recovered') {
                 await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
                 continue;
               }
@@ -1403,11 +1514,14 @@ export function createWaitlistRefill({
             let allowReleaseCommittedUnpushed = false;
             if (gate.status === 'date_rolled_over') {
               rolloverTargetDate = gate.currentJstDate;
-            } else if (gate.status === 'ready' && !wasAlreadyAttemptedBeforeCall) {
+            } else if (gate.status === 'ready') {
+              // Post-commit JST date check on BOTH initial and retry gates:
+              // never call push() on Day D+1 without holding a Day D+1 (or provisional Day D+1) claim!
               const postCommitJstDate = jstDateString(now());
-              if (postCommitJstDate !== claimJstDate) {
+              const effectiveReservedDate = provisionalClaimJstDate ?? claimJstDate;
+              if (postCommitJstDate !== effectiveReservedDate) {
                 rolloverTargetDate = postCommitJstDate;
-                allowReleaseCommittedUnpushed = true;
+                allowReleaseCommittedUnpushed = !wasAlreadyAttemptedBeforeCall;
               }
             }
             if (!rolloverTargetDate) break;
@@ -1487,7 +1601,7 @@ export function createWaitlistRefill({
               breakLoop = true;
               break;
             }
-            if (prov.status === 'origin_owned_sent') {
+            if (prov.status === 'origin_owned_sent' || prov.status === 'origin_409_recovered') {
               await recordPostPushSuccess(userId, { jstDate: claimJstDate, retryKey: flexRetryKey });
               skipRecipient = true;
               break;
@@ -1543,6 +1657,11 @@ export function createWaitlistRefill({
           if (provisionalClaimJstDate) {
             alreadyRetriedOnProvisionalDate = gate.alreadyRetriedOnProvisionalDate === true;
           }
+          // Structural invariant: never call push() unless today's JST date matches the reserved claim date.
+          if (jstDateString(now()) !== (provisionalClaimJstDate ?? claimJstDate)) {
+            hasRetryableFailure = true;
+            break;
+          }
 
           let pushSucceeded = false;
           let pushResult: Awaited<ReturnType<typeof push>> | undefined;
@@ -1562,8 +1681,14 @@ export function createWaitlistRefill({
             pushSucceeded = true;
           } catch (error) {
             if (isRetryableLinePushError(error)) {
-              if (isExplicitRateLimit429Error(error) && !wasAlreadyAttemptedBeforeCall) {
-                await clearPushAttemptOnRateLimit(userId, claimJstDate, flexRetryKey);
+              if (isExplicitRateLimit429Error(error)) {
+                if (!wasAlreadyAttemptedBeforeCall) {
+                  await clearPushAttemptOnRateLimit(userId, claimJstDate, flexRetryKey);
+                } else if (provisionalClaimJstDate && !alreadyRetriedOnProvisionalDate) {
+                  // Cross-day first retry hit explicit 429 (guaranteed undelivered on Day D+1):
+                  // release provisional Day D+1 claim and clear retriedOnJstDate while preserving Day D pushAttempted.
+                  await clearProvisionalOnRateLimit(userId, provisionalClaimJstDate, flexRetryKey);
+                }
               }
               hasRetryableFailure = true;
             } else {
@@ -1577,17 +1702,21 @@ export function createWaitlistRefill({
           if (!pushSucceeded) continue;
 
           if (provisionalClaimJstDate) {
-            if (pushResult === 'already_accepted' && !alreadyRetriedOnProvisionalDate) {
-              // First Day D+1 retry received 409 Conflict -> LINE already accepted on Day D:
-              // confirm Day D as owned_sent and release provisional Day D+1 claim (Day D+1 NOT consumed!).
-              await recordPostPushSuccess(userId, {
-                jstDate: claimJstDate,
-                retryKey: flexRetryKey,
-                releaseJstDate: provisionalClaimJstDate,
-              });
+            if (pushResult === 'already_accepted') {
+              if (!alreadyRetriedOnProvisionalDate) {
+                // First Day D+1 retry received 409 Conflict -> LINE already accepted on Day D:
+                // confirm Day D as owned_sent and release provisional Day D+1 claim (with independent fallback).
+                await confirmCrossDayFirst409(userId, claimJstDate, provisionalClaimJstDate, flexRetryKey);
+              } else {
+                // 2nd+ Day D+1 retry received 409 Conflict -> at-most-once protection for Day D+1;
+                // never release past Day D claim on a 409 path.
+                await recordPostPushSuccess(userId, {
+                  jstDate: provisionalClaimJstDate,
+                  retryKey: flexRetryKey,
+                });
+              }
             } else {
-              // Either 200 OK newly delivered on Day D+1, OR 409 on 2nd+ Day D+1 retry (retriedOnJstDate === D+1):
-              // confirm Day D+1 as owned_sent and release stale Day D claim (at-most-once protection).
+              // 200 OK newly delivered on Day D+1: confirm Day D+1 as owned_sent and release stale Day D claim.
               await recordPostPushSuccess(userId, {
                 jstDate: provisionalClaimJstDate,
                 retryKey: flexRetryKey,

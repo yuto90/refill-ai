@@ -295,6 +295,13 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           userId: 'user',
           flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
         }],
+        clearProvisionalCrossDayRetryOnRateLimit: [{
+          dispatchId: 'disp-1',
+          leaseUntil: new Date('2026-01-02T00:00:00Z'),
+          userId: 'user',
+          provisionalJstDate: '2026-01-02',
+          retryKey: '11111111-1111-4111-8111-111111111111',
+        }],
         claimProvisionalCrossDayRetry: [{
           dispatchId: 'disp-1',
           leaseUntil: new Date('2026-01-02T00:00:00Z'),
