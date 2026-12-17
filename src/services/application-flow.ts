@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { type FirestoreAdapter } from '../data/firestore-adapter.js';
 import {
+  APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
   assertTenantId,
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
   DEFAULT_SLOT_DURATION_MINUTES,
@@ -10,6 +11,7 @@ import {
   isCustomerVisitType,
   isDuration,
   isScheduleDocumentId,
+  parsePositiveDurationEnv,
   REFILL_LEAD_MINUTES,
   refillTargetDate,
   type ApplicationStatus,
@@ -59,7 +61,7 @@ export function buildFlexWaitlistRegisterUri(
   return `${LIFF_BASE_URL}/${liffId}?tab=register&mode=flex`;
 }
 
-export const APPLICATION_REVIEW_TIMEOUT_ENV_KEY = 'APPLICATION_REVIEW_TIMEOUT_MINUTES';
+export { APPLICATION_REVIEW_TIMEOUT_ENV_KEY };
 
 export function resolveApplicationTimeoutMinutes({
   reviewTimeoutMinutes,
@@ -74,16 +76,12 @@ export function resolveApplicationTimeoutMinutes({
     }
     return reviewTimeoutMinutes;
   }
-  const raw = env[APPLICATION_REVIEW_TIMEOUT_ENV_KEY]?.trim();
-  if (!raw) return DEFAULT_APPLICATION_TIMEOUT_MINUTES;
-  if (!/^\d+$/.test(raw)) {
-    throw new RangeError(`${APPLICATION_REVIEW_TIMEOUT_ENV_KEY} must be a positive integer`);
-  }
-  const parsed = Number(raw);
-  if (!isDuration(parsed)) {
-    throw new RangeError(`${APPLICATION_REVIEW_TIMEOUT_ENV_KEY} must be a positive integer`);
-  }
-  return parsed;
+  return (
+    parsePositiveDurationEnv(
+      env[APPLICATION_REVIEW_TIMEOUT_ENV_KEY],
+      APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
+    ) ?? DEFAULT_APPLICATION_TIMEOUT_MINUTES
+  );
 }
 
 export interface ScheduleApplicationTimeoutInput {

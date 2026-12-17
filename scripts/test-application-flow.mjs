@@ -93,6 +93,8 @@ test('resolveApplicationTimeoutMinutes defaults to 30m with configurable overrid
   assert.equal('handleEvent' in f.flow, false);
   assert.equal(DEFAULT_APPLICATION_TIMEOUT_MINUTES, 30);
   assert.equal(resolveApplicationTimeoutMinutes({ env: {} }), 30);
+  assert.equal(resolveApplicationTimeoutMinutes({ env: { [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: '030' } }), 30);
+  assert.equal(resolveApplicationTimeoutMinutes({ env: { [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: ' 030 ' } }), 30);
   assert.equal(resolveApplicationTimeoutMinutes({ env: { [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: '45' } }), 45);
   assert.equal(resolveApplicationTimeoutMinutes({
     reviewTimeoutMinutes: 15,

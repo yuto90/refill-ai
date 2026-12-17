@@ -1,6 +1,12 @@
 import { CloudTasksClient } from '@google-cloud/tasks';
 import { createHash } from 'node:crypto';
-import { DEFAULT_APPLICATION_TIMEOUT_MINUTES, REFILL_LEAD_MINUTES } from './data/types.js';
+import {
+  APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
+  DEFAULT_APPLICATION_TIMEOUT_MINUTES,
+  isDuration,
+  parsePositiveDurationEnv,
+  REFILL_LEAD_MINUTES,
+} from './data/types.js';
 
 export interface RefillTask {
   tenantId: string;
@@ -56,21 +62,15 @@ export function resolveApplicationTimeoutMinutes(
   env: NodeJS.ProcessEnv = process.env,
 ): number {
   if (override !== undefined) {
-    if (!Number.isSafeInteger(override) || override < 1) {
-      throw new Error('APPLICATION_TIMEOUT_MINUTES must be a positive integer');
+    if (!isDuration(override)) {
+      throw new RangeError('APPLICATION_TIMEOUT_MINUTES must be a positive integer');
     }
     return override;
   }
-  const raw = env.APPLICATION_TIMEOUT_MINUTES?.trim();
-  if (raw === undefined || raw === '') return DEFAULT_APPLICATION_TIMEOUT_MINUTES;
-  if (!/^[1-9]\d*$/.test(raw)) {
-    throw new Error('APPLICATION_TIMEOUT_MINUTES must be a positive integer');
-  }
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new Error('APPLICATION_TIMEOUT_MINUTES must be a positive integer');
-  }
-  return parsed;
+  return (
+    parsePositiveDurationEnv(env.APPLICATION_TIMEOUT_MINUTES, 'APPLICATION_TIMEOUT_MINUTES') ??
+    DEFAULT_APPLICATION_TIMEOUT_MINUTES
+  );
 }
 
 export function resolveRefillEscalationDelayMinutes(
@@ -78,21 +78,17 @@ export function resolveRefillEscalationDelayMinutes(
   env: NodeJS.ProcessEnv = process.env,
 ): number {
   if (override !== undefined) {
-    if (!Number.isSafeInteger(override) || override < 1) {
-      throw new Error('REFILL_ESCALATION_DELAY_MINUTES must be a positive integer');
+    if (!isDuration(override)) {
+      throw new RangeError('REFILL_ESCALATION_DELAY_MINUTES must be a positive integer');
     }
     return override;
   }
-  const reviewRaw = env.APPLICATION_REVIEW_TIMEOUT_MINUTES?.trim();
-  if (reviewRaw !== undefined && reviewRaw !== '') {
-    if (!/^[1-9]\d*$/.test(reviewRaw)) {
-      throw new Error('APPLICATION_REVIEW_TIMEOUT_MINUTES must be a positive integer');
-    }
-    const parsed = Number(reviewRaw);
-    if (!Number.isSafeInteger(parsed) || parsed < 1) {
-      throw new Error('APPLICATION_REVIEW_TIMEOUT_MINUTES must be a positive integer');
-    }
-    return parsed;
+  const reviewMinutes = parsePositiveDurationEnv(
+    env[APPLICATION_REVIEW_TIMEOUT_ENV_KEY],
+    APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
+  );
+  if (reviewMinutes !== undefined) {
+    return reviewMinutes;
   }
   return resolveApplicationTimeoutMinutes(undefined, env);
 }

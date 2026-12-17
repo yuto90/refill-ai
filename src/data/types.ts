@@ -346,6 +346,23 @@ export interface WaitlistProfile {
 export type WaitlistProfileInput = Omit<WaitlistProfile, 'updatedAt' | 'revisionToken'>;
 
 export const DEFAULT_APPLICATION_TIMEOUT_MINUTES = 30;
+export const APPLICATION_REVIEW_TIMEOUT_ENV_KEY = 'APPLICATION_REVIEW_TIMEOUT_MINUTES';
+
+export function parsePositiveDurationEnv(
+  rawValue: string | undefined,
+  envKey: string,
+): number | undefined {
+  const raw = rawValue?.trim();
+  if (!raw) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new RangeError(`${envKey} must be a positive integer`);
+  }
+  const parsed = Number(raw);
+  if (!isDuration(parsed)) {
+    throw new RangeError(`${envKey} must be a positive integer`);
+  }
+  return parsed;
+}
 export const APPLICATION_TTL_DAYS = 30;
 export const FLEX_WAITLIST_TTL_DAYS = 60;
 

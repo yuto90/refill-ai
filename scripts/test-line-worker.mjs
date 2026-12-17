@@ -582,3 +582,47 @@ test('wires phased date-to-flex escalation, flex cards, 1/day limit, and booking
   assert.deepEqual(f.pushes.slice(pushCountBeforeSlot2).map((p) => p.userId), ['U_D']);
   assert.equal(f.errors.length, 0);
 });
+
+test('Round 21: refill-worker initializes cleanly with APPLICATION_REVIEW_TIMEOUT_MINUTES=030 as 30 minutes', async () => {
+  const initialNow = '2026-03-07T00:00:00Z';
+  const f = createIntegrationFixture({
+    initialNow,
+    env: {
+      REFILL_SERVICE_ROLE: 'refill-worker',
+      LINE_TASK_QUEUE: 'fixture',
+      APPLICATION_REVIEW_TIMEOUT_MINUTES: '030',
+      LINE_TENANT_LIFF_ID_SALON_A: '2000000001-SalonALiff',
+      LINE_TENANT_LIFF_CHANNEL_ID_SALON_A: '2000000001',
+      LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_S1',
+    },
+  });
+
+  // Also verify default createLineWorker() startup with exact env vars from worker boot
+  const bootWorker = createLineWorker({
+    env: {
+      REFILL_SERVICE_ROLE: 'refill-worker',
+      LINE_TASK_QUEUE: 'fixture',
+      APPLICATION_REVIEW_TIMEOUT_MINUTES: '030',
+    },
+  });
+  const health = await bootWorker.request('/health');
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { status: 'ok' });
+
+  // Verify escalation schedules at exactly +30 minutes when APPLICATION_REVIEW_TIMEOUT_MINUTES=030
+  await f.store.createMenu('salon-a', 'cut', { name: 'カット', durationMinutes: 30 });
+  await f.store.upsertWaitlistProfile('salon-a', 'U_A', {
+    customerName: 'A',
+    visitType: 'returning',
+    menuId: 'cut',
+  });
+  await f.store.registerWaitlist('salon-a', { waitlistId: 'w-a', targetDate: '2026-03-07', userId: 'U_A', menuId: 'cut' });
+  await f.store.createSlot('salon-a', 'slot-030', {
+    startAt: new Date('2026-03-07T03:00:00Z'),
+    durationMinutes: 60,
+  });
+  assert.equal((await f.deliverRefillNotify({ tenantId: 'salon-a', slotId: 'slot-030', batchNumber: 1 })).status, 204);
+  assert.equal(f.escalationQueue.length, 1);
+  assert.equal(f.escalationQueue[0].scheduleTime.toISOString(), '2026-03-07T00:30:00.000Z');
+  assert.equal(f.errors.length, 0);
+});

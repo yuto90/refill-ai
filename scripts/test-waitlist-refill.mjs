@@ -25,7 +25,11 @@ import {
   createRefillNotifyHandler,
   createSlotAutoCloseHandler,
 } from '../dist/routes/refill-notify.js';
-import { createApplicationFlow } from '../dist/services/application-flow.js';
+import {
+  APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
+  createApplicationFlow,
+  resolveApplicationTimeoutMinutes as resolveFlowApplicationTimeoutMinutes,
+} from '../dist/services/application-flow.js';
 import { LiffConfigError } from '../dist/services/liff-config.js';
 import { createLineMessagingClient, LineMessagingError } from '../dist/services/line-messaging.js';
 import * as waitlistRefillModule from '../dist/services/waitlist-refill.js';
@@ -6176,6 +6180,58 @@ test('Round 20: flex waitlist added at T=5m after date-only Batch 1 (0 flex at T
   })).status, 204);
   assert.deepEqual(pushed, ['u-r20-date', 'u-r20-flex']);
   assert.equal((await store.getFlexWaitlist(tenantId, 'u-r20-flex', clock)).lastNotifiedJstDate, '2026-03-07');
+});
+
+test('Round 21: APPLICATION_REVIEW_TIMEOUT_MINUTES parsing in refill-task matches application-flow (including 030, whitespace, defaults, and invalid boundaries)', () => {
+  const validCases = [
+    [undefined, 30],
+    ['', 30],
+    ['   ', 30],
+    ['030', 30],
+    [' 030 ', 30],
+    ['001', 1],
+    ['30', 30],
+    ['45', 45],
+  ];
+  for (const [raw, expected] of validCases) {
+    const env = raw === undefined ? {} : { [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: raw };
+    const flowValue = resolveFlowApplicationTimeoutMinutes({ env });
+    const refillValue = resolveRefillEscalationDelayMinutes(undefined, env);
+    assert.equal(flowValue, expected, `application-flow mismatch for ${JSON.stringify(raw)}`);
+    assert.equal(refillValue, expected, `refill-task mismatch for ${JSON.stringify(raw)}`);
+    assert.equal(refillValue, flowValue, `parity mismatch for ${JSON.stringify(raw)}`);
+  }
+
+  // Fallback APPLICATION_TIMEOUT_MINUTES also shares the exact same parser (zero-padded and whitespace-trimmed).
+  assert.equal(resolveApplicationTimeoutMinutes(undefined, { APPLICATION_TIMEOUT_MINUTES: '020' }), 20);
+  assert.equal(resolveApplicationTimeoutMinutes(undefined, { APPLICATION_TIMEOUT_MINUTES: ' 015 ' }), 15);
+  assert.equal(
+    resolveRefillEscalationDelayMinutes(undefined, {
+      [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: '   ',
+      APPLICATION_TIMEOUT_MINUTES: '020',
+    }),
+    20,
+  );
+
+  const invalidCases = ['0', '000', '-10', '30.5', 'abc', '+30', '1e2', '1_0', '9'.repeat(400)];
+  for (const invalid of invalidCases) {
+    const env = { [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: invalid };
+    let flowErr;
+    let refillErr;
+    try {
+      resolveFlowApplicationTimeoutMinutes({ env });
+    } catch (error) {
+      flowErr = error;
+    }
+    try {
+      resolveRefillEscalationDelayMinutes(undefined, env);
+    } catch (error) {
+      refillErr = error;
+    }
+    assert.ok(flowErr instanceof RangeError, `expected RangeError from application-flow for ${JSON.stringify(invalid)}`);
+    assert.ok(refillErr instanceof RangeError, `expected RangeError from refill-task for ${JSON.stringify(invalid)}`);
+    assert.equal(refillErr.message, flowErr.message, `error message mismatch for ${JSON.stringify(invalid)}`);
+  }
 });
 
 
