@@ -129,6 +129,7 @@ export interface SerializedFlexWaitlist {
   expiresAt: string;
   expiresAtDate: string;
   expiresAtLabel: string;
+  version: number;
 }
 
 export interface SerializedCustomerSlot {
@@ -267,6 +268,9 @@ function serializeFlexWaitlist(flex: FlexWaitlist): SerializedFlexWaitlist {
     expiresAt: flex.expiresAt.toISOString(),
     expiresAtDate,
     expiresAtLabel: formatJstMonthDay(flex.expiresAt),
+    version: typeof flex.version === 'number' && Number.isInteger(flex.version) && flex.version >= 1
+      ? flex.version
+      : 1,
   };
 }
 
@@ -972,6 +976,19 @@ export function createLiffCustomerApi({
       expectedUpdatedAt = rawExpectedUpdatedAt.trim();
     }
 
+    const rawExpectedVersion = parsedBody.data.expectedVersion;
+    let expectedVersion: number | undefined;
+    if (rawExpectedVersion !== undefined) {
+      if (
+        typeof rawExpectedVersion !== 'number' ||
+        !Number.isInteger(rawExpectedVersion) ||
+        rawExpectedVersion < 1
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      }
+      expectedVersion = rawExpectedVersion;
+    }
+
     const currentTime = now();
 
     try {
@@ -1009,6 +1026,7 @@ export function createLiffCustomerApi({
           {
             requireExisting,
             ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
+            ...(expectedVersion !== undefined && { expectedVersion }),
           },
         );
         if (saved.status === 'conflict') {
@@ -1041,6 +1059,7 @@ export function createLiffCustomerApi({
           {
             requireExisting,
             ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
+            ...(expectedVersion !== undefined && { expectedVersion }),
             now: currentTime,
           },
         );

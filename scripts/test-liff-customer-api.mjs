@@ -2265,4 +2265,76 @@ test('PUT /flex-waitlist with requireExisting/expectedUpdatedAt rejects 409 afte
   assert.equal(meAfterDelete.status, 200);
   assert.equal(meAfterDelete.json.flexWaitlist, null);
   assert.deepEqual(meAfterDelete.json.flexOpenSlots, []);
+
+  // Invalid expectedVersion values return 400
+  for (const badVer of [0, -1, 1.5, '1', null]) {
+    const badRes = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+      token: 'tok-a-user1',
+      body: { bands: ['holiday_morning'], expectedVersion: badVer },
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.json.error, 'invalid_request');
+  }
+
+  // Same-millisecond double update: monotonic integer version ensures 2nd update returns 409!
+  const sameMs = new Date('2026-12-17T02:00:00.123Z');
+  h.setNow(sameMs);
+  const freshCreate = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: { bands: ['holiday_morning'] },
+  });
+  assert.equal(freshCreate.status, 200);
+  assert.equal(freshCreate.json.flexWaitlist.version, 1);
+  assert.equal(freshCreate.json.flexWaitlist.updatedAt, sameMs.toISOString());
+
+  // 1st update at the EXACT SAME millisecond succeeds and bumps version 1 -> 2
+  const sameMsUpdate1 = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['weekday_evening'],
+      requireExisting: true,
+      expectedVersion: 1,
+      expectedUpdatedAt: sameMs.toISOString(),
+    },
+  });
+  assert.equal(sameMsUpdate1.status, 200);
+  assert.equal(sameMsUpdate1.json.flexWaitlist.version, 2);
+  assert.equal(sameMsUpdate1.json.flexWaitlist.updatedAt, sameMs.toISOString());
+
+  // 2nd update at the EXACT SAME millisecond with expectedVersion: 1 returns 409!
+  const sameMsUpdate2 = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_afternoon'],
+      requireExisting: true,
+      expectedVersion: 1,
+      expectedUpdatedAt: sameMs.toISOString(),
+    },
+  });
+  assert.equal(sameMsUpdate2.status, 409);
+  assert.equal(sameMsUpdate2.json.code, 'flex_waitlist_conflict');
+
+  // Extend also increments version (2 -> 3)
+  const extVer = await h.request('POST', `/api/liff/${SHOP_A}/flex-waitlist/extend`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(extVer.status, 200);
+  assert.equal(extVer.json.flexWaitlist.version, 3);
+
+  // Inline-profile repair PUT with requireExisting + expectedVersion after DELETE returns 409 and mutates neither profile nor flexWaitlist
+  await h.request('DELETE', `/api/liff/${SHOP_A}/flex-waitlist`, { token: 'tok-a-user1' });
+  const repairAfterDel = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      profile: { customerName: '更新されてはいけない名前', visitType: 'new', menuId: 'cut' },
+      requireExisting: true,
+      expectedVersion: 3,
+      expectedUpdatedAt: extVer.json.flexWaitlist.updatedAt,
+    },
+  });
+  assert.equal(repairAfterDel.status, 409);
+  assert.equal(repairAfterDel.json.code, 'flex_waitlist_conflict');
+  assert.equal((await h.store.getWaitlistProfile(SHOP_A, 'Uuser-a1'))?.customerName, '山田花子');
+  assert.equal(await h.store.getFlexWaitlist(SHOP_A, 'Uuser-a1', sameMs), null);
 });

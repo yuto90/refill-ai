@@ -330,6 +330,7 @@ export interface FlexWaitlist {
   createdAt: string;
   updatedAt: string;
   expiresAt: Date;
+  version?: number;
   lastNotifiedJstDate?: string;
 }
 

@@ -3004,9 +3004,10 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
     '30-minute openSlot from old-profile bands PUT must never be displayed after profile changed to 90-minute menu even when /me fails',
   );
 
-  // 8) Existing flex update sends requireExisting + expectedUpdatedAt, and 409 conflict refreshes state cleanly without resurrecting deleted flex
+  // 8) Existing flex update sends requireExisting + expectedVersion + expectedUpdatedAt, and 409 conflict handler ITSELF triggers GET /me immediately (without switching tabs)
   const conditionalPutBodies = [];
   let conflictDeletedOnServer = false;
+  let conflictMeCalls = 0;
   const conflictRoot = createFakeNode('div');
   await mountCustomerView({
     root: conflictRoot,
@@ -3017,6 +3018,7 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
           return { tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] };
         }
         if (path === '/me') {
+          conflictMeCalls += 1;
           return {
             userId: 'U_CONF_1',
             isStaff: false,
@@ -3024,7 +3026,7 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
             waitlists: [],
             flexWaitlist: conflictDeletedOnServer
               ? null
-              : { ...activeFlex, updatedAt: '2026-12-17T01:00:00.000Z' },
+              : { ...activeFlex, version: 2, updatedAt: '2026-12-17T01:00:00.000Z' },
             flexOpenSlots: [],
           };
         }
@@ -3048,15 +3050,22 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
     liff: { isInClient: () => false },
   });
 
+  assert.equal(conflictMeCalls, 1);
   collectNodes(conflictRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(conditionalPutBodies.length, 1);
   assert.deepEqual(conditionalPutBodies[0], {
     bands: ['holiday_morning'],
     requireExisting: true,
+    expectedVersion: 2,
     expectedUpdatedAt: '2026-12-17T01:00:00.000Z',
   });
-  // After 409 triggers soft /me refresh, switching to manage tab shows no resurrected flex card
+  assert.equal(
+    conflictMeCalls,
+    2,
+    '409 conflict handler itself must trigger immediate GET /me re-fetch without waiting for tab navigation',
+  );
+  // Switching to manage tab confirms deleted flex card is gone
   collectNodes(conflictRoot)
     .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
     ._listeners.get('click')({});
@@ -3065,5 +3074,134 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
     collectNodes(conflictRoot).some((n) => n.dataset?.flexWaitlistCard === 'true'),
     false,
     'Deleted flex waitlist must not reappear after 409 conflict',
+  );
+
+  // 9) Profile repair form with existing flexWaitlist sends requireExisting + expectedVersion + expectedUpdatedAt and handles 409 with immediate /me refresh
+  const repairPutBodies = [];
+  let repairMeCalls = 0;
+  let repairDeletedOnServer = false;
+  const repairRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: repairRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return {
+            tenantId: 'demo-salon',
+            hasMenus: true,
+            menus: [{ id: 'cut-new', name: '新カット', durationMinutes: 60 }],
+          };
+        }
+        if (path === '/me') {
+          repairMeCalls += 1;
+          return {
+            userId: 'U_REPAIR_1',
+            isStaff: false,
+            // Profile has old menuId not in activeMenus -> triggers needsProfileRepair!
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'old-removed-menu', menuName: '旧メニュー' },
+            waitlists: [],
+            flexWaitlist: repairDeletedOnServer
+              ? null
+              : { ...activeFlex, version: 4, updatedAt: '2026-12-17T01:30:00.000Z' },
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path, body) {
+        if (path === '/flex-waitlist') {
+          repairPutBodies.push(body);
+          repairDeletedOnServer = true;
+          const err = new Error('ゆる登録の状態が更新または解除されています。');
+          err.status = 409;
+          err.code = 'flex_waitlist_conflict';
+          throw err;
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  assert.equal(repairMeCalls, 1);
+  collectNodes(repairRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(repairPutBodies.length, 1);
+  assert.deepEqual(repairPutBodies[0], {
+    bands: ['holiday_morning'],
+    profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut-new' },
+    requireExisting: true,
+    expectedVersion: 4,
+    expectedUpdatedAt: '2026-12-17T01:30:00.000Z',
+  });
+  assert.equal(
+    repairMeCalls,
+    2,
+    'Profile repair form 409 handler must immediately trigger GET /me re-fetch',
+  );
+
+  // 10) Admin shortens menu duration from 90m -> 30m after /config loaded: client must NOT hide server-returned 30m openSlots
+  const shortenedMenuRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: shortenedMenuRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          // Stale /config fetched before admin shortened perm90 from 90m to 30m
+          return {
+            tenantId: 'demo-salon',
+            hasMenus: true,
+            menus: [{ id: 'perm90', name: 'パーマ', durationMinutes: 90 }],
+          };
+        }
+        if (path === '/me') {
+          return {
+            userId: 'U_SHORT_1',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'perm90', menuName: 'パーマ' },
+            waitlists: [],
+            flexWaitlist: { ...activeFlex, version: 1, updatedAt: '2026-12-17T01:00:00.000Z' },
+            // Server already sees updated 30m menu duration and returns a valid 30m slot
+            flexOpenSlots: [slot30m],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path) {
+        if (path === '/flex-waitlist') {
+          return {
+            flexWaitlist: { ...activeFlex, version: 2, updatedAt: '2026-12-17T01:05:00.000Z' },
+            openSlots: [slot30m],
+          };
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Save flex waitlist -> 30m slot returned by server must be rendered (not hidden by stale 90m /config)
+  collectNodes(shortenedMenuRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    collectNodes(shortenedMenuRoot).some((n) => n.dataset?.openSlotId === 'slot-30m-stale'),
+    'Server-returned 30m slot after admin shortened 90m menu must be displayed on register completion',
+  );
+  // Manage tab also displays server-returned 30m slot
+  collectNodes(shortenedMenuRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(
+    collectNodes(shortenedMenuRoot).some((n) => n.dataset?.openSlotId === 'slot-30m-stale'),
+    'Server-returned 30m slot after admin shortened 90m menu must be displayed on manage tab',
   );
 });

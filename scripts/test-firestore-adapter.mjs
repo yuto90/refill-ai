@@ -1087,6 +1087,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: '2026-04-01T00:00:00.000Z',
         updatedAt: '2026-04-01T00:00:00.000Z',
         expiresAt: expectedExpires1,
+        version: 1,
       });
       assert.equal(Object.hasOwn(created, 'lastNotifiedJstDate'), false);
       assert.equal(Object.hasOwn(created, 'customerName'), false);
@@ -1112,6 +1113,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: '2026-04-01T00:00:00.000Z',
         updatedAt: '2026-04-02T03:00:00.000Z',
         expiresAt: expectedExpires1,
+        version: 1,
         lastNotifiedJstDate: '2026-04-02',
       });
       assert.deepEqual(await isolated.getFlexWaitlist('salon-a', 'u-1'), notified);
@@ -1130,6 +1132,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: '2026-04-01T00:00:00.000Z',
         updatedAt: '2026-04-10T01:00:00.000Z',
         expiresAt: expectedExpires2,
+        version: 2,
         lastNotifiedJstDate: '2026-04-02',
       });
 
@@ -1144,6 +1147,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: '2026-04-01T00:00:00.000Z',
         updatedAt: '2026-05-01T05:00:00.000Z',
         expiresAt: expectedExpires3,
+        version: 3,
         lastNotifiedJstDate: '2026-04-02',
       });
 
@@ -1174,6 +1178,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         createdAt: reRegisterAt.toISOString(),
         updatedAt: reRegisterAt.toISOString(),
         expiresAt: new Date(reRegisterAt.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS),
+        version: 1,
       });
       assert.equal(Object.hasOwn(reRegistered, 'lastNotifiedJstDate'), false);
 
