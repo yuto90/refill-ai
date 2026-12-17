@@ -10,8 +10,12 @@
   - メインアクセント：LINE エメラルド（`#06C755` グラフィックアクセント／`#05863A`・`#047A34` WCAG AA 準拠の CTA・テキスト）
   - マルチアクセント：シアン（`#00A2DE` / `#00A6E6`）・ビビッドピンク（`#E7316E`）・サニーイエロー／ゴールド（`#FACC15` / `#F59E0B` / `#F6AC0E`）をヒーローの多層エメラルド〜シアン有機ウェーブ＆ゴールドリボン・スマホ上部グラデーション・モニター枠上部グラデーションラインに使用
 - **タイポグラフィ**：Google Fonts の `Noto Sans JP`（400 / 500 / 700）単一ファミリー構成＋`font-variant-numeric: tabular-nums`
+- **確定ブランドロゴ（Puzzle & Slot 案）**：
+  - 「空き枠をぴったり埋める」を象徴する、角丸カレンダー（上部 2 本リング＋エメラルドヘッダー＋4×3 マス）の右下空き枠へチェック（`✓`）付きパズルピースがピタッとはまる純粋なベクター SVG（[`src/lp/logo.ts`](../src/lp/logo.ts)）
+  - ブランドロゴ専用カラー：プライマリエメラルド `#00B884`・ブライトミント `#00C897`・深緑アウトライン `#1A3636`・ロゴタイプ濃紺 `#1E2D3D`・ゴールドスパークル `#F6C728`
+  - ヘッダー（`/`・`/privacy` 共通）はシンボル＋「アキウメ」＋`akiume` のすっきり横型ロックアップ（375px/390px スマホでもタグライン非表示で右ボタンと 1 行に収まる）、フッター（`/`・`/privacy` 共通）は `akiume | LINE自動予約補充システム` タグライン付き横型ロックアップを配置
 - **生きた HTML/CSS/SVG ＋ 文字なし黒インク線画イラスト**：
-  - ヘッダーの幾何学ブランドマーク・FV の多層エメラルド〜シアン有機ウェーブ背景（PC／スマホ双方専用設計＋下端白ウェーブトランジション）・2 段導入（斜線アクセント＋エメラルドピル）・緑強調＆イエロー蛍光マーカー付き 3 行 H1・`【先着3店舗限定】` マイクロタグ付きエメラルド CTA・ダークスレート筐体スマホ（LINE 通知／スタッフ承認／当日予約タイムライン＋周囲のグラスモーフィズム浮遊アクセント）・3 ステップ各スマホ UI（PC は 3 列横並び、モバイルは縦タイムライン）・毎月の回復売上 LINE レポート棒グラフ・4 つの安心アイコン・料金比較（モバイルは先着 3 店舗モニター上段・通常プラン下段）・開閉式 FAQ 9 問はすべて生きた HTML/CSS/SVG で実装
+  - ヘッダー＆フッターの確定ブランドロゴ SVG・FV の多層エメラルド〜シアン有機ウェーブ背景（PC／スマホ双方専用設計＋下端白ウェーブトランジション）・2 段導入（斜線アクセント＋エメラルドピル）・緑強調＆イエロー蛍光マーカー付き 3 行 H1・`【先着3店舗限定】` マイクロタグ付きエメラルド CTA・ダークスレート筐体スマホ（LINE 通知／スタッフ承認／当日予約タイムライン＋周囲のグラスモーフィズム浮遊アクセント）・3 ステップ各スマホ UI（PC は 3 列横並び、モバイルは縦タイムライン）・毎月の回復売上 LINE レポート棒グラフ・4 つの安心アイコン・料金比較（モバイルは先着 3 店舗モニター上段・通常プラン下段）・開閉式 FAQ 9 問はすべて生きた HTML/CSS/SVG で実装
   - クリーンな文字なし黒インク線画イラスト 2 点（`illust-worry.jpg`・`illust-happy.jpg`）を `public/lp/` に配置し、`ALLOWED_LP_ASSETS` 経由で配信
 
 ## 公開ルート・アセット一覧
@@ -29,8 +33,9 @@
 | --- | --- | --- |
 | `styles.css` | `text/css; charset=utf-8` | LP・プライバシーポリシー共通スタイルシート |
 | `lp.js` | `text/javascript; charset=utf-8` | ヘッダースクロール分離・FAQ 開閉 `aria-expanded` 同期・動画/GIF 拡大ダイアログ |
-| `favicon.svg` | `image/svg+xml` | 白ベース＋幾何学スラッシュ＆4 色ドットのブランドファビコン |
-| `og-image.png` | `image/png` | 1200×630 OGP シェア画像 |
+| `favicon.svg` | `image/svg+xml` | 16px/32px ブラウザタブ視認性特化の簡略化 Puzzle & Slot ファビコン（ライト／ダーク背景両対応の緑グラデ角丸バッジ） |
+| `apple-touch-icon.png` | `image/png` | 180×180 iOS ホーム画面アイコン（全面 `#00C897` → `#008E76` グラデ背景＋確定シンボル中央配置・余白約 17% 確保） |
+| `og-image.png` | `image/png` | 1200×630 OGP シェア画像（確定 Puzzle & Slot 横型ロックアップ反映済み） |
 | `illust-worry.jpg` | `image/jpeg` | お悩みセクション用・文字なし黒インク線画＋パステルブルー雲イラスト |
 | `illust-happy.jpg` | `image/jpeg` | 月次レポートセクション用・文字なし黒インク線画＋パステルミント雲イラスト |
 | `demo.mp4` / `demo.webm` / `demo.gif` / `demo.webp` / `demo-poster.png` | 各メディア MIME | 任意の動画・GIF デモ差し替え用 |
@@ -66,9 +71,10 @@ LP 用の環境変数は `scripts/deploy-staging.sh` や `scripts/deploy-prod.sh
 | 環境変数 | 用途 | バリデーション・フォールバック |
 | --- | --- | --- |
 | `LP_CONSULT_FORM_URL` | 外部相談フォーム（Google フォーム／Tally 等）の URL。ヘッダー・FV・最終 CTA の 3 か所すべてに反映 | `https://` のみ有効。未設定または不正値のときは `src/lp/content.ts` の `cta.defaultConsultFormUrl` を使用。どちらも空なら「相談フォーム準備中」の無効ボタンを表示 |
+| `LP_CONTACT_FORM_URL` | `/`・`/privacy` 共通フッターの「お問い合わせ」リンク先 URL（新規タブ `target="_blank" rel="noopener noreferrer"`）。相談フォーム用 `LP_CONSULT_FORM_URL` とは独立 | `https://` のみ有効。未設定・空白・不正値のときは `src/lp/content.ts` の `footer.defaultContactFormUrl`（既定値：`https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform`）へフォールバック（Cloud Run 側の環境変数追加なしで動作） |
 | `LP_DEMO_MEDIA_URL` | 3 ステップセクションに表示する動画（`.mp4` / `.webm`）または画像（`.gif` / `.webp` / `.png` / `.jpg`）の URL | `/lp/assets/<許可ファイル名>` または `https://` URL のみ有効。未設定・不正値時は `src/lp/content.ts` の `hero.demoMedia` → 既定の生きた HTML/CSS スマホモック UI にフォールバック |
 | `LP_SITE_URL`（または `LP_PUBLIC_BASE_URL`） | `canonical`・`og:url`・`og:image` に使う公開オリジン URL（例：`https://akiume.sagaraka.jp`） | `https://` のみ有効。`LP_SITE_URL` を優先し、未設定時は `LP_PUBLIC_BASE_URL`、それも未設定時はリクエストのオリジンを使用 |
-| `LP_CONTACT_EMAIL` | フッターおよびプライバシーポリシーのお問い合わせ窓口メールアドレス | 有効なメールアドレスなら `mailto:` リンクを出力。未設定時は相談フォーム URL へフォールバック（フォーム URL も空なら準備中表示） |
+| `LP_CONTACT_EMAIL` | 共通フッターのメールアドレス `mailto:` 表示（`/`・`/privacy`）および `/privacy` 本文「6. 開示・訂正・削除等の請求窓口」のお問い合わせ先メールアドレス | 有効なメールアドレスなら `mailto:` リンクを出力。未設定・不正値時はフッターのメールアドレス表記と区切り線を省略し、`/privacy` 本文は相談フォーム URL（空なら準備中表示）へフォールバック |
 
 ### Cloud Run への設定コマンド例（prod / `akiume.sagaraka.jp`）
 
@@ -90,12 +96,13 @@ gcloud run services update <PROD_CLOUD_RUN_SERVICE> \
 
 ---
 
-## 4. OGP 画像（`public/lp/og-image.png`）の再生成
+## 4. OGP 画像・`apple-touch-icon` の再生成
 
-OGP 画像（1200×630 PNG）は `@resvg/resvg-js` とバンドル済み日本語フォントを使った生成スクリプトで作成・コミットされています。
+OGP 画像（`public/lp/og-image.png`・1200×630 PNG）および iOS ホーム画面アイコン（`public/lp/apple-touch-icon.png`・180×180 PNG）は、`@resvg/resvg-js` とバンドル済み日本語フォントを使った生成スクリプトで再現可能に作成・コミットされています。
 
 ```sh
 node scripts/lp/generate-og-image.mjs
+node scripts/lp/generate-apple-touch-icon.mjs
 ```
 
 ---

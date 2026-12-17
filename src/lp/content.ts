@@ -101,6 +101,7 @@ export interface LpContent {
     publicDomain: string;
     publicUrl: string;
     tagline: string;
+    logoTagline: string;
   };
   seo: {
     lpTitle: string;
@@ -113,6 +114,7 @@ export interface LpContent {
     ogImageWidth: number;
     ogImageHeight: number;
     faviconPath: string;
+    appleTouchIconPath: string;
     twitterCard: 'summary_large_image';
   };
   cta: {
@@ -140,6 +142,7 @@ export interface LpContent {
     faqQPrefix: string;
     faqAPrefix: string;
     footerDomainSeparator: string;
+    logoTaglineSeparator: string;
   };
   hero: {
     leadText: string;
@@ -212,6 +215,7 @@ export interface LpContent {
     serviceSlug: string;
     publicDomain: string;
     publicUrl: string;
+    defaultContactFormUrl: string;
     copyright: string;
   };
   privacy: {
@@ -237,6 +241,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     publicDomain: 'akiume.sagaraka.jp',
     publicUrl: 'https://akiume.sagaraka.jp',
     tagline: '今の公式LINEに後付けできるキャンセル枠自動補充システム',
+    logoTagline: 'LINE自動予約補充システム',
   },
   seo: {
     lpTitle: 'アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。',
@@ -251,6 +256,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     ogImageWidth: 1200,
     ogImageHeight: 630,
     faviconPath: '/lp/assets/favicon.svg',
+    appleTouchIconPath: '/lp/assets/apple-touch-icon.png',
     twitterCard: 'summary_large_image',
   },
   cta: {
@@ -279,6 +285,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     faqQPrefix: 'Q.',
     faqAPrefix: 'A.',
     footerDomainSeparator: '｜',
+    logoTaglineSeparator: '|',
   },
   hero: {
     leadText: '既存のLINEはそのまま！自動で枠が埋まる',
@@ -502,7 +509,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     serviceSlug: 'akiume',
     publicDomain: 'akiume.sagaraka.jp',
     publicUrl: 'https://akiume.sagaraka.jp',
-    copyright: '© アキウメ運営事務局',
+    defaultContactFormUrl:
+      'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform',
+    copyright: '© 2026 sagaraka',
   },
   privacy: {
     heading: 'プライバシーポリシー',

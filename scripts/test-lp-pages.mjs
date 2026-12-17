@@ -18,6 +18,11 @@ import {
   buildOgImageSvg,
   generateOgImagePng,
 } from './lp/generate-og-image.mjs';
+import {
+  APPLE_TOUCH_ICON_SIZE,
+  buildAppleTouchIconSvg,
+  generateAppleTouchIconPng,
+} from './lp/generate-apple-touch-icon.mjs';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -35,7 +40,7 @@ function cloneContent() {
   return structuredClone(DEFAULT_LP_CONTENT);
 }
 
-test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 9 FAQs), pricing, akiume.sagaraka.jp, zero refill-ai, and zero competitor names', async () => {
+test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 9 FAQs), pricing, © 2026 sagaraka, zero refill-ai, and zero competitor names', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
@@ -199,7 +204,7 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     '次のキャンセルから、自動で埋め戻してみませんか？',
     '入力1分の簡易フォーム。無理な営業はなく、オンライン15分相談から始められます。',
     '1分フォームで無料モニターに相談する',
-    'akiume.sagaraka.jp',
+    '© 2026 sagaraka',
     'プライバシーポリシー',
     'お問い合わせ',
   ];
@@ -207,15 +212,91 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
   for (const snippet of requiredCopySnippets) {
     assert.ok(html.includes(snippet), `LP HTML must include finalized copy: ${snippet}`);
   }
+
+  const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
+  assert.ok(footerMatch, 'LP HTML must include footer');
+  assert.equal(
+    footerMatch[0].includes('akiume.sagaraka.jp'),
+    false,
+    'LP footer must not display akiume.sagaraka.jp',
+  );
+  assert.equal(
+    footerMatch[0].includes('© アキウメ運営事務局'),
+    false,
+    'LP footer must not retain legacy copyright text',
+  );
 });
 
-test('src/lp/render.ts keeps all user-facing copy in src/lp/content.ts with zero hardcoded Japanese literals', async () => {
-  const renderSource = await readFile(resolve('src/lp/render.ts'), 'utf8');
-  assert.equal(
-    /[\u3040-\u30ff\u3400-\u9fff]/.test(renderSource),
-    false,
-    'src/lp/render.ts must not contain hardcoded Japanese copy; keep all copy in src/lp/content.ts',
-  );
+test('src/lp/render.ts and src/lp/logo.ts keep all user-facing copy in src/lp/content.ts with zero hardcoded Japanese literals', async () => {
+  for (const filePath of ['src/lp/render.ts', 'src/lp/logo.ts']) {
+    const source = await readFile(resolve(filePath), 'utf8');
+    assert.equal(
+      /[\u3040-\u30ff\u3400-\u9fff]/.test(source),
+      false,
+      `${filePath} must not contain hardcoded Japanese copy; keep all copy in src/lp/content.ts`,
+    );
+  }
+});
+
+test('Official Puzzle & Slot logo SVG renders in header and footer on / and /privacy with unique gradient IDs and footer tagline', async () => {
+  const app = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-monitor',
+    },
+  });
+
+  for (const route of ['/', '/privacy']) {
+    const html = await (await app.request(`https://staging.example.com${route}`)).text();
+
+    // Header and footer both render the official Puzzle & Slot vector SVG with distinct <defs> IDs
+    assert.ok(html.includes('id="lp-header-logo-header"'), `${route} header must include official logo gradient ID`);
+    assert.ok(html.includes('id="lp-header-logo-piece"'), `${route} header must include puzzle piece gradient ID`);
+    assert.ok(html.includes('id="lp-footer-logo-header"'), `${route} footer must include distinct logo gradient ID`);
+    assert.ok(html.includes('id="lp-footer-logo-piece"'), `${route} footer must include distinct puzzle piece gradient ID`);
+
+    // Brand colors from approved Puzzle & Slot guideline
+    assert.ok(html.includes('#00B884'), `${route} must use primary emerald #00B884`);
+    assert.ok(html.includes('#00C897'), `${route} must use bright mint #00C897`);
+    assert.ok(html.includes('#1A3636'), `${route} must use deep outline #1A3636`);
+    assert.ok(html.includes('#F6C728'), `${route} must use gold sparkle #F6C728`);
+
+    // Legacy 4-dot slash mark must be gone
+    assert.equal(html.includes('M9.5 22.5L18.5 5.5'), false, `${route} must not render legacy slash logo`);
+
+    // Verify no duplicate SVG element IDs across the entire HTML document
+    const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(ids.length, new Set(ids).size, `${route} HTML must not have duplicate element IDs`);
+
+    // Footer includes horizontal lockup tagline and updated copyright without public domain text
+    const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
+    assert.ok(footerMatch, `${route} must include footer`);
+    const footerHtml = footerMatch[0];
+    assert.ok(footerHtml.includes('lp-footer-logo-mark'), `${route} footer must render brand symbol`);
+    assert.ok(footerHtml.includes('akiume'), `${route} footer must include akiume slug`);
+    assert.ok(footerHtml.includes('LINE自動予約補充システム'), `${route} footer must include tagline`);
+    assert.ok(footerHtml.includes('© 2026 sagaraka'), `${route} footer must include updated copyright`);
+    assert.equal(
+      footerHtml.includes('akiume.sagaraka.jp'),
+      false,
+      `${route} footer must not display akiume.sagaraka.jp`,
+    );
+
+    // Header does NOT show tagline (keeps mobile 375/390 header clean on 1 row)
+    const headerMatch = html.match(/<header\b[\s\S]*?<\/header>/);
+    assert.ok(headerMatch, `${route} must include header`);
+    assert.equal(
+      headerMatch[0].includes('LINE自動予約補充システム'),
+      false,
+      `${route} header must omit long tagline so mobile header fits cleanly on one line`,
+    );
+
+    // Head emits apple-touch-icon link
+    assert.ok(
+      html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/lp/assets/apple-touch-icon.png">'),
+      `${route} head must emit 180x180 apple-touch-icon link`,
+    );
+  }
 });
 
 test('CTA URL priority: LP_CONSULT_FORM_URL (https only) -> content.ts default -> pending state across all 3 CTAs', async () => {
@@ -376,6 +457,7 @@ test('SEO, OGP, Twitter card, favicon, LP_SITE_URL, and LP_PUBLIC_BASE_URL absol
   assert.ok(html.includes('<meta name="description" content="'));
   assert.ok(html.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/">'));
   assert.ok(html.includes('<link rel="icon" type="image/svg+xml" href="/lp/assets/favicon.svg">'));
+  assert.ok(html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/lp/assets/apple-touch-icon.png">'));
   assert.ok(
     html.includes('<meta property="og:title" content="アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。">'),
   );
@@ -482,34 +564,165 @@ test('GET /privacy renders required privacy policy sections, akiume.sagaraka.jp,
   }
 });
 
-test('Footer contact link switches between mailto: (LP_CONTACT_EMAIL), consult form URL, and pending fallback', async () => {
-  const mailApp = createLpPagesApp({
+test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form (with LP_CONTACT_FORM_URL override & safe fallback), © 2026 sagaraka, while preserving LP_CONSULT_FORM_URL and /privacy body mailto:', async () => {
+  const DEFAULT_CONTACT_FORM_URL =
+    'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform';
+  const CONSULT_FORM_URL = 'https://forms.example.com/consult-monitor';
+
+  // 1. Standard staging/prod config: LP_CONTACT_EMAIL set, LP_CONTACT_FORM_URL unset -> default Google Form
+  const standardApp = createLpPagesApp({
     env: {
-      LP_CONTACT_EMAIL: 'contact@akiume.sagaraka.jp',
-      LP_CONSULT_FORM_URL: 'https://forms.example.com/consult',
+      APP_ENV: 'staging',
+      LP_SITE_URL: 'https://akiume.sagaraka.jp',
+      LP_CONTACT_EMAIL: 'sagaraka.office@gmail.com',
+      LP_CONSULT_FORM_URL: CONSULT_FORM_URL,
     },
   });
-  const mailHtml = await (await mailApp.request('https://staging.example.com/')).text();
+
+  for (const route of ['/', '/privacy']) {
+    const html = await (await standardApp.request(`https://staging.example.com${route}`)).text();
+    const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
+    assert.ok(footerMatch, `${route} must render footer`);
+    const footerHtml = footerMatch[0];
+
+    // Email mailto: link replaces akiume.sagaraka.jp in footer
+    assert.match(
+      footerHtml,
+      /<a\b[^>]*class="lp-footer-domain lp-footer-email"[^>]*href="mailto:sagaraka\.office@gmail\.com"[^>]*data-contact-link="email"[^>]*>sagaraka\.office@gmail\.com<\/a>/,
+      `${route} footer must display LP_CONTACT_EMAIL as mailto: link`,
+    );
+    assert.equal(
+      footerHtml.includes('akiume.sagaraka.jp'),
+      false,
+      `${route} footer must not display akiume.sagaraka.jp`,
+    );
+
+    // Contact link points to default Google Form with target="_blank" rel="noopener noreferrer"
+    assert.match(
+      footerHtml,
+      new RegExp(
+        `<a\\b[^>]*class="lp-footer-link"[^>]*href="${DEFAULT_CONTACT_FORM_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ</a>`,
+      ),
+      `${route} footer contact link must point to default Google Form in a new tab`,
+    );
+    assert.equal(
+      footerHtml.includes(CONSULT_FORM_URL),
+      false,
+      `${route} footer contact link must stay separate from LP_CONSULT_FORM_URL`,
+    );
+
+    // Copyright updated
+    assert.ok(footerHtml.includes('<p class="lp-footer-copy">© 2026 sagaraka</p>'));
+    assert.equal(footerHtml.includes('© アキウメ運営事務局'), false);
+  }
+
+  // Consult CTAs on / remain unchanged (still pointing to LP_CONSULT_FORM_URL)
+  const lpHtml = await (await standardApp.request('https://staging.example.com/')).text();
+  for (const slot of ['header', 'hero', 'final']) {
+    assert.match(
+      lpHtml,
+      new RegExp(
+        `<a\\b[^>]*href="${CONSULT_FORM_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-cta="${slot}"[^>]*data-cta-state="active"`,
+      ),
+      `CTA slot "${slot}" must keep LP_CONSULT_FORM_URL`,
+    );
+  }
+
+  // /privacy body section 6 mailto:, body lead akiume.sagaraka.jp, and canonical URL remain intact
+  const privacyHtml = await (await standardApp.request('https://staging.example.com/privacy')).text();
+  const privacyMainMatch = privacyHtml.match(/<main\b[\s\S]*?<\/main>/);
+  assert.ok(privacyMainMatch, '/privacy must include main content');
   assert.match(
-    mailHtml,
-    /<a\b[^>]*href="mailto:contact@akiume\.sagaraka\.jp"[^>]*data-contact-link="email"[^>]*>お問い合わせ<\/a>/,
+    privacyMainMatch[0],
+    /<p class="lp-privacy-contact">メールでのお問い合わせ：<a class="lp-inline-link" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a><\/p>/,
+    '/privacy body section 6 must keep mailto: link',
+  );
+  assert.ok(
+    privacyMainMatch[0].includes('紹介ページ（akiume.sagaraka.jp）'),
+    '/privacy body lead must retain akiume.sagaraka.jp',
+  );
+  assert.ok(
+    privacyHtml.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/privacy">'),
+    '/privacy canonical URL must remain unchanged',
   );
 
-  const formApp = createLpPagesApp({
+  // 2. LP_CONTACT_FORM_URL overrides footer contact link without affecting LP_CONSULT_FORM_URL CTAs
+  const customContactUrl = 'https://forms.example.com/custom-inquiry?ref=footer';
+  const customApp = createLpPagesApp({
     env: {
-      LP_CONSULT_FORM_URL: 'https://forms.example.com/consult',
+      LP_CONTACT_EMAIL: 'sagaraka.office@gmail.com',
+      LP_CONSULT_FORM_URL: CONSULT_FORM_URL,
+      LP_CONTACT_FORM_URL: customContactUrl,
     },
   });
-  const formHtml = await (await formApp.request('https://staging.example.com/')).text();
-  assert.match(
-    formHtml,
-    /<a\b[^>]*href="https:\/\/forms\.example\.com\/consult"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ<\/a>/,
-  );
+  for (const route of ['/', '/privacy']) {
+    const html = await (await customApp.request(`https://staging.example.com${route}`)).text();
+    const footerHtml = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.match(
+      footerHtml,
+      /<a\b[^>]*class="lp-footer-link"[^>]*href="https:\/\/forms\.example\.com\/custom-inquiry\?ref=footer"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ<\/a>/,
+      `${route} footer contact link must use LP_CONTACT_FORM_URL when valid https URL is set`,
+    );
+  }
+  const customLpHtml = await (await customApp.request('https://staging.example.com/')).text();
+  for (const slot of ['header', 'hero', 'final']) {
+    assert.match(
+      customLpHtml,
+      new RegExp(
+        `<a\\b[^>]*href="${CONSULT_FORM_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-cta="${slot}"`,
+      ),
+      `CTA slot "${slot}" must remain unaffected by LP_CONTACT_FORM_URL`,
+    );
+  }
 
-  const noneApp = createLpPagesApp({ env: {} });
-  const noneHtml = await (await noneApp.request('https://staging.example.com/')).text();
+  // 3. Unsafe / blank LP_CONTACT_FORM_URL safely falls back to the default Google Form URL
+  for (const badContactUrl of [
+    '',
+    '   ',
+    'javascript:alert(1)',
+    'http://insecure.example.com/contact',
+    'data:text/html,<script>alert(1)</script>',
+    'https://evil.example.com/form with spaces',
+    'not-a-url',
+  ]) {
+    const fallbackApp = createLpPagesApp({
+      env: { LP_CONTACT_FORM_URL: badContactUrl },
+    });
+    const html = await (await fallbackApp.request('https://staging.example.com/')).text();
+    const footerHtml = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    if (badContactUrl.trim()) {
+      assert.equal(
+        footerHtml.includes(badContactUrl),
+        false,
+        `Unsafe LP_CONTACT_FORM_URL (${badContactUrl}) must not appear in footer`,
+      );
+    }
+    assert.match(
+      footerHtml,
+      new RegExp(
+        `<a\\b[^>]*href="${DEFAULT_CONTACT_FORM_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-contact-link="form"[^>]*>お問い合わせ</a>`,
+      ),
+      `Invalid LP_CONTACT_FORM_URL (${badContactUrl}) must fall back to default Google Form URL`,
+    );
+  }
+
+  // 4. When LP_CONTACT_EMAIL is unset or invalid, footer omits email link & separator cleanly
+  const noEmailApp = createLpPagesApp({ env: { LP_CONTACT_EMAIL: 'invalid-email' } });
+  const noEmailHtml = await (await noEmailApp.request('https://staging.example.com/')).text();
+  const noEmailFooter = noEmailHtml.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+  assert.equal(noEmailFooter.includes('lp-footer-email'), false);
+  assert.equal(noEmailFooter.includes('lp-footer-sep'), false);
+  assert.equal(noEmailFooter.includes('akiume.sagaraka.jp'), false);
+  assert.ok(noEmailFooter.includes('<p class="lp-footer-copy">© 2026 sagaraka</p>'));
+
+  // 5. Pending fallback if both LP_CONTACT_FORM_URL and content defaultContactFormUrl are empty
+  const emptyContactContent = cloneContent();
+  emptyContactContent.footer.defaultContactFormUrl = '';
+  const pendingContactApp = createLpPagesApp({ content: emptyContactContent, env: {} });
+  const pendingHtml = await (await pendingContactApp.request('https://staging.example.com/')).text();
+  const pendingFooter = pendingHtml.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
   assert.match(
-    noneHtml,
+    pendingFooter,
     /<span\b[^>]*data-contact-link="pending"[^>]*>お問い合わせ（準備中）<\/span>/,
   );
 });
@@ -525,6 +738,7 @@ test('GET /lp/assets/* serves allowlisted files (including line-art illustration
     'lp.js',
     'og-image.png',
     'favicon.svg',
+    'apple-touch-icon.png',
     'illust-worry.jpg',
     'illust-happy.jpg',
   ]) {
@@ -674,7 +888,44 @@ test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CS
   assert.ok(cssText.includes('@media (min-width: 1024px)'), 'CSS must define dedicated desktop breakpoint');
 });
 
-test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs with updated WhatYa-style branding', async () => {
+test('Committed public/lp/favicon.svg and public/lp/apple-touch-icon.png match official Puzzle & Slot brand spec', async () => {
+  const app = createLpPagesApp({ env: {} });
+
+  // Verify favicon.svg served over HTTP with official brand palette
+  const favRes = await app.request('/lp/assets/favicon.svg');
+  assert.equal(favRes.status, 200);
+  assert.equal(favRes.headers.get('content-type'), 'image/svg+xml');
+  assert.equal(favRes.headers.get('cache-control'), 'no-cache');
+  const favSvg = await favRes.text();
+  assert.ok(favSvg.includes('#00B884'), 'favicon.svg must include primary emerald #00B884');
+  assert.ok(favSvg.includes('#00C897'), 'favicon.svg must include bright mint #00C897');
+  assert.ok(favSvg.includes('#1A3636'), 'favicon.svg must include deep outline #1A3636');
+  assert.ok(favSvg.includes('#F6C728'), 'favicon.svg must include gold sparkle #F6C728');
+  assert.equal(favSvg.includes('M22 49L42 15'), false, 'favicon.svg must not retain legacy slash path');
+
+  // Verify apple-touch-icon.png served over HTTP with valid 180x180 PNG header & reproducible generator
+  const atiRes = await app.request('/lp/assets/apple-touch-icon.png');
+  assert.equal(atiRes.status, 200);
+  assert.equal(atiRes.headers.get('content-type'), 'image/png');
+  assert.equal(atiRes.headers.get('cache-control'), 'no-cache');
+  const atiBuf = Buffer.from(await atiRes.arrayBuffer());
+  assert.deepEqual(parsePngDimensions(atiBuf), {
+    width: APPLE_TOUCH_ICON_SIZE,
+    height: APPLE_TOUCH_ICON_SIZE,
+  });
+
+  const atiSvg = buildAppleTouchIconSvg();
+  assert.ok(atiSvg.includes('#00C897'));
+  assert.ok(atiSvg.includes('#008E76'));
+  assert.ok(atiSvg.includes('#1A3636'));
+  assert.ok(atiSvg.includes('#F6C728'));
+  const generatedAti = generateAppleTouchIconPng();
+  assert.equal(generatedAti.width, 180);
+  assert.equal(generatedAti.height, 180);
+  assert.deepEqual(parsePngDimensions(generatedAti.buffer), { width: 180, height: 180 });
+});
+
+test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs with official Puzzle & Slot branding', async () => {
   const committedPng = await readFile(resolve(resolvePublicLpDir(), 'og-image.png'));
   const committedDims = parsePngDimensions(committedPng);
   assert.deepEqual(committedDims, { width: 1200, height: 630 });
@@ -682,6 +933,9 @@ test('Committed public/lp/og-image.png and generator produce valid 1200x630 PNGs
   const svg = buildOgImageSvg();
   assert.ok(svg.includes('アキウメ'));
   assert.ok(svg.includes('akiume.sagaraka.jp'));
+  assert.ok(svg.includes('LINE自動予約補充システム'));
+  assert.ok(svg.includes('#00B884') && svg.includes('#00C897') && svg.includes('#1A3636') && svg.includes('#1E2D3D') && svg.includes('#F6C728'));
+  assert.equal(svg.includes('M10 26L20 6'), false, 'OGP image must not retain legacy slash mark');
   assert.ok(svg.includes('今の公式LINEはそのまま。'));
   assert.ok(svg.includes('キャンセル枠だけ、'));
   assert.ok(svg.includes('90分コース'));
@@ -730,6 +984,7 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
     'styles.css',
     'lp.js',
     'favicon.svg',
+    'apple-touch-icon.png',
     'og-image.png',
     'illust-worry.jpg',
     'illust-happy.jpg',
