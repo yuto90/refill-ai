@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import {
   APPLICATION_TTL_DAYS,
@@ -342,6 +342,9 @@ function readFlexWaitlist(
   const lastNotifiedJstDate = isScheduleDate(record.lastNotifiedJstDate)
     ? record.lastNotifiedJstDate
     : undefined;
+  const revisionToken = typeof record.revisionToken === 'string' && record.revisionToken.trim().length > 0
+    ? record.revisionToken.trim()
+    : undefined;
   return {
     userId,
     tenantId,
@@ -350,6 +353,7 @@ function readFlexWaitlist(
     updatedAt,
     expiresAt,
     version: flexWaitlistVersion(record),
+    ...(revisionToken !== undefined && { revisionToken }),
     ...(lastNotifiedJstDate !== undefined && { lastNotifiedJstDate }),
   };
 }
@@ -912,6 +916,7 @@ class TenantAdapter implements AdminRepository {
         updatedAt: nowIso,
         expiresAt,
         version: activeExisting ? flexWaitlistVersion(activeExisting) + 1 : 1,
+        revisionToken: randomUUID(),
         ...(activeExisting?.lastNotifiedJstDate !== undefined && {
           lastNotifiedJstDate: activeExisting.lastNotifiedJstDate,
         }),
@@ -929,11 +934,13 @@ class TenantAdapter implements AdminRepository {
       requireExisting = false,
       expectedUpdatedAt,
       expectedVersion,
+      expectedRevisionToken,
       now,
     }: {
       requireExisting?: boolean;
       expectedUpdatedAt?: string;
       expectedVersion?: number;
+      expectedRevisionToken?: string;
       now?: Date;
     } = {},
   ): Promise<{ status: 'saved'; flexWaitlist: FlexWaitlist } | { status: 'conflict' }> {
@@ -945,8 +952,16 @@ class TenantAdapter implements AdminRepository {
     return this.store.runTransaction(async (transaction) => {
       const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
       const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
-      if (requireExisting || expectedUpdatedAt !== undefined || expectedVersion !== undefined) {
+      if (
+        requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined
+      ) {
         if (!activeExisting) {
+          return { status: 'conflict' as const };
+        }
+        if (expectedRevisionToken !== undefined && activeExisting.revisionToken !== expectedRevisionToken) {
           return { status: 'conflict' as const };
         }
         if (expectedVersion !== undefined && flexWaitlistVersion(activeExisting) !== expectedVersion) {
@@ -964,6 +979,7 @@ class TenantAdapter implements AdminRepository {
         updatedAt: nowIso,
         expiresAt,
         version: activeExisting ? flexWaitlistVersion(activeExisting) + 1 : 1,
+        revisionToken: randomUUID(),
         ...(activeExisting?.lastNotifiedJstDate !== undefined && {
           lastNotifiedJstDate: activeExisting.lastNotifiedJstDate,
         }),
@@ -983,10 +999,12 @@ class TenantAdapter implements AdminRepository {
       requireExisting = false,
       expectedUpdatedAt,
       expectedVersion,
+      expectedRevisionToken,
     }: {
       requireExisting?: boolean;
       expectedUpdatedAt?: string;
       expectedVersion?: number;
+      expectedRevisionToken?: string;
     } = {},
   ): Promise<
     | { status: 'saved'; profile: WaitlistProfile; flexWaitlist: FlexWaitlist }
@@ -1011,8 +1029,16 @@ class TenantAdapter implements AdminRepository {
     return this.store.runTransaction(async (transaction) => {
       const existing = readFlexWaitlist(await transaction.get(flexPath), tenantId, userId);
       const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
-      if (requireExisting || expectedUpdatedAt !== undefined || expectedVersion !== undefined) {
+      if (
+        requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined
+      ) {
         if (!activeExisting) {
+          return { status: 'conflict' as const };
+        }
+        if (expectedRevisionToken !== undefined && activeExisting.revisionToken !== expectedRevisionToken) {
           return { status: 'conflict' as const };
         }
         if (expectedVersion !== undefined && flexWaitlistVersion(activeExisting) !== expectedVersion) {
@@ -1036,6 +1062,7 @@ class TenantAdapter implements AdminRepository {
         updatedAt: nowIso,
         expiresAt,
         version: activeExisting ? flexWaitlistVersion(activeExisting) + 1 : 1,
+        revisionToken: randomUUID(),
         ...(activeExisting?.lastNotifiedJstDate !== undefined && {
           lastNotifiedJstDate: activeExisting.lastNotifiedJstDate,
         }),
@@ -1063,8 +1090,9 @@ class TenantAdapter implements AdminRepository {
       const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
       if (!existing || !isFlexWaitlistActive(existing, currentNow)) return null;
       const nextVersion = flexWaitlistVersion(existing) + 1;
-      transaction.update(path, { updatedAt, expiresAt, version: nextVersion });
-      return { ...existing, updatedAt, expiresAt, version: nextVersion };
+      const revisionToken = randomUUID();
+      transaction.update(path, { updatedAt, expiresAt, version: nextVersion, revisionToken });
+      return { ...existing, updatedAt, expiresAt, version: nextVersion, revisionToken };
     });
   }
 

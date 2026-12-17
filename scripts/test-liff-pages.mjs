@@ -3026,7 +3026,12 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
             waitlists: [],
             flexWaitlist: conflictDeletedOnServer
               ? null
-              : { ...activeFlex, version: 2, updatedAt: '2026-12-17T01:00:00.000Z' },
+              : {
+                  ...activeFlex,
+                  version: 2,
+                  revisionToken: 'rev-tok-2',
+                  updatedAt: '2026-12-17T01:00:00.000Z',
+                },
             flexOpenSlots: [],
           };
         }
@@ -3058,12 +3063,20 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
     bands: ['holiday_morning'],
     requireExisting: true,
     expectedVersion: 2,
+    expectedRevisionToken: 'rev-tok-2',
     expectedUpdatedAt: '2026-12-17T01:00:00.000Z',
   });
   assert.equal(
     conflictMeCalls,
     2,
     '409 conflict handler itself must trigger immediate GET /me re-fetch without waiting for tab navigation',
+  );
+  // 409 conflict error banner MUST remain visible even AFTER the /me re-fetch completes!
+  assert.ok(
+    collectNodes(conflictRoot).some(
+      (n) => n.classList?.contains('banner-error') && String(n.textContent).includes('ゆる登録の状態が更新または解除されています'),
+    ),
+    '409 conflict error banner must remain visible after /me re-fetch completes',
   );
   // Switching to manage tab confirms deleted flex card is gone
   collectNodes(conflictRoot)
@@ -3103,7 +3116,12 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
             waitlists: [],
             flexWaitlist: repairDeletedOnServer
               ? null
-              : { ...activeFlex, version: 4, updatedAt: '2026-12-17T01:30:00.000Z' },
+              : {
+                  ...activeFlex,
+                  version: 4,
+                  revisionToken: 'rev-tok-4',
+                  updatedAt: '2026-12-17T01:30:00.000Z',
+                },
             flexOpenSlots: [],
           };
         }
@@ -3136,12 +3154,20 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
     profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut-new' },
     requireExisting: true,
     expectedVersion: 4,
+    expectedRevisionToken: 'rev-tok-4',
     expectedUpdatedAt: '2026-12-17T01:30:00.000Z',
   });
   assert.equal(
     repairMeCalls,
     2,
     'Profile repair form 409 handler must immediately trigger GET /me re-fetch',
+  );
+  // 409 error banner and user's repair form inputs must both remain intact after /me re-fetch completes
+  assert.ok(
+    collectNodes(repairRoot).some(
+      (n) => n.classList?.contains('banner-error') && String(n.textContent).includes('ゆる登録の状態が更新または解除されています'),
+    ),
+    'Repair form 409 error banner must remain visible after /me re-fetch completes',
   );
 
   // 10) Admin shortens menu duration from 90m -> 30m after /config loaded: client must NOT hide server-returned 30m openSlots
@@ -3203,5 +3229,103 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
   assert.ok(
     collectNodes(shortenedMenuRoot).some((n) => n.dataset?.openSlotId === 'slot-30m-stale'),
     'Server-returned 30m slot after admin shortened 90m menu must be displayed on manage tab',
+  );
+
+  // 11) Profile-bundled PUT /flex-waitlist arriving AFTER newer PUT /profile (90m) + failed /me must NOT leave stale 30m openSlots on manage tab
+  let resolveBundledPut = null;
+  let resolveNewerProfilePut = null;
+  let failMeAfterBundled = false;
+  let bundledMenuId = 'cut30';
+  const bundledRaceRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: bundledRaceRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return {
+            tenantId: 'demo-salon',
+            hasMenus: true,
+            menus: [
+              { id: 'cut30', name: '前髪カット', durationMinutes: 30 },
+              { id: 'perm90', name: 'パーマ', durationMinutes: 90 },
+            ],
+          };
+        }
+        if (path === '/me') {
+          if (failMeAfterBundled) throw new Error('Soft /me failed');
+          return {
+            userId: 'U_BUNDLED_1',
+            isStaff: false,
+            // Invalid old menu triggers profile repair form (profile-bundled PUT /flex-waitlist)
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'removed-menu', menuName: '旧メニュー' },
+            waitlists: [],
+            flexWaitlist: { ...activeFlex, version: 1, revisionToken: 'rev-b-1', updatedAt: '2026-12-17T01:00:00.000Z' },
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      put(path, body) {
+        if (path === '/flex-waitlist') {
+          return new Promise((resolve) => {
+            resolveBundledPut = () => resolve({
+              flexWaitlist: { ...activeFlex, version: 2, revisionToken: 'rev-b-2', updatedAt: '2026-12-17T01:01:00.000Z' },
+              profile: { ...body.profile, menuName: '前髪カット' },
+              openSlots: [slot30m],
+            });
+          });
+        }
+        if (path === '/profile') {
+          return new Promise((resolve) => {
+            resolveNewerProfilePut = () => {
+              bundledMenuId = body.menuId;
+              resolve({
+                profile: { ...body, menuName: 'パーマ' },
+              });
+            };
+          });
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Start profile-bundled PUT /flex-waitlist with cut30
+  collectNodes(bundledRaceRoot).find((n) => n.dataset?.menuId === 'cut30')._listeners.get('click')({});
+  collectNodes(bundledRaceRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  assert.ok(resolveBundledPut);
+
+  // Switch to manage tab and save a newer PUT /profile with perm90 (90m)
+  collectNodes(bundledRaceRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  collectNodes(bundledRaceRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '変更')._listeners.get('click')({});
+  collectNodes(bundledRaceRoot).find((n) => n.dataset?.menuId === 'perm90')._listeners.get('click')({});
+  collectNodes(bundledRaceRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  assert.ok(resolveNewerProfilePut);
+
+  // Fail subsequent /me, resolve newer PUT /profile (perm90) FIRST, then resolve older profile-bundled PUT (cut30 + slot30m)
+  failMeAfterBundled = true;
+  resolveNewerProfilePut();
+  await new Promise((r) => setTimeout(r, 10));
+  resolveBundledPut();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const afterBundledRaceNodes = collectNodes(bundledRaceRoot);
+  assert.equal(bundledMenuId, 'perm90');
+  assert.ok(
+    afterBundledRaceNodes.some((n) => n.textContent === 'パーマ'),
+    'Newer 90m profile must not be overwritten by older profile-bundled PUT /flex-waitlist',
+  );
+  assert.equal(
+    afterBundledRaceNodes.some((n) => n.dataset?.openSlotId === 'slot-30m-stale'),
+    false,
+    'Older profile-bundled PUT 30m openSlot must not remain on manage tab after newer 90m profile save even when /me fails',
   );
 });

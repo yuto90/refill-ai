@@ -2337,4 +2337,44 @@ test('PUT /flex-waitlist with requireExisting/expectedUpdatedAt rejects 409 afte
   assert.equal(repairAfterDel.json.code, 'flex_waitlist_conflict');
   assert.equal((await h.store.getWaitlistProfile(SHOP_A, 'Uuser-a1'))?.customerName, '山田花子');
   assert.equal(await h.store.getFlexWaitlist(SHOP_A, 'Uuser-a1', sameMs), null);
+
+  // Same-millisecond DELETE -> re-register: version=1 and updatedAt match, but revisionToken differs -> pre-delete PUT returns 409!
+  const sameMsRe = new Date('2026-12-17T03:00:00.456Z');
+  h.setNow(sameMsRe);
+  const beforeDel = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: { bands: ['holiday_morning'] },
+  });
+  assert.equal(beforeDel.status, 200);
+  const tokenBeforeDel = beforeDel.json.flexWaitlist.revisionToken;
+  assert.equal(typeof tokenBeforeDel, 'string');
+  assert.equal(beforeDel.json.flexWaitlist.version, 1);
+
+  await h.request('DELETE', `/api/liff/${SHOP_A}/flex-waitlist`, { token: 'tok-a-user1' });
+  const recreatedSameMs = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: { bands: ['weekday_morning'] },
+  });
+  assert.equal(recreatedSameMs.status, 200);
+  assert.equal(recreatedSameMs.json.flexWaitlist.version, 1);
+  assert.equal(recreatedSameMs.json.flexWaitlist.updatedAt, sameMsRe.toISOString());
+  assert.notEqual(recreatedSameMs.json.flexWaitlist.revisionToken, tokenBeforeDel);
+
+  // Pre-delete conditional PUT with expectedRevisionToken fails with 409 and does NOT overwrite the newly registered bands!
+  const staleAfterRecreate = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_evening'],
+      requireExisting: true,
+      expectedVersion: 1,
+      expectedUpdatedAt: sameMsRe.toISOString(),
+      expectedRevisionToken: tokenBeforeDel,
+    },
+  });
+  assert.equal(staleAfterRecreate.status, 409);
+  assert.equal(staleAfterRecreate.json.code, 'flex_waitlist_conflict');
+
+  const currentAfterConflict = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.deepEqual(currentAfterConflict.json.flexWaitlist.bands, ['weekday_morning']);
+  assert.equal(currentAfterConflict.json.flexWaitlist.revisionToken, recreatedSameMs.json.flexWaitlist.revisionToken);
 });

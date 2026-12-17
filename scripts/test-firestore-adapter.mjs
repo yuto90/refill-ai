@@ -1080,6 +1080,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         'holiday_evening',
       ]);
       const expectedExpires1 = new Date(clock.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
+      assert.equal(typeof created.revisionToken, 'string');
+      assert.ok(created.revisionToken.length > 0);
       assert.deepEqual(created, {
         userId: 'u-1',
         tenantId: 'salon-a',
@@ -1088,6 +1090,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         updatedAt: '2026-04-01T00:00:00.000Z',
         expiresAt: expectedExpires1,
         version: 1,
+        revisionToken: created.revisionToken,
       });
       assert.equal(Object.hasOwn(created, 'lastNotifiedJstDate'), false);
       assert.equal(Object.hasOwn(created, 'customerName'), false);
@@ -1114,6 +1117,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         updatedAt: '2026-04-02T03:00:00.000Z',
         expiresAt: expectedExpires1,
         version: 1,
+        revisionToken: created.revisionToken,
         lastNotifiedJstDate: '2026-04-02',
       });
       assert.deepEqual(await isolated.getFlexWaitlist('salon-a', 'u-1'), notified);
@@ -1125,6 +1129,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         'weekday_afternoon',
         'holiday_morning',
       ]);
+      assert.equal(typeof updated.revisionToken, 'string');
+      assert.notEqual(updated.revisionToken, created.revisionToken);
       assert.deepEqual(updated, {
         userId: 'u-1',
         tenantId: 'salon-a',
@@ -1133,6 +1139,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         updatedAt: '2026-04-10T01:00:00.000Z',
         expiresAt: expectedExpires2,
         version: 2,
+        revisionToken: updated.revisionToken,
         lastNotifiedJstDate: '2026-04-02',
       });
 
@@ -1140,6 +1147,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       const extendAt = new Date('2026-05-01T05:00:00Z');
       const expectedExpires3 = new Date(extendAt.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
       const extended = await isolated.extendFlexWaitlist('salon-a', 'u-1', extendAt);
+      assert.equal(typeof extended.revisionToken, 'string');
+      assert.notEqual(extended.revisionToken, updated.revisionToken);
       assert.deepEqual(extended, {
         userId: 'u-1',
         tenantId: 'salon-a',
@@ -1148,6 +1157,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         updatedAt: '2026-05-01T05:00:00.000Z',
         expiresAt: expectedExpires3,
         version: 3,
+        revisionToken: extended.revisionToken,
         lastNotifiedJstDate: '2026-04-02',
       });
 
@@ -1171,6 +1181,8 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         ['weekday_morning'],
         reRegisterAt,
       );
+      assert.equal(typeof reRegistered.revisionToken, 'string');
+      assert.notEqual(reRegistered.revisionToken, extended.revisionToken);
       assert.deepEqual(reRegistered, {
         userId: 'u-1',
         tenantId: 'salon-a',
@@ -1179,6 +1191,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         updatedAt: reRegisterAt.toISOString(),
         expiresAt: new Date(reRegisterAt.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS),
         version: 1,
+        revisionToken: reRegistered.revisionToken,
       });
       assert.equal(Object.hasOwn(reRegistered, 'lastNotifiedJstDate'), false);
 

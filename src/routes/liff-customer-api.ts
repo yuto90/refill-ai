@@ -130,6 +130,7 @@ export interface SerializedFlexWaitlist {
   expiresAtDate: string;
   expiresAtLabel: string;
   version: number;
+  revisionToken?: string;
 }
 
 export interface SerializedCustomerSlot {
@@ -271,6 +272,9 @@ function serializeFlexWaitlist(flex: FlexWaitlist): SerializedFlexWaitlist {
     version: typeof flex.version === 'number' && Number.isInteger(flex.version) && flex.version >= 1
       ? flex.version
       : 1,
+    ...(typeof flex.revisionToken === 'string' && flex.revisionToken.length > 0 && {
+      revisionToken: flex.revisionToken,
+    }),
   };
 }
 
@@ -989,6 +993,20 @@ export function createLiffCustomerApi({
       expectedVersion = rawExpectedVersion;
     }
 
+    const rawExpectedRevisionToken = parsedBody.data.expectedRevisionToken;
+    let expectedRevisionToken: string | undefined;
+    if (rawExpectedRevisionToken !== undefined) {
+      if (
+        typeof rawExpectedRevisionToken !== 'string' ||
+        rawExpectedRevisionToken.trim().length === 0 ||
+        rawExpectedRevisionToken.length > 128 ||
+        CONTROL_CHAR_PATTERN.test(rawExpectedRevisionToken)
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      }
+      expectedRevisionToken = rawExpectedRevisionToken.trim();
+    }
+
     const currentTime = now();
 
     try {
@@ -1027,6 +1045,7 @@ export function createLiffCustomerApi({
             requireExisting,
             ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
             ...(expectedVersion !== undefined && { expectedVersion }),
+            ...(expectedRevisionToken !== undefined && { expectedRevisionToken }),
           },
         );
         if (saved.status === 'conflict') {
@@ -1060,6 +1079,7 @@ export function createLiffCustomerApi({
             requireExisting,
             ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
             ...(expectedVersion !== undefined && { expectedVersion }),
+            ...(expectedRevisionToken !== undefined && { expectedRevisionToken }),
             now: currentTime,
           },
         );
