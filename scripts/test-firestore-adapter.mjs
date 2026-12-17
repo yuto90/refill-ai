@@ -287,29 +287,13 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           dispatchId: 'disp-1',
           leaseUntil: new Date('2026-01-02T00:00:00Z'),
           userId: 'user',
-          flexDaily: { jstDates: ['2026-01-02'], retryKey: '11111111-1111-4111-8111-111111111111' },
+          flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
         }],
         clearRefillPushAttemptOnRateLimit: [{
           dispatchId: 'disp-1',
           leaseUntil: new Date('2026-01-02T00:00:00Z'),
           userId: 'user',
           flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
-        }],
-        clearProvisionalCrossDayRetryOnRateLimit: [{
-          dispatchId: 'disp-1',
-          leaseUntil: new Date('2026-01-02T00:00:00Z'),
-          userId: 'user',
-          provisionalJstDate: '2026-01-02',
-          retryKey: '11111111-1111-4111-8111-111111111111',
-        }],
-        claimProvisionalCrossDayRetry: [{
-          dispatchId: 'disp-1',
-          leaseUntil: new Date('2026-01-02T00:00:00Z'),
-          slotId: 'slot',
-          userId: 'user',
-          originJstDate: '2026-01-01',
-          provisionalJstDate: '2026-01-02',
-          retryKey: '11111111-1111-4111-8111-111111111111',
         }],
         clearSlotNextBatchPending: ['slot', 'app-1'],
         releaseSlotNextBatchLease: ['slot', 'app-1'],
@@ -1547,17 +1531,36 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       assert.deepEqual(updatedAtomicDisp.recipients.map((r) => r.userId), ['u-orphan-check']);
       assert.equal(updatedAtomicDisp.recipients[0].claimedJstDate, '2026-05-02');
 
-      // beginRefillPushAttempt atomically persists pushAttempted=true on dispatch + daily claim;
+      // beginRefillPushAttempt atomically validates flexWaitlists + profile/menu inside tx before setting pushAttempted=true;
       // releaseFlexDailyNotificationClaim refuses to release pushAttempted unless allowPushAttempted=true;
       // recordRefillPushSucceeded atomically commits notifiedUserIds + daily status='sent'.
+      const invalidGate = await isolated.beginRefillPushAttempt('salon-a', {
+        dispatchId: 'disp-atomic-1',
+        leaseUntil: acq.leaseUntil,
+        slotId: 'slot-atomic-claim',
+        userId: 'u-orphan-check',
+        flexDaily: { jstDate: '2026-05-02', retryKey: retryKey1, band: 'holiday_morning' },
+      });
+      assert.equal(invalidGate.status, 'recipient_invalid', 'must reject when flex waitlist/profile is absent');
+      assert.equal((await isolated.getRefillDispatch('salon-a', 'disp-atomic-1')).recipients[0].pushAttempted, undefined);
+
+      await isolated.createMenu('salon-a', 'menu-orphan-check', { name: 'Cut', durationMinutes: 30 });
+      await isolated.upsertWaitlistProfile('salon-a', 'u-orphan-check', {
+        customerName: '検証客',
+        visitType: 'new',
+        menuId: 'menu-orphan-check',
+      });
+      await isolated.saveFlexWaitlist('salon-a', 'u-orphan-check', ['holiday_morning'], clock);
       const gate = await isolated.beginRefillPushAttempt('salon-a', {
         dispatchId: 'disp-atomic-1',
         leaseUntil: acq.leaseUntil,
         slotId: 'slot-atomic-claim',
         userId: 'u-orphan-check',
-        flexDaily: { jstDate: '2026-05-02', retryKey: retryKey1 },
+        flexDaily: { jstDate: '2026-05-02', retryKey: retryKey1, band: 'holiday_morning' },
       });
       assert.equal(gate.status, 'ready');
+      assert.equal(gate.menuId, 'menu-orphan-check');
+      assert.equal(gate.menuName, 'Cut');
       assert.equal((await isolated.getRefillDispatch('salon-a', 'disp-atomic-1')).recipients[0].pushAttempted, true);
       assert.equal(
         await isolated.releaseFlexDailyNotificationClaim('salon-a', {

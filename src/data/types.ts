@@ -254,9 +254,6 @@ export interface RefillRecipient {
   source?: RefillNotificationSource;
   band?: FlexWaitlistBand;
   claimedJstDate?: string;
-  provisionalClaimJstDate?: string;
-  retriedOnJstDate?: string;
-  confirmed409JstDate?: string;
   retryKey?: string;
   pushAttempted?: boolean;
   permanentFailed?: boolean;
@@ -300,24 +297,18 @@ export interface FlexDailyNotification {
 }
 
 export type BeginRefillPushAttemptResult =
-  | { status: 'ready'; slot: Slot & { startAt: Date }; durationMinutes: number; alreadyRetriedOnProvisionalDate?: boolean }
+  | { status: 'ready'; slot: Slot & { startAt: Date }; durationMinutes: number; menuId?: string; menuName?: string }
   | { status: 'slot_unavailable' }
   | { status: 'has_active_application' }
-  | { status: 'already_sent'; confirmedJstDate?: string }
+  | { status: 'already_sent' }
   | { status: 'claim_lost' }
+  | { status: 'recipient_invalid' }
   | { status: 'date_rolled_over'; currentJstDate: string };
 
 export type RolloverFlexDailyNotificationResult =
   | ClaimFlexDailyNotificationResult
   | 'prior_owned_sent'
   | 'prior_push_attempted';
-
-export type ClaimProvisionalCrossDayRetryResult =
-  | { status: 'claimed' | 'owned_pending'; alreadyRetriedOnProvisionalDate: boolean }
-  | { status: 'origin_owned_sent' }
-  | { status: 'origin_409_recovered' }
-  | { status: 'provisional_owned_sent' }
-  | { status: 'already_claimed' };
 
 export type ClaimFlexDailyNotificationResult =
   | 'claimed'
