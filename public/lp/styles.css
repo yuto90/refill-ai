@@ -1110,6 +1110,262 @@ button {
 }
 
 /* ===========================
+   Section 3.5: Flex Wait (Weekday / Weekend x Time-of-day)
+   =========================== */
+.lp-flex-title-part {
+  display: inline-block;
+}
+
+.lp-flex-lead {
+  max-width: 44em;
+  margin-inline: auto;
+}
+
+.lp-flex-layout {
+  margin-top: 28px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 28px;
+  align-items: center;
+}
+
+.lp-flex-phone-wrap {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+
+.lp-phone-flex {
+  width: 100%;
+  max-width: 348px;
+  padding: 10px;
+  border-radius: 34px;
+  border: 1px solid #d5dee8;
+  background: linear-gradient(160deg, #ffffff 0%, #eef3f8 100%);
+  box-shadow: var(--shadow-phone);
+}
+
+.lp-flex-phone-screen {
+  position: relative;
+  border-radius: 24px;
+  overflow: hidden;
+  background-color: var(--bg-white);
+  border: 1px solid #e6edf4;
+}
+
+.lp-flex-phone-notch {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 96px;
+  height: 16px;
+  background-color: #ffffff;
+  border-radius: 0 0 11px 11px;
+  z-index: 2;
+}
+
+.lp-flex-phone-notch::after {
+  content: '';
+  position: absolute;
+  top: 5px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 38px;
+  height: 3.5px;
+  border-radius: 999px;
+  background-color: #cbd5e1;
+}
+
+.lp-flex-phone-top {
+  height: 34px;
+  background: linear-gradient(90deg, #06c755 0%, #00a2de 100%);
+}
+
+.lp-flex-screen-body {
+  padding: 16px 12px 16px;
+  background-color: var(--bg-white);
+}
+
+.lp-flex-screen-title {
+  font-size: 0.9375rem;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text-primary);
+  text-align: center;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.lp-flex-matrix {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lp-flex-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lp-flex-row-label {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text-secondary);
+  padding-left: 2px;
+}
+
+.lp-flex-row-cells {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.lp-flex-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: 60px;
+  padding: 8px 7px;
+  border-radius: 10px;
+  border: 1.5px solid #cbd5e1;
+  background-color: var(--bg-white);
+  color: var(--text-primary);
+}
+
+.lp-flex-cell-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.lp-flex-cell-period {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--text-primary);
+}
+
+.lp-flex-cell-time {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text-secondary);
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.lp-flex-cell-ring {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid #cbd5e1;
+  background-color: var(--bg-white);
+  flex-shrink: 0;
+}
+
+.lp-flex-cell-check {
+  flex-shrink: 0;
+}
+
+.lp-flex-cell.is-selected {
+  background: linear-gradient(180deg, #058439 0%, #047632 100%);
+  border: 2px solid #06c755;
+  color: var(--bg-white);
+  box-shadow: 0 4px 12px rgba(6, 199, 85, 0.28);
+}
+
+.lp-flex-cell.is-selected .lp-flex-cell-period,
+.lp-flex-cell.is-selected .lp-flex-cell-time {
+  color: var(--bg-white);
+}
+
+.lp-flex-cell.is-selected .lp-flex-cell-time {
+  font-weight: 700;
+}
+
+.lp-flex-mock-submit {
+  margin-top: 14px;
+  min-height: 40px;
+  border-radius: 10px;
+}
+
+.lp-flex-mock-expiry {
+  margin-top: 8px;
+  text-align: center;
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.lp-flex-points {
+  display: flex;
+  flex-direction: column;
+}
+
+.lp-flex-point {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.lp-flex-point:first-child {
+  padding-top: 4px;
+}
+
+.lp-flex-point:last-child {
+  border-bottom: 0;
+  padding-bottom: 4px;
+}
+
+.lp-flex-point-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background-color: #eafaf1;
+  color: var(--accent-emerald-text);
+  flex-shrink: 0;
+}
+
+.lp-flex-point-body {
+  min-width: 0;
+}
+
+.lp-flex-point-title {
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.lp-flex-point-desc {
+  margin-top: 4px;
+  font-size: 0.875rem;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  word-break: auto-phrase;
+}
+
+.lp-flex-footnote {
+  margin-top: 24px;
+  text-align: center;
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  color: var(--text-secondary);
+  word-break: auto-phrase;
+}
+
+/* ===========================
    Section 4: Monthly Report & 4 Assurances
    =========================== */
 .lp-report-showcase {
@@ -1446,7 +1702,7 @@ button {
    Section 7: Final CTA & Footer
    =========================== */
 .lp-section-final {
-  background-color: var(--bg-gray);
+  background-color: var(--bg-white);
   border-top: 3px solid var(--accent-emerald);
   padding: 56px 0;
 }
@@ -2515,6 +2771,55 @@ button {
   .lp-step-body {
     font-size: var(--text-sm);
   }
+
+  /* Desktop Flex Wait: 2-column (phone mock left, 3 points right) */
+  .lp-flex-lead {
+    font-size: var(--text-body);
+    max-width: 44em;
+  }
+
+  .lp-flex-layout {
+    grid-template-columns: minmax(0, 356px) minmax(0, 1fr);
+    gap: 44px;
+    align-items: center;
+    max-width: 900px;
+    margin: 36px auto 0;
+  }
+
+  .lp-phone-flex {
+    max-width: 356px;
+  }
+
+  .lp-flex-screen-body {
+    padding: 18px 14px 16px;
+  }
+
+  .lp-flex-row-cells {
+    gap: 8px;
+  }
+
+  .lp-flex-cell {
+    min-height: 64px;
+    padding: 9px 8px;
+  }
+
+  .lp-flex-point {
+    gap: 16px;
+    padding: 20px 0;
+  }
+
+  .lp-flex-point-icon {
+    width: 48px;
+    height: 48px;
+  }
+
+  .lp-flex-point-desc {
+    font-size: var(--text-body);
+  }
+
+  .lp-flex-footnote {
+    margin-top: 32px;
+  }
 }
 
 /* ===========================
@@ -2614,6 +2919,11 @@ button {
   .lp-tl-list-step .lp-tl-row.is-highlighted {
     margin-inline: -22px;
     padding: 8px 14px 8px 30px;
+  }
+
+  .lp-flex-layout {
+    gap: 48px;
+    max-width: 960px;
   }
 
   .lp-report-showcase {

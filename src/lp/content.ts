@@ -69,6 +69,27 @@ export interface AssuranceItem {
   body: string;
 }
 
+export type FlexPointIconKey = 'tap' | 'priority' | 'calm';
+
+export interface FlexPointItem {
+  icon: FlexPointIconKey;
+  title: string;
+  body: string;
+}
+
+export interface FlexSlotCell {
+  id: string;
+  periodLabel: string;
+  timeRange: string;
+  selected: boolean;
+}
+
+export interface FlexMatrixRow {
+  id: 'weekday' | 'weekend';
+  label: string;
+  slots: readonly FlexSlotCell[];
+}
+
 export interface ReportChartBar {
   label: string;
   heightPercent: number;
@@ -161,6 +182,18 @@ export interface LpContent {
   howTo: {
     heading: string;
     steps: readonly FlowStepItem[];
+  };
+  flexWait: {
+    headingLines: readonly string[];
+    lead: string;
+    phoneAriaLabel: string;
+    screenTitle: string;
+    selectedStateLabel: string;
+    rows: readonly FlexMatrixRow[];
+    submitLabel: string;
+    expiryNote: string;
+    points: readonly FlexPointItem[];
+    footnote: string;
   };
   report: {
     heading: string;
@@ -373,6 +406,53 @@ export const DEFAULT_LP_CONTENT: LpContent = {
       },
     ],
   },
+  flexWait: {
+    headingLines: ['日付が決まっていなくても、', '"ゆるく"待てる。'],
+    lead: '「土日の午前」「平日の夜」など、お客さまは曜日と時間帯をタップするだけ。空きが出たら、その日を指定して待っている方を優先し、次にゆる登録の方へ少人数ずつ案内します。',
+    phoneAriaLabel: '曜日・時間帯のゆる登録スマホ画面イメージ',
+    screenTitle: '曜日・時間帯でゆるく待つ',
+    selectedStateLabel: '選択中',
+    rows: [
+      {
+        id: 'weekday',
+        label: '平日',
+        slots: [
+          { id: 'weekday-morning', periodLabel: '午前', timeRange: '〜12時', selected: false },
+          { id: 'weekday-afternoon', periodLabel: '午後', timeRange: '12〜17時', selected: false },
+          { id: 'weekday-evening', periodLabel: '夜', timeRange: '17時〜', selected: true },
+        ],
+      },
+      {
+        id: 'weekend',
+        label: '土日祝',
+        slots: [
+          { id: 'weekend-morning', periodLabel: '午前', timeRange: '〜12時', selected: true },
+          { id: 'weekend-afternoon', periodLabel: '午後', timeRange: '12〜17時', selected: false },
+          { id: 'weekend-evening', periodLabel: '夜', timeRange: '17時〜', selected: false },
+        ],
+      },
+    ],
+    submitLabel: 'この内容で待つ',
+    expiryNote: '有効期限：60日後まで',
+    points: [
+      {
+        icon: 'tap',
+        title: '1〜2タップで登録・解除',
+        body: '日付が決まっていない常連さんも気軽に登録',
+      },
+      {
+        icon: 'priority',
+        title: '日付指定の方が優先',
+        body: 'その日を待っていた方へ先に案内、埋まらなければゆる登録の方へ',
+      },
+      {
+        icon: 'calm',
+        title: '通知しすぎない',
+        body: '60日で自動終了、案内は1日1回まで、案内から1タップで停止',
+      },
+    ],
+    footnote: '人気店でなくても案内先が貯まりやすく、急なキャンセル枠も埋まりやすくなります。',
+  },
   report: {
     heading: '戻ってきた売上が、毎月LINEで見える。',
     phoneAriaLabel: '毎月の回復売上LINEレポート画面イメージ',
@@ -442,12 +522,17 @@ export const DEFAULT_LP_CONTENT: LpContent = {
       {
         question: '公式LINEの無料プラン（月200通）でも使えますか？',
         answer:
-          'はい、使えます。一斉配信ではなく希望日を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各店舗の公式LINEプラン枠を使用します）。',
+          'はい、使えます。一斉配信ではなく希望日や希望の曜日・時間帯を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各店舗の公式LINEプラン枠を使用します）。',
       },
       {
         question: '複数メニューや所要時間の違いにも対応できますか？',
         answer:
           'はい。スタッフ側で空いた枠の時間（例：60分・90分など）を指定して募集でき、空いた時間に入るメニュー希望者へ案内したうえで、応募内容を見て「OK・確定」か「見送り」を選べます。',
+      },
+      {
+        question: 'お客さまは日付を決めないと登録できませんか？',
+        answer:
+          'いいえ。「土日祝の午前」「平日の夜」など曜日と時間帯だけでもゆるく登録できます。空きが出たときは、その日を指定して待っている方を優先して案内し、埋まらなければゆる登録の方へ少人数ずつ案内します。登録は60日で自動的に終わり、案内は1日1回までなので、通知が多すぎてブロックされる心配も抑えられます。',
       },
       {
         question: '実際にどれくらい効果があったか分かりますか？',
