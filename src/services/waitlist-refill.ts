@@ -1143,12 +1143,15 @@ export function createWaitlistRefill({
 
     const clearPushAttemptOnRateLimit = async (
       userId: string,
-      jstDate: string,
-      lineRetryKey: string,
+      jstDate?: string,
+      lineRetryKey?: string,
     ): Promise<void> => {
       // Initial explicit 429 guarantees LINE did not accept or deliver.
-      // Retry lease-fenced reset on transient DB errors so a single tx failure never strands the daily claim.
+      // Retry lease-fenced reset on transient DB errors so a single tx failure never strands pushAttempted/daily claim.
       const maxAttempts = 3;
+      const flexDaily = jstDate !== undefined && lineRetryKey !== undefined
+        ? { jstDate, retryKey: lineRetryKey }
+        : undefined;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           await store.clearRefillPushAttemptOnRateLimit(tenantId, {
@@ -1156,7 +1159,7 @@ export function createWaitlistRefill({
             leaseUntil: dispatch.leaseUntil,
             ...(dispatch.leaseId !== undefined && { leaseId: dispatch.leaseId }),
             userId,
-            flexDaily: { jstDate, retryKey: lineRetryKey },
+            ...(flexDaily && { flexDaily }),
             now: now(),
           });
           return;
@@ -1831,6 +1834,7 @@ export function createWaitlistRefill({
             await tryPreSchedulePartialEscalation();
           }
         } else {
+          const wasAlreadyAttempted = recipient.pushAttempted === true;
           const lineRetryKey = retryKey(dispatchId, userId);
           const verifiedDate = await revalidateDateRecipient(store, {
             tenantId,
@@ -1897,8 +1901,16 @@ export function createWaitlistRefill({
             pushSucceeded = true;
           } catch (error) {
             if (isRetryableLinePushError(error)) {
+              const clearedOn429 = isExplicitRateLimit429Error(error) && !wasAlreadyAttempted;
+              if (clearedOn429) {
+                // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted
+                // so a 30m escalation or supersede prioritizes this unnotified date recipient.
+                await clearPushAttemptOnRateLimit(userId);
+              }
               hasRetryableFailure = true;
-              await tryPreSchedulePartialEscalation();
+              if (!clearedOn429) {
+                await tryPreSchedulePartialEscalation();
+              }
             } else {
               await recordPermanentFailure(userId);
             }

@@ -7015,6 +7015,170 @@ test('Round 24: transient UNAVAILABLE on early in-loop escalation retries before
   assert.equal(dTail.escalationEnqueued, true);
 });
 
+test('Round 25: initial explicit LINE 429 on date-specified recipient clears pushAttempted so T=30m prioritizes B over flex C, while 500->429 keeps B excluded', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r25';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+
+  // --- Case 1 (Codex Round 25 exact repro): limit=2, date A & B + flex C; Batch 1: A=200, B=429 x3 -> T=30m notifies B over C ---
+  await store.createSlot(tenantId, 'slot-r25-429', {
+    startAt: new Date('2026-03-07T02:30:00Z'), // 11:30 JST (holiday_morning)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.createWaitlist(tenantId, 'wl-r25-a', {
+    targetDate: '2026-03-07', userId: 'u-r25-a', menuId: 'cut', createdAt: new Date(clock.getTime() + 1),
+  });
+  await store.createWaitlist(tenantId, 'wl-r25-b', {
+    targetDate: '2026-03-07', userId: 'u-r25-b', menuId: 'cut', createdAt: new Date(clock.getTime() + 2),
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r25-c', { customerName: 'ゆるC', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r25-c', ['holiday_morning'], new Date(clock.getTime() + 3));
+
+  const pushCalls = [];
+  const escalations = [];
+  const enqueuedNotify = [];
+  const statusByUser = new Map([['u-r25-b', [429, 429, 429, 200]]]);
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R25: 'test-token' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const queueStatuses = statusByUser.get(body.to);
+      const status = queueStatuses && queueStatuses.length > 0 ? queueStatuses.shift() : 200;
+      pushCalls.push({ to: body.to, status, retryKey: init.headers['X-Line-Retry-Key'] });
+      return new Response(status === 200 ? '{}' : '{"message":"err"}', { status });
+    },
+  });
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 2,
+    escalationDelayMinutes: 30,
+    logError: () => {},
+    enqueueEscalation: async (task) => { escalations.push(task); },
+    push: lineClient.pushMessage,
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore: () => store,
+    now,
+    escalationDelayMinutes: 30,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+  });
+  const notifyApp = createRefillNotifyHandler(queue, notify);
+  const escalateApp = createRefillEscalationHandler(queue, escalate);
+
+  const t0 = clock.getTime();
+  for (let i = 0; i < 3; i++) {
+    clock = new Date(t0 + i * 10_000);
+    assert.equal((await notifyApp.request('/internal/refill-notify', {
+      method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r25-429', batchNumber: 1 }),
+    })).status, 503);
+  }
+  const d1 = await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-r25-429', batchNumber: 1 }));
+  assert.deepEqual(d1.notifiedUserIds, ['u-r25-a']);
+  assert.equal(d1.recipients.find((r) => r.userId === 'u-r25-b')?.pushAttempted, undefined, 'Initial explicit 429 must clear pushAttempted on date recipient B');
+  assert.equal(escalations.filter((e) => e.slotId === 'slot-r25-429').length, 1);
+
+  // At T=30m (B is now deliverable): escalation prioritizes date-specified B ahead of flex C!
+  clock = new Date(t0 + 30 * 60_000);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r25-429', batchNumber: 1 }),
+  })).status, 204);
+  const batch2Task = enqueuedNotify.find((t) => t.slotId === 'slot-r25-429' && t.batchNumber === 2);
+  assert.ok(batch2Task);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(batch2Task),
+  })).status, 204);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r25-a').length, 1, 'A must NOT be double-sent');
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r25-b' && c.status === 200).length, 1, 'B must be prioritized and notified in Batch 2');
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r25-c').length, 0, 'Flex C must NOT skip unnotified date recipient B');
+
+  // --- Case 2: Ambiguous 500 -> 429 -> 429 on date recipient B2 MUST preserve pushAttempted=true and escalate to flex C2 ---
+  clock = new Date('2026-03-08T00:00:00Z'); // Sun 09:00 JST (fresh date)
+  const t2 = clock.getTime();
+  await store.createSlot(tenantId, 'slot-r25-500-429', {
+    startAt: new Date('2026-03-08T05:00:00Z'), // 14:00 JST (holiday_afternoon)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.createWaitlist(tenantId, 'wl-r25-a2', {
+    targetDate: '2026-03-08', userId: 'u-r25-a2', menuId: 'cut', createdAt: new Date(t2 + 1),
+  });
+  await store.createWaitlist(tenantId, 'wl-r25-b2', {
+    targetDate: '2026-03-08', userId: 'u-r25-b2', menuId: 'cut', createdAt: new Date(t2 + 2),
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r25-c2', { customerName: 'ゆるC2', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r25-c2', ['holiday_afternoon'], new Date(t2 + 3));
+  statusByUser.set('u-r25-b2', [500, 429, 429, 200]);
+
+  for (let i = 0; i < 3; i++) {
+    clock = new Date(t2 + i * 10_000);
+    assert.equal((await notifyApp.request('/internal/refill-notify', {
+      method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r25-500-429', batchNumber: 1 }),
+    })).status, 503);
+  }
+  const d2 = await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-r25-500-429', batchNumber: 1 }));
+  assert.equal(d2.recipients.find((r) => r.userId === 'u-r25-b2')?.pushAttempted, true, '429 after prior ambiguous 500 must preserve pushAttempted=true');
+
+  clock = new Date(t2 + 30 * 60_000);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r25-500-429', batchNumber: 1 }),
+  })).status, 204);
+  const batch2Task2 = enqueuedNotify.find((t) => t.slotId === 'slot-r25-500-429' && t.batchNumber === 2);
+  assert.ok(batch2Task2);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(batch2Task2),
+  })).status, 204);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r25-b2' && c.status === 200).length, 0, 'Ambiguous 500->429 B2 must remain excluded to avoid duplicate send');
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r25-c2' && c.status === 200).length, 1, 'Flex C2 must be notified when B2 has ambiguous 500 history');
+
+  // --- Case 3: Date-only B3 (without A=200) getting 429 x3 keeps pushAttempted cleared so next batch prioritizes B3 over flex C3 ---
+  clock = new Date('2026-03-09T00:00:00Z'); // Mon 09:00 JST (weekday_morning)
+  const t3 = clock.getTime();
+  await store.createSlot(tenantId, 'slot-r25-b-only', {
+    startAt: new Date('2026-03-09T02:30:00Z'), // 11:30 JST (weekday_morning)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.createWaitlist(tenantId, 'wl-r25-b3', {
+    targetDate: '2026-03-09', userId: 'u-r25-b3', menuId: 'cut', createdAt: new Date(t3 + 1),
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r25-c3', { customerName: 'ゆるC3', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r25-c3', ['weekday_morning'], new Date(t3 + 2));
+  statusByUser.set('u-r25-b3', [429, 429, 429, 200]);
+
+  for (let i = 0; i < 3; i++) {
+    clock = new Date(t3 + i * 10_000);
+    assert.equal((await notifyApp.request('/internal/refill-notify', {
+      method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r25-b-only', batchNumber: 1 }),
+    })).status, 503);
+  }
+  const d3 = await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-r25-b-only', batchNumber: 1 }));
+  assert.equal(d3.recipients.find((r) => r.userId === 'u-r25-b3')?.pushAttempted, undefined);
+
+  clock = new Date(t3 + 30 * 60_000);
+  const triggerNext = createNextRefillBatchTrigger({
+    getStore: () => store,
+    now,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+  });
+  assert.deepEqual(await triggerNext({ tenantId, slotId: 'slot-r25-b-only' }), { status: 'enqueued', batchNumber: 2 });
+  const batch2Task3 = enqueuedNotify.find((t) => t.slotId === 'slot-r25-b-only' && t.batchNumber === 2);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(batch2Task3),
+  })).status, 204);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r25-b3' && c.status === 200).length, 1, 'B3 (without A) must be prioritized over flex C3');
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r25-c3').length, 0);
+});
+
+
 
 
 
