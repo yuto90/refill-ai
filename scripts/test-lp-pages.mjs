@@ -40,7 +40,7 @@ function cloneContent() {
   return structuredClone(DEFAULT_LP_CONTENT);
 }
 
-test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 9 FAQs), single standard plan, © 2026 sagaraka, zero monitor copy, zero refill-ai, and zero competitor names', async () => {
+test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections incl. flex-wait + 10 FAQs), single standard plan, © 2026 sagaraka, zero monitor copy, zero refill-ai, and zero competitor names', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
@@ -152,9 +152,57 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     'Step 03 timeline must be strictly ascending: 11:00 -> 13:00 -> 15:00 予約確定・満席 -> 17:00',
   );
 
-  // Verify exactly 9 FAQ accordion items
+  // Verify no heading calls the service キャンセル待ちツール
+  const headingMatches = [...html.matchAll(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/gi)];
+  for (const m of headingMatches) {
+    assert.equal(
+      m[1].includes('キャンセル待ちツール'),
+      false,
+      `Heading must not call the service キャンセル待ちツール: ${m[0]}`,
+    );
+  }
+
+  // Verify section ordering & alternating background surfaces:
+  // #how-to (gray) -> #flex-wait (white) -> #report (gray) -> #pricing (white) -> #faq (gray)
+  const idxHowTo = html.indexOf('<section class="lp-section lp-surface-gray" id="how-to">');
+  const idxFlexWait = html.indexOf('<section class="lp-section lp-surface-white" id="flex-wait">');
+  const idxReport = html.indexOf('<section class="lp-section lp-surface-gray" id="report">');
+  const idxPricing = html.indexOf('<section class="lp-section lp-surface-white" id="pricing">');
+  const idxFaq = html.indexOf('<section class="lp-section lp-surface-gray" id="faq">');
+  assert.ok(idxHowTo > 0, 'Section #how-to must use gray surface');
+  assert.ok(idxFlexWait > idxHowTo, 'Section #flex-wait must use white surface and appear after #how-to');
+  assert.ok(idxReport > idxFlexWait, 'Section #report must use gray surface and appear after #flex-wait');
+  assert.ok(idxPricing > idxReport, 'Section #pricing must use white surface and appear after #report');
+  assert.ok(idxFaq > idxPricing, 'Section #faq must use gray surface and appear after #pricing');
+
+  // Verify flex-wait 2x3 (6-slot) phone mock has exactly 2 ON slots (weekday-evening & weekend-morning) and 4 OFF slots
+  const flexSectionHtml = html.slice(idxFlexWait, idxReport);
+  assert.ok(flexSectionHtml.includes('data-flex-grid="2x3"'), 'Flex-wait section must render 2x3 grid');
+  const slotMatches = [...flexSectionHtml.matchAll(/data-flex-slot="([^"]+)"\s+data-selected="(true|false)"/g)];
+  assert.equal(slotMatches.length, 6, 'Flex-wait phone mock must render exactly 6 slots');
+  const slotStates = Object.fromEntries(slotMatches.map((m) => [m[1], m[2] === 'true']));
+  assert.deepEqual(slotStates, {
+    'weekday-morning': false,
+    'weekday-afternoon': false,
+    'weekday-evening': true,
+    'weekend-morning': true,
+    'weekend-afternoon': false,
+    'weekend-evening': false,
+  });
+
+  // Verify exactly 10 FAQ accordion items and insertion order
   const faqMatches = [...html.matchAll(/<details class="lp-faq-item">/g)];
-  assert.equal(faqMatches.length, 9, 'LP must render all 9 FAQ accordion items');
+  assert.equal(faqMatches.length, 10, 'LP must render all 10 FAQ accordion items');
+  const faqQuestions = [...html.matchAll(/<span class="lp-faq-q-text">([^<]+)<\/span>/g)].map((m) => m[1]);
+  assert.equal(faqQuestions.length, 10, 'LP must render 10 FAQ question texts');
+  assert.equal(faqQuestions[3], '複数メニューや所要時間の違いにも対応できますか？');
+  assert.equal(faqQuestions[4], 'お客さまは日付を決めないと登録できませんか？');
+  assert.equal(faqQuestions[5], '実際にどれくらい効果があったか分かりますか？');
+  assert.equal(
+    html.includes('希望日を登録した方へ少人数ずつ通知するため'),
+    false,
+    'Free plan FAQ answer must be updated to include weekday/time-of-day registration',
+  );
 
   // Verify finalized copy across all 7 sections + header + footer
   const requiredCopySnippets = [
@@ -197,6 +245,28 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     '1名だけ確定・自動締切',
     '予約確定・満席',
     '決まった1名だけ普段の台帳に転記して完了。枠開始1時間前に自動締切。',
+    // 3.5. Flex Wait (weekday / weekend x time-of-day)
+    '日付が決まっていなくても、',
+    '&quot;ゆるく&quot;待てる。',
+    '「土日の午前」「平日の夜」など、お客さまは曜日と時間帯をタップするだけ。空きが出たら、その日を指定して待っている方を優先し、次にゆる登録の方へ少人数ずつ案内します。',
+    '曜日・時間帯でゆるく待つ',
+    '平日',
+    '土日祝',
+    '午前',
+    '〜12時',
+    '午後',
+    '12〜17時',
+    '夜',
+    '17時〜',
+    'この内容で待つ',
+    '有効期限：60日後まで',
+    '1〜2タップで登録・解除',
+    '日付が決まっていない常連さんも気軽に登録',
+    '日付指定の方が優先',
+    'その日を待っていた方へ先に案内、埋まらなければゆる登録の方へ',
+    '通知しすぎない',
+    '60日で自動終了、案内は1日1回まで、案内から1タップで停止',
+    '人気店でなくても案内先が貯まりやすく、急なキャンセル枠も埋まりやすくなります。',
     // 4. Monthly recovery report & 4 assurances
     '戻ってきた売上が、毎月LINEで見える。',
     '今月のアキウメ',
@@ -219,11 +289,14 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 7 sections + 
     'スタンダードプラン',
     '2,980円',
     '初期費用 0円（初期設定サポート込み）／年払い 29,800円（税込）／いつでも解約OK・解約金なし',
-    // 6. FAQ (all 9 Q&As)
+    // 6. FAQ (all 10 Q&As)
     '既存のLINE配信ツールや普段の1対1チャットを使っていても大丈夫ですか？',
     '普段の予約台帳と二重予約になりませんか？',
     '公式LINEの無料プラン（月200通）でも使えますか？',
+    'はい、使えます。一斉配信ではなく希望日や希望の曜日・時間帯を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各店舗の公式LINEプラン枠を使用します）。',
     '複数メニューや所要時間の違いにも対応できますか？',
+    'お客さまは日付を決めないと登録できませんか？',
+    'いいえ。「土日祝の午前」「平日の夜」など曜日と時間帯だけでもゆるく登録できます。空きが出たときは、その日を指定して待っている方を優先して案内し、埋まらなければゆる登録の方へ少人数ずつ案内します。登録は60日で自動的に終わり、案内は1日1回までなので、通知が多すぎてブロックされる心配も抑えられます。',
     '実際にどれくらい効果があったか分かりますか？',
     'どんな業種でも導入できますか？',
     '試してみて合わなかったらすぐやめられますか？',
