@@ -48,6 +48,7 @@ import {
   type Recovery,
   type RecoveryAmountSource,
   type RefillDispatch,
+  type RefillRecipient,
   type RegisterWaitlistResult,
   type ReportSettings,
   type ReportSettingsInput,
@@ -88,6 +89,7 @@ type QueryOperator = '==' | 'array-contains';
 
 interface Reader {
   listMenus(path: string): Promise<StoredMenu[]>;
+  listCollection<K extends Collection>(path: string): Promise<{ id: string; data: Collections[K] }[]>;
   query<K extends Collection>(
     path: string,
     field: keyof Collections[K],
@@ -160,16 +162,18 @@ function asDate(value: Date | Timestamp): Date {
 }
 
 function readSlot(value: unknown): Slot | undefined {
-  const slot = value as (Omit<Slot, 'startAt' | 'closedAt'> & {
+  const slot = value as (Omit<Slot, 'startAt' | 'closedAt' | 'nextBatchLeaseUntil'> & {
     startAt?: Date | Timestamp;
     closedAt?: Date | Timestamp;
+    nextBatchLeaseUntil?: Date | Timestamp;
   }) | undefined;
   if (!slot) return undefined;
-  const { startAt, closedAt, ...data } = slot;
+  const { startAt, closedAt, nextBatchLeaseUntil, ...data } = slot;
   return {
     ...data,
     ...(startAt && { startAt: asDate(startAt) }),
     ...(closedAt && { closedAt: asDate(closedAt) }),
+    ...(nextBatchLeaseUntil && { nextBatchLeaseUntil: asDate(nextBatchLeaseUntil) }),
   };
 }
 
@@ -507,7 +511,9 @@ class TenantAdapter implements AdminRepository {
     tenantId: string, dispatchId: string, leaseUntil: Date,
     update:
       | { userId: string; failed: boolean }
+      | { addRecipient: RefillRecipient }
       | { complete: true; escalation?: { scheduleAt: Date; taskId: string } }
+      | { trimRecipientsToProcessed: true }
       | { escalationEnqueued: true }
       | { releaseLease: true },
   ): Promise<void> {
@@ -528,6 +534,20 @@ class TenantAdapter implements AdminRepository {
         return;
       }
       if (dispatch.dispatchedAt) throw new Error('Refill dispatch lease expired');
+      if ('addRecipient' in update) {
+        if (!dispatch.recipients.some((r) => r.userId === update.addRecipient.userId)) {
+          transaction.update(path, { recipients: [...dispatch.recipients, update.addRecipient] });
+        }
+        return;
+      }
+      if ('trimRecipientsToProcessed' in update) {
+        const processed = new Set([...dispatch.notifiedUserIds, ...dispatch.failedUserIds]);
+        transaction.update(path, {
+          recipients: dispatch.recipients.filter((r) => processed.has(r.userId)),
+          dispatchedAt: now,
+        });
+        return;
+      }
       if ('complete' in update) {
         if (update.escalation) {
           transaction.update(path, {
@@ -545,6 +565,40 @@ class TenantAdapter implements AdminRepository {
           transaction.update(path, { [field]: [...dispatch[field], update.userId] });
         }
       }
+    });
+  }
+
+  async abortSuppressedRefillDispatch(
+    tenantId: string,
+    dispatchId: string,
+    leaseUntil: Date,
+    slotId: string,
+    batchNumber: number,
+  ): Promise<boolean> {
+    const path = documentPath(tenantId, 'refillDispatches', dispatchId);
+    const slotPath = documentPath(tenantId, 'slots', slotId);
+    return this.store.runTransaction(async (transaction) => {
+      const [rawDispatch, rawSlot] = await Promise.all([
+        transaction.get(path),
+        transaction.get(slotPath),
+      ]);
+      const dispatch = this.readRefillDispatch(rawDispatch);
+      const now = this.now();
+      if (!dispatch || dispatch.dispatchedAt || dispatch.leaseUntil.getTime() !== leaseUntil.getTime() || leaseUntil <= now) {
+        return false;
+      }
+      if (dispatch.notifiedUserIds.length > 0 || dispatch.failedUserIds.length > 0) {
+        return false;
+      }
+      const slot = readSlot(rawSlot);
+      if (slot) {
+        const nextSeq = Math.max(slot.refillBatchSequence ?? 0, batchNumber);
+        if (nextSeq !== slot.refillBatchSequence) {
+          transaction.update(slotPath, { refillBatchSequence: nextSeq });
+        }
+      }
+      transaction.delete(path);
+      return true;
     });
   }
 
@@ -1098,6 +1152,16 @@ class TenantAdapter implements AdminRepository {
     });
   }
 
+  async hasAnyActiveFlexWaitlist(tenantId: string, now?: Date): Promise<boolean> {
+    const path = collectionPath(tenantId, 'flexWaitlists');
+    const currentNow = resolveNow(now, this.now);
+    const rows = await this.store.listCollection<'flexWaitlists'>(path);
+    return rows.some(({ id, data }) => {
+      const record = readFlexWaitlist(data, tenantId, id);
+      return record !== undefined && record.tenantId === tenantId && isFlexWaitlistActive(record, currentNow);
+    });
+  }
+
   async hasFlexDailyNotification(
     tenantId: string,
     userId: string,
@@ -1174,6 +1238,35 @@ class TenantAdapter implements AdminRepository {
       if (flex && isFlexWaitlistActive(flex, currentNow)) {
         transaction.update(flexPath, { lastNotifiedJstDate: input.jstDate, updatedAt });
       }
+    });
+  }
+
+  async releaseFlexDailyNotificationClaim(
+    tenantId: string,
+    input: {
+      userId: string;
+      jstDate: string;
+      dispatchId: string;
+      retryKey: string;
+    },
+  ): Promise<boolean> {
+    const dailyPath = flexDailyNotificationPath(tenantId, input.userId, input.jstDate);
+    if (!isScheduleDocumentId(input.dispatchId)) throw new TypeError('Invalid dispatchId');
+    if (typeof input.retryKey !== 'string' || !input.retryKey.trim()) {
+      throw new TypeError('Invalid retryKey');
+    }
+    return this.store.runTransaction(async (transaction) => {
+      const daily = readFlexDailyNotification(await transaction.get(dailyPath));
+      if (
+        !daily
+        || daily.status !== 'claimed'
+        || daily.dispatchId !== input.dispatchId
+        || daily.retryKey !== input.retryKey
+      ) {
+        return false;
+      }
+      transaction.delete(dailyPath);
+      return true;
     });
   }
 
@@ -1255,10 +1348,14 @@ class TenantAdapter implements AdminRepository {
       };
 
       transaction.create(appPath, application);
-      transaction.update(slotPath, {
-        applicationSequence: queueOrder,
-        ...(promotedToReview && { reviewingApplicationId: input.applicationId }),
-      });
+      transaction.update(
+        slotPath,
+        {
+          applicationSequence: queueOrder,
+          ...(promotedToReview && { reviewingApplicationId: input.applicationId }),
+        },
+        ['nextBatchPendingTriggerId', 'nextBatchLeaseUntil'],
+      );
       const statsMonth = jstYearMonth(slot.startAt ?? now);
       transaction.increment(documentPath(tenantId, 'monthlyStats', statsMonth), 'applications', 1, now);
       return {
@@ -1303,7 +1400,12 @@ class TenantAdapter implements AdminRepository {
       ]);
       const now = this.now();
       const updatedTarget: StoredApplication = { ...target, id: applicationId, status: 'approved', decidedAt: now };
-      const { reviewingApplicationId: _cleared, ...slotRest } = slot;
+      const {
+        reviewingApplicationId: _cleared,
+        nextBatchPendingTriggerId: _clearedPending,
+        nextBatchLeaseUntil: _clearedLease,
+        ...slotRest
+      } = slot;
       const updatedSlot: Slot = { ...slotRest, status: 'reserved', approvedApplicationId: applicationId };
 
       const menu = rawMenu as Menu | undefined;
@@ -1336,7 +1438,11 @@ class TenantAdapter implements AdminRepository {
       };
 
       transaction.update(appPath, { status: 'approved', decidedAt: now });
-      transaction.update(slotPath, { status: 'reserved', approvedApplicationId: applicationId }, ['reviewingApplicationId']);
+      transaction.update(
+        slotPath,
+        { status: 'reserved', approvedApplicationId: applicationId },
+        ['reviewingApplicationId', 'nextBatchPendingTriggerId', 'nextBatchLeaseUntil'],
+      );
       transaction.create(documentPath(tenantId, 'recoveries', slotId), recovery);
 
       const otherApplications: StoredApplication[] = [];
@@ -1387,10 +1493,23 @@ class TenantAdapter implements AdminRepository {
       const target = readApplication(await transaction.get(appPath));
       if (!slot || !target || target.slotId !== slotId) return { status: 'not_found' };
       if (slot.status !== 'open') return { status: 'slot_closed' };
-      if (target.status !== 'reviewing') {
-        return { status: 'already_decided', currentStatus: target.status };
-      }
       const now = this.now();
+      if (target.status !== 'reviewing') {
+        const hasPending = slot.status === 'open' && slot.nextBatchPendingTriggerId === applicationId;
+        const leaseActive = slot.nextBatchLeaseUntil !== undefined && slot.nextBatchLeaseUntil > now;
+        if (hasPending && !leaseActive) {
+          transaction.update(slotPath, { nextBatchLeaseUntil: new Date(now.getTime() + 25_000) });
+          return {
+            status: 'already_decided',
+            currentStatus: target.status,
+            nextBatchPending: true,
+          };
+        }
+        return {
+          status: 'already_decided',
+          currentStatus: target.status,
+        };
+      }
       if (outcome === 'timed_out' && target.reviewDeadlineAt && now < target.reviewDeadlineAt) {
         return { status: 'not_due', reviewDeadlineAt: target.reviewDeadlineAt };
       }
@@ -1430,12 +1549,47 @@ class TenantAdapter implements AdminRepository {
         };
       }
 
-      transaction.update(slotPath, {}, ['reviewingApplicationId']);
+      transaction.update(
+        slotPath,
+        {
+          nextBatchPendingTriggerId: applicationId,
+          nextBatchLeaseUntil: new Date(now.getTime() + 25_000),
+        },
+        ['reviewingApplicationId'],
+      );
       return {
         status: outcome,
         application: updatedTarget,
         exhausted: true,
       };
+    });
+  }
+
+  async clearSlotNextBatchPending(
+    tenantId: string,
+    slotId: string,
+    triggerApplicationId?: string,
+  ): Promise<void> {
+    const slotPath = documentPath(tenantId, 'slots', slotId);
+    await this.store.runTransaction(async (transaction) => {
+      const slot = readSlot(await transaction.get(slotPath));
+      if (!slot || slot.nextBatchPendingTriggerId === undefined) return;
+      if (triggerApplicationId !== undefined && slot.nextBatchPendingTriggerId !== triggerApplicationId) return;
+      transaction.update(slotPath, {}, ['nextBatchPendingTriggerId', 'nextBatchLeaseUntil']);
+    });
+  }
+
+  async releaseSlotNextBatchLease(
+    tenantId: string,
+    slotId: string,
+    triggerApplicationId?: string,
+  ): Promise<void> {
+    const slotPath = documentPath(tenantId, 'slots', slotId);
+    await this.store.runTransaction(async (transaction) => {
+      const slot = readSlot(await transaction.get(slotPath));
+      if (!slot || slot.nextBatchPendingTriggerId === undefined) return;
+      if (triggerApplicationId !== undefined && slot.nextBatchPendingTriggerId !== triggerApplicationId) return;
+      transaction.update(slotPath, { nextBatchLeaseUntil: this.now() });
     });
   }
 
@@ -1496,12 +1650,17 @@ class TenantAdapter implements AdminRepository {
 
       const slotRows = await transaction.query<'applications'>(appsPath, 'slotId', slotId);
       const now = this.now();
-      const { reviewingApplicationId: _cleared, ...slotRest } = slot;
+      const {
+        reviewingApplicationId: _cleared,
+        nextBatchPendingTriggerId: _clearedPending,
+        nextBatchLeaseUntil: _clearedLease,
+        ...slotRest
+      } = slot;
       const updatedSlot: Slot = { ...slotRest, status: 'closed', closedReason: reason, closedAt: now };
       transaction.update(
         slotPath,
         { status: 'closed', closedReason: reason, closedAt: now },
-        ['reviewingApplicationId'],
+        ['reviewingApplicationId', 'nextBatchPendingTriggerId', 'nextBatchLeaseUntil'],
       );
 
       const applications: StoredApplication[] = [];
@@ -1673,6 +1832,10 @@ export function createFirestoreAdapter(
       const snapshot = await firestore.collection(path).get();
       return snapshot.docs.map((doc) => ({ ...doc.data() as Menu, id: doc.id }));
     },
+    async listCollection<K extends Collection>(path: string) {
+      const snapshot = await firestore.collection(path).get();
+      return snapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() as Collections[K] }));
+    },
     async query<K extends Collection>(
       path: string,
       field: keyof Collections[K],
@@ -1700,6 +1863,10 @@ export function createFirestoreAdapter(
         async listMenus(path) {
           const snapshot = await transaction.get(firestore.collection(path));
           return snapshot.docs.map((doc) => ({ ...doc.data() as Menu, id: doc.id }));
+        },
+        async listCollection<K extends Collection>(path: string) {
+          const snapshot = await transaction.get(firestore.collection(path));
+          return snapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() as Collections[K] }));
         },
         async query<K extends Collection>(
           path: string,
@@ -1751,6 +1918,13 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
       : []);
   }
 
+  async function listCollection<K extends Collection>(path: string) {
+    const prefix = path + '/';
+    return [...records].flatMap(([key, data]) => key.startsWith(prefix)
+      ? [{ id: key.slice(prefix.length), data: structuredClone(data as Collections[K]) }]
+      : []);
+  }
+
   async function query<K extends Collection>(
     path: string,
     field: keyof Collections[K],
@@ -1790,6 +1964,7 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
       const pending = new Map<string, RecordData | typeof DELETED>();
       const value = await operation({
         listMenus,
+        listCollection,
         query,
         set(path, data) {
           pending.set(path, structuredClone(data));
@@ -1835,6 +2010,7 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
 
   return new TenantAdapter({
     listMenus,
+    listCollection,
     query,
     listTenantIds,
     async get(path) {

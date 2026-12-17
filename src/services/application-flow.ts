@@ -121,6 +121,8 @@ export type ApplicationFlowRepository = Pick<
   | 'getFlexWaitlist'
   | 'listRefillDispatchesBySlot'
   | 'listWaitlistsByUser'
+  | 'clearSlotNextBatchPending'
+  | 'releaseSlotNextBatchLease'
 >>;
 
 export interface ApplicationFlowOptions {
@@ -254,8 +256,14 @@ export type RejectApplicationDirectResult =
       status: 'exhausted';
       application: StoredApplication;
       nextBatchRequested: boolean;
+      nextBatchPending?: boolean;
     }
-  | { status: 'already_decided'; currentStatus: ApplicationStatus }
+  | {
+      status: 'already_decided';
+      currentStatus: ApplicationStatus;
+      nextBatchRequested?: boolean;
+      nextBatchPending?: boolean;
+    }
   | { status: 'slot_closed' | 'not_found' | 'forbidden' };
 
 export interface NotifySlotCancelledApplicantsInput {
@@ -274,8 +282,9 @@ export interface NotifySlotCancelledApplicantsResult {
 export type HandleApplicationTimeoutResult =
   | { status: 'promoted'; application: StoredApplication; nextApplication: StoredApplication }
   | { status: 'exhausted'; application: StoredApplication; nextBatchRequested: boolean }
+  | { status: 'retry' }
   | { status: 'not_due'; reviewDeadlineAt: Date }
-  | { status: 'already_decided'; currentStatus: ApplicationStatus }
+  | { status: 'already_decided'; currentStatus: ApplicationStatus; nextBatchRequested?: boolean }
   | { status: 'slot_closed' | 'not_found' };
 
 export type HandleSlotAutoCloseResult =
@@ -452,7 +461,7 @@ export function createApplicationFlow({
     tenantId: string,
     slotId: string,
     userId: string,
-    providedSlot?: Slot,
+    options: { providedSlot?: Slot; throwOnError?: boolean } = {},
   ): Promise<RefillNotificationSource | undefined> {
     try {
       if (store.listRefillDispatchesBySlot) {
@@ -470,7 +479,7 @@ export function createApplicationFlow({
       }
 
       if (store.listWaitlistsByUser) {
-        const slot = providedSlot ?? await store.getSlot(tenantId, slotId);
+        const slot = options.providedSlot ?? await store.getSlot(tenantId, slotId);
         const targetDate = slot?.startAt ? refillTargetDate(slot.startAt) : undefined;
         const waitlists = await store.listWaitlistsByUser(tenantId, userId, { status: 'waiting' });
         const hasDateWaitlist = waitlists.some((waitlist) =>
@@ -490,6 +499,9 @@ export function createApplicationFlow({
         slotId,
         ...describeError(error),
       }));
+      if (options.throwOnError) {
+        throw error;
+      }
       return undefined;
     }
   }
@@ -569,8 +581,9 @@ export function createApplicationFlow({
     }
 
     const menuName = await resolveMenuName(store, tenantId, application.menuId, application.menuName);
-    const source = application.source
-      ?? await resolveApplicationSource(store, tenantId, slotId, application.userId, slot);
+    const source = application.source !== undefined
+      ? application.source
+      : await resolveApplicationSource(store, tenantId, slotId, application.userId, { providedSlot: slot });
 
     try {
       await notifier.notify(tenantId, {
@@ -617,13 +630,32 @@ export function createApplicationFlow({
     }
   }
 
+  async function clearNextBatchPendingSafely(
+    store: ApplicationFlowRepository,
+    tenantId: string,
+    slotId: string,
+    triggerApplicationId: string,
+  ): Promise<void> {
+    if (!store.clearSlotNextBatchPending) return;
+    try {
+      await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
+    } catch (error) {
+      logError(JSON.stringify({
+        event: 'application_next_batch_clear_failed',
+        tenantId,
+        slotId,
+        ...describeError(error),
+      }));
+    }
+  }
+
   async function triggerNextRefillBatch(
     store: ApplicationFlowRepository,
     tenantId: string,
     slotId: string,
     triggerApplicationId: string,
-  ): Promise<boolean> {
-    if (!enqueueNextRefillBatch) return false;
+  ): Promise<'enqueued' | 'skipped' | 'failed'> {
+    if (!enqueueNextRefillBatch) return 'skipped';
     let slot: Slot | undefined;
     try {
       slot = await store.getSlot(tenantId, slotId);
@@ -633,11 +665,22 @@ export function createApplicationFlow({
         tenantId,
         ...describeError(error),
       }));
-      return false;
+      if (store.releaseSlotNextBatchLease) {
+        try {
+          await store.releaseSlotNextBatchLease(tenantId, slotId, triggerApplicationId);
+        } catch {
+          // Lease will expire naturally.
+        }
+      }
+      return 'failed';
     }
-    if (!slot || slot.status !== 'open') return false;
+    if (!slot || slot.status !== 'open') {
+      await clearNextBatchPendingSafely(store, tenantId, slotId, triggerApplicationId);
+      return 'skipped';
+    }
     if (slot.startAt !== undefined && !hasRefillLeadTime(slot.startAt, now(), leadMinutes)) {
-      return false;
+      await clearNextBatchPendingSafely(store, tenantId, slotId, triggerApplicationId);
+      return 'skipped';
     }
     try {
       await enqueueNextRefillBatch({
@@ -646,14 +689,22 @@ export function createApplicationFlow({
         reason: 'applicants_exhausted',
         triggerApplicationId,
       });
-      return true;
+      await clearNextBatchPendingSafely(store, tenantId, slotId, triggerApplicationId);
+      return 'enqueued';
     } catch (error) {
       logError(JSON.stringify({
         event: 'application_next_batch_enqueue_failed',
         tenantId,
         ...describeError(error),
       }));
-      return false;
+      if (store.releaseSlotNextBatchLease) {
+        try {
+          await store.releaseSlotNextBatchLease(tenantId, slotId, triggerApplicationId);
+        } catch {
+          // Lease will expire naturally.
+        }
+      }
+      return 'failed';
     }
   }
 
@@ -918,7 +969,7 @@ export function createApplicationFlow({
     const applicationId = 'app-' + (idempotencyKey
       ? createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 24)
       : randomUUID().replaceAll('-', '').slice(0, 24));
-    const source = await resolveApplicationSource(store, tenantId, slotId, userId);
+    const source = (await resolveApplicationSource(store, tenantId, slotId, userId, { throwOnError: true })) ?? 'date';
 
     const result = await store.submitApplication(tenantId, {
       applicationId,
@@ -929,7 +980,7 @@ export function createApplicationFlow({
       ...(profileInput.menuId !== undefined
         ? { menuId: profileInput.menuId, ...(menuName !== undefined && { menuName }) }
         : { freeTextMenu: profileInput.freeTextMenu }),
-      ...(source !== undefined && { source }),
+      source,
       reviewTimeoutMinutes: timeoutMinutes,
       leadMinutes,
     });
@@ -1106,15 +1157,25 @@ export function createApplicationFlow({
           nextApplication: result.nextApplication,
         };
       }
-      const nextBatchRequested = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+      const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
       return {
         status: 'exhausted',
         application: result.application,
-        nextBatchRequested,
+        nextBatchRequested: outcome === 'enqueued',
+        ...(outcome === 'failed' && { nextBatchPending: true }),
       };
     }
 
     if (result.status === 'already_decided') {
+      if (result.nextBatchPending) {
+        const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+        return {
+          status: 'already_decided',
+          currentStatus: result.currentStatus,
+          ...(outcome === 'enqueued' && { nextBatchRequested: true }),
+          ...(outcome === 'failed' && { nextBatchPending: true }),
+        };
+      }
       return { status: 'already_decided', currentStatus: result.currentStatus };
     }
     if (result.status === 'slot_closed') {
@@ -1211,17 +1272,32 @@ export function createApplicationFlow({
             nextApplication: result.nextApplication,
           };
         }
-        const nextBatchRequested = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+        const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+        if (outcome === 'failed') {
+          return { status: 'retry' };
+        }
         return {
           status: 'exhausted',
           application: result.application,
-          nextBatchRequested,
+          nextBatchRequested: outcome === 'enqueued',
         };
       }
       case 'not_due':
         return { status: 'not_due', reviewDeadlineAt: result.reviewDeadlineAt };
-      case 'already_decided':
+      case 'already_decided': {
+        if (result.nextBatchPending) {
+          const outcome = await triggerNextRefillBatch(store, tenantId, slotId, applicationId);
+          if (outcome === 'failed') {
+            return { status: 'retry' };
+          }
+          return {
+            status: 'already_decided',
+            currentStatus: result.currentStatus,
+            ...(outcome === 'enqueued' && { nextBatchRequested: true }),
+          };
+        }
         return { status: 'already_decided', currentStatus: result.currentStatus };
+      }
       case 'slot_closed':
         return { status: 'slot_closed' };
       case 'not_found':

@@ -230,6 +230,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         extendFlexWaitlist: ['user'],
         deleteFlexWaitlist: ['user'],
         listActiveFlexWaitlistsByBand: ['weekday_morning'],
+        hasAnyActiveFlexWaitlist: [],
         markFlexWaitlistNotified: ['user', '2026-01-02'],
         hasFlexDailyNotification: ['user', '2026-01-02'],
         claimFlexDailyNotification: [{
@@ -245,6 +246,14 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           dispatchId: 'disp-1',
           retryKey: '11111111-1111-4111-8111-111111111111',
         }],
+        releaseFlexDailyNotificationClaim: [{
+          userId: 'user',
+          jstDate: '2026-01-02',
+          dispatchId: 'disp-1',
+          retryKey: '11111111-1111-4111-8111-111111111111',
+        }],
+        clearSlotNextBatchPending: ['slot'],
+        releaseSlotNextBatchLease: ['slot'],
         submitApplication: [{
           applicationId: 'app', slotId: 'slot', userId: 'user',
           customerName: 'Taro', visitType: 'new', freeTextMenu: 'Cut',
@@ -1356,6 +1365,51 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       await isolated.deleteFlexWaitlist('salon-a', 'u-daily');
       await isolated.saveFlexWaitlist('salon-a', 'u-daily', ['holiday_morning'], queryNow);
       assert.equal(await isolated.hasFlexDailyNotification('salon-a', 'u-daily', '2026-05-02'), true);
+
+      // releaseFlexDailyNotificationClaim deletes only owned 'claimed' docs (never 'sent' or foreign claims)
+      assert.equal(
+        await isolated.releaseFlexDailyNotificationClaim('salon-a', {
+          userId: 'u-daily',
+          jstDate: '2026-05-02',
+          dispatchId: winning.dispatchId,
+          retryKey: winning.retryKey,
+        }),
+        false,
+        'must not release already-sent daily claim',
+      );
+      assert.equal(
+        await isolated.claimFlexDailyNotification('salon-a', {
+          userId: 'u-release-me',
+          jstDate: '2026-05-02',
+          dispatchId: 'disp-rel',
+          slotId: 'slot-rel',
+          retryKey: retryKey1,
+        }),
+        'claimed',
+      );
+      assert.equal(
+        await isolated.releaseFlexDailyNotificationClaim('salon-a', {
+          userId: 'u-release-me',
+          jstDate: '2026-05-02',
+          dispatchId: 'disp-other',
+          retryKey: retryKey2,
+        }),
+        false,
+      );
+      assert.equal(
+        await isolated.releaseFlexDailyNotificationClaim('salon-a', {
+          userId: 'u-release-me',
+          jstDate: '2026-05-02',
+          dispatchId: 'disp-rel',
+          retryKey: retryKey1,
+        }),
+        true,
+      );
+      assert.equal(await isolated.hasFlexDailyNotification('salon-a', 'u-release-me', '2026-05-02'), false);
+
+      // hasAnyActiveFlexWaitlist detects active flex waitlists across any band and ignores expired/other tenants
+      assert.equal(await isolated.hasAnyActiveFlexWaitlist('salon-a', queryNow), true);
+      assert.equal(await isolated.hasAnyActiveFlexWaitlist('salon-empty-flex', queryNow), false);
 
       // Atomic flexWaitlists deletion inside approveApplication transaction (without calling deleteFlexWaitlist)
       await isolated.saveFlexWaitlist('salon-a', 'u-flex', ['holiday_morning'], queryNow);

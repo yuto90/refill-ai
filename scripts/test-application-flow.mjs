@@ -1366,3 +1366,121 @@ test('persists source="date" on queued applications so cancelling date waitlist 
   });
   assert.equal(JSON.stringify(f.staffPushes('salon-a').at(-1).messages[0]).includes('ゆる登録から'), true);
 });
+
+test('persists nextBatchPending on exhaustion enqueue failure, retries cleanly on timeout/reject redelivery, and rejects submitApplication on transient source lookup failure', async () => {
+  let failNextBatch = true;
+  const f = createFixture({
+    initialTime: '2026-12-19T00:00:00Z',
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1' },
+    reviewTimeoutMinutes: 15,
+    nextBatchImpl: async () => {
+      if (failNextBatch) throw new Error('cloud tasks unavailable');
+    },
+  });
+  const slotStart = new Date('2026-12-19T03:00:00Z');
+  await f.store.createSlot('salon-a', 'slot-to-retry', { startAt: slotStart, durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-rej-retry', { startAt: slotStart, durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-src-err', { startAt: slotStart, durationMinutes: 30 });
+
+  // 1. Timeout exhaustion with failing next-batch enqueue -> returns 'retry' (503) & persists nextBatchPendingTriggerId
+  const subTo = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-to-retry',
+    userId: 'U_TO_1',
+    profile: { customerName: '期限 太郎', visitType: 'new', freeTextMenu: 'カット' },
+  });
+  assert.equal(subTo.status, 'submitted');
+  f.advanceMinutes(15);
+
+  const toRes1 = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-to-retry',
+    applicationId: subTo.application.id,
+  });
+  assert.deepEqual(toRes1, { status: 'retry' });
+  assert.equal((await f.store.getSlot('salon-a', 'slot-to-retry')).nextBatchPendingTriggerId, subTo.application.id);
+
+  // Cloud Tasks redelivers timeout after recovery -> retries next-batch enqueue and clears nextBatchPendingTriggerId
+  failNextBatch = false;
+  const toRes2 = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-to-retry',
+    applicationId: subTo.application.id,
+  });
+  assert.deepEqual(toRes2, {
+    status: 'already_decided',
+    currentStatus: 'timed_out',
+    nextBatchRequested: true,
+  });
+  assert.equal((await f.store.getSlot('salon-a', 'slot-to-retry')).nextBatchPendingTriggerId, undefined);
+  assert.equal(f.nextBatchCalls.length, 1);
+
+  // Third delivery -> no duplicate next-batch enqueue
+  const toRes3 = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-to-retry',
+    applicationId: subTo.application.id,
+  });
+  assert.deepEqual(toRes3, { status: 'already_decided', currentStatus: 'timed_out' });
+  assert.equal(f.nextBatchCalls.length, 1);
+
+  // 2. Reject exhaustion with failing next-batch enqueue -> persists nextBatchPendingTriggerId and recovers on retry
+  failNextBatch = true;
+  const subRej = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-retry',
+    userId: 'U_REJ_1',
+    profile: { customerName: '見送り 花子', visitType: 'returning', freeTextMenu: 'カット' },
+  });
+  assert.equal(subRej.status, 'submitted');
+
+  const rejRes1 = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-retry',
+    applicationId: subRej.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(rejRes1.status, 'exhausted');
+  assert.equal(rejRes1.nextBatchRequested, false);
+  assert.equal(rejRes1.nextBatchPending, true);
+  assert.equal((await f.store.getSlot('salon-a', 'slot-rej-retry')).nextBatchPendingTriggerId, subRej.application.id);
+
+  failNextBatch = false;
+  const rejRes2 = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-retry',
+    applicationId: subRej.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.deepEqual(rejRes2, {
+    status: 'already_decided',
+    currentStatus: 'rejected',
+    nextBatchRequested: true,
+  });
+  assert.equal((await f.store.getSlot('salon-a', 'slot-rej-retry')).nextBatchPendingTriggerId, undefined);
+  assert.equal(f.nextBatchCalls.length, 2);
+
+  // 3. Transient source lookup failure during submitApplication throws (never creates sourceless application) & logs PII-free
+  const secretName = '経路秘匿 太郎';
+  const secretUserId = 'U_SRC_ERR_999';
+  const origListDispatches = f.store.listRefillDispatchesBySlot.bind(f.store);
+  f.store.listRefillDispatchesBySlot = async () => {
+    throw new Error(`firestore timeout ${secretUserId} ${secretName}`);
+  };
+  await assert.rejects(
+    f.flow.submitApplication({
+      tenantId: 'salon-a',
+      slotId: 'slot-src-err',
+      userId: secretUserId,
+      profile: { customerName: secretName, visitType: 'new', freeTextMenu: 'カット' },
+    }),
+    /firestore timeout/,
+  );
+  f.store.listRefillDispatchesBySlot = origListDispatches;
+  assert.deepEqual(await f.store.listApplicationsBySlot('salon-a', 'slot-src-err'), []);
+  assert.ok(f.errors.some((e) => e.includes('application_source_lookup_failed')));
+  for (const log of f.errors) {
+    assert.equal(log.includes(secretName), false);
+    assert.equal(log.includes(secretUserId), false);
+  }
+});

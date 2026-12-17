@@ -55,6 +55,8 @@ export interface Slot {
   durationMinutes?: number;
   applicationSequence?: number;
   refillBatchSequence?: number;
+  nextBatchPendingTriggerId?: string;
+  nextBatchLeaseUntil?: Date;
   reviewingApplicationId?: string;
   approvedApplicationId?: string;
   closedReason?: SlotCloseReason;
@@ -434,7 +436,7 @@ export type AdvanceApplicationResult =
       nextApplication?: StoredApplication;
       exhausted: boolean;
     }
-  | { status: 'already_decided'; currentStatus: ApplicationStatus }
+  | { status: 'already_decided'; currentStatus: ApplicationStatus; nextBatchPending?: boolean }
   | { status: 'not_due'; reviewDeadlineAt: Date }
   | { status: 'slot_closed' | 'not_found' };
 
