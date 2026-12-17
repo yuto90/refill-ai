@@ -23,7 +23,7 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/test-firestore-adapter.mjs scripts/test-store-admin.mjs scripts/test-line-messaging.mjs scripts/test-waitlist-refill.mjs scripts/test-application-flow.mjs scripts/test-staff-notifier.mjs scripts/test-richmenu.mjs scripts/test-liff-auth.mjs scripts/test-liff-customer-api.mjs scripts/test-liff-admin-api.mjs scripts/test-liff-pages.mjs scripts/test-lp-pages.mjs scripts/test-line-worker.mjs scripts/test-onboarding.mjs scripts/test-monthly-report.mjs scripts/test-import-menus.mjs
+      - run: node --test scripts/test-firestore-adapter.mjs scripts/test-flex-waitlist-band.mjs scripts/test-store-admin.mjs scripts/test-line-messaging.mjs scripts/test-waitlist-refill.mjs scripts/test-application-flow.mjs scripts/test-staff-notifier.mjs scripts/test-richmenu.mjs scripts/test-liff-auth.mjs scripts/test-liff-customer-api.mjs scripts/test-liff-admin-api.mjs scripts/test-liff-pages.mjs scripts/test-lp-pages.mjs scripts/test-line-worker.mjs scripts/test-onboarding.mjs scripts/test-monthly-report.mjs scripts/test-import-menus.mjs
 
       - name: Check health, LIFF endpoints, auth, and 404 routes over HTTP
         env:

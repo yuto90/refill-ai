@@ -15,3 +15,11 @@ resource "google_firestore_field" "applications_ttl" {
 
   ttl_config {}
 }
+
+resource "google_firestore_field" "flex_waitlists_ttl" {
+  database   = google_firestore_database.default.name
+  collection = "flexWaitlists"
+  field      = "expiresAt"
+
+  ttl_config {}
+}

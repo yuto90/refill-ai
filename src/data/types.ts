@@ -155,6 +155,13 @@ export function refillTargetDate(startAt: Date): string {
   return targetDateFormat.format(startAt);
 }
 
+export function jstDateString(date: Date): string {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) {
+    throw new TypeError('Invalid date');
+  }
+  return refillTargetDate(date);
+}
+
 export function isYearMonth(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}-(0[1-9]|1[0-2])(?![\s\S])/.test(value);
 }
@@ -273,6 +280,58 @@ export type WaitlistProfileInput = Omit<WaitlistProfile, 'updatedAt'>;
 
 export const DEFAULT_APPLICATION_TIMEOUT_MINUTES = 30;
 export const APPLICATION_TTL_DAYS = 30;
+export const FLEX_WAITLIST_TTL_DAYS = 60;
+
+export const FLEX_WAITLIST_BANDS = [
+  'weekday_morning',
+  'weekday_afternoon',
+  'weekday_evening',
+  'holiday_morning',
+  'holiday_afternoon',
+  'holiday_evening',
+] as const;
+
+export type FlexWaitlistBand = (typeof FLEX_WAITLIST_BANDS)[number];
+
+const FLEX_WAITLIST_BAND_SET: ReadonlySet<string> = new Set(FLEX_WAITLIST_BANDS);
+
+export function isFlexWaitlistBand(value: unknown): value is FlexWaitlistBand {
+  return typeof value === 'string' && FLEX_WAITLIST_BAND_SET.has(value);
+}
+
+export function normalizeFlexWaitlistBands(bands: unknown): FlexWaitlistBand[] {
+  if (!Array.isArray(bands) || bands.length === 0) {
+    throw new TypeError('bands must be a non-empty array of FlexWaitlistBand');
+  }
+  const unique = new Set<FlexWaitlistBand>();
+  for (const band of bands) {
+    if (!isFlexWaitlistBand(band)) {
+      throw new TypeError('Invalid flex waitlist band');
+    }
+    unique.add(band);
+  }
+  return FLEX_WAITLIST_BANDS.filter((band) => unique.has(band));
+}
+
+export function calculateFlexWaitlistExpiresAt(base: Date, ttlDays = FLEX_WAITLIST_TTL_DAYS): Date {
+  if (!(base instanceof Date) || !Number.isFinite(base.getTime())) {
+    throw new TypeError('Invalid date');
+  }
+  if (!isDuration(ttlDays)) {
+    throw new TypeError('ttlDays must be a positive integer');
+  }
+  return new Date(base.getTime() + ttlDays * 24 * 60 * 60 * 1000);
+}
+
+export interface FlexWaitlist {
+  userId: string;
+  tenantId: string;
+  bands: FlexWaitlistBand[];
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: Date;
+  lastNotifiedJstDate?: string;
+}
 
 export type ApplicationStatus =
   | 'reviewing'
