@@ -242,15 +242,21 @@ export interface ReportSettingsInput {
   monthlyPushEnabled: boolean;
 }
 
+export type RefillNotificationSource = 'date' | 'flex';
+
 export interface RefillRecipient {
   userId: string;
   menuId: string;
   menuName: string;
+  source?: RefillNotificationSource;
+  band?: FlexWaitlistBand;
 }
 
 export interface RefillDispatch {
   slotId: string;
   batchNumber?: number;
+  source?: RefillNotificationSource;
+  band?: FlexWaitlistBand;
   recipients: RefillRecipient[];
   notifiedUserIds: string[];
   failedUserIds: string[];
@@ -349,6 +355,7 @@ export interface Application {
   menuId?: string;
   menuName?: string;
   freeTextMenu?: string;
+  source?: RefillNotificationSource;
   status: ApplicationStatus;
   queueOrder: number;
   createdAt: Date;
@@ -371,6 +378,7 @@ export interface SubmitApplicationInput {
   menuId?: string;
   menuName?: string;
   freeTextMenu?: string;
+  source?: RefillNotificationSource;
   reviewTimeoutMinutes?: number;
   leadMinutes?: number;
 }

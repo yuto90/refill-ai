@@ -2,9 +2,11 @@ import { Hono } from 'hono';
 import { assertTenantId, isScheduleDocumentId } from '../data/types.js';
 import {
   applicationTimeoutTaskId,
+  refillEscalationTaskId,
   refillTaskId,
   slotAutoCloseTaskId,
   type ApplicationTimeoutTask,
+  type RefillEscalationTask,
   type RefillTask,
   type SlotAutoCloseTask,
 } from '../refill-task.js';
@@ -15,8 +17,8 @@ function readId(header: string | undefined) {
   return isScheduleDocumentId(id) ? id : undefined;
 }
 
-function readBatchNumber(header: string | undefined): number | undefined {
-  if (header === undefined) return 1;
+function readBatchNumber(header: string | undefined, required = false): number | undefined {
+  if (header === undefined) return required ? undefined : 1;
   if (!/^[1-9]\d*$/.test(header)) return undefined;
   const parsed = Number(header);
   return Number.isSafeInteger(parsed) ? parsed : undefined;
@@ -55,6 +57,37 @@ export function createRefillNotifyHandler(
       return c.body(null, shouldRetry(await notify(input)) ? 503 : 204);
     } catch {
       console.error('Refill notification task could not be processed');
+      return c.body(null, 503);
+    }
+  });
+  return app;
+}
+
+export function createRefillEscalationHandler(
+  queue: string | undefined,
+  handleEscalation: (task: RefillEscalationTask) => Promise<unknown>,
+) {
+  if (!queue) throw new Error('LINE_TASK_QUEUE is required on the refill worker');
+  const app = new Hono();
+  app.post('/internal/refill-escalate', async (c) => {
+    let input: RefillEscalationTask;
+    try {
+      const tenantId = c.req.header('X-Refill-Tenant');
+      assertTenantId(tenantId);
+      const slotId = readId(c.req.header('X-Refill-Slot-Id'));
+      if (!slotId) return c.body(null, 400);
+      const batchNumber = readBatchNumber(c.req.header('X-Refill-Batch'), true);
+      if (batchNumber === undefined) return c.body(null, 400);
+      input = { tenantId, slotId, batchNumber };
+    } catch {
+      return c.body(null, 400);
+    }
+    if (c.req.header('X-CloudTasks-QueueName') !== queue ||
+      c.req.header('X-CloudTasks-TaskName') !== refillEscalationTaskId(input)) return c.body(null, 400);
+    try {
+      return c.body(null, shouldRetry(await handleEscalation(input)) ? 503 : 204);
+    } catch {
+      console.error('Refill escalation task could not be processed');
       return c.body(null, 503);
     }
   });

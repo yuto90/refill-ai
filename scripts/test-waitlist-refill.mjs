@@ -6,15 +6,19 @@ import { DEFAULT_APPLICATION_TIMEOUT_MINUTES, REFILL_LEAD_MINUTES } from '../dis
 import {
   applicationTimeoutTaskId,
   enqueueApplicationTimeout,
+  enqueueRefillEscalation,
   enqueueRefillNotify,
   enqueueSlotAutoClose,
+  refillEscalationTaskId,
   refillTaskId,
   resolveApplicationTimeoutMinutes,
+  resolveRefillEscalationDelayMinutes,
   slotAutoCloseAt,
   slotAutoCloseTaskId,
 } from '../dist/refill-task.js';
 import {
   createApplicationTimeoutHandler,
+  createRefillEscalationHandler,
   createRefillNotifyHandler,
   createSlotAutoCloseHandler,
 } from '../dist/routes/refill-notify.js';
@@ -23,8 +27,10 @@ import { createLineMessagingClient } from '../dist/services/line-messaging.js';
 import * as waitlistRefillModule from '../dist/services/waitlist-refill.js';
 import {
   buildRefillApplyUri,
+  buildRefillFlexStopUri,
   createApplicationTimeoutProcessor,
   createNextRefillBatchTrigger,
+  createRefillEscalationProcessor,
   createSlotAutoCloseProcessor,
   createWaitlistRefill,
 } from '../dist/services/waitlist-refill.js';
@@ -69,6 +75,16 @@ function autoCloseHeaders(task) {
     'X-CloudTasks-TaskName': slotAutoCloseTaskId(task),
     'X-Refill-Tenant': task.tenantId,
     'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
+  };
+}
+
+function escalateHeaders(task) {
+  return {
+    'X-CloudTasks-QueueName': queue,
+    'X-CloudTasks-TaskName': refillEscalationTaskId(task),
+    'X-Refill-Tenant': task.tenantId,
+    'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
+    'X-Refill-Batch': String(task.batchNumber),
   };
 }
 
@@ -750,4 +766,358 @@ test('recognizes prior acceptance of a LINE retry key via the Messaging API', as
     },
   });
   await client.pushMessage(tenantId, 'user', [{ type: 'text', text: 'fixture' }], key);
+});
+
+test('prioritizes date-specified waitlists over flex waitlists, immediately notifies flex when date has 0 candidates, and enforces all flex exclusions and 1/day JST limit', async () => {
+  // 2026-03-07 is Saturday (holiday). 10:00 JST = 01:00Z -> holiday_morning
+  let clock = new Date('2026-03-06T23:00:00Z'); // 2026-03-07 08:00 JST
+  const now = () => clock;
+  const setNow = (d) => { clock = d instanceof Date ? d : new Date(d); };
+  const store = createInMemoryFirestoreAdapter(now);
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createMenu(tenantId, 'perm', { name: 'パーマ', durationMinutes: 90 });
+
+  const sat10 = new Date('2026-03-07T01:00:00Z'); // 2026-03-07 10:00 JST (holiday_morning)
+  const sat11 = new Date('2026-03-07T02:00:00Z'); // 2026-03-07 11:00 JST (holiday_morning)
+  const sun10 = new Date('2026-03-08T01:00:00Z'); // 2026-03-08 10:00 JST (holiday_morning)
+  await store.createSlot(tenantId, 'slot-date-first', { startAt: sat10, durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-flex-only', { startAt: sat11, durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-next-day', { startAt: sun10, durationMinutes: 45 });
+
+  // Date-specified user on 2026-03-07 (also has a flex waitlist! Date notification must NOT count against flex 1/day limit)
+  await store.upsertWaitlistProfile(tenantId, 'u-date-1', { customerName: '日付1', visitType: 'new', menuId: 'cut' });
+  await store.createWaitlist(tenantId, 'w-date-1', { targetDate: '2026-03-07', userId: 'u-date-1', menuId: 'cut', createdAt: new Date(+clock + 1) });
+  await store.saveFlexWaitlist(tenantId, 'u-date-1', ['holiday_morning'], new Date(+clock + 1));
+
+  // User with waiting date waitlist for 2026-03-07 with too-long menu (90m > 45m) + flex waitlist -> MUST be excluded from flex on 2026-03-07
+  await store.upsertWaitlistProfile(tenantId, 'u-date-long', { customerName: '長メニュー日付', visitType: 'returning', menuId: 'cut' });
+  await store.createWaitlist(tenantId, 'w-date-long', { targetDate: '2026-03-07', userId: 'u-date-long', menuId: 'perm', createdAt: new Date(+clock + 2) });
+  await store.saveFlexWaitlist(tenantId, 'u-date-long', ['holiday_morning'], new Date(+clock + 2));
+
+  // Excluded flex candidates:
+  // 1) Wrong band (weekday_morning)
+  await store.upsertWaitlistProfile(tenantId, 'u-wrong-band', { customerName: 'マス違い', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-wrong-band', ['weekday_morning'], new Date(+clock + 3));
+  // 2) Menu duration > slot duration (perm 90m > 45m)
+  await store.upsertWaitlistProfile(tenantId, 'u-too-long', { customerName: '所要時間超過', visitType: 'new', menuId: 'perm' });
+  await store.saveFlexWaitlist(tenantId, 'u-too-long', ['holiday_morning'], new Date(+clock + 4));
+  // 3) No profile in menu store
+  await store.saveFlexWaitlist(tenantId, 'u-no-profile', ['holiday_morning'], new Date(+clock + 5));
+  // 4) Expired flex waitlist (saved 61 days earlier)
+  await store.upsertWaitlistProfile(tenantId, 'u-expired', { customerName: '期限切れ', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-expired', ['holiday_morning'], new Date(+clock - 61 * 24 * 60 * 60 * 1000));
+  // 5) Already notified today via flex (2026-03-07 JST)
+  await store.upsertWaitlistProfile(tenantId, 'u-already-today', { customerName: '本日案内済', visitType: 'returning', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-already-today', ['holiday_morning'], new Date(+clock + 6));
+  await store.markFlexWaitlistNotified(tenantId, 'u-already-today', '2026-03-07', clock);
+
+  // Eligible flex candidates in FIFO order
+  await store.upsertWaitlistProfile(tenantId, 'u-flex-1', { customerName: 'ゆる1', visitType: 'returning', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-flex-1', ['holiday_morning'], new Date(+clock + 10));
+  await store.upsertWaitlistProfile(tenantId, 'u-flex-2', { customerName: 'ゆる2', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-flex-2', ['holiday_morning'], new Date(+clock + 20));
+  await store.upsertWaitlistProfile(tenantId, 'u-flex-3', { customerName: 'ゆる3', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-flex-3', ['holiday_morning'], new Date(+clock + 30));
+
+  const pushed = [];
+  const scheduledEscalations = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 2,
+    enqueueEscalation: async (task) => { scheduledEscalations.push(task); },
+    push: async (tenant, user, messages, key) => { pushed.push({ tenant, user, messages, key }); },
+  });
+
+  // Case 1: slot-date-first has 1 date candidate (even though limit=2) -> ONLY u-date-1 gets notified (date card, no flex)
+  await notify({ tenantId, slotId: 'slot-date-first', batchNumber: 1 });
+  assert.deepEqual(pushed.map((p) => p.user), ['u-date-1']);
+  const dateCard = pushed[0].messages[0];
+  assert.equal(JSON.stringify(dateCard).includes('ゆる登録'), false);
+  assert.equal(JSON.stringify(dateCard).includes('この案内を止める'), false);
+  // Date-specified notification must NOT update lastNotifiedJstDate
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-date-1', now())).lastNotifiedJstDate, undefined);
+  assert.equal(scheduledEscalations.length, 1);
+  assert.equal(scheduledEscalations[0].batchNumber, 1);
+
+  // Case 2: slot-flex-only on 2026-03-07 has 0 date candidates for u-flex-1/2/3 — cancel u-date-1's date waitlist first
+  // so 2026-03-07 has 0 eligible date candidates (u-date-long still has a waiting 90m date waitlist so it's excluded from flex!)
+  await store.cancelWaitlist(tenantId, { waitlistId: 'w-date-1', userId: 'u-date-1' });
+  await notify({ tenantId, slotId: 'slot-flex-only', batchNumber: 1 });
+  // u-date-1 was notified via DATE earlier today (NOT flex!), and cancelled date waitlist -> eligible for flex today!
+  // Plus u-flex-1 (limit=2). u-date-long, u-wrong-band, u-too-long, u-no-profile, u-expired, u-already-today all excluded!
+  assert.deepEqual(pushed.slice(1).map((p) => p.user), ['u-date-1', 'u-flex-1']);
+
+  const flexCard = pushed[2].messages[0];
+  assert.equal(flexCard.type, 'flex');
+  assert.match(JSON.stringify(flexCard), /ゆる登録（土日祝 午前）からのご案内です/);
+  const buttons = flexCard.contents.body.contents.filter((item) => item.type === 'button').map((item) => item.action);
+  assert.deepEqual(buttons, [
+    {
+      type: 'uri',
+      label: 'この枠に応募する',
+      uri: `https://liff.line.me/${salonALiffId}?view=apply&slotId=slot-flex-only`,
+    },
+    {
+      type: 'uri',
+      label: 'この案内を止める',
+      uri: buildRefillFlexStopUri(tenantId, defaultLiffEnv),
+    },
+  ]);
+  assert.equal(buttons[1].uri, `https://liff.line.me/${salonALiffId}?flex=stop`);
+
+  // Dispatch metadata and 1/day JST lastNotifiedJstDate recorded
+  const flexDispatch = await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-flex-only', batchNumber: 1 }));
+  assert.equal(flexDispatch.source, 'flex');
+  assert.equal(flexDispatch.band, 'holiday_morning');
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-flex-1', now())).lastNotifiedJstDate, '2026-03-07');
+
+  // Case 3: Another slot opens on the SAME JST day (2026-03-07) -> u-date-1 and u-flex-1 skipped (1/day limit), u-flex-2 and u-flex-3 get notified!
+  await store.createSlot(tenantId, 'slot-same-day-2', { startAt: new Date('2026-03-07T02:30:00Z'), durationMinutes: 45 });
+  await notify({ tenantId, slotId: 'slot-same-day-2', batchNumber: 1 });
+  assert.deepEqual(pushed.slice(3).map((p) => p.user), ['u-flex-2', 'u-flex-3']);
+
+  // Case 4: Next JST day (2026-03-08 08:00 JST = 2026-03-07T23:00:00Z) -> u-already-today & u-date-1 can be notified again!
+  setNow('2026-03-07T23:00:00Z');
+  await notify({ tenantId, slotId: 'slot-next-day', batchNumber: 1 });
+  assert.deepEqual(pushed.slice(5).map((p) => p.user), ['u-date-1', 'u-date-long']);
+
+  // Case 5: Free-text store (0 menus) sends flex waitlist without menu duration filter
+  const freeTenant = 'salon-free';
+  const freeStore = createInMemoryFirestoreAdapter(now);
+  await freeStore.createSlot(freeTenant, 'slot-free-1', { startAt: sun10, durationMinutes: 15 });
+  await freeStore.upsertWaitlistProfile(freeTenant, 'u-free-flex', {
+    customerName: '自由ゆる',
+    visitType: 'new',
+    freeTextMenu: '前髪カット相談',
+  });
+  await freeStore.saveFlexWaitlist(freeTenant, 'u-free-flex', ['holiday_morning'], now());
+  const freePushed = [];
+  const freeNotify = createWaitlistRefill({
+    getStore: () => freeStore,
+    now,
+    env: { LINE_TENANT_LIFF_ID_SALON_FREE: '2000000009-FreeLiff' },
+    push: async (_t, user, messages) => { freePushed.push({ user, messages }); },
+  });
+  await freeNotify({ tenantId: freeTenant, slotId: 'slot-free-1', batchNumber: 1 });
+  assert.deepEqual(freePushed.map((p) => p.user), ['u-free-flex']);
+  assert.match(JSON.stringify(freePushed[0].messages[0]), /前髪カット相談/);
+  assert.match(JSON.stringify(freePushed[0].messages[0]), /ゆる登録（土日祝 午前）からのご案内です/);
+});
+
+test('30-minute no-response escalation advances date batches then flex batches idempotently and skips on active app, fill, cancel, or deadline', async (t) => {
+  withTaskEnv(t, { APPLICATION_REVIEW_TIMEOUT_MINUTES: undefined, APPLICATION_TIMEOUT_MINUTES: undefined });
+  const send = t.mock.method(CloudTasksClient.prototype, 'createTask', async () => [{}]);
+
+  // Enqueue escalation task checks env precedence (APPLICATION_REVIEW_TIMEOUT_MINUTES > APPLICATION_TIMEOUT_MINUTES > default 30)
+  assert.equal(resolveRefillEscalationDelayMinutes(undefined, {}), 30);
+  assert.equal(resolveRefillEscalationDelayMinutes(undefined, { APPLICATION_TIMEOUT_MINUTES: '20' }), 20);
+  assert.equal(
+    resolveRefillEscalationDelayMinutes(undefined, {
+      APPLICATION_REVIEW_TIMEOUT_MINUTES: '10',
+      APPLICATION_TIMEOUT_MINUTES: '20',
+    }),
+    10,
+  );
+  assert.throws(() => resolveRefillEscalationDelayMinutes(0));
+  assert.throws(() => resolveRefillEscalationDelayMinutes(undefined, { APPLICATION_REVIEW_TIMEOUT_MINUTES: 'abc' }));
+
+  const escTask = { tenantId, slotId: 'slot-esc', batchNumber: 1 };
+  await enqueueRefillEscalation({ ...escTask, now: baseNow });
+  {
+    const { parent, task } = send.mock.calls[0].arguments[0];
+    const expectedMs = baseNow.getTime() + 30 * 60_000;
+    assert.equal(task.name, `${parent}/tasks/${refillEscalationTaskId(escTask)}`);
+    assert.deepEqual(task.scheduleTime, { seconds: Math.floor(expectedMs / 1000), nanos: 0 });
+    assert.deepEqual(task.httpRequest, {
+      httpMethod: 'POST',
+      url: 'https://fixture.run.app/internal/refill-escalate',
+      headers: {
+        'X-Refill-Tenant': tenantId,
+        'X-Refill-Slot-Id': 'slot-esc',
+        'X-Refill-Batch': '1',
+      },
+      oidcToken: { audience: 'https://fixture.run.app', serviceAccountEmail: 'dispatch@fixture.invalid' },
+    });
+  }
+  send.mock.mockImplementation(async () => { throw Object.assign(new Error(), { code: 6 }); });
+  await enqueueRefillEscalation({ ...escTask, now: baseNow });
+
+  // /internal/refill-escalate header verification
+  const escCalls = [];
+  const escVerifyApp = createRefillEscalationHandler(queue, async (input) => { escCalls.push(input); });
+  const validEscHeaders = escalateHeaders(escTask);
+  for (const key of Object.keys(validEscHeaders)) {
+    const missing = { ...validEscHeaders };
+    delete missing[key];
+    assert.equal((await escVerifyApp.request('/internal/refill-escalate', { method: 'POST', headers: missing })).status, 400);
+    assert.equal((await escVerifyApp.request('/internal/refill-escalate', { method: 'POST', headers: { ...validEscHeaders, [key]: '%' } })).status, 400);
+  }
+  assert.equal((await escVerifyApp.request('/internal/refill-escalate', { method: 'POST', headers: validEscHeaders })).status, 204);
+  assert.deepEqual(escCalls, [escTask]);
+
+  // Full phased escalation flow: 2 date candidates (limit=1) -> 2 flex candidates (limit=1)
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const setNow = (d) => { clock = d instanceof Date ? d : new Date(d); };
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  const startAt = new Date('2026-03-07T02:50:00Z'); // Sat 11:50 JST (holiday_morning, 2h50m ahead)
+  await store.createSlot(tenantId, 'slot-esc', { startAt, durationMinutes: 45 });
+
+  await store.createWaitlist(tenantId, 'w-d1', { targetDate: '2026-03-07', userId: 'u-d1', menuId: 'cut', createdAt: new Date(+clock + 1) });
+  await store.createWaitlist(tenantId, 'w-d2', { targetDate: '2026-03-07', userId: 'u-d2', menuId: 'cut', createdAt: new Date(+clock + 2) });
+  await store.upsertWaitlistProfile(tenantId, 'u-f1', { customerName: 'ゆる1', visitType: 'new', menuId: 'cut' });
+  await store.upsertWaitlistProfile(tenantId, 'u-f2', { customerName: 'ゆる2', visitType: 'returning', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-f1', ['holiday_morning'], new Date(+clock + 3));
+  await store.saveFlexWaitlist(tenantId, 'u-f2', ['holiday_morning'], new Date(+clock + 4));
+
+  const pushed = [];
+  const enqueuedRefills = [];
+  const enqueuedEscalations = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    escalationDelayMinutes: 30,
+    enqueueEscalation: async (task) => { enqueuedEscalations.push(task); },
+    push: async (_t, user, messages) => { pushed.push({ user, messages }); },
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore: () => store,
+    now,
+    escalationDelayMinutes: 30,
+    enqueue: async (task) => { enqueuedRefills.push(task); },
+  });
+  const escApp = createRefillEscalationHandler(queue, escalate);
+
+  // Batch 1 -> u-d1 (date), schedules escalation 1 for +30m
+  await notify({ tenantId, slotId: 'slot-esc', batchNumber: 1 });
+  assert.deepEqual(pushed.map((p) => p.user), ['u-d1']);
+  assert.equal(enqueuedEscalations.length, 1);
+
+  // 1 ms before 30m -> 503 not_due
+  setNow(new Date(enqueuedEscalations[0].scheduleTime.getTime() - 1));
+  assert.equal((await escApp.request('/internal/refill-escalate', { method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-esc', batchNumber: 1 }) })).status, 503);
+  assert.equal(enqueuedRefills.length, 0);
+
+  // At +30m -> escalates batch 1 -> enqueues batch 2 (still date-specified priority!)
+  setNow(enqueuedEscalations[0].scheduleTime);
+  assert.equal((await escApp.request('/internal/refill-escalate', { method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-esc', batchNumber: 1 }) })).status, 204);
+  assert.deepEqual(enqueuedRefills, [{ tenantId, slotId: 'slot-esc', batchNumber: 2 }]);
+
+  // Execute batch 2 -> u-d2 (date), schedules escalation 2
+  await notify(enqueuedRefills[0]);
+  assert.deepEqual(pushed.map((p) => p.user), ['u-d1', 'u-d2']);
+  assert.equal(enqueuedEscalations.length, 2);
+
+  // Duplicate retry of batch 1 escalation after batch 2 exists -> idempotent 204, does NOT enqueue batch 3!
+  assert.equal((await escApp.request('/internal/refill-escalate', { method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-esc', batchNumber: 1 }) })).status, 204);
+  assert.equal(enqueuedRefills.length, 1);
+
+  // At +60m -> escalates batch 2 -> date exhausted, transitions to batch 3 (flex u-f1!)
+  setNow(enqueuedEscalations[1].scheduleTime);
+  assert.equal((await escApp.request('/internal/refill-escalate', { method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-esc', batchNumber: 2 }) })).status, 204);
+  assert.deepEqual(enqueuedRefills[1], { tenantId, slotId: 'slot-esc', batchNumber: 3 });
+  await notify(enqueuedRefills[1]);
+  assert.deepEqual(pushed.map((p) => p.user), ['u-d1', 'u-d2', 'u-f1']);
+  assert.match(JSON.stringify(pushed[2].messages[0]), /ゆる登録（土日祝 午前）からのご案内です/);
+  assert.equal(enqueuedEscalations.length, 3);
+
+  // At +90m -> escalates batch 3 -> next flex batch 4 (u-f2)
+  setNow(enqueuedEscalations[2].scheduleTime);
+  assert.equal((await escApp.request('/internal/refill-escalate', { method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-esc', batchNumber: 3 }) })).status, 204);
+  await notify(enqueuedRefills[2]);
+  assert.deepEqual(pushed.map((p) => p.user), ['u-d1', 'u-d2', 'u-f1', 'u-f2']);
+
+  // Guard checks: active application, closed/reserved slot, and past 1h deadline all skip escalation
+  // Use Sunday 2026-03-08 14:00 JST (holiday_afternoon, no date waitlists on 2026-03-08) so batch 1 goes directly to u-f3
+  await store.createSlot(tenantId, 'slot-guard', { startAt: new Date('2026-03-08T05:00:00Z'), durationMinutes: 45 });
+  await store.upsertWaitlistProfile(tenantId, 'u-f3', { customerName: 'ゆる3', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-f3', ['holiday_afternoon'], clock);
+  await store.upsertWaitlistProfile(tenantId, 'u-f4', { customerName: 'ゆる4', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-f4', ['holiday_afternoon'], new Date(+clock + 10));
+  await notify({ tenantId, slotId: 'slot-guard', batchNumber: 1 });
+  // u-f3 applies -> reviewing
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-guard',
+    slotId: 'slot-guard',
+    userId: 'u-f3',
+    customerName: 'ゆる3',
+    visitType: 'new',
+    menuId: 'cut',
+  });
+  setNow(new Date(+clock + 31 * 60_000));
+  assert.deepEqual(
+    await escalate({ tenantId, slotId: 'slot-guard', batchNumber: 1 }),
+    { status: 'skipped', reason: 'has_active_application' },
+  );
+
+  // Even after u-f3 is rejected, batch 1 had an application -> batch_has_application (reject itself uses triggerNextBatch!)
+  await store.rejectApplication(tenantId, { slotId: 'slot-guard', applicationId: 'app-guard' });
+  assert.deepEqual(
+    await escalate({ tenantId, slotId: 'slot-guard', batchNumber: 1 }),
+    { status: 'skipped', reason: 'batch_has_application' },
+  );
+  // Meanwhile triggerNextBatch transitions naturally from exhausted applicants to u-f4!
+  const triggerNext = createNextRefillBatchTrigger({
+    getStore: () => store,
+    now,
+    enqueue: async (task) => { enqueuedRefills.push(task); },
+  });
+  assert.deepEqual(await triggerNext({ tenantId, slotId: 'slot-guard' }), { status: 'enqueued', batchNumber: 2 });
+
+  // Closed slot skips
+  await store.closeSlot(tenantId, { slotId: 'slot-guard', reason: 'staff_cancelled' });
+  assert.deepEqual(
+    await escalate({ tenantId, slotId: 'slot-guard', batchNumber: 2 }),
+    { status: 'skipped', reason: 'slot_not_open' },
+  );
+
+  // Past 1h lead time skips
+  await store.createSlot(tenantId, 'slot-deadline', { startAt: new Date('2026-03-07T06:00:00Z'), durationMinutes: 45 });
+  await store.acquireRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-deadline', batchNumber: 1 }), {
+    slotId: 'slot-deadline',
+    batchNumber: 1,
+    recipients: [{ userId: 'u-d1', menuId: 'cut', menuName: 'カット', source: 'date' }],
+  });
+  setNow(new Date('2026-03-07T05:00:01Z')); // 59m59s before start -> too_close
+  assert.deepEqual(
+    await escalate({ tenantId, slotId: 'slot-deadline', batchNumber: 1 }),
+    { status: 'skipped', reason: 'too_close' },
+  );
+});
+
+test('logs PII-free errors when escalation scheduling or flex stop URI resolution fails', async () => {
+  const clock = new Date('2026-03-07T00:00:00Z');
+  const store = createInMemoryFirestoreAdapter(() => clock);
+  await store.createSlot(tenantId, 'slot-err', { startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 30 });
+  await store.upsertWaitlistProfile(tenantId, 'U_SECRET_999', {
+    customerName: '秘匿 太郎',
+    visitType: 'new',
+    freeTextMenu: '秘匿メニュー',
+  });
+  await store.saveFlexWaitlist(tenantId, 'U_SECRET_999', ['holiday_morning'], clock);
+
+  const logs = [];
+  const pushed = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now: () => clock,
+    env: defaultLiffEnv,
+    resolveFlexStopUri: () => { throw new Error('U_SECRET_999 秘匿 太郎'); },
+    enqueueEscalation: async () => { throw new Error('U_SECRET_999 秘匿 太郎'); },
+    logError: (msg) => { logs.push(msg); },
+    push: async (_t, user, messages) => { pushed.push({ user, messages }); },
+  });
+  await notify({ tenantId, slotId: 'slot-err', batchNumber: 1 });
+  assert.equal(pushed.length, 1);
+  assert.equal(logs.length, 2);
+  for (const log of logs) {
+    assert.equal(log.includes('U_SECRET_999'), false);
+    assert.equal(log.includes('秘匿'), false);
+  }
 });

@@ -697,7 +697,14 @@ test('GET application detail and POST approve confirm winner and notify winner +
   const otherPush = pushes.find((p) => p.to === CUSTOMER_2);
   assert.ok(winnerPush);
   assert.ok(otherPush);
-  assert.match(winnerPush.messages[0].text, /確定しました/);
+  assert.equal(winnerPush.messages[0].type, 'flex');
+  assert.match(winnerPush.messages[0].altText, /確定しました/);
+  assert.match(JSON.stringify(winnerPush.messages[0].contents), /確定しました/);
+  assert.deepEqual(winnerPush.messages[0].contents.footer.contents[0].action, {
+    type: 'uri',
+    label: 'またゆるく待つ',
+    uri: `https://liff.line.me/${SHOP_A_LIFF_ID}?tab=register&mode=flex`,
+  });
   assert.match(otherPush.messages[0].text, /埋まりました/);
 
   // Winner's waitlist converted

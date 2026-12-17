@@ -8,6 +8,18 @@ export interface RefillTask {
   batchNumber?: number;
 }
 
+export interface RefillEscalationTask {
+  tenantId: string;
+  slotId: string;
+  batchNumber: number;
+}
+
+export interface EnqueueRefillEscalationInput extends RefillEscalationTask {
+  scheduleTime?: Date;
+  delayMinutes?: number;
+  now?: Date;
+}
+
 export interface ApplicationTimeoutTask {
   tenantId: string;
   slotId: string;
@@ -60,6 +72,30 @@ export function resolveApplicationTimeoutMinutes(
   return parsed;
 }
 
+export function resolveRefillEscalationDelayMinutes(
+  override?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (override !== undefined) {
+    if (!Number.isSafeInteger(override) || override < 1) {
+      throw new Error('REFILL_ESCALATION_DELAY_MINUTES must be a positive integer');
+    }
+    return override;
+  }
+  const reviewRaw = env.APPLICATION_REVIEW_TIMEOUT_MINUTES?.trim();
+  if (reviewRaw !== undefined && reviewRaw !== '') {
+    if (!/^[1-9]\d*$/.test(reviewRaw)) {
+      throw new Error('APPLICATION_REVIEW_TIMEOUT_MINUTES must be a positive integer');
+    }
+    const parsed = Number(reviewRaw);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw new Error('APPLICATION_REVIEW_TIMEOUT_MINUTES must be a positive integer');
+    }
+    return parsed;
+  }
+  return resolveApplicationTimeoutMinutes(undefined, env);
+}
+
 export function slotAutoCloseAt(startAt: Date, leadMinutes = REFILL_LEAD_MINUTES): Date {
   if (!(startAt instanceof Date) || !Number.isFinite(startAt.getTime())) {
     throw new TypeError('startAt must be a valid Date');
@@ -83,6 +119,11 @@ function toProtoTimestamp(date: Date): { seconds: number; nanos: number } {
 export function refillTaskId({ tenantId, slotId, batchNumber }: RefillTask): string {
   const batch = normalizeBatchNumber(batchNumber);
   return 'refill-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
+}
+
+export function refillEscalationTaskId({ tenantId, slotId, batchNumber }: RefillEscalationTask): string {
+  const batch = normalizeBatchNumber(batchNumber);
+  return 'refill-escalate-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
 }
 
 export function applicationTimeoutTaskId({ tenantId, slotId, applicationId }: ApplicationTimeoutTask): string {
@@ -148,6 +189,34 @@ export async function enqueueRefillNotify(input: RefillTask): Promise<void> {
     taskId: refillTaskId(input),
     path: '/internal/refill-notify',
     headers,
+  });
+}
+
+export async function enqueueRefillEscalation(input: EnqueueRefillEscalationInput): Promise<void> {
+  const batchNumber = normalizeBatchNumber(input.batchNumber);
+  let scheduleAt: Date;
+  if (input.scheduleTime !== undefined) {
+    if (!(input.scheduleTime instanceof Date) || !Number.isFinite(input.scheduleTime.getTime())) {
+      throw new TypeError('scheduleTime must be a valid Date');
+    }
+    scheduleAt = input.scheduleTime;
+  } else {
+    const minutes = resolveRefillEscalationDelayMinutes(input.delayMinutes);
+    const base = input.now ?? new Date();
+    if (!(base instanceof Date) || !Number.isFinite(base.getTime())) {
+      throw new TypeError('now must be a valid Date');
+    }
+    scheduleAt = new Date(base.getTime() + minutes * 60_000);
+  }
+  await enqueueWorkerTask({
+    taskId: refillEscalationTaskId({ tenantId: input.tenantId, slotId: input.slotId, batchNumber }),
+    path: '/internal/refill-escalate',
+    headers: {
+      'X-Refill-Tenant': input.tenantId,
+      'X-Refill-Slot-Id': encodeURIComponent(input.slotId),
+      'X-Refill-Batch': String(batchNumber),
+    },
+    scheduleTime: scheduleAt,
   });
 }
 

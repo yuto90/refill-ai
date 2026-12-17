@@ -3,6 +3,7 @@ import {
   DEFAULT_SLOT_DURATION_MINUTES,
   isDuration,
   type CustomerVisitType,
+  type RefillNotificationSource,
 } from '../data/types.js';
 import {
   buildLiffAdminReviewUrl,
@@ -29,6 +30,7 @@ export type StaffNotificationEvent =
       menuName?: string;
       freeTextMenu?: string;
       reviewTimeoutMinutes?: number;
+      source?: RefillNotificationSource;
     }
   | {
       type: 'slot_auto_closed';
@@ -188,6 +190,9 @@ export function buildApplicationReviewCard(
 
   const bodyContents: Record<string, unknown>[] = [
     { type: 'text', text: 'キャンセル枠への応募が届きました', weight: 'bold', size: 'md', wrap: true },
+    ...(event.source === 'flex'
+      ? [{ type: 'text', text: 'ゆる登録から', size: 'xs', weight: 'bold', color: '#0F766E', wrap: true }]
+      : []),
     { type: 'separator' },
     { type: 'text', text: `日時：${timeRange}`, size: 'sm', wrap: true },
     { type: 'text', text: `枠長：${effectiveMinutes}分`, size: 'sm', wrap: true },
@@ -246,6 +251,7 @@ export function formatStaffNotification(event: StaffNotificationEvent): string {
         : DEFAULT_SLOT_DURATION_MINUTES;
       return [
         '【キャンセル枠への応募が届きました】',
+        ...(event.source === 'flex' ? ['経路：ゆる登録から'] : []),
         `日時：${formatStaffTimeRange(event.startAt, effectiveMinutes)}（${effectiveMinutes}分）`,
         `お名前：${sanitizeInlineText(event.customerName, 'お名前未設定')}`,
         resolveRequestedServiceLine(event),

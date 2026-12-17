@@ -218,6 +218,7 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
         listMenus: [],
         registerWaitlist: [{ waitlistId: 'wait', targetDate: '2026-01-02', userId: 'user', freeTextMenu: 'Cut' }],
         listMatchingWaitlists: [{ slotId: 'slot', targetDate: '2026-01-02', slotDurationMinutes: 30 }],
+        listWaitingUserIdsByDate: [{ targetDate: '2026-01-02' }],
         listWaitlistsByUser: ['user'],
         cancelWaitlist: [{ waitlistId: 'wait', userId: 'user' }],
         listRefillDispatchesBySlot: ['slot'],
@@ -1233,6 +1234,64 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       await assert.rejects(isolated.listActiveFlexWaitlistsByBand('salon-a', 'invalid_band'), TypeError);
       await assert.rejects(isolated.markFlexWaitlistNotified('salon-a', 'u-late', '2026-02-30', queryNow), TypeError);
       await assert.rejects(isolated.getFlexWaitlist('salon-a', 'u-late', new Date('invalid')), TypeError);
+
+      // listWaitingUserIdsByDate returns only waiting date/slot waitlist users regardless of menu duration
+      await isolated.createMenu('salon-a', 'long-menu', { name: 'カラー', durationMinutes: 90 });
+      await isolated.createSlot('salon-a', 'slot-flex-1', { startAt: new Date('2026-05-02T01:00:00Z'), durationMinutes: 30 });
+      await isolated.createWaitlist('salon-a', 'wl-wait-1', { targetDate: '2026-05-02', userId: 'u-b', menuId: 'long-menu' });
+      await isolated.createWaitlist('salon-a', 'wl-wait-2', { targetDate: '2026-05-02', userId: 'u-a', freeTextMenu: '相談' });
+      await isolated.createWaitlist('salon-a', 'wl-wait-dup', { targetDate: '2026-05-02', userId: 'u-a', menuId: 'long-menu' });
+      await isolated.createWaitlist('salon-a', 'wl-slot-only', { slotId: 'slot-flex-1', userId: 'u-slot', freeTextMenu: '相談' });
+      await isolated.createWaitlist('salon-a', 'wl-cancelled', { targetDate: '2026-05-02', userId: 'u-cancel', freeTextMenu: '相談', status: 'cancelled' });
+      await isolated.createWaitlist('salon-a', 'wl-other-day', { targetDate: '2026-05-03', userId: 'u-other', freeTextMenu: '相談' });
+      await isolated.createWaitlist('salon-b', 'wl-other-tenant', { targetDate: '2026-05-02', userId: 'u-b-tenant', freeTextMenu: '相談' });
+      assert.deepEqual(
+        await isolated.listWaitingUserIdsByDate('salon-a', { targetDate: '2026-05-02', slotId: 'slot-flex-1' }),
+        ['u-a', 'u-b', 'u-slot'],
+      );
+      assert.deepEqual(
+        await isolated.listWaitingUserIdsByDate('salon-a', { targetDate: '2026-05-02' }),
+        ['u-a', 'u-b'],
+      );
+
+      // RefillDispatch persists optional source/band and Application persists optional source
+      const flexDispatch = await isolated.acquireRefillDispatch('salon-a', 'disp-flex-1', {
+        slotId: 'slot-flex-1',
+        batchNumber: 2,
+        source: 'flex',
+        band: 'holiday_morning',
+        recipients: [{ userId: 'u-flex', menuId: '', menuName: 'カット', source: 'flex', band: 'holiday_morning' }],
+      });
+      assert.equal(typeof flexDispatch, 'object');
+      assert.equal(flexDispatch.source, 'flex');
+      assert.equal(flexDispatch.band, 'holiday_morning');
+      assert.equal(flexDispatch.recipients[0].source, 'flex');
+      assert.equal(flexDispatch.recipients[0].band, 'holiday_morning');
+
+      const flexApp = await isolated.submitApplication('salon-a', {
+        applicationId: 'app-flex-1',
+        slotId: 'slot-flex-1',
+        userId: 'u-flex',
+        customerName: 'ゆる太郎',
+        visitType: 'returning',
+        freeTextMenu: 'カット',
+        source: 'flex',
+      });
+      assert.equal(flexApp.status, 'submitted');
+      assert.equal(flexApp.application.source, 'flex');
+      assert.equal((await isolated.getApplication('salon-a', 'app-flex-1'))?.source, 'flex');
+      await assert.rejects(
+        isolated.submitApplication('salon-a', {
+          applicationId: 'app-bad-src',
+          slotId: 'slot-flex-1',
+          userId: 'u-bad-src',
+          customerName: '不正経路',
+          visitType: 'new',
+          freeTextMenu: 'カット',
+          source: 'unknown',
+        }),
+        TypeError,
+      );
     });
   });
 }

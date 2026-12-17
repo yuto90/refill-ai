@@ -379,7 +379,8 @@ class TenantAdapter implements AdminRepository {
   async acquireRefillDispatch(
     tenantId: string,
     dispatchId: string,
-    initial: Pick<RefillDispatch, 'slotId' | 'recipients'> & Partial<Pick<RefillDispatch, 'batchNumber'>>,
+    initial: Pick<RefillDispatch, 'slotId' | 'recipients'>
+      & Partial<Pick<RefillDispatch, 'batchNumber' | 'source' | 'band'>>,
   ): Promise<RefillDispatch | 'busy' | 'complete'> {
     const path = documentPath(tenantId, 'refillDispatches', dispatchId);
     return this.store.runTransaction(async (transaction) => {
@@ -392,6 +393,8 @@ class TenantAdapter implements AdminRepository {
         slotId: initial.slotId,
         recipients: initial.recipients,
         ...(initial.batchNumber !== undefined && { batchNumber: initial.batchNumber }),
+        ...(initial.source !== undefined && { source: initial.source }),
+        ...(initial.band !== undefined && { band: initial.band }),
         notifiedUserIds: [],
         failedUserIds: [],
       };
@@ -826,6 +829,25 @@ class TenantAdapter implements AdminRepository {
       .slice(0, Math.max(0, limit ?? matched.length));
   }
 
+  async listWaitingUserIdsByDate(
+    tenantId: string,
+    { targetDate, slotId }: { targetDate: string; slotId?: string },
+  ): Promise<string[]> {
+    const waitlistsPath = collectionPath(tenantId, 'waitlists');
+    if (!isScheduleDate(targetDate)) throw new TypeError('Invalid targetDate');
+    if (slotId !== undefined) documentPath(tenantId, 'slots', slotId);
+    const rows = await this.store.query<'waitlists'>(waitlistsPath, 'status', 'waiting');
+    const userIds = new Set<string>();
+    for (const { data } of rows) {
+      const record = readWaitlist(data);
+      if (!record || record.status !== 'waiting' || !record.userId) continue;
+      if (record.targetDate === targetDate || (slotId !== undefined && record.slotId === slotId)) {
+        userIds.add(record.userId);
+      }
+    }
+    return [...userIds].sort((a, b) => a.localeCompare(b));
+  }
+
   async getWaitlistProfile(tenantId: string, userId: string): Promise<WaitlistProfile | undefined> {
     return readWaitlistProfile(await this.store.get(documentPath(tenantId, 'waitlistProfiles', userId)));
   }
@@ -988,6 +1010,9 @@ class TenantAdapter implements AdminRepository {
     if (input.menuName !== undefined && (!menuName || menuName.length > 100)) {
       throw new TypeError('menuName must be 1-100 non-whitespace characters');
     }
+    if (input.source !== undefined && input.source !== 'date' && input.source !== 'flex') {
+      throw new TypeError('Invalid application source');
+    }
     const timeoutMinutes = input.reviewTimeoutMinutes ?? DEFAULT_APPLICATION_TIMEOUT_MINUTES;
     if (!isDuration(timeoutMinutes)) throw new TypeError('reviewTimeoutMinutes must be a positive integer');
     const leadMinutes = input.leadMinutes ?? REFILL_LEAD_MINUTES;
@@ -1031,6 +1056,7 @@ class TenantAdapter implements AdminRepository {
         visitType: input.visitType,
         ...(hasMenuId ? { menuId: input.menuId } : { freeTextMenu }),
         ...(menuName !== undefined && { menuName }),
+        ...(input.source !== undefined && { source: input.source }),
         status: promotedToReview ? 'reviewing' : 'queued',
         queueOrder,
         createdAt: now,

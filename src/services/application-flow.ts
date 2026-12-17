@@ -11,7 +11,9 @@ import {
   isDuration,
   isScheduleDocumentId,
   REFILL_LEAD_MINUTES,
+  refillTargetDate,
   type ApplicationStatus,
+  type RefillNotificationSource,
   type Slot,
   type SlotCloseReason,
   type StoredApplication,
@@ -19,8 +21,14 @@ import {
   type WaitlistProfileInput,
 } from '../data/types.js';
 import {
+  getLiffId,
+  LIFF_BASE_URL,
+  LiffConfigError,
+} from './liff-config.js';
+import {
   LineMessagingError,
   pushMessage as defaultPushMessage,
+  type LineMessage,
 } from './line-messaging.js';
 import { isStaffUser } from './staff-auth.js';
 import {
@@ -32,6 +40,24 @@ import { formatSlotClosedApplicantMessage } from './store-admin.js';
 
 const MAX_CUSTOMER_NAME_LENGTH = 100;
 const MAX_FREE_TEXT_MENU_LENGTH = 200;
+const MAX_LINE_URI_LENGTH = 1000;
+
+function isValidFlexUri(uri: unknown): uri is string {
+  return (
+    typeof uri === 'string' &&
+    uri.length > 0 &&
+    uri.length <= MAX_LINE_URI_LENGTH &&
+    uri.startsWith(`${LIFF_BASE_URL}/`)
+  );
+}
+
+export function buildFlexWaitlistRegisterUri(
+  tenantId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const liffId = getLiffId(tenantId, env);
+  return `${LIFF_BASE_URL}/${liffId}?tab=register&mode=flex`;
+}
 
 export const APPLICATION_REVIEW_TIMEOUT_ENV_KEY = 'APPLICATION_REVIEW_TIMEOUT_MINUTES';
 
@@ -87,7 +113,15 @@ export type ApplicationFlowRepository = Pick<
   | 'getApplication'
   | 'listApplicationsBySlot'
   | 'closeSlot'
-> & Partial<Pick<FirestoreAdapter, 'upsertWaitlistProfile' | 'listMenus'>>;
+> & Partial<Pick<
+  FirestoreAdapter,
+  | 'upsertWaitlistProfile'
+  | 'listMenus'
+  | 'deleteFlexWaitlist'
+  | 'getFlexWaitlist'
+  | 'listRefillDispatchesBySlot'
+  | 'listWaitlistsByUser'
+>>;
 
 export interface ApplicationFlowOptions {
   getStore: () => ApplicationFlowRepository;
@@ -95,6 +129,7 @@ export interface ApplicationFlowOptions {
   staffNotifier?: StaffNotifier;
   scheduleApplicationTimeout?: (input: ScheduleApplicationTimeoutInput) => Promise<void> | void;
   enqueueNextRefillBatch?: (input: NextRefillBatchInput) => Promise<void> | void;
+  resolveFlexRegisterUri?: (tenantId: string) => string;
   reviewTimeoutMinutes?: number;
   leadMinutes?: number;
   now?: () => Date;
@@ -256,6 +291,9 @@ function describeError(error: unknown): { kind: string; status?: number | null }
   if (error instanceof LineMessagingError) {
     return { kind: error.kind, status: error.status };
   }
+  if (error instanceof LiffConfigError) {
+    return { kind: error.kind };
+  }
   if (error instanceof Error) {
     return { kind: error.name || 'Error' };
   }
@@ -308,12 +346,72 @@ function formatServiceLine({ menuName, freeTextMenu }: { menuName?: string; free
   return 'メニュー：登録済みメニュー';
 }
 
+export function buildBookingConfirmedCard({
+  timeRange,
+  durationMinutes,
+  menuName,
+  freeTextMenu,
+  flexRegisterUri,
+}: {
+  timeRange: string;
+  durationMinutes: number;
+  menuName?: string;
+  freeTextMenu?: string;
+  flexRegisterUri?: string;
+}): LineMessage {
+  const serviceLine = formatServiceLine({ menuName, freeTextMenu });
+  const bodyContents: Record<string, unknown>[] = [
+    { type: 'text', text: 'キャンセル枠のご予約が確定しました。', weight: 'bold', size: 'md', wrap: true },
+    { type: 'separator' },
+    { type: 'text', text: `日時：${timeRange}（${durationMinutes}分）`, size: 'sm', wrap: true },
+    { type: 'text', text: serviceLine, size: 'sm', wrap: true },
+    { type: 'text', text: 'ご来店をお待ちしております。', size: 'sm', wrap: true },
+  ];
+
+  const bubble: Record<string, unknown> = {
+    type: 'bubble',
+    body: {
+      type: 'box',
+      layout: 'vertical',
+      spacing: 'sm',
+      contents: bodyContents,
+    },
+  };
+
+  if (flexRegisterUri && isValidFlexUri(flexRegisterUri)) {
+    bubble.footer = {
+      type: 'box',
+      layout: 'vertical',
+      spacing: 'sm',
+      contents: [
+        {
+          type: 'button',
+          style: 'secondary',
+          action: {
+            type: 'uri',
+            label: 'またゆるく待つ',
+            uri: flexRegisterUri,
+          },
+        },
+      ],
+    };
+  }
+
+  return {
+    type: 'flex',
+    // Keep altText PII-free so customer names / free-text notes do not appear on lock-screen previews.
+    altText: truncateText(`キャンセル枠のご予約が確定しました（${timeRange}）`, 400),
+    contents: bubble,
+  };
+}
+
 export function createApplicationFlow({
   getStore,
   pushMessage: push = defaultPushMessage,
   staffNotifier,
   scheduleApplicationTimeout,
   enqueueNextRefillBatch,
+  resolveFlexRegisterUri,
   reviewTimeoutMinutes,
   leadMinutes = REFILL_LEAD_MINUTES,
   now = () => new Date(),
@@ -349,17 +447,63 @@ export function createApplicationFlow({
     }
   }
 
+  async function resolveApplicationSource(
+    store: ApplicationFlowRepository,
+    tenantId: string,
+    slotId: string,
+    userId: string,
+    providedSlot?: Slot,
+  ): Promise<RefillNotificationSource | undefined> {
+    try {
+      if (store.listRefillDispatchesBySlot) {
+        const dispatches = await store.listRefillDispatchesBySlot(tenantId, slotId);
+        let matchedDate = false;
+        for (const dispatch of dispatches) {
+          const recipient = dispatch.recipients.find((item) => item.userId === userId);
+          const inDispatch = recipient !== undefined || dispatch.notifiedUserIds.includes(userId);
+          if (!inDispatch) continue;
+          const source = recipient?.source ?? dispatch.source;
+          if (source === 'flex') return 'flex';
+          matchedDate = true;
+        }
+        if (matchedDate) return 'date';
+      }
+
+      if (store.listWaitlistsByUser) {
+        const slot = providedSlot ?? await store.getSlot(tenantId, slotId);
+        const targetDate = slot?.startAt ? refillTargetDate(slot.startAt) : undefined;
+        const waitlists = await store.listWaitlistsByUser(tenantId, userId, { status: 'waiting' });
+        const hasDateWaitlist = waitlists.some((waitlist) =>
+          waitlist.slotId === slotId || (targetDate !== undefined && waitlist.targetDate === targetDate));
+        if (hasDateWaitlist) return 'date';
+      }
+
+      if (store.getFlexWaitlist) {
+        const flex = await store.getFlexWaitlist(tenantId, userId, now());
+        if (flex !== null) return 'flex';
+      }
+    } catch (error) {
+      logError(JSON.stringify({
+        event: 'application_source_lookup_failed',
+        tenantId,
+        slotId,
+        ...describeError(error),
+      }));
+    }
+    return undefined;
+  }
+
   async function pushCustomerSafely(
     kind: 'approved' | 'filled' | 'closed',
     tenantId: string,
     slotId: string,
     applicationId: string,
     userId: string,
-    text: string,
+    messages: readonly LineMessage[],
   ): Promise<void> {
     try {
       const retryKey = customerPushRetryKey(kind, tenantId, slotId, applicationId, userId);
-      await push(tenantId, userId, [{ type: 'text', text }], retryKey);
+      await push(tenantId, userId, messages, retryKey);
     } catch (error) {
       logError(JSON.stringify({
         event: 'application_customer_push_failed',
@@ -400,7 +544,7 @@ export function createApplicationFlow({
     }
 
     await Promise.all(targets.map((app) =>
-      pushCustomerSafely(kind, tenantId, slotId, app.id, app.userId, text)));
+      pushCustomerSafely(kind, tenantId, slotId, app.id, app.userId, [{ type: 'text', text }])));
   }
 
   async function notifyAndScheduleReview(
@@ -424,6 +568,8 @@ export function createApplicationFlow({
     }
 
     const menuName = await resolveMenuName(store, tenantId, application.menuId, application.menuName);
+    const source = application.source
+      ?? await resolveApplicationSource(store, tenantId, slotId, application.userId, slot);
 
     try {
       await notifier.notify(tenantId, {
@@ -436,6 +582,7 @@ export function createApplicationFlow({
         visitType: application.visitType,
         ...(menuName !== undefined && { menuName }),
         ...(application.freeTextMenu !== undefined && { freeTextMenu: application.freeTextMenu }),
+        ...(source === 'flex' && { source }),
         reviewTimeoutMinutes: timeoutMinutes,
       }, {
         dedupeKey: `application_review:${slotId}:${application.id}`,
@@ -770,6 +917,7 @@ export function createApplicationFlow({
     const applicationId = 'app-' + (idempotencyKey
       ? createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 24)
       : randomUUID().replaceAll('-', '').slice(0, 24));
+    const source = await resolveApplicationSource(store, tenantId, slotId, userId);
 
     const result = await store.submitApplication(tenantId, {
       applicationId,
@@ -780,6 +928,7 @@ export function createApplicationFlow({
       ...(profileInput.menuId !== undefined
         ? { menuId: profileInput.menuId, ...(menuName !== undefined && { menuName }) }
         : { freeTextMenu: profileInput.freeTextMenu }),
+      ...(source === 'flex' && { source }),
       reviewTimeoutMinutes: timeoutMinutes,
       leadMinutes,
     });
@@ -854,6 +1003,19 @@ export function createApplicationFlow({
       return result;
     }
 
+    if (store.deleteFlexWaitlist) {
+      try {
+        await store.deleteFlexWaitlist(tenantId, result.application.userId);
+      } catch (error) {
+        logError(JSON.stringify({
+          event: 'application_flex_waitlist_delete_failed',
+          tenantId,
+          slotId,
+          ...describeError(error),
+        }));
+      }
+    }
+
     const durationMinutes = effectiveSlotDuration(result.slot) ?? DEFAULT_SLOT_DURATION_MINUTES;
     const timeRange = formatStaffTimeRange(result.slot.startAt, durationMinutes);
     const menuName = await resolveMenuName(
@@ -862,16 +1024,38 @@ export function createApplicationFlow({
       result.application.menuId,
       result.application.menuName,
     );
-    const serviceLine = formatServiceLine({
+
+    let flexRegisterUri: string | undefined;
+    try {
+      const resolved = resolveFlexRegisterUri
+        ? resolveFlexRegisterUri(tenantId)
+        : buildFlexWaitlistRegisterUri(tenantId, env);
+      if (isValidFlexUri(resolved)) {
+        flexRegisterUri = resolved;
+      } else {
+        logError(JSON.stringify({
+          event: 'application_approved_flex_uri_failed',
+          tenantId,
+          slotId,
+          kind: 'invalid_uri',
+        }));
+      }
+    } catch (error) {
+      logError(JSON.stringify({
+        event: 'application_approved_flex_uri_failed',
+        tenantId,
+        slotId,
+        ...describeError(error),
+      }));
+    }
+
+    const winnerCard = buildBookingConfirmedCard({
+      timeRange,
+      durationMinutes,
       menuName,
       freeTextMenu: result.application.freeTextMenu,
+      flexRegisterUri,
     });
-    const winnerText = [
-      'キャンセル枠のご予約が確定しました。',
-      `日時：${timeRange}（${durationMinutes}分）`,
-      serviceLine,
-      'ご来店をお待ちしております。',
-    ].join('\n');
 
     await Promise.all([
       pushCustomerSafely(
@@ -880,7 +1064,7 @@ export function createApplicationFlow({
         slotId,
         result.application.id,
         result.application.userId,
-        winnerText,
+        [winnerCard],
       ),
       notifyApplicantsBulk(
         'filled',

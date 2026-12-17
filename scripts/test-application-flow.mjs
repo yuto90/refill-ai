@@ -4,6 +4,8 @@ import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.j
 import { DEFAULT_APPLICATION_TIMEOUT_MINUTES } from '../dist/data/types.js';
 import {
   APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
+  buildBookingConfirmedCard,
+  buildFlexWaitlistRegisterUri,
   createApplicationFlow,
   resolveApplicationTimeoutMinutes,
 } from '../dist/services/application-flow.js';
@@ -567,8 +569,16 @@ test('direct submitApplication validates/saves profiles and approveApplication e
   assert.equal(approved.menuName, 'カット');
 
   assert.equal(f.customerPushes('U_D2').length, 1);
-  assert.match(f.customerPushes('U_D2')[0].messages[0].text, /ご予約が確定しました/);
-  assert.match(f.customerPushes('U_D2')[0].messages[0].text, /メニュー：カット/);
+  const winnerCard = f.customerPushes('U_D2')[0].messages[0];
+  assert.equal(winnerCard.type, 'flex');
+  assert.match(winnerCard.altText, /ご予約が確定しました/);
+  assert.match(JSON.stringify(winnerCard.contents), /ご予約が確定しました/);
+  assert.match(JSON.stringify(winnerCard.contents), /メニュー：カット/);
+  assert.deepEqual(winnerCard.contents.footer.contents[0].action, {
+    type: 'uri',
+    label: 'またゆるく待つ',
+    uri: 'https://liff.line.me/2000000001-SalonALiff?tab=register&mode=flex',
+  });
 
   for (const loser of ['U_D1', 'U_D3']) {
     const msgs = f.customerPushes(loser);
@@ -1067,4 +1077,192 @@ test('approveApplication records recovery with menu price or null for free-text 
   assert.equal(reportFree.slotsPosted, 1);
   assert.equal(reportFree.applications, 1);
   assert.equal(reportFree.fillRate, 1);
+});
+
+test('auto-deletes flex waitlist on approval regardless of source, labels flex staff cards, and sends confirmation Flex card safely', async () => {
+  const f = createFixture({
+    initialTime: '2026-12-19T00:00:00Z', // 2026-12-19 (Sat) 09:00 JST
+    env: {
+      LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1',
+      LINE_TENANT_STAFF_USER_IDS_SALON_B: 'U_STAFF_B1',
+    },
+  });
+  const slotStart1 = new Date('2026-12-19T02:00:00Z'); // Sat 11:00 JST (holiday_morning)
+  const slotStart2 = new Date('2026-12-19T04:00:00Z'); // Sat 13:00 JST (holiday_afternoon)
+  await f.store.createMenu('salon-a', 'cut', { name: 'カット', durationMinutes: 45 });
+  await f.store.createSlot('salon-a', 'slot-flex-src', { startAt: slotStart1, durationMinutes: 45 });
+  await f.store.createSlot('salon-a', 'slot-date-src', { startAt: slotStart2, durationMinutes: 45 });
+
+  // 1. Dispatched via flex waitlist -> staff review card shows "ゆる登録から" even after promotion from queue
+  await f.store.saveFlexWaitlist('salon-a', 'U_FLEX_WIN', ['holiday_morning'], f.getClock());
+  await f.store.saveFlexWaitlist('salon-b', 'U_FLEX_WIN', ['holiday_morning'], f.getClock()); // other tenant must remain untouched
+  await f.store.saveFlexWaitlist('salon-a', 'U_FLEX_LOSE', ['holiday_morning'], f.getClock());
+  await f.store.acquireRefillDispatch('salon-a', 'disp-flex-1', {
+    slotId: 'slot-flex-src',
+    batchNumber: 1,
+    source: 'flex',
+    band: 'holiday_morning',
+    recipients: [
+      { userId: 'U_FLEX_LOSE', menuId: 'cut', menuName: 'カット', source: 'flex', band: 'holiday_morning' },
+      { userId: 'U_FLEX_WIN', menuId: 'cut', menuName: 'カット', source: 'flex', band: 'holiday_morning' },
+    ],
+  });
+
+  // Also test a date-waitlist applicant first in queue so we verify flex badge survives promotion
+  await f.store.createWaitlist('salon-a', 'wl-date-first', {
+    targetDate: '2026-12-19',
+    userId: 'U_DATE_FIRST',
+    menuId: 'cut',
+  });
+  const subDateFirst = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    userId: 'U_DATE_FIRST',
+    profile: { customerName: '日付 太郎', visitType: 'new', menuId: 'cut' },
+  });
+  assert.equal(subDateFirst.status, 'submitted');
+  const firstStaffCard = f.staffPushes('salon-a')[0].messages[0];
+  assert.equal(JSON.stringify(firstStaffCard).includes('ゆる登録から'), false);
+
+  const subFlexLose = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    userId: 'U_FLEX_LOSE',
+    profile: { customerName: 'ゆる 見送り', visitType: 'returning', menuId: 'cut' },
+  });
+  const subFlexWin = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    userId: 'U_FLEX_WIN',
+    profile: { customerName: 'ゆる 当選', visitType: 'returning', menuId: 'cut' },
+  });
+  assert.equal(subFlexLose.status, 'submitted');
+  assert.equal(subFlexWin.status, 'submitted');
+  assert.equal(subFlexWin.application.source, 'flex');
+
+  // Reject date applicant -> promotes U_FLEX_LOSE -> staff card shows "ゆる登録から"
+  await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    applicationId: subDateFirst.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  const flexLoseStaffCard = f.staffPushes('salon-a')[1].messages[0];
+  assert.equal(JSON.stringify(flexLoseStaffCard).includes('ゆる登録から'), true);
+
+  // Reject U_FLEX_LOSE -> promotes U_FLEX_WIN -> staff card shows "ゆる登録から"
+  await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    applicationId: subFlexLose.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  const flexWinStaffCard = f.staffPushes('salon-a')[2].messages[0];
+  assert.equal(JSON.stringify(flexWinStaffCard).includes('ゆる登録から'), true);
+
+  // Approve U_FLEX_WIN -> flex waitlist auto-deleted in salon-a only; winner gets confirmation Flex card with "またゆるく待つ"; rejected flex applicant gets "埋まりました"
+  const appRes = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    applicationId: subFlexWin.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(appRes.status, 'approved');
+  assert.equal(await f.store.getFlexWaitlist('salon-a', 'U_FLEX_WIN', f.getClock()), null);
+  assert.notEqual(await f.store.getFlexWaitlist('salon-b', 'U_FLEX_WIN', f.getClock()), null);
+  assert.notEqual(await f.store.getFlexWaitlist('salon-a', 'U_FLEX_LOSE', f.getClock()), null);
+
+  const winPush = f.customerPushes('U_FLEX_WIN')[0].messages[0];
+  assert.equal(winPush.type, 'flex');
+  assert.deepEqual(winPush.contents.footer.contents[0].action, {
+    type: 'uri',
+    label: 'またゆるく待つ',
+    uri: buildFlexWaitlistRegisterUri('salon-a', { LINE_TENANT_LIFF_ID_SALON_A: '2000000001-SalonALiff' }),
+  });
+  assert.equal(
+    winPush.contents.footer.contents[0].action.uri,
+    'https://liff.line.me/2000000001-SalonALiff?tab=register&mode=flex',
+  );
+  assert.match(f.customerPushes('U_FLEX_LOSE')[0].messages[0].text, /埋まりました/);
+
+  // 2. Approved via DATE-specified path STILL auto-deletes winner's flex waitlist!
+  await f.store.createWaitlist('salon-a', 'wl-both', {
+    targetDate: '2026-12-19',
+    userId: 'U_BOTH',
+    menuId: 'cut',
+  });
+  await f.store.saveFlexWaitlist('salon-a', 'U_BOTH', ['holiday_afternoon'], f.getClock());
+  const subBoth = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-date-src',
+    userId: 'U_BOTH',
+    profile: { customerName: '両方登録 太郎', visitType: 'returning', menuId: 'cut' },
+  });
+  assert.equal(subBoth.status, 'submitted');
+  // Has waiting date waitlist -> NOT tagged as flex on staff review card
+  const bothStaffCard = f.staffPushes('salon-a').at(-1).messages[0];
+  assert.equal(JSON.stringify(bothStaffCard).includes('ゆる登録から'), false);
+
+  const approveBoth = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-date-src',
+    applicationId: subBoth.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(approveBoth.status, 'approved');
+  assert.equal(await f.store.getFlexWaitlist('salon-a', 'U_BOTH', f.getClock()), null);
+
+  // 3. Direct application without dispatch (no date waitlist, has active flex waitlist) -> staff card shows "ゆる登録から"
+  await f.store.createSlot('salon-a', 'slot-direct-flex', { startAt: slotStart2, durationMinutes: 45 });
+  await f.store.saveFlexWaitlist('salon-a', 'U_DIRECT_FLEX', ['holiday_afternoon'], f.getClock());
+  const subDirectFlex = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-flex',
+    userId: 'U_DIRECT_FLEX',
+    profile: { customerName: '直接ゆる 花子', visitType: 'new', menuId: 'cut' },
+  });
+  assert.equal(subDirectFlex.status, 'submitted');
+  assert.equal(JSON.stringify(f.staffPushes('salon-a').at(-1).messages[0]).includes('ゆる登録から'), true);
+
+  // 4. Missing/invalid LIFF ID on approval still delivers confirmation card (without footer button) and logs PII-free error
+  const fNoLiff = createFixture({
+    initialTime: '2026-12-19T00:00:00Z',
+    env: {
+      LINE_TENANT_LIFF_ID_SALON_A: '',
+      LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1',
+    },
+  });
+  await fNoLiff.store.createSlot('salon-a', 'slot-noliff', { startAt: slotStart1, durationMinutes: 30 });
+  const subNoLiff = await fNoLiff.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-noliff',
+    userId: 'U_SECRET_NOLIFF',
+    profile: { customerName: '秘匿 花子', visitType: 'new', freeTextMenu: '秘匿トリートメント' },
+  });
+  assert.equal(subNoLiff.status, 'submitted');
+  const approveNoLiff = await fNoLiff.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-noliff',
+    applicationId: subNoLiff.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(approveNoLiff.status, 'approved');
+  const noLiffCard = fNoLiff.customerPushes('U_SECRET_NOLIFF')[0].messages[0];
+  assert.equal(noLiffCard.type, 'flex');
+  assert.equal(noLiffCard.contents.footer, undefined);
+  assert.equal(noLiffCard.altText.includes('秘匿'), false);
+  assert.ok(fNoLiff.errors.some((e) => e.includes('application_approved_flex_uri_failed')));
+  for (const log of fNoLiff.errors) {
+    assert.equal(log.includes('U_SECRET_NOLIFF'), false);
+    assert.equal(log.includes('秘匿'), false);
+  }
+
+  // Direct builder ignores invalid non-LIFF URI
+  const badUriCard = buildBookingConfirmedCard({
+    timeRange: '12/19 11:00〜11:45',
+    durationMinutes: 45,
+    menuName: 'カット',
+    flexRegisterUri: 'https://example.invalid/phish',
+  });
+  assert.equal(badUriCard.contents.footer, undefined);
 });
