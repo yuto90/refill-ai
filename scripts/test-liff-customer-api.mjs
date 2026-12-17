@@ -884,6 +884,9 @@ test('error logs and error responses never leak customerName, freeTextMenu, user
     async saveFlexWaitlist() {
       throw new Error(leakedErrorMessage);
     },
+    async saveFlexWaitlistWithCondition() {
+      throw new Error(leakedErrorMessage);
+    },
     async saveProfileAndFlexWaitlist() {
       throw new Error(leakedErrorMessage);
     },
@@ -2166,4 +2169,100 @@ test('PUT /flex-waitlist with inline profile uses real FirestoreAdapter.saveProf
   assert.equal(savedProfile?.customerName, '確定花子');
   assert.equal(savedProfile?.menuId, 'perm');
   assert.deepEqual(savedFlex?.bands, ['holiday_morning']);
+});
+
+test('PUT /flex-waitlist with requireExisting/expectedUpdatedAt rejects 409 after DELETE or concurrent update and never resurrects on GET /me', async () => {
+  const t1 = new Date('2026-12-17T01:00:00Z');
+  const h = createHarness({ nowDate: t1 });
+  await h.store.createMenu(SHOP_A, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await h.request('PUT', `/api/liff/${SHOP_A}/profile`, {
+    token: 'tok-a-user1',
+    body: { customerName: '山田花子', visitType: 'returning', menuId: 'cut' },
+  });
+
+  // Validation of requireExisting / expectedUpdatedAt
+  const badReqExisting = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: { bands: ['holiday_morning'], requireExisting: 'yes' },
+  });
+  assert.equal(badReqExisting.status, 400);
+  assert.equal(badReqExisting.json.error, 'invalid_request');
+
+  const badExpectedTs = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: { bands: ['holiday_morning'], expectedUpdatedAt: '' },
+  });
+  assert.equal(badExpectedTs.status, 400);
+  assert.equal(badExpectedTs.json.error, 'invalid_request');
+
+  // Initial creation without requireExisting succeeds
+  const created = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: { bands: ['holiday_morning'] },
+  });
+  assert.equal(created.status, 200);
+  const updatedAt1 = created.json.flexWaitlist.updatedAt;
+  assert.equal(updatedAt1, t1.toISOString());
+
+  // Conditional update with matching expectedUpdatedAt succeeds
+  const t2 = new Date('2026-12-17T01:05:00Z');
+  h.setNow(t2);
+  const updated = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['weekday_evening'],
+      requireExisting: true,
+      expectedUpdatedAt: updatedAt1,
+    },
+  });
+  assert.equal(updated.status, 200);
+  assert.deepEqual(updated.json.flexWaitlist.bands, ['weekday_evening']);
+  const updatedAt2 = updated.json.flexWaitlist.updatedAt;
+  assert.equal(updatedAt2, t2.toISOString());
+
+  // Conditional update with stale expectedUpdatedAt returns 409 without overwriting
+  const staleConflict = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_afternoon'],
+      requireExisting: true,
+      expectedUpdatedAt: updatedAt1,
+    },
+  });
+  assert.equal(staleConflict.status, 409);
+  assert.equal(staleConflict.json.code, 'flex_waitlist_conflict');
+
+  // DELETE succeeds -> delayed bands-update PUT arrives after DELETE -> 409 and NEVER resurrects!
+  const delRes = await h.request('DELETE', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+  });
+  assert.equal(delRes.status, 200);
+  assert.equal(delRes.json.deleted, true);
+
+  const delayedUpdateWithTs = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      requireExisting: true,
+      expectedUpdatedAt: updatedAt2,
+    },
+  });
+  assert.equal(delayedUpdateWithTs.status, 409);
+  assert.equal(delayedUpdateWithTs.json.code, 'flex_waitlist_conflict');
+
+  const delayedUpdateRequireOnly = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      requireExisting: true,
+    },
+  });
+  assert.equal(delayedUpdateRequireOnly.status, 409);
+  assert.equal(delayedUpdateRequireOnly.json.code, 'flex_waitlist_conflict');
+
+  // Verify subsequent GET /me still shows flexWaitlist: null (not resurrected!)
+  const meAfterDelete = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.equal(meAfterDelete.status, 200);
+  assert.equal(meAfterDelete.json.flexWaitlist, null);
+  assert.deepEqual(meAfterDelete.json.flexOpenSlots, []);
 });

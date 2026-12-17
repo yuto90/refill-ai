@@ -73,6 +73,7 @@ export type LiffCustomerApiRepository = Pick<
   | 'cancelWaitlist'
   | 'getFlexWaitlist'
   | 'saveFlexWaitlist'
+  | 'saveFlexWaitlistWithCondition'
   | 'saveProfileAndFlexWaitlist'
   | 'extendFlexWaitlist'
   | 'deleteFlexWaitlist'
@@ -951,6 +952,26 @@ export function createLiffCustomerApi({
       );
     }
 
+    const rawRequireExisting = parsedBody.data.requireExisting;
+    if (rawRequireExisting !== undefined && typeof rawRequireExisting !== 'boolean') {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+    const requireExisting = rawRequireExisting === true;
+
+    const rawExpectedUpdatedAt = parsedBody.data.expectedUpdatedAt;
+    let expectedUpdatedAt: string | undefined;
+    if (rawExpectedUpdatedAt !== undefined) {
+      if (
+        typeof rawExpectedUpdatedAt !== 'string' ||
+        rawExpectedUpdatedAt.trim().length === 0 ||
+        rawExpectedUpdatedAt.length > 64 ||
+        CONTROL_CHAR_PATTERN.test(rawExpectedUpdatedAt)
+      ) {
+        return jsonResponse(c, { error: 'invalid_request' }, 400);
+      }
+      expectedUpdatedAt = rawExpectedUpdatedAt.trim();
+    }
+
     const currentTime = now();
 
     try {
@@ -985,7 +1006,22 @@ export function createLiffCustomerApi({
           validated.input,
           parsedBands.bands,
           currentTime,
+          {
+            requireExisting,
+            ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
+          },
         );
+        if (saved.status === 'conflict') {
+          return jsonResponse(
+            c,
+            {
+              error: 'flex_waitlist_conflict',
+              code: 'flex_waitlist_conflict',
+              message: 'ゆる登録の状態が更新または解除されています。最新状態を確認してからもう一度お試しください。',
+            },
+            409,
+          );
+        }
         effectiveProfile = saved.profile;
         savedFlex = saved.flexWaitlist;
       } else {
@@ -998,12 +1034,28 @@ export function createLiffCustomerApi({
         effectiveProfile = existingProfile!;
         effectiveMenuName = resolved.menuName;
         matchTarget = resolved.target;
-        savedFlex = await store.saveFlexWaitlist(
+        const saved = await store.saveFlexWaitlistWithCondition(
           auth.tenantId,
           auth.userId,
           parsedBands.bands,
-          currentTime,
+          {
+            requireExisting,
+            ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
+            now: currentTime,
+          },
         );
+        if (saved.status === 'conflict') {
+          return jsonResponse(
+            c,
+            {
+              error: 'flex_waitlist_conflict',
+              code: 'flex_waitlist_conflict',
+              message: 'ゆる登録の状態が更新または解除されています。最新状態を確認してからもう一度お試しください。',
+            },
+            409,
+          );
+        }
+        savedFlex = saved.flexWaitlist;
       }
 
       const openSlots = await findOpenSlotsForFlexWaitlist({

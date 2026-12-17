@@ -643,6 +643,7 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
   let activeFlexSubmitSeq = 0;
   let latestFlexMutationSeq = 0;
   let latestProfileMutationSeq = 0;
+  let activeFlexMutationOps = 0;
   let activeFlexControls = null;
   let manageTabBtnNode = null;
   let manageDynamicUpdater = null;
@@ -651,6 +652,22 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
     if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
       history.replaceState(null, '', query);
     }
+  };
+
+  const filterOpenSlotsForCurrentProfile = (slots) => {
+    const normalized = normalizeOpenSlots(slots);
+    if (!storeHasMenus) return normalized;
+    const menuId = currentProfile?.menuId;
+    const matchedMenu = menuId ? activeMenus.find((m) => m.id === menuId) : null;
+    if (!matchedMenu || !Number.isInteger(matchedMenu.durationMinutes) || matchedMenu.durationMinutes <= 0) {
+      return [];
+    }
+    return normalized.filter((slot) => {
+      const duration = Number.isInteger(slot.durationMinutes) && slot.durationMinutes > 0
+        ? slot.durationMinutes
+        : 30;
+      return duration >= matchedMenu.durationMinutes;
+    });
   };
 
   const getActiveWaitlists = () => currentWaitlists
@@ -696,33 +713,41 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
     return latestProfileMutationSeq;
   };
 
-  const isFlexSubmitLocked = () => activeFlexSubmitSeq !== 0;
+  const isFlexSubmitLocked = () => activeFlexSubmitSeq !== 0 || activeFlexMutationOps > 0;
+
+  const syncActiveFlexControls = () => {
+    if (activeFlexControls) {
+      activeFlexControls.setDisabled(isFlexSubmitLocked());
+      activeFlexControls.syncSubmitState();
+    }
+  };
 
   const registerFlexControls = (controls) => {
     activeFlexControls = controls;
-    if (controls) {
-      controls.setDisabled(isFlexSubmitLocked());
-      controls.syncSubmitState();
-    }
+    syncActiveFlexControls();
   };
 
   const beginFlexSubmit = () => {
     const seq = ++flexSubmitSeq;
     activeFlexSubmitSeq = seq;
-    if (activeFlexControls) {
-      activeFlexControls.setDisabled(true);
-      activeFlexControls.syncSubmitState();
-    }
+    syncActiveFlexControls();
     return seq;
   };
 
   const endFlexSubmit = (seq) => {
     if (activeFlexSubmitSeq !== seq) return;
     activeFlexSubmitSeq = 0;
-    if (activeFlexControls) {
-      activeFlexControls.setDisabled(false);
-      activeFlexControls.syncSubmitState();
-    }
+    syncActiveFlexControls();
+  };
+
+  const beginFlexMutationOp = () => {
+    activeFlexMutationOps += 1;
+    syncActiveFlexControls();
+  };
+
+  const endFlexMutationOp = () => {
+    if (activeFlexMutationOps > 0) activeFlexMutationOps -= 1;
+    syncActiveFlexControls();
   };
 
   const refreshMe = async () => {
@@ -735,7 +760,7 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
     currentProfile = latest?.profile || null;
     currentWaitlists = Array.isArray(latest?.waitlists) ? latest.waitlists : [];
     currentFlexWaitlist = latest?.flexWaitlist || null;
-    currentFlexOpenSlots = normalizeOpenSlots(latest?.flexOpenSlots);
+    currentFlexOpenSlots = filterOpenSlotsForCurrentProfile(latest?.flexOpenSlots);
     return true;
   };
 
@@ -857,12 +882,17 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
         recentRegistration,
         recentFlexRegistration,
         getFlexSubmitting: isFlexSubmitLocked,
+        getLatestFlexMutationSeq: () => latestFlexMutationSeq,
+        getProfileMutationSeq: () => latestProfileMutationSeq,
         beginFlexSubmit,
         endFlexSubmit,
         registerFlexControls,
         markMutationStart,
         beginFlexMutation,
         beginProfileMutation,
+        onFlexWaitlistConflict: () => {
+          scheduleSoftRefreshAndRender();
+        },
         setRegisterMode: (nextMode) => {
           registerMode = nextMode === 'flex' ? 'flex' : 'date';
           bannerState = null;
@@ -934,6 +964,7 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
           savedProfile = null,
           mutationSeq = null,
           profileMutationSeq = null,
+          profileMutationSeqAtStart = null,
         ) => {
           if (mutationSeq !== null && mutationSeq !== latestFlexMutationSeq) {
             return;
@@ -950,12 +981,18 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
           if (savedFlex) {
             currentFlexWaitlist = savedFlex;
           }
-          const normalizedOpenSlots = normalizeOpenSlots(savedOpenSlots);
-          currentFlexOpenSlots = normalizedOpenSlots;
+          const profileChangedDuringPut =
+            savedProfile === null &&
+            profileMutationSeqAtStart !== null &&
+            profileMutationSeqAtStart !== latestProfileMutationSeq;
+          const effectiveOpenSlots = profileChangedDuringPut
+            ? []
+            : filterOpenSlotsForCurrentProfile(savedOpenSlots);
+          currentFlexOpenSlots = effectiveOpenSlots;
           const effectiveFlex = savedFlex || currentFlexWaitlist;
           recentRegistration = null;
-          recentFlexRegistration = normalizedOpenSlots.length > 0
-            ? { openSlots: normalizedOpenSlots }
+          recentFlexRegistration = effectiveOpenSlots.length > 0
+            ? { openSlots: effectiveOpenSlots }
             : null;
           const bandSummary = formatFlexBandLabels(effectiveFlex);
           const expiryLabel = formatFlexExpiryLabel(effectiveFlex);
@@ -986,6 +1023,9 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
           manageDynamicUpdater = fn;
         },
         editingProfile,
+        isFlexBusy: isFlexSubmitLocked,
+        beginFlexMutationOp,
+        endFlexMutationOp,
         markMutationStart,
         beginFlexMutation,
         beginProfileMutation,
@@ -1127,12 +1167,15 @@ function renderRegisterTab(main, opts) {
     recentRegistration,
     recentFlexRegistration,
     getFlexSubmitting,
+    getLatestFlexMutationSeq,
+    getProfileMutationSeq,
     beginFlexSubmit,
     endFlexSubmit,
     registerFlexControls,
     markMutationStart,
     beginFlexMutation,
     beginProfileMutation,
+    onFlexWaitlistConflict,
     setRegisterMode,
     setEditingProfile,
     setBanner,
@@ -1391,12 +1434,33 @@ function renderRegisterTab(main, opts) {
                   return;
                 }
                 const mutationSeq = beginFlexMutation();
+                const profileMutationSeqAtStart = getProfileMutationSeq();
+                const putPayload = { bands: validated.bands };
+                if (currentFlexWaitlist) {
+                  putPayload.requireExisting = true;
+                  if (typeof currentFlexWaitlist.updatedAt === 'string' && currentFlexWaitlist.updatedAt.trim()) {
+                    putPayload.expectedUpdatedAt = currentFlexWaitlist.updatedAt.trim();
+                  }
+                }
                 try {
-                  const res = await api.put('/flex-waitlist', { bands: validated.bands });
+                  const res = await api.put('/flex-waitlist', putPayload);
                   endFlexSubmit(submitSeq);
-                  onFlexWaitlistSaved(res?.flexWaitlist, res?.openSlots, null, mutationSeq, null);
+                  onFlexWaitlistSaved(
+                    res?.flexWaitlist,
+                    res?.openSlots,
+                    null,
+                    mutationSeq,
+                    null,
+                    profileMutationSeqAtStart,
+                  );
                 } catch (err) {
+                  if (mutationSeq !== getLatestFlexMutationSeq()) {
+                    return;
+                  }
                   errorBox.appendChild(renderBanner('error', err instanceof Error ? err.message : '登録に失敗しました。'));
+                  if (err?.status === 409 || err?.code === 'flex_waitlist_conflict') {
+                    onFlexWaitlistConflict();
+                  }
                 }
               } finally {
                 endFlexSubmit(submitSeq);
@@ -1505,6 +1569,9 @@ function renderManageTab(main, opts) {
     getDynamicState,
     registerDynamicUpdater,
     editingProfile,
+    isFlexBusy,
+    beginFlexMutationOp,
+    endFlexMutationOp,
     markMutationStart,
     beginFlexMutation,
     beginProfileMutation,
@@ -1611,15 +1678,19 @@ function renderManageTab(main, opts) {
         className: 'btn btn-sm btn-secondary',
         textContent: '延長（今日から60日）',
         onClick: () => {
+          if (isFlexBusy()) return;
           void withSubmitLock(extendBtn, async () => {
             clearEl(errorSlot);
             clearEl(confirmSlot);
+            beginFlexMutationOp();
             try {
               const mutationSeq = beginFlexMutation();
               const res = await api.post('/flex-waitlist/extend');
               onFlexWaitlistExtended(res?.flexWaitlist, mutationSeq);
             } catch (err) {
               errorSlot.appendChild(renderBanner('error', err instanceof Error ? err.message : '延長に失敗しました。'));
+            } finally {
+              endFlexMutationOp();
             }
           });
         },
@@ -1638,12 +1709,15 @@ function renderManageTab(main, opts) {
               onCancel: () => clearEl(confirmSlot),
               onConfirm: async () => {
                 clearEl(errorSlot);
+                beginFlexMutationOp();
                 try {
                   const mutationSeq = beginFlexMutation();
                   await api.delete('/flex-waitlist');
                   onFlexWaitlistDeleted(mutationSeq);
                 } catch (err) {
                   errorSlot.appendChild(renderBanner('error', err instanceof Error ? err.message : '解除に失敗しました。'));
+                } finally {
+                  endFlexMutationOp();
                 }
               },
             }),

@@ -2907,4 +2907,163 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
   const f2mApplyLink = f2mManageNodes.find((n) => n.tagName === 'A' && n.textContent === 'この枠に応募する');
   assert.ok(f2mApplyLink);
   assert.equal(f2mApplyLink.getAttribute('href'), '?view=apply&slotId=slot-90m-fresh');
+
+  // 7) PUT /profile (30m -> 90m) completes FIRST, then concurrent bands-only PUT resolves with stale 30m openSlots AND /me refresh fails -> 30m slot must NOT remain displayed
+  let resolveSlowBandsPut2 = null;
+  let resolveFastProfilePut2 = null;
+  let failMeAfterStalePut = false;
+  let menuAfterChange2 = 'cut30';
+  const staleSlotRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: staleSlotRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return {
+            tenantId: 'demo-salon',
+            hasMenus: true,
+            menus: [
+              { id: 'cut30', name: '前髪カット', durationMinutes: 30 },
+              { id: 'perm90', name: 'パーマ', durationMinutes: 90 },
+            ],
+          };
+        }
+        if (path === '/me') {
+          if (failMeAfterStalePut) throw new Error('Soft /me refresh failed');
+          return {
+            userId: 'U_STALE30_1',
+            isStaff: false,
+            profile: {
+              customerName: '山田花子',
+              visitType: 'returning',
+              menuId: menuAfterChange2,
+              menuName: menuAfterChange2 === 'perm90' ? 'パーマ' : '前髪カット',
+            },
+            waitlists: [],
+            flexWaitlist: { ...activeFlex, updatedAt: '2026-12-17T01:00:00.000Z' },
+            flexOpenSlots: menuAfterChange2 === 'perm90' ? [slot90m] : [slot30m],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      put(path, body) {
+        if (path === '/flex-waitlist') {
+          return new Promise((resolve) => {
+            resolveSlowBandsPut2 = () => resolve({
+              flexWaitlist: { ...activeFlex, updatedAt: '2026-12-17T01:01:00.000Z' },
+              profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut30', menuName: '前髪カット' },
+              openSlots: [slot30m],
+            });
+          });
+        }
+        if (path === '/profile') {
+          return new Promise((resolve) => {
+            resolveFastProfilePut2 = () => {
+              menuAfterChange2 = body.menuId;
+              resolve({
+                profile: { ...body, menuName: 'パーマ' },
+              });
+            };
+          });
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Issue bands-only PUT while profile is still cut30
+  collectNodes(staleSlotRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  assert.ok(resolveSlowBandsPut2);
+
+  // Switch to manage tab, edit profile to perm90, and let PUT /profile finish FIRST
+  collectNodes(staleSlotRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  collectNodes(staleSlotRoot).find((n) => n.tagName === 'BUTTON' && n.textContent === '変更')._listeners.get('click')({});
+  collectNodes(staleSlotRoot).find((n) => n.dataset?.menuId === 'perm90')._listeners.get('click')({});
+  collectNodes(staleSlotRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  assert.ok(resolveFastProfilePut2);
+
+  // Now fail subsequent /me refreshes, resolve PUT /profile (90m), THEN resolve old bands-only PUT (with 30m openSlots)
+  failMeAfterStalePut = true;
+  resolveFastProfilePut2();
+  await new Promise((r) => setTimeout(r, 10));
+  resolveSlowBandsPut2();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const afterStaleBandsNodes = collectNodes(staleSlotRoot);
+  assert.equal(
+    afterStaleBandsNodes.some((n) => n.dataset?.openSlotId === 'slot-30m-stale'),
+    false,
+    '30-minute openSlot from old-profile bands PUT must never be displayed after profile changed to 90-minute menu even when /me fails',
+  );
+
+  // 8) Existing flex update sends requireExisting + expectedUpdatedAt, and 409 conflict refreshes state cleanly without resurrecting deleted flex
+  const conditionalPutBodies = [];
+  let conflictDeletedOnServer = false;
+  const conflictRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: conflictRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') {
+          return { tenantId: 'demo-salon', hasMenus: true, menus: [{ id: 'cut', name: 'カット', durationMinutes: 60 }] };
+        }
+        if (path === '/me') {
+          return {
+            userId: 'U_CONF_1',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: conflictDeletedOnServer
+              ? null
+              : { ...activeFlex, updatedAt: '2026-12-17T01:00:00.000Z' },
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path, body) {
+        if (path === '/flex-waitlist') {
+          conditionalPutBodies.push(body);
+          conflictDeletedOnServer = true;
+          const err = new Error('ゆる登録の状態が更新または解除されています。');
+          err.status = 409;
+          err.code = 'flex_waitlist_conflict';
+          throw err;
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  collectNodes(conflictRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(conditionalPutBodies.length, 1);
+  assert.deepEqual(conditionalPutBodies[0], {
+    bands: ['holiday_morning'],
+    requireExisting: true,
+    expectedUpdatedAt: '2026-12-17T01:00:00.000Z',
+  });
+  // After 409 triggers soft /me refresh, switching to manage tab shows no resurrected flex card
+  collectNodes(conflictRoot)
+    .find((n) => n.tagName === 'BUTTON' && n.classList.contains('tab-btn') && n.getAttribute('aria-selected') === 'false')
+    ._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    collectNodes(conflictRoot).some((n) => n.dataset?.flexWaitlistCard === 'true'),
+    false,
+    'Deleted flex waitlist must not reappear after 409 conflict',
+  );
 });
