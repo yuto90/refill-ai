@@ -7931,6 +7931,135 @@ test('Round 29: B=500(T+0s)->429(T+10s)->200+recordRefillPushSucceeded UNAVAILAB
   assert.equal(pushCalls.filter((c) => c.to === 'u-r29-b' && c.status === 200).length, 1);
 });
 
+test('Round 30: B=200(T+0s)->409(T+10s)->409(T+30s) with recordRefillPushSucceeded UNAVAILABLE preserves T+0s anchor so T+30m00s escalates before T+30m10s cutoff and notifies C', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const t0 = clock.getTime();
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r30';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  // Cutoff (startAt - 60m) is T+30m10s -> startAt = T+90m10s = 2026-03-07T01:30:10Z (10:30:10 JST, holiday_morning).
+  await store.createSlot(tenantId, 'slot-r30', {
+    startAt: new Date(t0 + 90 * 60_000 + 10_000),
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.createWaitlist(tenantId, 'wl-r30-b', {
+    targetDate: '2026-03-07', userId: 'u-r30-b', menuId: 'cut', createdAt: new Date(t0 + 1),
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r30-c', { customerName: 'ゆるC', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r30-c', ['holiday_morning'], new Date(t0 + 2));
+
+  const pushCalls = [];
+  const escalations = [];
+  const enqueuedNotify = [];
+  const bStatuses = [200, 409, 409];
+  let failRecordSuccess = true;
+
+  const origRecordSuccess = store.recordRefillPushSucceeded.bind(store);
+  store.recordRefillPushSucceeded = async (t, input) => {
+    if (failRecordSuccess && input.userId === 'u-r30-b') {
+      const err = new Error('14 UNAVAILABLE: Firestore transient failure');
+      err.code = 14;
+      throw err;
+    }
+    return origRecordSuccess(t, input);
+  };
+  const origUpdateDispatch = store.updateRefillDispatch.bind(store);
+  store.updateRefillDispatch = async (t, dId, lu, update) => {
+    if (failRecordSuccess && 'userId' in update && update.userId === 'u-r30-b') {
+      const err = new Error('14 UNAVAILABLE: Firestore transient failure');
+      err.code = 14;
+      throw err;
+    }
+    return origUpdateDispatch(t, dId, lu, update);
+  };
+
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R30: 'test-token' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const status = body.to === 'u-r30-b' ? (bStatuses.shift() ?? 409) : 200;
+      pushCalls.push({ to: body.to, status, atMs: clock.getTime() });
+      if (status === 409) {
+        return new Response('{"message":"conflict"}', {
+          status: 409,
+          headers: { 'X-Line-Accepted-Request-Id': 'req-r30-accepted-t0' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+  const enqueueEscalation = async (task) => {
+    escalations.push(task);
+  };
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 2,
+    escalationDelayMinutes: 30,
+    logError: () => {},
+    enqueueEscalation,
+    push: lineClient.pushMessage,
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore: () => store,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+    enqueueEscalation,
+    escalationDelayMinutes: 30,
+    now,
+  });
+  const notifyApp = createRefillNotifyHandler(queue, notify);
+  const escalateApp = createRefillEscalationHandler(queue, escalate);
+
+  // Attempt 1 (T+0s): B gets fresh 200, recordRefillPushSucceeded throws UNAVAILABLE -> 503, escalation scheduled for T+30m00s.
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r30', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(escalations.length, 1);
+  assert.equal(escalations[0].scheduleTime.getTime(), t0 + 30 * 60_000);
+
+  // Attempt 2 (T+10s): B gets 409 (already_accepted), recordRefillPushSucceeded throws UNAVAILABLE -> 503, anchor MUST stay T+0s.
+  clock = new Date(t0 + 10_000);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r30', batchNumber: 1 }),
+  })).status, 503);
+
+  // Attempt 3 (T+30s): B gets 409 (already_accepted), recordRefillPushSucceeded throws UNAVAILABLE -> 503, anchor MUST stay T+0s.
+  clock = new Date(t0 + 30_000);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r30', batchNumber: 1 }),
+  })).status, 503);
+  failRecordSuccess = false;
+
+  const d1 = await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-r30', batchNumber: 1 }));
+  assert.deepEqual(d1.notifiedUserIds, []);
+  assert.equal(d1.firstNotifiedAt, undefined);
+  assert.equal(d1.recipients.find((r) => r.userId === 'u-r30-b')?.pushAttempted, true);
+  assert.equal(
+    d1.recipients.find((r) => r.userId === 'u-r30-b')?.pushAttemptedAtMs,
+    t0,
+    '409 duplicate acceptance retries must NEVER shift anchor from T+0s to T+30s',
+  );
+  assert.equal(escalations.length, 1, '409 duplicate acceptance retries must NOT reschedule escalation past T+30m00s');
+  assert.equal(d1.escalationScheduleAt?.getTime(), t0 + 30 * 60_000);
+
+  // T+30m00s (10s before cutoff T+30m10s): escalation MUST NOT be suppressed -> launches Batch 2 and notifies flex C!
+  clock = new Date(t0 + 30 * 60_000);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders(escalations[0]),
+  })).status, 204);
+  assert.deepEqual(enqueuedNotify, [{ tenantId, slotId: 'slot-r30', batchNumber: 2 }]);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r30-c' && c.status === 200).length, 1);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r30-b' && c.status === 200).length, 1);
+});
+
 
 
 
