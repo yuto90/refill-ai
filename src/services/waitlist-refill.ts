@@ -16,6 +16,7 @@ import {
   type RefillDispatch,
   type RefillNotificationSource,
   type RefillRecipient,
+  type ReserveRefillDispatchEscalationResult,
   type RolloverFlexDailyNotificationResult,
   type Slot,
   type StoredApplication,
@@ -134,6 +135,10 @@ function isExplicitRateLimit429Error(error: unknown): boolean {
 
 function isLeaseExpiredError(error: unknown): boolean {
   return error instanceof Error && error.message === 'Refill dispatch lease expired';
+}
+
+function isDispatchLeaseActiveError(error: unknown): boolean {
+  return error instanceof Error && error.message === 'Refill dispatch lease active';
 }
 
 export function buildRefillOfferCard(
@@ -465,7 +470,7 @@ export function createWaitlistRefill({
       if (latestDispatch.superseded === true || !liveCheck.ok || hasNewerBatch) {
         try {
           await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, {
-            escalationEnqueued: true,
+            clearEscalationPending: true,
             ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
           });
         } catch (error) {
@@ -512,6 +517,70 @@ export function createWaitlistRefill({
           if (!after || !after.escalationPending || after.superseded === true) return;
         }
         throw error;
+      }
+    };
+
+    const reserveAndEnqueuePartialEscalation = async (
+      dispatchLeaseUntil: Date,
+      dispatchLeaseId?: string,
+    ): Promise<void> => {
+      if (!enqueueEscalation) return;
+      const scheduleAt = new Date(now().getTime() + delayMinutes * 60_000);
+      const taskId = refillEscalationTaskId({ tenantId, slotId, batchNumber: resolvedBatchNumber });
+      let reserved: ReserveRefillDispatchEscalationResult;
+      try {
+        reserved = await store.reserveRefillDispatchEscalation(tenantId, {
+          dispatchId,
+          slotId,
+          batchNumber: resolvedBatchNumber,
+          leaseUntil: dispatchLeaseUntil,
+          ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
+          escalation: { scheduleAt, taskId },
+        });
+      } catch (error) {
+        logError(JSON.stringify({
+          event: 'waitlist_refill_escalation_schedule_failed',
+          tenantId,
+          slotId,
+          batchNumber: resolvedBatchNumber,
+          ...describeError(error),
+        }));
+        return;
+      }
+      if (!reserved.reserved) return;
+      try {
+        await enqueueEscalation({
+          tenantId,
+          slotId,
+          batchNumber: resolvedBatchNumber,
+          scheduleTime: reserved.scheduleAt,
+          delayMinutes,
+        });
+      } catch (error) {
+        logError(JSON.stringify({
+          event: 'waitlist_refill_escalation_schedule_failed',
+          tenantId,
+          slotId,
+          batchNumber: resolvedBatchNumber,
+          ...describeError(error),
+        }));
+        return;
+      }
+      try {
+        await store.updateRefillDispatch(tenantId, dispatchId, dispatchLeaseUntil, {
+          escalationEnqueued: true,
+          keepOpen: true,
+          ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
+        });
+      } catch (error) {
+        if (!isLeaseExpiredError(error)) {
+          logError(JSON.stringify({
+            event: 'waitlist_refill_dispatch_update_failed',
+            tenantId,
+            slotId,
+            ...describeError(error),
+          }));
+        }
       }
     };
 
@@ -1865,6 +1934,21 @@ export function createWaitlistRefill({
       ) {
         return;
       }
+      if (
+        enqueueEscalation
+        && didDispatchOpenSlot
+        && latestAfterFailure
+        && latestAfterFailure.superseded !== true
+        && !latestAfterFailure.dispatchedAt
+        && latestAfterFailure.escalationEnqueued !== true
+        && (
+          latestAfterFailure.notifiedUserIds.length > 0
+          || latestAfterFailure.recipients.some((r) => r.pushAttempted === true)
+          || unsettledPushSuccesses.length > 0
+        )
+      ) {
+        await reserveAndEnqueuePartialEscalation(dispatch.leaseUntil, dispatch.leaseId);
+      }
       await releaseLeaseBestEffort(dispatch.leaseUntil, dispatch.leaseId);
       return 'retry';
     }
@@ -1872,7 +1956,8 @@ export function createWaitlistRefill({
     let shouldScheduleEscalation = false;
     if (enqueueEscalation && didDispatchOpenSlot && totalEffectiveRecipients > 0 && dispatch.superseded !== true) {
       const latestBeforeComplete = await store.getRefillDispatch(tenantId, dispatchId);
-      shouldScheduleEscalation = latestBeforeComplete?.superseded !== true;
+      shouldScheduleEscalation = latestBeforeComplete?.superseded !== true
+        && latestBeforeComplete?.escalationEnqueued !== true;
     }
 
     if (shouldScheduleEscalation) {
@@ -1894,7 +1979,11 @@ export function createWaitlistRefill({
         throw new Error('Refill dispatch lease expired');
       }
       if (!completion.escalationPending) return;
-      return finalizePendingEscalation(dispatch.leaseUntil, scheduleAt, dispatch.leaseId);
+      return finalizePendingEscalation(
+        dispatch.leaseUntil,
+        completion.escalationScheduleAt ?? scheduleAt,
+        dispatch.leaseId,
+      );
     }
 
     const completion = await store.completeRefillDispatch(tenantId, {
@@ -2090,6 +2179,7 @@ export type RefillEscalationResult =
   | { status: 'enqueued'; batchNumber: number }
   | { status: 'no_more_recipients' }
   | { status: 'not_due'; escalateAt: Date }
+  | { status: 'busy' }
   | {
       status: 'skipped';
       reason:
@@ -2133,25 +2223,44 @@ export function createRefillEscalationProcessor({
 
     const dispatchId = refillTaskId({ tenantId, slotId, batchNumber });
     const dispatch = await store.getRefillDispatch(tenantId, dispatchId);
-    if (!dispatch?.dispatchedAt) {
+    if (!dispatch) {
       return { status: 'skipped', reason: 'dispatch_not_found' };
     }
 
-    const escalateAt = new Date(dispatch.dispatchedAt.getTime() + delayMinutes * 60_000);
-    if (currentNow.getTime() < escalateAt.getTime()) {
-      return { status: 'not_due', escalateAt };
+    const isIncomplete = !dispatch.dispatchedAt;
+    const slotAlreadyAdvanced = (slot.refillBatchSequence ?? 0) > batchNumber;
+    if (isIncomplete && !slotAlreadyAdvanced) {
+      if (dispatch.leaseUntil.getTime() > currentNow.getTime()) {
+        return { status: 'busy' };
+      }
+      const hasNotifiedOrAttempted = dispatch.notifiedUserIds.length > 0
+        || dispatch.recipients.some((r) => r.pushAttempted === true);
+      if (!hasNotifiedOrAttempted) {
+        return { status: 'skipped', reason: 'dispatch_not_found' };
+      }
     }
 
-    const { excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(
+    if (!isIncomplete || !slotAlreadyAdvanced) {
+      const escalateAt = dispatch.escalationScheduleAt
+        ?? (dispatch.dispatchedAt
+          ? new Date(dispatch.dispatchedAt.getTime() + delayMinutes * 60_000)
+          : new Date(dispatch.leaseUntil.getTime() + delayMinutes * 60_000));
+      if (currentNow.getTime() < escalateAt.getTime()) {
+        return { status: 'not_due', escalateAt };
+      }
+    }
+
+    let { excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(
       store,
       tenantId,
       slotId,
       undefined,
       slot,
     );
-    const hasActiveApp = applications.some(
-      (a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved',
-    );
+    let hasActiveApp = slot.reviewingApplicationId !== undefined
+      || applications.some(
+        (a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved',
+      );
     if (maxBatchNumber > batchNumber) {
       if (
         slot.nextBatchPendingTriggerId !== undefined
@@ -2195,26 +2304,75 @@ export function createRefillEscalationProcessor({
       return { status: 'skipped', reason: 'no_active_flex_waitlist' };
     }
 
+    let activeSlot = slot;
+    let activeSlotStartAt: Date = slot.startAt;
+    let activeSlotDuration = slotDuration;
+    if (isIncomplete) {
+      const supersedeBeforeBatchNumber = Math.max(batchNumber, maxBatchNumber) + 1;
+      try {
+        await store.supersedeInProgressRefillDispatches(tenantId, slotId, {
+          beforeBatchNumber: supersedeBeforeBatchNumber,
+          requireLeaseExpired: true,
+        });
+      } catch (error) {
+        if (isDispatchLeaseActiveError(error)) {
+          return { status: 'busy' };
+        }
+        throw error;
+      }
+      const refreshedSlot = await store.getSlot(tenantId, slotId);
+      const refreshedDuration = effectiveSlotDuration(refreshedSlot);
+      if (refreshedSlot?.status !== 'open' || refreshedDuration === undefined) {
+        return { status: 'skipped', reason: 'slot_not_open' };
+      }
+      if (!hasRefillLeadTime(refreshedSlot.startAt, now())) {
+        return { status: 'skipped', reason: 'too_close' };
+      }
+      activeSlot = refreshedSlot;
+      activeSlotStartAt = refreshedSlot.startAt;
+      activeSlotDuration = refreshedDuration;
+      ({ excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(
+        store,
+        tenantId,
+        slotId,
+        undefined,
+        activeSlot,
+      ));
+      hasActiveApp = activeSlot.reviewingApplicationId !== undefined
+        || applications.some(
+          (a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved',
+        );
+      if (maxBatchNumber > batchNumber) {
+        return { status: 'skipped', reason: 'already_advanced' };
+      }
+      if (hasActiveApp) {
+        return { status: 'skipped', reason: 'has_active_application' };
+      }
+      if (activeSlot.nextBatchPendingTriggerId === undefined && applications.some((a) => batchUserIds.has(a.userId))) {
+        return { status: 'skipped', reason: 'batch_has_application' };
+      }
+    }
+
     const selected = await selectRefillCandidates(store, {
       tenantId,
       slotId,
-      startAt: slot.startAt,
-      slotDuration,
+      startAt: activeSlotStartAt,
+      slotDuration: activeSlotDuration,
       excluded,
       limit: 1,
       currentNow,
     });
     if (selected.recipients.length === 0) {
-      if (slot.nextBatchPendingTriggerId !== undefined) {
-        await store.clearSlotNextBatchPending(tenantId, slotId, slot.nextBatchPendingTriggerId);
+      if (activeSlot.nextBatchPendingTriggerId !== undefined) {
+        await store.clearSlotNextBatchPending(tenantId, slotId, activeSlot.nextBatchPendingTriggerId);
       }
       return { status: 'no_more_recipients' };
     }
 
     const nextBatchNumber = Math.max(batchNumber, maxBatchNumber) + 1;
     await enqueue({ tenantId, slotId, batchNumber: nextBatchNumber });
-    if (slot.nextBatchPendingTriggerId !== undefined) {
-      await store.clearSlotNextBatchPending(tenantId, slotId, slot.nextBatchPendingTriggerId);
+    if (activeSlot.nextBatchPendingTriggerId !== undefined) {
+      await store.clearSlotNextBatchPending(tenantId, slotId, activeSlot.nextBatchPendingTriggerId);
     }
     return { status: 'enqueued', batchNumber: nextBatchNumber };
   };

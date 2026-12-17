@@ -276,6 +276,7 @@ export interface RefillDispatch {
   superseded?: boolean;
   pausedForReview?: boolean;
   escalationPending?: boolean;
+  escalationEnqueued?: boolean;
   escalationScheduleAt?: Date;
   escalationTaskId?: string;
 }
@@ -325,8 +326,12 @@ export type ClaimFlexDailyNotificationResult =
   | 'superseded';
 
 export type CompleteRefillDispatchResult =
-  | { applied: true; escalationPending: boolean }
+  | { applied: true; escalationPending: boolean; escalationScheduleAt?: Date }
   | { applied: false; reason: 'superseded_or_closed' | 'stale_lease' };
+
+export type ReserveRefillDispatchEscalationResult =
+  | { reserved: true; scheduleAt: Date }
+  | { reserved: false; reason: 'already_enqueued' | 'ineligible' | 'stale_lease' };
 
 export type CustomerVisitType = 'new' | 'returning';
 

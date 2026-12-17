@@ -6234,4 +6234,331 @@ test('Round 21: APPLICATION_REVIEW_TIMEOUT_MINUTES parsing in refill-task matche
   }
 });
 
+test('Round 22: partial-success Batch 1 (A=200, B=500 across all 3 attempts) pre-schedules 30m escalation once and escalates at T=30m to eligible flex waitlist C without duplicates', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r22-main';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(tenantId, 'slot-r22', {
+    startAt: new Date('2026-03-07T02:30:00Z'), // 11:30 JST (holiday_morning)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  // Date-specified A & B + eligible flex waitlist C
+  await store.createWaitlist(tenantId, 'wl-r22-a', {
+    targetDate: '2026-03-07', userId: 'u-r22-a', menuId: 'cut', createdAt: new Date(clock.getTime() + 1),
+  });
+  await store.createWaitlist(tenantId, 'wl-r22-b', {
+    targetDate: '2026-03-07', userId: 'u-r22-b', menuId: 'cut', createdAt: new Date(clock.getTime() + 2),
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r22-c', { customerName: 'ゆる客C', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r22-c', ['holiday_morning'], new Date(clock.getTime() + 3));
+
+  const pushCalls = [];
+  const escalations = [];
+  const enqueuedNotify = [];
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R22_MAIN: 'test-token' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const retryKey = init.headers['X-Line-Retry-Key'];
+      pushCalls.push({ to: body.to, retryKey });
+      if (body.to === 'u-r22-b') {
+        return new Response('{"message":"internal error"}', { status: 500 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 2,
+    escalationDelayMinutes: 30,
+    logError: () => {},
+    enqueueEscalation: async (task) => { escalations.push(task); },
+    push: lineClient.pushMessage,
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore: () => store,
+    now,
+    escalationDelayMinutes: 30,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+  });
+  const notifyApp = createRefillNotifyHandler(queue, notify);
+  const escalateApp = createRefillEscalationHandler(queue, escalate);
+
+  const batch1Id = refillTaskId({ tenantId, slotId: 'slot-r22', batchNumber: 1 });
+  const t0 = clock.getTime();
+
+  // Attempt 1 (T=0): A succeeds (200), B fails (500) -> returns 503 AND pre-schedules 30m escalation once!
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r22', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(escalations.length, 1, 'Attempt 1 must pre-schedule exactly 1 escalation task');
+  assert.equal(escalations[0].batchNumber, 1);
+  assert.equal(escalations[0].scheduleTime.getTime(), t0 + 30 * 60_000);
+
+  // Attempt 2 (T=10s) & Attempt 3 (T=30s): B keeps failing 500, exhausting Cloud Tasks max_attempts=3
+  clock = new Date(t0 + 10_000);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r22', batchNumber: 1 }),
+  })).status, 503);
+  clock = new Date(t0 + 30_000);
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r22', batchNumber: 1 }),
+  })).status, 503);
+
+  // Verify post-3-attempts state: A sent once, B retried 3x with same retryKey, 1 escalation scheduled, dispatchedAt unset
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r22-a').length, 1);
+  const bCalls = pushCalls.filter((c) => c.to === 'u-r22-b');
+  assert.equal(bCalls.length, 3);
+  assert.equal(new Set(bCalls.map((c) => c.retryKey)).size, 1);
+  assert.equal(escalations.length, 1, 'Retries must NOT enqueue duplicate escalation tasks');
+
+  const d1AfterAttempts = await store.getRefillDispatch(tenantId, batch1Id);
+  assert.deepEqual(d1AfterAttempts.notifiedUserIds, ['u-r22-a']);
+  assert.equal(d1AfterAttempts.dispatchedAt, undefined);
+  assert.equal(d1AfterAttempts.escalationEnqueued, true);
+  assert.equal(d1AfterAttempts.escalationPending, false);
+  assert.equal(d1AfterAttempts.recipients.find((r) => r.userId === 'u-r22-b')?.pushAttempted, true);
+
+  // 1ms before T=30m -> 503 not_due
+  clock = new Date(t0 + 30 * 60_000 - 1);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r22', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(enqueuedNotify.length, 0);
+
+  // At T=30m (Batch 1 lease expired, slot open, 0 apps): escalation supersedes Batch 1 and enqueues Batch 2!
+  clock = new Date(t0 + 30 * 60_000);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r22', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(enqueuedNotify, [{ tenantId, slotId: 'slot-r22', batchNumber: 2 }]);
+
+  const d1Superseded = await store.getRefillDispatch(tenantId, batch1Id);
+  assert.equal(d1Superseded.superseded, true);
+
+  // Execute Batch 2 -> notifies eligible flex waitlist C without re-sending A or B!
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r22-c').length, 1);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r22-a').length, 1, 'A must never be double-notified');
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r22-b').length, 3, 'B (pushAttempted=true) must never be re-notified in Batch 2');
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r22-c', clock)).lastNotifiedJstDate, '2026-03-07');
+});
+
+test('Round 22 edge cases: active lease returns 503 busy, flex B owned_pending preserved, retry recovery avoids duplicate escalation, and superseded race blocks stale pre-schedule', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-r22-edge';
+
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 60, active: true });
+
+  // --- Sub-case A & B: Flex partial batch (A=200, B=500 x3) + active lease 503 busy + owned_pending claim protection ---
+  await store.createSlot(tenantId, 'slot-r22-flex', {
+    startAt: new Date('2026-03-07T02:30:00Z'), // 11:30 JST (holiday_morning)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  for (const [uid, name, offset] of [
+    ['u-r22-fa', 'ゆるA', 1],
+    ['u-r22-fb', 'ゆるB', 2],
+    ['u-r22-fc', 'ゆるC', 3],
+  ]) {
+    await store.upsertWaitlistProfile(tenantId, uid, { customerName: name, visitType: 'new', menuId: 'cut' });
+    await store.saveFlexWaitlist(tenantId, uid, ['holiday_morning'], new Date(clock.getTime() + offset));
+  }
+
+  const pushCalls = [];
+  const escalations = [];
+  const enqueuedNotify = [];
+  let failUserId = 'u-r22-fb';
+  const lineClient = createLineMessagingClient({
+    env: { LINE_TENANT_ACCESS_TOKEN_SALON_R22_EDGE: 'test-token' },
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      pushCalls.push({ to: body.to, retryKey: init.headers['X-Line-Retry-Key'] });
+      if (body.to === failUserId) {
+        return new Response('{"message":"internal error"}', { status: 500 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    resolveApplyUri: (t, s) => `https://liff.line.me/123456-abcdef/apply?tenantId=${t}&slotId=${s}`,
+    now,
+    limit: 2,
+    escalationDelayMinutes: 30,
+    logError: () => {},
+    enqueueEscalation: async (task) => { escalations.push(task); },
+    push: lineClient.pushMessage,
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore: () => store,
+    now,
+    escalationDelayMinutes: 30,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+  });
+  const notifyApp = createRefillNotifyHandler(queue, notify);
+  const escalateApp = createRefillEscalationHandler(queue, escalate);
+
+  const t0 = clock.getTime();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    clock = new Date(t0 + attempt * 10_000);
+    assert.equal((await notifyApp.request('/internal/refill-notify', {
+      method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r22-flex', batchNumber: 1 }),
+    })).status, 503);
+  }
+  assert.equal(escalations.filter((e) => e.slotId === 'slot-r22-flex').length, 1);
+
+  const flexBatch1Id = refillTaskId({ tenantId, slotId: 'slot-r22-flex', batchNumber: 1 });
+  const flexD1 = await store.getRefillDispatch(tenantId, flexBatch1Id);
+  const flexBRecipient = flexD1.recipients.find((r) => r.userId === 'u-r22-fb');
+  assert.ok(flexBRecipient?.retryKey);
+
+  // Simulate active lease right at T=30m -> /internal/refill-escalate MUST return 503 (busy), NOT supersede!
+  clock = new Date(t0 + 30 * 60_000);
+  const activeLease = await store.acquireRefillDispatch(tenantId, flexBatch1Id, {
+    slotId: 'slot-r22-flex',
+    recipients: flexD1.recipients,
+    batchNumber: 1,
+  });
+  assert.equal(typeof activeLease, 'object');
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r22-flex', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(enqueuedNotify.length, 0);
+  assert.equal((await store.getRefillDispatch(tenantId, flexBatch1Id)).superseded, undefined);
+
+  // After lease expires -> escalation returns 204, supersedes Batch 1, preserves B's owned_pending claim, and notifies C!
+  clock = new Date(activeLease.leaseUntil.getTime() + 1);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r22-flex', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(enqueuedNotify, [{ tenantId, slotId: 'slot-r22-flex', batchNumber: 2 }]);
+
+  // Verify B's owned_pending claim was NEITHER released NOR falsely confirmed as owned_sent!
+  assert.equal(
+    await store.claimFlexDailyNotification(tenantId, {
+      userId: 'u-r22-fb',
+      jstDate: '2026-03-07',
+      dispatchId: flexBatch1Id,
+      slotId: 'slot-r22-flex',
+      retryKey: flexBRecipient.retryKey,
+    }),
+    'owned_pending',
+  );
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r22-fb', clock)).lastNotifiedJstDate, undefined);
+
+  // Batch 2 notifies C only (never A or B)
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders(enqueuedNotify[0]),
+  })).status, 204);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r22-fc').length, 1);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r22-fa').length, 1);
+  assert.equal(pushCalls.filter((c) => c.to === 'u-r22-fb').length, 3);
+
+  // --- Sub-case C: Attempt 1 partial 500 -> Attempt 2 recovers with 200 -> 1 escalation anchored at T=0, due at T=30m ---
+  clock = new Date('2026-03-07T01:00:00Z');
+  const tRec = clock.getTime();
+  await store.createSlot(tenantId, 'slot-r22-rec', {
+    startAt: new Date('2026-03-07T04:00:00Z'), // 13:00 JST (holiday_afternoon)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.createWaitlist(tenantId, 'wl-r22-ra', {
+    targetDate: '2026-03-07', userId: 'u-r22-ra', menuId: 'cut', createdAt: new Date(tRec + 1),
+  });
+  await store.createWaitlist(tenantId, 'wl-r22-rb', {
+    targetDate: '2026-03-07', userId: 'u-r22-rb', menuId: 'cut', createdAt: new Date(tRec + 2),
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-r22-rc', { customerName: 'ゆるRC', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r22-rc', ['holiday_afternoon'], new Date(tRec + 3));
+
+  failUserId = 'u-r22-rb';
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r22-rec', batchNumber: 1 }),
+  })).status, 503);
+  assert.equal(escalations.filter((e) => e.slotId === 'slot-r22-rec').length, 1);
+
+  // Attempt 2 at T+2m: B recovers with 200 -> completes cleanly WITHOUT duplicate escalation!
+  clock = new Date(tRec + 2 * 60_000);
+  failUserId = '__none__';
+  assert.equal((await notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r22-rec', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(escalations.filter((e) => e.slotId === 'slot-r22-rec').length, 1);
+
+  // At T+30m (anchored to Attempt 1, NOT T+32m): escalation is immediately due and launches Batch 2!
+  clock = new Date(tRec + 30 * 60_000);
+  assert.equal((await escalateApp.request('/internal/refill-escalate', {
+    method: 'POST', headers: escalateHeaders({ tenantId, slotId: 'slot-r22-rec', batchNumber: 1 }),
+  })).status, 204);
+  assert.equal(enqueuedNotify.filter((t) => t.slotId === 'slot-r22-rec' && t.batchNumber === 2).length, 1);
+
+  // --- Sub-case D: Superseded race right before reserveRefillDispatchEscalation blocks stale pre-schedule ---
+  clock = new Date('2026-03-08T02:00:00Z');
+  const tSup = clock.getTime();
+  await store.createSlot(tenantId, 'slot-r22-sup', {
+    startAt: new Date('2026-03-08T05:00:00Z'), // 14:00 JST (holiday_afternoon)
+    durationMinutes: 60,
+    status: 'open',
+    createdAt: clock,
+  });
+  await store.createWaitlist(tenantId, 'wl-r22-sa', {
+    targetDate: '2026-03-08', userId: 'u-r22-sa', menuId: 'cut', createdAt: new Date(tSup + 1),
+  });
+  await store.createWaitlist(tenantId, 'wl-r22-sb', {
+    targetDate: '2026-03-08', userId: 'u-r22-sb', menuId: 'cut', createdAt: new Date(tSup + 2),
+  });
+
+  const pauseBeforeReserve = Promise.withResolvers();
+  const resumeReserve = Promise.withResolvers();
+  const origReserve = store.reserveRefillDispatchEscalation.bind(store);
+  store.reserveRefillDispatchEscalation = async (t, input) => {
+    if (input.slotId === 'slot-r22-sup') {
+      pauseBeforeReserve.resolve();
+      await resumeReserve.promise;
+    }
+    return origReserve(t, input);
+  };
+
+  failUserId = 'u-r22-sb';
+  const supPromise = notifyApp.request('/internal/refill-notify', {
+    method: 'POST', headers: notifyHeaders({ tenantId, slotId: 'slot-r22-sup', batchNumber: 1 }),
+  });
+  await pauseBeforeReserve.promise;
+
+  // Concurrent application -> reject -> supersede Batch 1 while Attempt 1 is paused before reserve!
+  const triggerNext = createNextRefillBatchTrigger({ getStore: () => store, now, enqueue: async () => {} });
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r22-sup', slotId: 'slot-r22-sup', userId: 'u-r22-sa', customerName: '日付A', visitType: 'new', menuId: 'cut',
+  });
+  const rej = await store.rejectApplication(tenantId, { slotId: 'slot-r22-sup', applicationId: 'app-r22-sup' });
+  assert.equal(rej.status, 'rejected');
+  await triggerNext({
+    tenantId, slotId: 'slot-r22-sup', triggerApplicationId: 'app-r22-sup', targetBatchNumber: rej.nextBatchTargetNumber,
+  });
+
+  resumeReserve.resolve();
+  assert.equal((await supPromise).status, 503);
+  store.reserveRefillDispatchEscalation = origReserve;
+  assert.equal(
+    escalations.filter((e) => e.slotId === 'slot-r22-sup').length,
+    0,
+    'Superseded Batch 1 must NEVER pre-schedule a stale escalation',
+  );
+});
+
+
 

@@ -299,6 +299,13 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
           userId: 'user',
           flexDaily: { jstDate: '2026-01-02', retryKey: '11111111-1111-4111-8111-111111111111' },
         }],
+        reserveRefillDispatchEscalation: [{
+          dispatchId: 'disp-1',
+          slotId: 'slot-1',
+          batchNumber: 1,
+          leaseUntil: new Date('2026-01-02T00:00:00Z'),
+          escalation: { scheduleAt: new Date('2026-01-02T00:30:00Z'), taskId: 'task-1' },
+        }],
         completeRefillDispatch: [{
           dispatchId: 'disp-1',
           slotId: 'slot-1',

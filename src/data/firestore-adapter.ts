@@ -55,6 +55,7 @@ import {
   type RegisterWaitlistResult,
   type ReportSettings,
   type ReportSettingsInput,
+  type ReserveRefillDispatchEscalationResult,
   type RolloverFlexDailyNotificationResult,
   type Slot,
   type SlotCloseReason,
@@ -540,6 +541,7 @@ class TenantAdapter implements AdminRepository {
         patch: {
           recipients: keptRecipients,
           ...(nextFailed.size !== dispatch.failedUserIds.length && { failedUserIds: nextFailedList }),
+          ...(dispatch.escalationPending === true && { escalationPending: false }),
           superseded: true,
         },
         deleteFields: [],
@@ -549,6 +551,7 @@ class TenantAdapter implements AdminRepository {
       patch: {
         recipients: keptRecipients,
         ...(nextFailed.size !== dispatch.failedUserIds.length && { failedUserIds: nextFailedList }),
+        ...(dispatch.escalationPending === true && { escalationPending: false }),
         dispatchedAt: now,
         leaseUntil: now,
         ...(markSuperseded && { superseded: true }),
@@ -560,7 +563,7 @@ class TenantAdapter implements AdminRepository {
   async supersedeInProgressRefillDispatches(
     tenantId: string,
     slotId: string,
-    options: { beforeBatchNumber?: number } = {},
+    options: { beforeBatchNumber?: number; requireLeaseExpired?: boolean } = {},
   ): Promise<number> {
     const slotPath = documentPath(tenantId, 'slots', slotId);
     const appsPath = collectionPath(tenantId, 'applications');
@@ -599,6 +602,9 @@ class TenantAdapter implements AdminRepository {
         }
       }
       if (inProgress.length === 0) return 0;
+      if (options.requireLeaseExpired && inProgress.some((entry) => entry.dispatch.leaseUntil > now)) {
+        throw new Error('Refill dispatch lease active');
+      }
       const claimTargets = inProgress.flatMap((entry) =>
         this.collectReleasableFlexClaims(tenantId, entry.id, entry.dispatch));
       const rawDailies = await Promise.all(claimTargets.map((t) => transaction.get(t.dailyPath)));
@@ -798,7 +804,8 @@ class TenantAdapter implements AdminRepository {
       | { markPermanentFailedUserId: string }
       | { complete: true; escalation?: { scheduleAt: Date; taskId: string } }
       | { trimRecipientsToProcessed: true; keepOpen?: boolean; pausedForReview?: boolean }
-      | { escalationEnqueued: true }
+      | { escalationEnqueued: true; keepOpen?: boolean }
+      | { clearEscalationPending: true }
       | { releaseLease: true }
     ) & { leaseId?: string },
   ): Promise<void> {
@@ -824,7 +831,7 @@ class TenantAdapter implements AdminRepository {
       if (allowSupersededAlreadyComplete) {
         return;
       }
-      const allowSupersededClearEscalation = 'escalationEnqueued' in update
+      const allowSupersededClearEscalation = ('escalationEnqueued' in update || 'clearEscalationPending' in update)
         && Boolean(dispatch && dispatch.dispatchedAt && dispatch.superseded === true);
       if (
         !dispatch
@@ -839,10 +846,26 @@ class TenantAdapter implements AdminRepository {
         transaction.update(path, { leaseUntil: now }, ['leaseId']);
         return;
       }
-      if ('escalationEnqueued' in update) {
+      if ('clearEscalationPending' in update) {
         if (!dispatch.dispatchedAt) throw new Error('Refill dispatch is not completed');
         if (dispatch.escalationPending !== true) return;
         transaction.update(path, { escalationPending: false, leaseUntil: now }, ['leaseId', 'pausedForReview']);
+        return;
+      }
+      if ('escalationEnqueued' in update) {
+        if (update.keepOpen === true) {
+          if (dispatch.escalationPending === true || dispatch.escalationEnqueued !== true) {
+            transaction.update(path, { escalationPending: false, escalationEnqueued: true });
+          }
+          return;
+        }
+        if (!dispatch.dispatchedAt) throw new Error('Refill dispatch is not completed');
+        if (dispatch.escalationPending !== true && dispatch.escalationEnqueued === true) return;
+        transaction.update(
+          path,
+          { escalationPending: false, escalationEnqueued: true, leaseUntil: now },
+          ['leaseId', 'pausedForReview'],
+        );
         return;
       }
       if (dispatch.dispatchedAt && !allowSupersededMarkPermFail && !allowSupersededMarkSent) {
@@ -920,6 +943,73 @@ class TenantAdapter implements AdminRepository {
     });
   }
 
+  async reserveRefillDispatchEscalation(
+    tenantId: string,
+    input: {
+      dispatchId: string;
+      slotId: string;
+      batchNumber?: number;
+      leaseUntil: Date;
+      leaseId?: string;
+      escalation: { scheduleAt: Date; taskId: string };
+    },
+  ): Promise<ReserveRefillDispatchEscalationResult> {
+    const dispatchPath = documentPath(tenantId, 'refillDispatches', input.dispatchId);
+    const slotPath = documentPath(tenantId, 'slots', input.slotId);
+    const appsPath = collectionPath(tenantId, 'applications');
+    const dispatchesPath = collectionPath(tenantId, 'refillDispatches');
+    return this.store.runTransaction(async (transaction) => {
+      const [rawDispatch, rawSlot, slotApps, slotDispatches] = await Promise.all([
+        transaction.get(dispatchPath),
+        transaction.get(slotPath),
+        transaction.query<'applications'>(appsPath, 'slotId', input.slotId),
+        transaction.query<'refillDispatches'>(dispatchesPath, 'slotId', input.slotId),
+      ]);
+      const dispatch = this.readRefillDispatch(rawDispatch);
+      const now = this.now();
+      if (!dispatch || !this.isDispatchLeaseValid(dispatch, input.leaseUntil, now, input.leaseId)) {
+        return { reserved: false, reason: 'stale_lease' };
+      }
+      if (dispatch.escalationEnqueued === true) {
+        return { reserved: false, reason: 'already_enqueued' };
+      }
+      if (dispatch.dispatchedAt !== undefined || dispatch.superseded === true) {
+        return { reserved: false, reason: 'ineligible' };
+      }
+      const hasNotifiedOrAttempted = dispatch.notifiedUserIds.length > 0
+        || dispatch.recipients.some((r) => r.pushAttempted === true);
+      if (!hasNotifiedOrAttempted) {
+        return { reserved: false, reason: 'ineligible' };
+      }
+      const slot = readSlot(rawSlot);
+      const slotDuration = effectiveSlotDuration(slot);
+      if (slot?.status !== 'open' || !hasRefillLeadTime(slot.startAt, now) || slotDuration === undefined) {
+        return { reserved: false, reason: 'ineligible' };
+      }
+      const hasActiveApplication = slot.reviewingApplicationId !== undefined
+        || slotApps.some(({ data }) =>
+          data.status === 'reviewing' || data.status === 'queued' || data.status === 'approved');
+      if (hasActiveApplication) {
+        return { reserved: false, reason: 'ineligible' };
+      }
+      const effectiveBatch = dispatch.batchNumber ?? input.batchNumber ?? 1;
+      const hasNewerBatch = slotDispatches.some(({ data }) => {
+        const record = this.readRefillDispatch(data);
+        return record !== undefined && (record.batchNumber ?? 1) > effectiveBatch;
+      });
+      if (slot.refillBatchSequence !== effectiveBatch || hasNewerBatch) {
+        return { reserved: false, reason: 'ineligible' };
+      }
+      const effectiveScheduleAt = dispatch.escalationScheduleAt ?? input.escalation.scheduleAt;
+      transaction.update(dispatchPath, {
+        escalationPending: true,
+        escalationScheduleAt: effectiveScheduleAt,
+        escalationTaskId: input.escalation.taskId,
+      });
+      return { reserved: true, scheduleAt: effectiveScheduleAt };
+    });
+  }
+
   async completeRefillDispatch(
     tenantId: string,
     input: {
@@ -950,31 +1040,68 @@ class TenantAdapter implements AdminRepository {
         return { applied: false, reason: 'stale_lease' };
       }
       if (dispatch.superseded === true) {
-        transaction.update(dispatchPath, { dispatchedAt: now, leaseUntil: now }, ['leaseId', 'pausedForReview']);
+        transaction.update(
+          dispatchPath,
+          {
+            dispatchedAt: now,
+            leaseUntil: now,
+            ...(dispatch.escalationPending === true && { escalationPending: false }),
+          },
+          ['leaseId', 'pausedForReview'],
+        );
         return { applied: true, escalationPending: false };
       }
       if (input.escalation) {
+        if (dispatch.escalationEnqueued === true) {
+          transaction.update(
+            dispatchPath,
+            {
+              dispatchedAt: now,
+              leaseUntil: now,
+              ...(dispatch.escalationPending === true && { escalationPending: false }),
+            },
+            ['leaseId', 'pausedForReview'],
+          );
+          return { applied: true, escalationPending: false };
+        }
         const slot = readSlot(rawSlot);
         const effectiveBatch = dispatch.batchNumber ?? input.batchNumber ?? 1;
         const canEscalate = slot?.status === 'open'
           && (slot.refillBatchSequence ?? 0) <= effectiveBatch;
         if (!canEscalate) {
-          transaction.update(dispatchPath, { dispatchedAt: now, leaseUntil: now }, ['leaseId', 'pausedForReview']);
+          transaction.update(
+            dispatchPath,
+            {
+              dispatchedAt: now,
+              leaseUntil: now,
+              ...(dispatch.escalationPending === true && { escalationPending: false }),
+            },
+            ['leaseId', 'pausedForReview'],
+          );
           return { applied: true, escalationPending: false };
         }
+        const effectiveScheduleAt = dispatch.escalationScheduleAt ?? input.escalation.scheduleAt;
         transaction.update(
           dispatchPath,
           {
             dispatchedAt: now,
             escalationPending: true,
-            escalationScheduleAt: input.escalation.scheduleAt,
+            escalationScheduleAt: effectiveScheduleAt,
             escalationTaskId: input.escalation.taskId,
           },
           ['pausedForReview'],
         );
-        return { applied: true, escalationPending: true };
+        return { applied: true, escalationPending: true, escalationScheduleAt: effectiveScheduleAt };
       }
-      transaction.update(dispatchPath, { dispatchedAt: now, leaseUntil: now }, ['leaseId', 'pausedForReview']);
+      transaction.update(
+        dispatchPath,
+        {
+          dispatchedAt: now,
+          leaseUntil: now,
+          ...(dispatch.escalationPending === true && { escalationPending: false }),
+        },
+        ['leaseId', 'pausedForReview'],
+      );
       return { applied: true, escalationPending: false };
     });
   }
