@@ -1328,6 +1328,48 @@ for (const storage of ['in-memory', 'Firestore SDK mock']) {
       assert.equal(storedAfterConflict?.revisionToken, newerProfile.revisionToken);
       const flexAfterConflict = await isolated.getFlexWaitlist('salon-a', 'u-cas-profile', casNow);
       assert.deepEqual(flexAfterConflict?.bands, ['weekday_morning']);
+
+      // requireAbsent: true rejects when an active flex record exists, but allows creating a fresh record when absent or expired
+      const activeAbsentConflict = await isolated.saveFlexWaitlistWithCondition(
+        'salon-a',
+        'u-cas-profile',
+        ['holiday_evening'],
+        { requireAbsent: true, now: casNow },
+      );
+      assert.deepEqual(activeAbsentConflict, { status: 'conflict' });
+      const activeBundledAbsentConflict = await isolated.saveProfileAndFlexWaitlist(
+        'salon-a',
+        'u-cas-profile',
+        { customerName: '別端末上書き禁止', visitType: 'new', menuId: 'cut30' },
+        ['holiday_evening'],
+        casNow,
+        { requireAbsent: true },
+      );
+      assert.deepEqual(activeBundledAbsentConflict, { status: 'conflict', reason: 'flex_waitlist' });
+      assert.equal((await isolated.getWaitlistProfile('salon-a', 'u-cas-profile'))?.customerName, '最新プロフィール');
+      assert.deepEqual((await isolated.getFlexWaitlist('salon-a', 'u-cas-profile', casNow))?.bands, ['weekday_morning']);
+
+      // Once expired (expiresAt <= now), requireAbsent: true succeeds and creates a fresh version: 1 record
+      const expiredNow = new Date(casNow.getTime() + FLEX_WAITLIST_TTL_DAYS * DAY_MS);
+      const afterExpiryAbsent = await isolated.saveFlexWaitlistWithCondition(
+        'salon-a',
+        'u-cas-profile',
+        ['holiday_evening'],
+        { requireAbsent: true, now: expiredNow },
+      );
+      assert.equal(afterExpiryAbsent.status, 'saved');
+      assert.equal(afterExpiryAbsent.flexWaitlist.version, 1);
+      assert.deepEqual(afterExpiryAbsent.flexWaitlist.bands, ['holiday_evening']);
+
+      // Mutually exclusive requireAbsent + requireExisting throws TypeError
+      await assert.rejects(
+        isolated.saveFlexWaitlistWithCondition('salon-a', 'u-cas-profile', ['weekday_morning'], {
+          requireAbsent: true,
+          requireExisting: true,
+          now: expiredNow,
+        }),
+        TypeError,
+      );
     });
   });
 }

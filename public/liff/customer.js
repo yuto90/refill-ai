@@ -658,9 +658,10 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
 
   const captureFlexCas = (flex) => {
     if (!flex) {
-      return { requireExisting: false };
+      return { requireAbsent: true, requireExisting: false };
     }
     return {
+      requireAbsent: false,
       requireExisting: true,
       ...(Number.isInteger(flex.version) && flex.version >= 1 ? { expectedVersion: flex.version } : {}),
       ...(typeof flex.revisionToken === 'string' && flex.revisionToken.trim()
@@ -708,16 +709,20 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
         }
       }
     }
-    if (flexCas && flexCas.requireExisting) {
-      payload.requireExisting = true;
-      if (Number.isInteger(flexCas.expectedVersion) && flexCas.expectedVersion >= 1) {
-        payload.expectedVersion = flexCas.expectedVersion;
-      }
-      if (typeof flexCas.expectedRevisionToken === 'string' && flexCas.expectedRevisionToken) {
-        payload.expectedRevisionToken = flexCas.expectedRevisionToken;
-      }
-      if (typeof flexCas.expectedUpdatedAt === 'string' && flexCas.expectedUpdatedAt) {
-        payload.expectedUpdatedAt = flexCas.expectedUpdatedAt;
+    if (flexCas) {
+      if (flexCas.requireAbsent) {
+        payload.requireAbsent = true;
+      } else if (flexCas.requireExisting) {
+        payload.requireExisting = true;
+        if (Number.isInteger(flexCas.expectedVersion) && flexCas.expectedVersion >= 1) {
+          payload.expectedVersion = flexCas.expectedVersion;
+        }
+        if (typeof flexCas.expectedRevisionToken === 'string' && flexCas.expectedRevisionToken) {
+          payload.expectedRevisionToken = flexCas.expectedRevisionToken;
+        }
+        if (typeof flexCas.expectedUpdatedAt === 'string' && flexCas.expectedUpdatedAt) {
+          payload.expectedUpdatedAt = flexCas.expectedUpdatedAt;
+        }
       }
     }
     return payload;

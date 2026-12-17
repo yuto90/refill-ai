@@ -2477,3 +2477,88 @@ test('PUT /flex-waitlist with inline profile enforces profile CAS (409 profile_c
     assert.equal(badRes.json.error, 'invalid_request');
   }
 });
+
+test('PUT /flex-waitlist with requireAbsent: true rejects concurrent new registrations with 409 and allows re-creating after expiry', async () => {
+  const h = createHarness();
+  const baseNow = new Date('2026-12-17T05:00:00.000Z');
+  h.setNow(baseNow);
+  await h.store.createMenuIfAbsent(SHOP_A, 'cut30', { name: 'カット30', durationMinutes: 30, active: true });
+  await h.store.upsertWaitlistProfile(SHOP_A, 'Uuser-a1', {
+    customerName: '山田花子',
+    visitType: 'returning',
+    menuId: 'cut30',
+  });
+
+  // Client A creates a new flex registration with requireAbsent: true -> 200
+  const clientACreate = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['weekday_evening'],
+      requireAbsent: true,
+    },
+  });
+  assert.equal(clientACreate.status, 200);
+  assert.deepEqual(clientACreate.json.flexWaitlist.bands, ['weekday_evening']);
+  const revA = clientACreate.json.flexWaitlist.revisionToken;
+
+  // Client B had opened a new-registration form before Client A saved and submits requireAbsent: true -> 409 flex_waitlist_conflict!
+  const clientBCreate = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      requireAbsent: true,
+    },
+  });
+  assert.equal(clientBCreate.status, 409);
+  assert.equal(clientBCreate.json.error, 'flex_waitlist_conflict');
+  assert.equal(clientBCreate.json.code, 'flex_waitlist_conflict');
+
+  // Client A's registration must remain untouched
+  const meAfterB = await h.request('GET', `/api/liff/${SHOP_A}/me`, { token: 'tok-a-user1' });
+  assert.deepEqual(meAfterB.json.flexWaitlist.bands, ['weekday_evening']);
+  assert.equal(meAfterB.json.flexWaitlist.revisionToken, revA);
+
+  // Profile-bundled PUT with requireAbsent: true also returns 409 flex_waitlist_conflict without mutating profile
+  const clientBBundled = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_evening'],
+      profile: { customerName: '別画面の上書き禁止', visitType: 'new', menuId: 'cut30' },
+      requireAbsent: true,
+    },
+  });
+  assert.equal(clientBBundled.status, 409);
+  assert.equal(clientBBundled.json.code, 'flex_waitlist_conflict');
+  assert.equal((await h.store.getWaitlistProfile(SHOP_A, 'Uuser-a1'))?.customerName, '山田花子');
+
+  // Validation: requireAbsent combined with requireExisting / expectedVersion / expectedRevisionToken / expectedUpdatedAt, or non-boolean -> 400
+  for (const badBody of [
+    { bands: ['holiday_morning'], requireAbsent: 'true' },
+    { bands: ['holiday_morning'], requireAbsent: true, requireExisting: true },
+    { bands: ['holiday_morning'], requireAbsent: true, expectedVersion: 1 },
+    { bands: ['holiday_morning'], requireAbsent: true, expectedRevisionToken: revA },
+    { bands: ['holiday_morning'], requireAbsent: true, expectedUpdatedAt: baseNow.toISOString() },
+  ]) {
+    const badRes = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+      token: 'tok-a-user1',
+      body: badBody,
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.json.error, 'invalid_request');
+  }
+
+  // After Client A's 60-day TTL expires (expiresAt <= now), requireAbsent: true succeeds as a fresh registration!
+  const expiredAt = new Date(Date.parse(clientACreate.json.flexWaitlist.expiresAt));
+  h.setNow(expiredAt);
+  const recreateAfterExpiry = await h.request('PUT', `/api/liff/${SHOP_A}/flex-waitlist`, {
+    token: 'tok-a-user1',
+    body: {
+      bands: ['holiday_morning'],
+      requireAbsent: true,
+    },
+  });
+  assert.equal(recreateAfterExpiry.status, 200);
+  assert.deepEqual(recreateAfterExpiry.json.flexWaitlist.bands, ['holiday_morning']);
+  assert.equal(recreateAfterExpiry.json.flexWaitlist.version, 1);
+  assert.notEqual(recreateAfterExpiry.json.flexWaitlist.revisionToken, revA);
+});

@@ -940,12 +940,14 @@ class TenantAdapter implements AdminRepository {
     userId: string,
     bands: readonly FlexWaitlistBand[],
     {
+      requireAbsent = false,
       requireExisting = false,
       expectedUpdatedAt,
       expectedVersion,
       expectedRevisionToken,
       now,
     }: {
+      requireAbsent?: boolean;
       requireExisting?: boolean;
       expectedUpdatedAt?: string;
       expectedVersion?: number;
@@ -953,6 +955,15 @@ class TenantAdapter implements AdminRepository {
       now?: Date;
     } = {},
   ): Promise<{ status: 'saved'; flexWaitlist: FlexWaitlist } | { status: 'conflict' }> {
+    if (
+      requireAbsent &&
+      (requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined)
+    ) {
+      throw new TypeError('requireAbsent cannot be combined with existing-record CAS conditions');
+    }
     const path = documentPath(tenantId, 'flexWaitlists', userId);
     const normalizedBands = normalizeFlexWaitlistBands(bands);
     const currentNow = resolveNow(now, this.now);
@@ -961,7 +972,11 @@ class TenantAdapter implements AdminRepository {
     return this.store.runTransaction(async (transaction) => {
       const existing = readFlexWaitlist(await transaction.get(path), tenantId, userId);
       const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
-      if (
+      if (requireAbsent) {
+        if (activeExisting) {
+          return { status: 'conflict' as const };
+        }
+      } else if (
         requireExisting ||
         expectedUpdatedAt !== undefined ||
         expectedVersion !== undefined ||
@@ -1005,6 +1020,7 @@ class TenantAdapter implements AdminRepository {
     bands: readonly FlexWaitlistBand[],
     now?: Date,
     {
+      requireAbsent = false,
       requireExisting = false,
       expectedUpdatedAt,
       expectedVersion,
@@ -1013,6 +1029,7 @@ class TenantAdapter implements AdminRepository {
       expectedProfileRevisionToken,
       expectedProfileUpdatedAt,
     }: {
+      requireAbsent?: boolean;
       requireExisting?: boolean;
       expectedUpdatedAt?: string;
       expectedVersion?: number;
@@ -1025,6 +1042,15 @@ class TenantAdapter implements AdminRepository {
     | { status: 'saved'; profile: WaitlistProfile; flexWaitlist: FlexWaitlist }
     | { status: 'conflict'; reason: 'flex_waitlist' | 'profile' }
   > {
+    if (
+      requireAbsent &&
+      (requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined)
+    ) {
+      throw new TypeError('requireAbsent cannot be combined with existing-record CAS conditions');
+    }
     const profilePath = documentPath(tenantId, 'waitlistProfiles', userId);
     const flexPath = documentPath(tenantId, 'flexWaitlists', userId);
     const customerName = normalizeCustomerName(profileInput.customerName);
@@ -1049,7 +1075,11 @@ class TenantAdapter implements AdminRepository {
       const existingProfile = readWaitlistProfile(rawExistingProfile);
       const existing = readFlexWaitlist(rawExistingFlex, tenantId, userId);
       const activeExisting = existing && isFlexWaitlistActive(existing, currentNow) ? existing : undefined;
-      if (
+      if (requireAbsent) {
+        if (activeExisting) {
+          return { status: 'conflict' as const, reason: 'flex_waitlist' as const };
+        }
+      } else if (
         requireExisting ||
         expectedUpdatedAt !== undefined ||
         expectedVersion !== undefined ||

@@ -964,6 +964,12 @@ export function createLiffCustomerApi({
       );
     }
 
+    const rawRequireAbsent = parsedBody.data.requireAbsent;
+    if (rawRequireAbsent !== undefined && typeof rawRequireAbsent !== 'boolean') {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
+    }
+    const requireAbsent = rawRequireAbsent === true;
+
     const rawRequireExisting = parsedBody.data.requireExisting;
     if (rawRequireExisting !== undefined && typeof rawRequireExisting !== 'boolean') {
       return jsonResponse(c, { error: 'invalid_request' }, 400);
@@ -1009,6 +1015,16 @@ export function createLiffCustomerApi({
         return jsonResponse(c, { error: 'invalid_request' }, 400);
       }
       expectedRevisionToken = rawExpectedRevisionToken.trim();
+    }
+
+    if (
+      requireAbsent &&
+      (requireExisting ||
+        expectedUpdatedAt !== undefined ||
+        expectedVersion !== undefined ||
+        expectedRevisionToken !== undefined)
+    ) {
+      return jsonResponse(c, { error: 'invalid_request' }, 400);
     }
 
     const rawRequireProfileAbsent = parsedBody.data.requireProfileAbsent;
@@ -1090,6 +1106,7 @@ export function createLiffCustomerApi({
           parsedBands.bands,
           currentTime,
           {
+            ...(requireAbsent && { requireAbsent }),
             requireExisting,
             ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
             ...(expectedVersion !== undefined && { expectedVersion }),
@@ -1138,6 +1155,7 @@ export function createLiffCustomerApi({
           auth.userId,
           parsedBands.bands,
           {
+            ...(requireAbsent && { requireAbsent }),
             requireExisting,
             ...(expectedUpdatedAt !== undefined && { expectedUpdatedAt }),
             ...(expectedVersion !== undefined && { expectedVersion }),

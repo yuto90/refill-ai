@@ -1274,7 +1274,10 @@ test('Flex waitlist query parsing, 6-cell register UI, manage actions with dedup
 
   assert.equal(putCalls.length, 1);
   assert.equal(putCalls[0].path, '/flex-waitlist');
-  assert.deepEqual(putCalls[0].body, { bands: ['weekday_evening', 'holiday_morning'] });
+  assert.deepEqual(putCalls[0].body, {
+    bands: ['weekday_evening', 'holiday_morning'],
+    requireAbsent: true,
+  });
 
   const afterSaveNodes = collectNodes(registerRoot);
   assert.ok(afterSaveNodes.some((n) => n.textContent === '条件に合う募集中の空き枠があります'));
@@ -1335,6 +1338,7 @@ test('Flex waitlist query parsing, 6-cell register UI, manage actions with dedup
   assert.deepEqual(firstTimePuts[0].body, {
     bands: ['holiday_morning'],
     profile: { customerName: '初回太郎', visitType: 'returning', freeTextMenu: 'カット希望' },
+    requireAbsent: true,
     requireProfileAbsent: true,
     expectedProfileRevisionToken: null,
   });
@@ -3433,6 +3437,7 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
   collectNodes(resubmitDelRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(resubmitDelBodies.length, 3);
+  assert.equal(resubmitDelBodies[2].requireAbsent, true);
   assert.equal(resubmitDelBodies[2].requireExisting, undefined);
   assert.deepEqual(resubmitDelBodies[2].bands, ['weekday_morning']);
   assert.equal(serverFlexAfterDel?.revisionToken, 'rev-fresh-create-1');
@@ -3619,4 +3624,97 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
   assert.equal(resubmitProfBodies.length, 2);
   assert.equal(resubmitProfBodies[1].expectedProfileRevisionToken, 'prof-frozen-1');
   assert.equal(resubmitProfBodies[1].expectedRevisionToken, 'flex-frozen-2');
+
+  // 15) New registration form (flexWaitlist: null) sends requireAbsent: true; if another client registered first -> 409, retained form keeps requireAbsent: true on re-submit
+  const newFormBodies = [];
+  let serverFlexNewRace = null;
+  const newFormRoot = createFakeNode('div');
+  await mountCustomerView({
+    root: newFormRoot,
+    search: '?tab=register&mode=flex',
+    api: {
+      async get(path) {
+        if (path === '/config') return resubmitConfig;
+        if (path === '/me') {
+          return {
+            userId: 'U_NEW_ABSENT_RACE',
+            isStaff: false,
+            profile: { customerName: '山田花子', visitType: 'returning', menuId: 'cut30', menuName: 'カット' },
+            waitlists: [],
+            flexWaitlist: serverFlexNewRace,
+            flexOpenSlots: [],
+          };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      async put(path, body) {
+        if (path === '/flex-waitlist') {
+          newFormBodies.push(body);
+          if (body.requireAbsent) {
+            // Simulate another client already having created a registration before this form submitted
+            serverFlexNewRace = {
+              ...activeFlex,
+              bands: ['weekday_evening'],
+              version: 1,
+              revisionToken: 'rev-other-client-1',
+              updatedAt: '2026-12-17T04:00:00.000Z',
+            };
+            const err = new Error('別の操作で内容が更新または解除されました。最新状態を確認してからやり直してください。');
+            err.status = 409;
+            err.code = 'flex_waitlist_conflict';
+            throw err;
+          }
+          serverFlexNewRace = {
+            ...serverFlexNewRace,
+            bands: body.bands,
+            version: 2,
+            revisionToken: 'rev-other-client-2',
+          };
+          return { flexWaitlist: serverFlexNewRace, openSlots: [] };
+        }
+        throw new Error(`Unexpected PUT ${path}`);
+      },
+    },
+    route: { mode: 'customer', view: 'register', tab: 'register' },
+    navigate: () => {},
+    closeWindow: () => {},
+    liff: { isInClient: () => false },
+  });
+
+  // Select holiday_morning and submit new form -> sends requireAbsent: true -> 409 + soft /me loads other client's rev-other-client-1
+  collectNodes(newFormRoot).find((n) => n.dataset?.band === 'holiday_morning')._listeners.get('click')({});
+  collectNodes(newFormRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(newFormBodies.length, 1);
+  assert.deepEqual(newFormBodies[0], {
+    bands: ['holiday_morning'],
+    requireAbsent: true,
+  });
+  assert.ok(
+    collectNodes(newFormRoot).some((n) => n.classList?.contains('banner-error')),
+    '409 conflict banner must remain visible on new-registration form after soft /me refresh',
+  );
+
+  // Re-submitting retained new form WITHOUT clicking reload MUST keep requireAbsent: true (never adopt rev-other-client-1!)
+  collectNodes(newFormRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(newFormBodies.length, 2);
+  assert.deepEqual(
+    newFormBodies[1],
+    { bands: ['holiday_morning'], requireAbsent: true },
+    'Re-submitting retained new-registration form after 409 must keep requireAbsent: true and never overwrite other client registration',
+  );
+  assert.deepEqual(serverFlexNewRace.bands, ['weekday_evening']);
+  assert.equal(serverFlexNewRace.revisionToken, 'rev-other-client-1');
+
+  // Clicking "最新の状態でやり直す" reloads with the other client's registration and explicit requireExisting + expectedRevisionToken
+  collectNodes(newFormRoot).find((n) => n.dataset?.flexReload === 'true')._listeners.get('click')({});
+  await new Promise((r) => setTimeout(r, 10));
+  collectNodes(newFormRoot).find((n) => n.tagName === 'FORM')._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(newFormBodies.length, 3);
+  assert.equal(newFormBodies[2].requireAbsent, undefined);
+  assert.equal(newFormBodies[2].requireExisting, true);
+  assert.equal(newFormBodies[2].expectedRevisionToken, 'rev-other-client-1');
+  assert.equal(serverFlexNewRace.revisionToken, 'rev-other-client-2');
 });
