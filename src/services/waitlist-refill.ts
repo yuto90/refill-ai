@@ -1661,10 +1661,35 @@ export function createNextRefillBatchTrigger({
     if (!hasRefillLeadTime(slot.startAt, currentNow)) {
       return { status: 'skipped', reason: 'too_close' };
     }
-    // Atomically supersede any prior interrupted/in-progress dispatch on this slot (when no active apps exist):
-    // invalidates its leaseId, trims unattempted recipients, and releases unattempted flex claims
-    // so rejection/timeout next-batch selection never loses unsent date or flex recipients.
-    await store.supersedeInProgressRefillDispatches(tenantId, slotId);
+    // Determine exact target batch number BEFORE superseding anything:
+    // when triggered by an exhausted rejection/timeout (slot.nextBatchTargetNumber is persisted atomically),
+    // redelivery after a transient clearSlotNextBatchPending failure must NEVER supersede the running
+    // target batch or advance to targetBatchNumber + 1.
+    const priorDispatchesBefore = await store.listRefillDispatchesBySlot(tenantId, slotId);
+    let observedMaxBatch = slot.refillBatchSequence ?? 0;
+    for (const d of priorDispatchesBefore) {
+      observedMaxBatch = Math.max(observedMaxBatch, d.batchNumber ?? 1);
+    }
+
+    let targetBatchNumber: number;
+    if (slot.nextBatchTargetNumber !== undefined) {
+      targetBatchNumber = slot.nextBatchTargetNumber;
+      if (observedMaxBatch >= targetBatchNumber) {
+        if (triggerApplicationId !== undefined) {
+          await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
+        }
+        return { status: 'enqueued', batchNumber: targetBatchNumber };
+      }
+    } else {
+      targetBatchNumber = observedMaxBatch + 1;
+    }
+
+    // Atomically supersede ONLY strictly earlier (< targetBatchNumber) in-progress dispatches on this slot:
+    // invalidates their leaseId, trims unattempted recipients, and releases unattempted flex claims
+    // so rejection/timeout next-batch selection never loses unsent recipients or touches targetBatchNumber.
+    await store.supersedeInProgressRefillDispatches(tenantId, slotId, {
+      beforeBatchNumber: targetBatchNumber,
+    });
     const { excluded, maxBatchNumber, applications } = await collectExcludedUsersForSlot(
       store,
       tenantId,
@@ -1674,6 +1699,12 @@ export function createNextRefillBatchTrigger({
     );
     if (applications.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {
       return { status: 'skipped', reason: 'has_active_application' };
+    }
+    if (slot.nextBatchTargetNumber !== undefined && maxBatchNumber >= targetBatchNumber) {
+      if (triggerApplicationId !== undefined) {
+        await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
+      }
+      return { status: 'enqueued', batchNumber: targetBatchNumber };
     }
     if (!slotId.trim()) return { status: 'no_more_recipients' };
 
@@ -1693,7 +1724,9 @@ export function createNextRefillBatchTrigger({
       return { status: 'no_more_recipients' };
     }
 
-    const batchNumber = maxBatchNumber + 1;
+    const batchNumber = slot.nextBatchTargetNumber !== undefined
+      ? targetBatchNumber
+      : maxBatchNumber + 1;
     await enqueue({ tenantId, slotId, batchNumber });
     if (triggerApplicationId !== undefined) {
       await store.clearSlotNextBatchPending(tenantId, slotId, triggerApplicationId);
@@ -1765,6 +1798,12 @@ export function createRefillEscalationProcessor({
       slot,
     );
     if (maxBatchNumber > batchNumber) {
+      if (
+        slot.nextBatchPendingTriggerId !== undefined
+        && (slot.nextBatchTargetNumber === undefined || maxBatchNumber >= slot.nextBatchTargetNumber)
+      ) {
+        await store.clearSlotNextBatchPending(tenantId, slotId, slot.nextBatchPendingTriggerId);
+      }
       return { status: 'skipped', reason: 'already_advanced' };
     }
     if (applications.some((a) => a.status === 'reviewing' || a.status === 'queued' || a.status === 'approved')) {

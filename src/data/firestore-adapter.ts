@@ -455,12 +455,22 @@ class TenantAdapter implements AdminRepository {
     now: Date,
     leaseId?: string,
     allowCompleted = false,
-  ): dispatch is RefillDispatch {
+  ): boolean {
     if (!dispatch) return false;
     if (!allowCompleted && dispatch.dispatchedAt) return false;
     if (dispatch.leaseUntil.getTime() !== leaseUntil.getTime() || leaseUntil <= now) return false;
     if (leaseId !== undefined && dispatch.leaseId !== leaseId) return false;
     return true;
+  }
+
+  private isSupersededLastPushAttempt(
+    dispatch: RefillDispatch | undefined,
+    userId: string,
+    leaseId?: string,
+  ): boolean {
+    if (!dispatch || dispatch.superseded !== true || leaseId === undefined) return false;
+    const recipient = dispatch.recipients.find((r) => r.userId === userId);
+    return recipient?.pushAttemptLeaseId === leaseId;
   }
 
   private collectUnattemptedFlexClaims(
@@ -485,7 +495,11 @@ class TenantAdapter implements AdminRepository {
     return out;
   }
 
-  private buildSupersededDispatchPatch(dispatch: RefillDispatch, now: Date): Partial<RefillDispatch> {
+  private buildSupersededDispatchPatch(
+    dispatch: RefillDispatch,
+    now: Date,
+    markSuperseded = false,
+  ): Partial<RefillDispatch> {
     const processed = new Set([...dispatch.notifiedUserIds, ...dispatch.failedUserIds]);
     const nextFailed = new Set(dispatch.failedUserIds);
     for (const r of dispatch.recipients) {
@@ -502,12 +516,14 @@ class TenantAdapter implements AdminRepository {
       ...(nextFailed.size !== dispatch.failedUserIds.length && { failedUserIds: [...nextFailed] }),
       dispatchedAt: now,
       leaseUntil: now,
+      ...(markSuperseded && { superseded: true }),
     };
   }
 
   async supersedeInProgressRefillDispatches(
     tenantId: string,
     slotId: string,
+    options: { beforeBatchNumber?: number } = {},
   ): Promise<number> {
     const slotPath = documentPath(tenantId, 'slots', slotId);
     const appsPath = collectionPath(tenantId, 'applications');
@@ -533,7 +549,11 @@ class TenantAdapter implements AdminRepository {
       const inProgress: { id: string; path: string; dispatch: RefillDispatch }[] = [];
       for (const row of slotDispatches) {
         const record = this.readRefillDispatch(row.data);
-        if (record && !record.dispatchedAt) {
+        if (
+          record
+          && !record.dispatchedAt
+          && (options.beforeBatchNumber === undefined || (record.batchNumber ?? 1) < options.beforeBatchNumber)
+        ) {
           inProgress.push({
             id: row.id,
             path: documentPath(tenantId, 'refillDispatches', row.id),
@@ -561,7 +581,7 @@ class TenantAdapter implements AdminRepository {
       for (const entry of inProgress) {
         transaction.update(
           entry.path,
-          this.buildSupersededDispatchPatch(entry.dispatch, now),
+          this.buildSupersededDispatchPatch(entry.dispatch, now, true),
           ['leaseId'],
         );
       }
@@ -658,7 +678,7 @@ class TenantAdapter implements AdminRepository {
         for (const entry of priorToSupersede) {
           transaction.update(
             entry.path,
-            this.buildSupersededDispatchPatch(entry.dispatch, now),
+            this.buildSupersededDispatchPatch(entry.dispatch, now, true),
             ['leaseId'],
           );
         }
@@ -744,7 +764,7 @@ class TenantAdapter implements AdminRepository {
     await this.store.runTransaction(async (transaction) => {
       const dispatch = this.readRefillDispatch(await transaction.get(path));
       const now = this.now();
-      if (!this.isDispatchLeaseValid(dispatch, leaseUntil, now, update.leaseId, true)) {
+      if (!dispatch || !this.isDispatchLeaseValid(dispatch, leaseUntil, now, update.leaseId, true)) {
         throw new Error('Refill dispatch lease expired');
       }
       if ('releaseLease' in update) {
@@ -842,7 +862,7 @@ class TenantAdapter implements AdminRepository {
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
       const now = this.now();
-      if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, now, input.leaseId)) {
+      if (!dispatch || !this.isDispatchLeaseValid(dispatch, input.leaseUntil, now, input.leaseId)) {
         throw new Error('Refill dispatch lease expired');
       }
       const upsertRecipientDate = () => {
@@ -899,7 +919,7 @@ class TenantAdapter implements AdminRepository {
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
       const now = this.now();
-      if (!this.isDispatchLeaseValid(dispatch, leaseUntil, now, leaseId)) {
+      if (!dispatch || !this.isDispatchLeaseValid(dispatch, leaseUntil, now, leaseId)) {
         return false;
       }
       if (
@@ -981,7 +1001,7 @@ class TenantAdapter implements AdminRepository {
       const currentNow = typeof input.now === 'function' ? input.now() : resolveNow(input.now, this.now);
       const currentJstDate = jstDateString(currentNow);
 
-      if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId)) {
+      if (!dispatch || !this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId)) {
         throw new Error('Refill dispatch lease expired');
       }
       if (dispatch.notifiedUserIds.includes(input.userId)) {
@@ -1053,9 +1073,21 @@ class TenantAdapter implements AdminRepository {
         if (daily.pushAttempted !== true) {
           transaction.update(dailyPath, { pushAttempted: true });
         }
-        if (recipient && recipient.pushAttempted !== true) {
+        if (
+          recipient
+          && (
+            recipient.pushAttempted !== true
+            || (input.leaseId !== undefined && recipient.pushAttemptLeaseId !== input.leaseId)
+          )
+        ) {
           const updatedRecipients = dispatch.recipients.map((r) =>
-            r.userId === input.userId ? { ...r, pushAttempted: true } : r,
+            r.userId === input.userId
+              ? {
+                  ...r,
+                  pushAttempted: true,
+                  ...(input.leaseId !== undefined && { pushAttemptLeaseId: input.leaseId }),
+                }
+              : r,
           );
           transaction.update(dispatchPath, { recipients: updatedRecipients });
         }
@@ -1076,9 +1108,21 @@ class TenantAdapter implements AdminRepository {
         }
         resolvedDateMenuName = menu.name.trim();
       }
-      if (recipient && recipient.pushAttempted !== true) {
+      if (
+        recipient
+        && (
+          recipient.pushAttempted !== true
+          || (input.leaseId !== undefined && recipient.pushAttemptLeaseId !== input.leaseId)
+        )
+      ) {
         const updatedRecipients = dispatch.recipients.map((r) =>
-          r.userId === input.userId ? { ...r, pushAttempted: true } : r,
+          r.userId === input.userId
+            ? {
+                ...r,
+                pushAttempted: true,
+                ...(input.leaseId !== undefined && { pushAttemptLeaseId: input.leaseId }),
+              }
+            : r,
         );
         transaction.update(dispatchPath, { recipients: updatedRecipients });
       }
@@ -1119,15 +1163,20 @@ class TenantAdapter implements AdminRepository {
         dailyPath ? transaction.get(dailyPath) : Promise.resolve(undefined),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
-      if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId)) {
+      const normalLease = this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId);
+      const supersededLast = !normalLease && this.isSupersededLastPushAttempt(dispatch, input.userId, input.leaseId);
+      if (!dispatch || (!normalLease && !supersededLast)) {
         throw new Error('Refill dispatch lease expired');
       }
       if (dispatch.notifiedUserIds.includes(input.userId)) return;
       const idx = dispatch.recipients.findIndex((r) => r.userId === input.userId);
-      if (idx !== -1 && dispatch.recipients[idx].pushAttempted === true) {
+      if (
+        idx !== -1
+        && (dispatch.recipients[idx].pushAttempted === true || dispatch.recipients[idx].pushAttemptLeaseId !== undefined)
+      ) {
         const updatedRecipients = dispatch.recipients.map((r) => {
           if (r.userId !== input.userId) return r;
-          const { pushAttempted: _cleared, ...rest } = r;
+          const { pushAttempted: _cleared, pushAttemptLeaseId: _clearedLease, ...rest } = r;
           return rest;
         });
         transaction.update(dispatchPath, { recipients: updatedRecipients });
@@ -1139,9 +1188,14 @@ class TenantAdapter implements AdminRepository {
           && daily.status === 'claimed'
           && daily.dispatchId === input.dispatchId
           && daily.retryKey === input.flexDaily.retryKey
-          && daily.pushAttempted === true
         ) {
-          transaction.update(dailyPath, {}, ['pushAttempted']);
+          if (supersededLast) {
+            // Dispatch is already superseded (no future worker will retry it) and this in-flight
+            // initial attempt got explicit 429: atomically release the owned_pending daily claim.
+            transaction.delete(dailyPath);
+          } else if (daily.pushAttempted === true) {
+            transaction.update(dailyPath, {}, ['pushAttempted']);
+          }
         }
       }
     });
@@ -1190,7 +1244,7 @@ class TenantAdapter implements AdminRepository {
         transaction.get(toDailyPath),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
-      if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId)) {
+      if (!dispatch || !this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId)) {
         throw new Error('Refill dispatch lease expired');
       }
       const fromDaily = readFlexDailyNotification(rawFromDaily);
@@ -1277,7 +1331,9 @@ class TenantAdapter implements AdminRepository {
         flexPath ? transaction.get(flexPath) : Promise.resolve(undefined),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
-      if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId)) {
+      const normalLease = this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId);
+      const supersededLast = !normalLease && this.isSupersededLastPushAttempt(dispatch, input.userId, input.leaseId);
+      if (!dispatch || (!normalLease && !supersededLast)) {
         throw new Error('Refill dispatch lease expired');
       }
       const dispatchPatch: Partial<RefillDispatch> = {};
@@ -1345,9 +1401,12 @@ class TenantAdapter implements AdminRepository {
         dailyPath ? transaction.get(dailyPath) : Promise.resolve(undefined),
       ]);
       const dispatch = this.readRefillDispatch(rawDispatch);
-      if (!this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId)) {
+      const normalLease = this.isDispatchLeaseValid(dispatch, input.leaseUntil, currentNow, input.leaseId);
+      const supersededLast = !normalLease && this.isSupersededLastPushAttempt(dispatch, input.userId, input.leaseId);
+      if (!dispatch || (!normalLease && !supersededLast)) {
         throw new Error('Refill dispatch lease expired');
       }
+      if (supersededLast && dispatch.notifiedUserIds.includes(input.userId)) return;
       const dispatchPatch: Partial<RefillDispatch> = {};
       if (!dispatch.failedUserIds.includes(input.userId)) {
         dispatchPatch.failedUserIds = [...dispatch.failedUserIds, input.userId];
@@ -2284,13 +2343,20 @@ class TenantAdapter implements AdminRepository {
       ]);
       if (requireLeaseFence) {
         const dispatch = this.readRefillDispatch(rawDispatch);
-        if (
-          !dispatch
-          || dispatch.dispatchedAt
-          || (input.leaseUntil !== undefined
-            && (dispatch.leaseUntil.getTime() !== input.leaseUntil.getTime() || input.leaseUntil <= currentNow))
-          || (input.leaseId !== undefined && dispatch.leaseId !== input.leaseId)
-        ) {
+        const normalLease = Boolean(
+          dispatch
+          && !dispatch.dispatchedAt
+          && (input.leaseUntil === undefined
+            || (dispatch.leaseUntil.getTime() === input.leaseUntil.getTime() && input.leaseUntil > currentNow))
+          && (input.leaseId === undefined || dispatch.leaseId === input.leaseId),
+        );
+        const supersededLast = Boolean(
+          dispatch
+          && !normalLease
+          && this.isSupersededLastPushAttempt(dispatch, input.userId, input.leaseId)
+          && !dispatch.notifiedUserIds.includes(input.userId),
+        );
+        if (!normalLease && !supersededLast) {
           return false;
         }
       }
@@ -2393,7 +2459,7 @@ class TenantAdapter implements AdminRepository {
           applicationSequence: queueOrder,
           ...(promotedToReview && { reviewingApplicationId: input.applicationId }),
         },
-        ['nextBatchPendingTriggerId', 'nextBatchLeaseUntil'],
+        ['nextBatchPendingTriggerId', 'nextBatchTargetNumber', 'nextBatchLeaseUntil'],
       );
       const statsMonth = jstYearMonth(slot.startAt ?? now);
       transaction.increment(documentPath(tenantId, 'monthlyStats', statsMonth), 'applications', 1, now);
@@ -2442,6 +2508,7 @@ class TenantAdapter implements AdminRepository {
       const {
         reviewingApplicationId: _cleared,
         nextBatchPendingTriggerId: _clearedPending,
+        nextBatchTargetNumber: _clearedTarget,
         nextBatchLeaseUntil: _clearedLease,
         ...slotRest
       } = slot;
@@ -2480,7 +2547,7 @@ class TenantAdapter implements AdminRepository {
       transaction.update(
         slotPath,
         { status: 'reserved', approvedApplicationId: applicationId },
-        ['reviewingApplicationId', 'nextBatchPendingTriggerId', 'nextBatchLeaseUntil'],
+        ['reviewingApplicationId', 'nextBatchPendingTriggerId', 'nextBatchTargetNumber', 'nextBatchLeaseUntil'],
       );
       transaction.create(documentPath(tenantId, 'recoveries', slotId), recovery);
 
@@ -2560,7 +2627,10 @@ class TenantAdapter implements AdminRepository {
         return { status: 'not_due', reviewDeadlineAt: target.reviewDeadlineAt };
       }
 
-      const slotRows = await transaction.query<'applications'>(appsPath, 'slotId', slotId);
+      const [slotRows, slotDispatches] = await Promise.all([
+        transaction.query<'applications'>(appsPath, 'slotId', slotId),
+        transaction.query<'refillDispatches'>(collectionPath(tenantId, 'refillDispatches'), 'slotId', slotId),
+      ]);
       const queued = slotRows
         .flatMap(({ id, data }) => {
           if (id === applicationId) return [];
@@ -2595,10 +2665,18 @@ class TenantAdapter implements AdminRepository {
         };
       }
 
+      let currentMaxBatch = slot.refillBatchSequence ?? 0;
+      for (const row of slotDispatches) {
+        const record = this.readRefillDispatch(row.data);
+        if (record) currentMaxBatch = Math.max(currentMaxBatch, record.batchNumber ?? 1);
+      }
+      const nextBatchTargetNumber = currentMaxBatch + 1;
+
       transaction.update(
         slotPath,
         {
           nextBatchPendingTriggerId: applicationId,
+          nextBatchTargetNumber,
           nextBatchLeaseUntil: new Date(now.getTime() + 25_000),
         },
         ['reviewingApplicationId'],
@@ -2623,7 +2701,11 @@ class TenantAdapter implements AdminRepository {
     await this.store.runTransaction(async (transaction) => {
       const slot = readSlot(await transaction.get(slotPath));
       if (!slot || slot.nextBatchPendingTriggerId !== triggerApplicationId) return;
-      transaction.update(slotPath, {}, ['nextBatchPendingTriggerId', 'nextBatchLeaseUntil']);
+      transaction.update(
+        slotPath,
+        {},
+        ['nextBatchPendingTriggerId', 'nextBatchTargetNumber', 'nextBatchLeaseUntil'],
+      );
     });
   }
 
@@ -2703,6 +2785,7 @@ class TenantAdapter implements AdminRepository {
       const {
         reviewingApplicationId: _cleared,
         nextBatchPendingTriggerId: _clearedPending,
+        nextBatchTargetNumber: _clearedTarget,
         nextBatchLeaseUntil: _clearedLease,
         ...slotRest
       } = slot;
@@ -2710,7 +2793,7 @@ class TenantAdapter implements AdminRepository {
       transaction.update(
         slotPath,
         { status: 'closed', closedReason: reason, closedAt: now },
-        ['reviewingApplicationId', 'nextBatchPendingTriggerId', 'nextBatchLeaseUntil'],
+        ['reviewingApplicationId', 'nextBatchPendingTriggerId', 'nextBatchTargetNumber', 'nextBatchLeaseUntil'],
       );
 
       const applications: StoredApplication[] = [];

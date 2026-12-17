@@ -4029,4 +4029,265 @@ test('fault injection (Round 11 #3): rejection next-batch trigger racing ahead o
   assert.deepEqual(pushedBySlot.get('slot-r11-race-normal'), ['u-r11-a3', 'u-r11-b3']);
 });
 
+test('fault injection (Round 12 #1): in-flight initial flex push receiving 429/400/200 after supersede settles daily claim cleanly via per-recipient pushAttemptLeaseId', async () => {
+  const clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+
+  // Subcase A: in-flight initial LINE 429 after supersede -> releases owned_pending claim so another slot today can notify!
+  // Subcase B: in-flight initial LINE 200 after supersede -> converges owned_sent + lastNotifiedJstDate so another slot today does NOT double-send!
+  // Subcase C: in-flight initial LINE 400 after supersede -> releases owned_pending claim so another slot today can notify!
+  await store.createSlot(tenantId, 'slot-r12-sup-429-1', { startAt: new Date('2026-03-07T02:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r12-sup-429-2', { startAt: new Date('2026-03-07T02:15:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r12-sup-200-1', { startAt: new Date('2026-03-07T04:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r12-sup-200-2', { startAt: new Date('2026-03-07T04:15:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r12-sup-400-1', { startAt: new Date('2026-03-07T09:00:00Z'), durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r12-sup-400-2', { startAt: new Date('2026-03-07T09:15:00Z'), durationMinutes: 45 });
+
+  await store.upsertWaitlistProfile(tenantId, 'u-r12-429', { customerName: '置換429客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r12-429', ['holiday_morning'], new Date(+clock + 1));
+  await store.upsertWaitlistProfile(tenantId, 'u-r12-200', { customerName: '置換200客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r12-200', ['holiday_afternoon'], new Date(+clock + 2));
+  await store.upsertWaitlistProfile(tenantId, 'u-r12-400', { customerName: '置換400客', visitType: 'new', menuId: 'cut' });
+  await store.saveFlexWaitlist(tenantId, 'u-r12-400', ['holiday_evening'], new Date(+clock + 3));
+
+  const gates = {};
+  const resumes = {};
+  for (const uid of ['u-r12-429', 'u-r12-200', 'u-r12-400']) {
+    let r1;
+    let r2;
+    gates[uid] = { reached: new Promise((res) => { r1 = res; }), reach: r1 };
+    resumes[uid] = { wait: new Promise((res) => { r2 = res; }), go: r2 };
+  }
+
+  let firstCallDone = new Set();
+  const delivered = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    logError: () => {},
+    push: async (_t, user) => {
+      if (!firstCallDone.has(user) && gates[user]) {
+        firstCallDone.add(user);
+        gates[user].reach();
+        await resumes[user].wait;
+        if (user === 'u-r12-429') throw new LineMessagingError('http', 429);
+        if (user === 'u-r12-400') throw new LineMessagingError('http', 400);
+        delivered.push(user);
+        return 'sent';
+      }
+      delivered.push(user);
+      return 'sent';
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+  const triggerNext = createNextRefillBatchTrigger({
+    getStore: () => store,
+    now,
+    enqueue: async () => {},
+  });
+
+  // Helper to run reject -> triggerNext (supersede) while Batch 1 push is in-flight
+  const supersedeWhileInFlight = async (slotId, appId) => {
+    await store.submitApplication(tenantId, {
+      applicationId: appId,
+      slotId,
+      userId: `u-other-${appId}`,
+      customerName: '他応募者',
+      visitType: 'new',
+      menuId: 'cut',
+    });
+    const rej = await store.rejectApplication(tenantId, { slotId, applicationId: appId });
+    assert.equal(rej.status, 'rejected');
+    await triggerNext({ tenantId, slotId, triggerApplicationId: appId });
+  };
+
+  // Subcase A: in-flight initial 429 after supersede -> claim released!
+  const p429 = app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r12-sup-429-1', batchNumber: 1 }),
+  });
+  await gates['u-r12-429'].reached;
+  await supersedeWhileInFlight('slot-r12-sup-429-1', 'app-r12-sup-429');
+  assert.equal(
+    (await store.getRefillDispatch(tenantId, refillTaskId({ tenantId, slotId: 'slot-r12-sup-429-1', batchNumber: 1 }))).superseded,
+    true,
+  );
+  resumes['u-r12-429'].go();
+  assert.equal((await p429).status, 204);
+  assert.equal(
+    await store.hasFlexDailyNotification(tenantId, 'u-r12-429', '2026-03-07'),
+    false,
+    'in-flight initial 429 after supersede must atomically release daily claim',
+  );
+  // Another open morning slot today notifies u-r12-429 cleanly!
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r12-sup-429-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r12-429']);
+
+  // Subcase B: in-flight 200 after supersede -> converges owned_sent & blocks 2nd afternoon slot!
+  const p200 = app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r12-sup-200-1', batchNumber: 1 }),
+  });
+  await gates['u-r12-200'].reached;
+  await supersedeWhileInFlight('slot-r12-sup-200-1', 'app-r12-sup-200');
+  resumes['u-r12-200'].go();
+  assert.equal((await p200).status, 204);
+  assert.equal((await store.getFlexWaitlist(tenantId, 'u-r12-200', clock)).lastNotifiedJstDate, '2026-03-07');
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r12-sup-200-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r12-429', 'u-r12-200'], 'in-flight 200 after supersede must not allow a 2nd push today');
+
+  // Subcase C: in-flight initial 400 after supersede -> releases owned_pending claim so another evening slot notifies!
+  const p400 = app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r12-sup-400-1', batchNumber: 1 }),
+  });
+  await gates['u-r12-400'].reached;
+  await supersedeWhileInFlight('slot-r12-sup-400-1', 'app-r12-sup-400');
+  resumes['u-r12-400'].go();
+  assert.equal((await p400).status, 204);
+  assert.equal(await store.hasFlexDailyNotification(tenantId, 'u-r12-400', '2026-03-07'), false);
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r12-sup-400-2', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(delivered, ['u-r12-429', 'u-r12-200', 'u-r12-400']);
+});
+
+test('fault injection (Round 12 #2): timeout redelivery after transient clearSlotNextBatchPending failure never supersedes running Batch 2 or enqueues Batch 3', async () => {
+  let clock = new Date('2026-03-07T00:00:00Z'); // Sat 09:00 JST
+  const now = () => clock;
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.createMenu(tenantId, 'cut', { name: 'カット', durationMinutes: 45 });
+  await store.createSlot(tenantId, 'slot-r12-timeout', { startAt: new Date('2026-03-07T04:00:00Z'), durationMinutes: 45 });
+
+  await store.createWaitlist(tenantId, 'wl-r12-t1', {
+    targetDate: '2026-03-07', userId: 'u-r12-t1', menuId: 'cut', createdAt: new Date(+clock + 1),
+  });
+  await store.createWaitlist(tenantId, 'wl-r12-t2', {
+    targetDate: '2026-03-07', userId: 'u-r12-t2', menuId: 'cut', createdAt: new Date(+clock + 2),
+  });
+  await store.createWaitlist(tenantId, 'wl-r12-t3', {
+    targetDate: '2026-03-07', userId: 'u-r12-t3', menuId: 'cut', createdAt: new Date(+clock + 3),
+  });
+
+  let batch2MidPushResolve;
+  const batch2MidPush = new Promise((resolve) => { batch2MidPushResolve = resolve; });
+  let allowBatch2FinishResolve;
+  const allowBatch2Finish = new Promise((resolve) => { allowBatch2FinishResolve = resolve; });
+
+  const pushed = [];
+  const notify = createWaitlistRefill({
+    getStore: () => store,
+    now,
+    env: defaultLiffEnv,
+    limit: 1,
+    logError: () => {},
+    push: async (_t, user) => {
+      if (user === 'u-r12-t2') {
+        // Pause Batch 2 mid-push so timeout redelivery runs while Batch 2 is actively in_progress!
+        batch2MidPushResolve();
+        await allowBatch2Finish;
+      }
+      pushed.push(user);
+      return 'sent';
+    },
+  });
+  const app = createRefillNotifyHandler(queue, notify);
+
+  // 1. Batch 1 notifies u-r12-t1, who applies and later times out.
+  assert.equal((await app.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: notifyHeaders({ tenantId, slotId: 'slot-r12-timeout', batchNumber: 1 }),
+  })).status, 204);
+  assert.deepEqual(pushed, ['u-r12-t1']);
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-r12-t1',
+    slotId: 'slot-r12-timeout',
+    userId: 'u-r12-t1',
+    customerName: 'タイムアウト客1',
+    visitType: 'new',
+    menuId: 'cut',
+    reviewTimeoutMinutes: 30,
+  });
+
+  // Advance clock past 30-minute review deadline
+  clock = new Date(clock.getTime() + 31 * 60_000);
+
+  // Fail clearSlotNextBatchPending ONCE right after Batch 2 is enqueued and starts running!
+  let failClearOnce = true;
+  const origClear = store.clearSlotNextBatchPending.bind(store);
+  store.clearSlotNextBatchPending = async (t, s, appId) => {
+    if (failClearOnce && s === 'slot-r12-timeout') {
+      failClearOnce = false;
+      throw new Error('simulated transient clearSlotNextBatchPending failure');
+    }
+    return origClear(t, s, appId);
+  };
+
+  const enqueuedBatches = [];
+  let batch2Promise;
+  const triggerNext = createNextRefillBatchTrigger({
+    getStore: () => store,
+    now,
+    enqueue: async (task) => {
+      enqueuedBatches.push(task.batchNumber);
+      if (task.batchNumber === 2 && !batch2Promise) {
+        // Immediately start Batch 2 so it is actively running (in_progress) when timeout redelivery arrives!
+        batch2Promise = app.request('/internal/refill-notify', {
+          method: 'POST',
+          headers: notifyHeaders({ tenantId, slotId: 'slot-r12-timeout', batchNumber: 2 }),
+        });
+        await batch2MidPush;
+      }
+    },
+  });
+  const timeoutProcessor = createApplicationTimeoutProcessor({
+    getStore: () => store,
+    enqueueNextBatch: triggerNext,
+    timeoutMinutes: 30,
+  });
+
+  // 2. Timeout Attempt 1: times out app-r12-t1 (persists nextBatchTargetNumber=2), enqueues & starts Batch 2,
+  // then clearSlotNextBatchPending throws once -> rejects (503)!
+  await assert.rejects(
+    timeoutProcessor({ tenantId, slotId: 'slot-r12-timeout', applicationId: 'app-r12-t1' }),
+    /simulated transient clearSlotNextBatchPending failure/,
+  );
+  assert.deepEqual(enqueuedBatches, [2]);
+  const disp2Id = refillTaskId({ tenantId, slotId: 'slot-r12-timeout', batchNumber: 2 });
+  assert.equal((await store.getRefillDispatch(tenantId, disp2Id)).dispatchedAt, undefined, 'Batch 2 must still be in-progress');
+  assert.equal((await store.getSlot(tenantId, 'slot-r12-timeout')).nextBatchPendingTriggerId, 'app-r12-t1');
+  assert.equal((await store.getSlot(tenantId, 'slot-r12-timeout')).nextBatchTargetNumber, 2);
+
+  // 3. Timeout Redelivery (while Batch 2 is STILL actively running!):
+  // MUST NOT supersede running Batch 2, MUST NOT enqueue Batch 3, and MUST clear pending marker cleanly!
+  const redeliveryResult = await timeoutProcessor({
+    tenantId,
+    slotId: 'slot-r12-timeout',
+    applicationId: 'app-r12-t1',
+  });
+  assert.equal(redeliveryResult.status, 'already_decided');
+  assert.deepEqual(enqueuedBatches, [2], 'timeout redelivery must NEVER enqueue Batch 3');
+  const disp2AfterRedelivery = await store.getRefillDispatch(tenantId, disp2Id);
+  assert.equal(disp2AfterRedelivery.dispatchedAt, undefined, 'running Batch 2 must NOT be superseded by timeout redelivery');
+  assert.equal(disp2AfterRedelivery.superseded, undefined);
+  assert.equal((await store.getSlot(tenantId, 'slot-r12-timeout')).nextBatchPendingTriggerId, undefined, 'pending marker must be cleared');
+  assert.equal((await store.getSlot(tenantId, 'slot-r12-timeout')).nextBatchTargetNumber, undefined);
+
+  // 4. Resume running Batch 2 -> finishes cleanly (204) and notifies ONLY u-r12-t2 (not u-r12-t3)!
+  allowBatch2FinishResolve();
+  assert.equal((await batch2Promise).status, 204);
+  assert.deepEqual(pushed, ['u-r12-t1', 'u-r12-t2']);
+});
+
 

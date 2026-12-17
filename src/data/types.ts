@@ -56,6 +56,7 @@ export interface Slot {
   applicationSequence?: number;
   refillBatchSequence?: number;
   nextBatchPendingTriggerId?: string;
+  nextBatchTargetNumber?: number;
   nextBatchLeaseUntil?: Date;
   reviewingApplicationId?: string;
   approvedApplicationId?: string;
@@ -256,6 +257,7 @@ export interface RefillRecipient {
   claimedJstDate?: string;
   retryKey?: string;
   pushAttempted?: boolean;
+  pushAttemptLeaseId?: string;
   permanentFailed?: boolean;
 }
 
@@ -270,6 +272,7 @@ export interface RefillDispatch {
   leaseUntil: Date;
   leaseId?: string;
   dispatchedAt?: Date;
+  superseded?: boolean;
   escalationPending?: boolean;
   escalationScheduleAt?: Date;
   escalationTaskId?: string;
