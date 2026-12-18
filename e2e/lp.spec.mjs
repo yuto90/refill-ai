@@ -500,4 +500,252 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
 
     assertNoRuntimeErrors(collectors, '/ interactive UI check');
   });
+
+  test('verifies pricing CTA flow (Stripe self-serve checkout scroll, double-click lock, error recovery, open-redirect guard & bfcache restore, or safe consult fallback)', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const collectors = attachRuntimeCollectors(page);
+
+    const response = await page.goto('/', { waitUntil: 'load' });
+    expect(response, '/ must return a response').not.toBeNull();
+    expect(response.status(), '/ must return HTTP 200').toBe(200);
+
+    const checkoutButtons = page.locator('button[data-billing-checkout="true"]');
+    const checkoutBtnCount = await checkoutButtons.count();
+
+    if (checkoutBtnCount === 0) {
+      // Safe fallback mode (e.g., staging without Stripe secrets configured):
+      // Verify 0 broken checkout buttons and intact header/hero/final consultation CTAs.
+      await expect(page.locator('[data-billing-mode="self-serve"]')).toHaveCount(0);
+      for (const slot of ['header', 'hero', 'final']) {
+        const cta = page.locator(`[data-cta="${slot}"]`);
+        await expect(cta, `Fallback mode must render CTA slot "${slot}"`).toBeVisible();
+      }
+      assertNoRuntimeErrors(collectors, '/ fallback CTA check');
+      collectors.dispose();
+      return;
+    }
+
+    // Stripe self-serve mode:
+    expect(checkoutBtnCount, 'Stripe self-serve mode must render exactly 2 checkout buttons').toBe(2);
+
+    const monthlyBtn = page.locator('button[data-billing-checkout="true"][data-billing-plan="monthly"]');
+    const yearlyBtn = page.locator('button[data-billing-checkout="true"][data-billing-plan="yearly"]');
+    const errorBox = page.locator('[data-billing-error]');
+
+    await expect(monthlyBtn).toBeVisible();
+    await expect(yearlyBtn).toBeVisible();
+    await expect(monthlyBtn).toContainText('月額2,980円で30日間無料開始');
+    await expect(yearlyBtn).toContainText('年額29,800円で30日間無料開始');
+    await expect(errorBox).toHaveAttribute('role', 'alert');
+    await expect(errorBox).toBeHidden();
+
+    // 1. Header, Hero, and Final CTAs target #pricing and smooth-scroll to #pricing
+    for (const slot of ['header', 'hero', 'final']) {
+      const cta = page.locator(`[data-cta="${slot}"]`);
+      await expect(cta).toHaveAttribute('href', '#pricing');
+      await expect(cta).toHaveAttribute('data-cta-mode', 'checkout-scroll');
+    }
+
+    // Verify sub-CTA consult links (when configured) retain safe target/rel attributes
+    const subCtas = page.locator('a[data-sub-cta]');
+    const subCtaCount = await subCtas.count();
+    for (let i = 0; i < subCtaCount; i += 1) {
+      const subCta = subCtas.nth(i);
+      await expect(subCta).toHaveAttribute('target', '_blank');
+      await expect(subCta).toHaveAttribute('rel', 'noopener noreferrer');
+      const href = await subCta.getAttribute('href');
+      expect(href ?? '').toMatch(/^https:\/\//);
+    }
+
+    // Click Hero CTA and verify smooth scroll reaches #pricing
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+    await page.locator('[data-cta="hero"]').click();
+    await expect
+      .poll(async () => page.evaluate(() => window.location.hash))
+      .toBe('#pricing');
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const el = document.getElementById('pricing');
+          if (!el) return Number.POSITIVE_INFINITY;
+          return Math.abs(el.getBoundingClientRect().top);
+        }),
+      )
+      .toBeLessThan(260);
+
+    // Verify mobile 375x812 tap targets (>= 48px) and 0px horizontal overflow on #pricing
+    await page.setViewportSize({ width: 375, height: 812 });
+    await monthlyBtn.scrollIntoViewIfNeeded();
+    const mobileMetrics = await page.evaluate(() => {
+      const monthly = document.querySelector('button[data-billing-plan="monthly"]');
+      const yearly = document.querySelector('button[data-billing-plan="yearly"]');
+      const headerCta = document.querySelector('[data-cta="header"]');
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        monthlyHeight: monthly ? monthly.getBoundingClientRect().height : 0,
+        yearlyHeight: yearly ? yearly.getBoundingClientRect().height : 0,
+        headerCtaHeight: headerCta ? headerCta.getBoundingClientRect().height : 0,
+      };
+    });
+    expect(mobileMetrics.scrollWidth).toBeLessThanOrEqual(mobileMetrics.clientWidth);
+    expect(mobileMetrics.monthlyHeight).toBeGreaterThanOrEqual(48);
+    expect(mobileMetrics.yearlyHeight).toBeGreaterThanOrEqual(48);
+    expect(mobileMetrics.headerCtaHeight).toBeGreaterThanOrEqual(48);
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    assertNoRuntimeErrors(collectors, '/ self-serve initial & scroll check');
+    collectors.dispose();
+
+    // 2. Double-click in-flight lock + HTTP 503 error display & unlock recovery
+    let releaseSlowRequest;
+    const slowGate = new Promise((resolve) => {
+      releaseSlowRequest = resolve;
+    });
+    const receivedPlans = [];
+
+    const slowErrorHandler = async (route) => {
+      const reqBody = route.request().postDataJSON();
+      receivedPlans.push(reqBody?.plan ?? null);
+      await slowGate;
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'billing_provider_unavailable' }),
+      });
+    };
+
+    await page.route('**/api/billing/checkout', slowErrorHandler);
+    try {
+      await monthlyBtn.scrollIntoViewIfNeeded();
+      await monthlyBtn.click();
+
+      // While request is in-flight, both buttons must be disabled and monthly shows loading state
+      await expect(monthlyBtn).toBeDisabled();
+      await expect(yearlyBtn).toBeDisabled();
+      await expect(monthlyBtn).toHaveAttribute('aria-busy', 'true');
+      await expect(monthlyBtn).toContainText('決済画面へ移動中...');
+
+      // Rapid clicks while locked must not fire duplicate POSTs
+      await monthlyBtn.click({ force: true });
+      await yearlyBtn.click({ force: true });
+      expect(receivedPlans).toEqual(['monthly']);
+
+      releaseSlowRequest();
+
+      // After 503 failure, error alert appears and both buttons re-enable with restored labels
+      await expect(errorBox).toBeVisible();
+      await expect(errorBox).toContainText('決済画面の作成に失敗しました');
+      await expect(monthlyBtn).toBeEnabled();
+      await expect(yearlyBtn).toBeEnabled();
+      await expect(monthlyBtn).toHaveAttribute('aria-busy', 'false');
+      await expect(monthlyBtn).toContainText('月額2,980円で30日間無料開始');
+    } finally {
+      await page.unroute('**/api/billing/checkout', slowErrorHandler);
+    }
+
+    // 3. Network failure recovery
+    const networkAbortHandler = async (route) => {
+      await route.abort('failed');
+    };
+    await page.route('**/api/billing/checkout', networkAbortHandler);
+    try {
+      await monthlyBtn.click();
+      await expect(errorBox).toBeVisible();
+      await expect(errorBox).toContainText('通信エラーが発生しました');
+      await expect(monthlyBtn).toBeEnabled();
+      await expect(yearlyBtn).toBeEnabled();
+    } finally {
+      await page.unroute('**/api/billing/checkout', networkAbortHandler);
+    }
+
+    // 4. Open-redirect protection: reject untrusted URL hostnames (e.g. checkout.stripe.com.evil.com)
+    const openRedirectHandler = async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          url: 'https://checkout.stripe.com.evil.com/c/pay/cs_test_evil',
+          sessionId: 'cs_test_evil',
+        }),
+      });
+    };
+    await page.route('**/api/billing/checkout', openRedirectHandler);
+    try {
+      const originBefore = new URL(page.url()).origin;
+      await monthlyBtn.click();
+      await expect(errorBox).toBeVisible();
+      await expect(errorBox).toContainText('決済画面のURL確認に失敗しました');
+      expect(new URL(page.url()).origin).toBe(originBefore);
+      await expect(monthlyBtn).toBeEnabled();
+      await expect(yearlyBtn).toBeEnabled();
+    } finally {
+      await page.unroute('**/api/billing/checkout', openRedirectHandler);
+    }
+
+    // 5. Successful Monthly & Yearly redirects to checkout.stripe.com + bfcache (pageshow) recovery
+    const successCollectors = attachRuntimeCollectors(page);
+    const mockedCheckoutPages = async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: '<!DOCTYPE html><html><body><h1>Mock Stripe Checkout</h1></body></html>',
+      });
+    };
+    const checkoutPlansSeen = [];
+    const checkoutSuccessHandler = async (route) => {
+      const body = route.request().postDataJSON();
+      const plan = body?.plan;
+      checkoutPlansSeen.push(plan);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          url: `https://checkout.stripe.com/c/pay/cs_test_${plan}_e2e_1234`,
+          sessionId: `cs_test_${plan}_e2e_1234`,
+        }),
+      });
+    };
+
+    await page.route('https://checkout.stripe.com/**', mockedCheckoutPages);
+    await page.route('**/api/billing/checkout', checkoutSuccessHandler);
+    try {
+      // Monthly checkout redirect
+      await monthlyBtn.click();
+      await page.waitForURL('https://checkout.stripe.com/c/pay/cs_test_monthly_e2e_1234');
+      await expect(page.locator('h1')).toHaveText('Mock Stripe Checkout');
+
+      // Return to / and verify bfcache pageshow event resets loading state cleanly
+      await page.goto('/', { waitUntil: 'load' });
+      await page.evaluate(() => {
+        const monthly = document.querySelector('button[data-billing-plan="monthly"]');
+        const label = monthly?.querySelector('[data-billing-btn-label]');
+        if (monthly && label) {
+          monthly.disabled = true;
+          monthly.setAttribute('aria-busy', 'true');
+          monthly.classList.add('is-loading');
+          label.textContent = '決済画面へ移動中...';
+        }
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      });
+      await expect(monthlyBtn).toBeEnabled();
+      await expect(monthlyBtn).toHaveAttribute('aria-busy', 'false');
+      await expect(monthlyBtn).toContainText('月額2,980円で30日間無料開始');
+
+      // Yearly checkout redirect
+      await yearlyBtn.scrollIntoViewIfNeeded();
+      await yearlyBtn.click();
+      await page.waitForURL('https://checkout.stripe.com/c/pay/cs_test_yearly_e2e_1234');
+      await expect(page.locator('h1')).toHaveText('Mock Stripe Checkout');
+
+      expect(checkoutPlansSeen).toEqual(['monthly', 'yearly']);
+      assertNoRuntimeErrors(successCollectors, '/ Stripe Checkout redirect flow');
+    } finally {
+      successCollectors.dispose();
+      await page.unroute('**/api/billing/checkout', checkoutSuccessHandler);
+      await page.unroute('https://checkout.stripe.com/**', mockedCheckoutPages);
+    }
+  });
 });

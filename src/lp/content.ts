@@ -99,6 +99,7 @@ export interface ReportChartBar {
 export interface FaqItem {
   question: string;
   answer: string;
+  selfServeAnswer?: string;
 }
 
 export interface PrivacySection {
@@ -133,6 +134,7 @@ export interface LpContent {
   seo: {
     lpTitle: string;
     lpDescription: string;
+    lpSelfServeDescription: string;
     privacyTitle: string;
     privacyDescription: string;
     tokushohoTitle: string;
@@ -156,6 +158,23 @@ export interface LpContent {
     pendingLabel: string;
     pendingNote: string;
     externalLinkAriaSuffix: string;
+    selfServe: {
+      headerLabel: string;
+      heroLabel: string;
+      finalLabel: string;
+      heroCtaNote: string;
+      monthlyButtonLabel: string;
+      yearlyButtonLabel: string;
+      loadingLabel: string;
+      subConsultHeroPrefix: string;
+      subConsultPricingPrefix: string;
+      subConsultFinalPrefix: string;
+      subConsultLinkLabel: string;
+      errorGeneric: string;
+      errorNetwork: string;
+      errorInvalidUrl: string;
+      errorUnavailable: string;
+    };
   };
   ui: {
     skipToMain: string;
@@ -231,12 +250,18 @@ export interface LpContent {
   pricing: {
     heading: string;
     lead: string;
+    selfServeLead: string;
     standard: {
       name: string;
       pricePrefix: string;
       priceAmount: string;
       priceTax: string;
       details: string;
+      selfServeTrialLabel: string;
+      selfServeYearlySummary: string;
+      selfServeDetails: string;
+      selfServeTrialDisclosure: string;
+      selfServeOnboardingNote: string;
     };
   };
   faq: {
@@ -246,6 +271,7 @@ export interface LpContent {
   finalCta: {
     heading: string;
     lead: string;
+    selfServeLead: string;
   };
   footer: {
     serviceName: string;
@@ -318,6 +344,8 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     lpTitle: 'アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。',
     lpDescription:
       '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム「アキウメ」。急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。月額2,980円（税込）・初期費用0円。まずは15分の無料オンライン相談・画面デモから始められます。',
+    lpSelfServeDescription:
+      '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム「アキウメ」。急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。月額2,980円（税込）・年額29,800円（税込）・初期費用0円。30日間無料お試しから始められます。',
     privacyTitle: 'プライバシーポリシー｜アキウメ',
     privacyDescription:
       'アキウメにおける個人情報の取り扱い方針（プライバシーポリシー）をご案内します。',
@@ -345,6 +373,27 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     pendingLabel: '相談フォーム準備中',
     pendingNote: '相談フォームの公開準備を進めています。公開までしばらくお待ちください。',
     externalLinkAriaSuffix: '（新しいタブで開く）',
+    selfServe: {
+      headerLabel: '30日間無料で始める',
+      heroLabel: '30日間無料で始める',
+      finalLabel: '料金プランを選んで30日間無料で始める',
+      heroCtaNote: '30日間無料お試し（カード登録あり・無料期間中の解約は課金なし）',
+      monthlyButtonLabel: '月額2,980円で30日間無料開始',
+      yearlyButtonLabel: '年額29,800円で30日間無料開始',
+      loadingLabel: '決済画面へ移動中...',
+      subConsultHeroPrefix: 'まずは相談・画面デモをご希望の方は',
+      subConsultPricingPrefix: 'まずは画面を見て相談したい方は',
+      subConsultFinalPrefix: '導入前にオンライン15分相談をご希望の方は',
+      subConsultLinkLabel: '無料導入相談・デモフォーム',
+      errorGeneric:
+        '決済画面の作成に失敗しました。時間をおいて再度お試しいただくか、下の無料導入相談・デモフォームからお問い合わせください。',
+      errorNetwork:
+        '通信エラーが発生しました。通信環境をご確認のうえ再度お試しいただくか、下の無料導入相談・デモフォームからお問い合わせください。',
+      errorInvalidUrl:
+        '決済画面のURL確認に失敗しました。時間をおいて再度お試しいただくか、下の無料導入相談・デモフォームからお問い合わせください。',
+      errorUnavailable:
+        '現在オンライン申込の準備中です。下の無料導入相談・デモフォームからお問い合わせください。',
+    },
   },
   ui: {
     skipToMain: '本文へ移動',
@@ -557,12 +606,21 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   pricing: {
     heading: '空き枠1つで、数か月分をまかなえる料金。',
     lead: '初期費用は0円。メニュー表を送るだけで、面倒な初期設定も運営が代行します。',
+    selfServeLead:
+      '初期費用は0円。決済完了後は公式LINEに店舗名とメニュー表を送るだけで、初期設定を運営が無料で代行します。',
     standard: {
       name: 'スタンダードプラン',
       pricePrefix: '月額',
       priceAmount: '2,980円',
       priceTax: '（税込）',
       details: '初期費用 0円（メニュー登録などの初期設定も運営が無料で代行）／年払い 29,800円（税込）／いつでも解約OK・解約金なし',
+      selfServeTrialLabel: '30日間無料お試し',
+      selfServeYearlySummary: '年払い：年額 29,800円（税込）',
+      selfServeDetails: '初期費用 0円 ／ いつでも解約OK・解約金なし',
+      selfServeTrialDisclosure:
+        '※ 30日間無料お試しのご利用にはクレジットカード登録が必要です。無料期間中に解約すれば料金は一切かかりません。',
+      selfServeOnboardingNote:
+        '決済完了後は公式LINEに店舗名とメニュー表を送るだけで、初期設定を運営が無料で代行します。',
     },
   },
   faq: {
@@ -592,6 +650,8 @@ export const DEFAULT_LP_CONTENT: LpContent = {
         question: '最初のメニュー登録や初期設定は大変ですか？',
         answer:
           'いいえ、手作業で入力していただく必要はありません。普段お使いのメニュー表（写真・スクリーンショット・PDF・文章など、メニュー名と所要時間・料金がわかるもの）を送っていただければ、初期のメニュー登録や設定はすべて運営が無料で代行します。導入後にご自身で追加・修正することもできます。',
+        selfServeAnswer:
+          'いいえ、手作業で入力していただく必要はありません。決済完了後、公式LINEに店舗名と普段お使いのメニュー表（写真・スクリーンショット・PDF・文章など、メニュー名と所要時間・料金がわかるもの）を送っていただければ、初期のメニュー登録や設定はすべて運営が無料で代行します。導入後にご自身で追加・修正することもできます。',
       },
       {
         question: 'お客さまは日付を決めないと登録できませんか？',
@@ -622,12 +682,16 @@ export const DEFAULT_LP_CONTENT: LpContent = {
         question: '料金はいくらですか？',
         answer:
           '月額2,980円（税込）、初期費用は0円です。年払いなら29,800円（税込）です。空き枠1つで数か月分をまかなえる金額にしていて、埋め戻した件数と売上は毎月LINEのレポートで確認できます。いつでも解約でき、解約金もありません。',
+        selfServeAnswer:
+          '月額2,980円（税込）、初期費用は0円です。年払いなら29,800円（税込）です。いずれも30日間の無料お試し期間（クレジットカード登録あり）があり、無料期間中に解約すれば料金はかかりません。空き枠1つで数か月分をまかなえる金額にしていて、埋め戻した件数と売上は毎月LINEのレポートで確認できます。いつでも解約でき、解約金もありません。',
       },
     ],
   },
   finalCta: {
     heading: '次のキャンセルから、自動で埋め戻してみませんか？',
     lead: '入力1分の簡易フォーム。メニュー表を送るだけで初期設定は運営が代行し、オンライン15分相談から始められます。',
+    selfServeLead:
+      'まずは30日間無料でお試し。決済完了後は公式LINEに店舗名とメニュー表を送るだけで初期設定を運営が代行します。',
   },
   footer: {
     serviceName: 'アキウメ',

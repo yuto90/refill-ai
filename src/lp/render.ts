@@ -10,6 +10,7 @@ import { renderBrandSymbolSvg } from './logo.js';
 import {
   formatThanksReferenceCode,
   resolveOfficialLineUrl,
+  resolveSelfServeCheckoutReadiness,
 } from '../services/stripe-billing.js';
 
 export const ALLOWED_LP_ASSETS = Object.freeze({
@@ -611,9 +612,13 @@ export function resolveContactTarget(
   return { kind: 'pending' };
 }
 
-export function buildLpContentSecurityPolicy(demoMedia?: ResolvedDemoMedia): string {
+export function buildLpContentSecurityPolicy(
+  demoMedia?: ResolvedDemoMedia,
+  options?: { allowSelfConnect?: boolean },
+): string {
   const imgSources = ["'self'"];
   const mediaSources = ["'self'"];
+  const connectSrc = options?.allowSelfConnect === true ? "'self'" : "'none'";
 
   if (demoMedia?.externalOrigin) {
     if (demoMedia.mode === 'video') {
@@ -637,7 +642,7 @@ export function buildLpContentSecurityPolicy(demoMedia?: ResolvedDemoMedia): str
     `img-src ${imgSources.join(' ')}`,
     `media-src ${mediaSources.join(' ')}`,
     "font-src 'self' https://fonts.gstatic.com",
-    "connect-src 'none'",
+    `connect-src ${connectSrc}`,
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'none'",
@@ -666,6 +671,41 @@ function renderCtaControl(params: {
     return `<a class="${params.className}" href="${escapeHtml(params.consultFormUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${ariaLabel}" data-cta="${params.slot}" data-cta-state="active"><span>${escapeHtml(params.label)}</span>${icon}</a>`;
   }
   return `<button type="button" class="${params.className} lp-btn-pending" disabled aria-disabled="true" data-cta="${params.slot}" data-cta-state="pending">${escapeHtml(params.pendingLabel)}</button>`;
+}
+
+function renderSelfServeScrollCta(params: {
+  slot: 'header' | 'hero' | 'final';
+  href: string;
+  label: string;
+  className: string;
+  iconSvg?: string;
+  smoothScrollTarget?: string;
+}): string {
+  const icon = params.iconSvg ?? '';
+  const smoothAttr = params.smoothScrollTarget
+    ? ` data-smooth-scroll="${escapeHtml(params.smoothScrollTarget)}"`
+    : '';
+  return `<a class="${params.className}" href="${escapeHtml(params.href)}" data-cta="${params.slot}" data-cta-mode="checkout-scroll" data-cta-state="active"${smoothAttr}><span>${escapeHtml(params.label)}</span>${icon}</a>`;
+}
+
+function renderConsultSubCta(params: {
+  slot: 'hero' | 'pricing' | 'final';
+  consultFormUrl: string | null;
+  prefix: string;
+  linkLabel: string;
+  ariaSuffix: string;
+  className: string;
+}): string {
+  if (!params.consultFormUrl) {
+    return '';
+  }
+  const ariaLabel = escapeHtml(`${params.linkLabel}${params.ariaSuffix}`);
+  return [
+    `<p class="${params.className}" data-sub-cta-wrap="${params.slot}">`,
+    `  <span>${escapeHtml(params.prefix)}</span>`,
+    `  <a class="lp-sub-cta-link" href="${escapeHtml(params.consultFormUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${ariaLabel}" data-sub-cta="${params.slot}">${escapeHtml(params.linkLabel)}</a>`,
+    '</p>',
+  ].join('\n');
 }
 
 function renderTimelineRows(slots: readonly TimelineSlot[], compact: boolean): string {
@@ -1047,15 +1087,24 @@ function renderHead(params: {
 function renderHeader(
   content: LpContent,
   consultFormUrl: string | null,
+  options?: { stripeCheckoutEnabled?: boolean; isTopPage?: boolean },
 ): string {
-  const headerCta = renderCtaControl({
-    slot: 'header',
-    consultFormUrl,
-    label: content.cta.headerLabel,
-    pendingLabel: content.cta.pendingLabel,
-    ariaSuffix: content.cta.externalLinkAriaSuffix,
-    className: 'lp-header-cta',
-  });
+  const headerCta = options?.stripeCheckoutEnabled
+    ? renderSelfServeScrollCta({
+        slot: 'header',
+        href: options.isTopPage ? '#pricing' : '/#pricing',
+        label: content.cta.selfServe.headerLabel,
+        className: 'lp-header-cta',
+        ...(options.isTopPage && { smoothScrollTarget: 'pricing' }),
+      })
+    : renderCtaControl({
+        slot: 'header',
+        consultFormUrl,
+        label: content.cta.headerLabel,
+        pendingLabel: content.cta.pendingLabel,
+        ariaSuffix: content.cta.externalLinkAriaSuffix,
+        className: 'lp-header-cta',
+      });
 
   const headerLogoSvg = renderBrandSymbolSvg({
     idPrefix: 'lp-header-logo',
@@ -1150,6 +1199,7 @@ export function renderLpHtml(ctx: RenderPageContext): {
   csp: string;
   demoMedia: ResolvedDemoMedia;
   consultFormUrl: string | null;
+  stripeCheckoutEnabled: boolean;
 } {
   const { content, env, requestUrl, headers } = ctx;
   const isProd = isProdEnv(env);
@@ -1160,27 +1210,85 @@ export function renderLpHtml(ctx: RenderPageContext): {
   const contactFormUrl = resolveContactFormUrl(env, content);
   const contactEmail = resolveContactEmail(env);
   const demoMedia = resolveDemoMedia(env, content);
-  const csp = buildLpContentSecurityPolicy(demoMedia);
-
-  const heroCta = renderCtaControl({
-    slot: 'hero',
-    consultFormUrl,
-    label: content.cta.mainLabel,
-    pendingLabel: content.cta.pendingLabel,
-    ariaSuffix: content.cta.externalLinkAriaSuffix,
-    className: 'lp-btn lp-btn-primary',
-    iconSvg: SVG_ARROW_RIGHT,
+  const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
+  const csp = buildLpContentSecurityPolicy(demoMedia, {
+    allowSelfConnect: stripeCheckoutEnabled,
   });
 
-  const finalCtaBtn = renderCtaControl({
-    slot: 'final',
-    consultFormUrl,
-    label: content.cta.finalLabel,
-    pendingLabel: content.cta.pendingLabel,
-    ariaSuffix: content.cta.externalLinkAriaSuffix,
-    className: 'lp-btn lp-btn-primary',
-    iconSvg: SVG_ARROW_RIGHT,
-  });
+  const heroCta = stripeCheckoutEnabled
+    ? renderSelfServeScrollCta({
+        slot: 'hero',
+        href: '#pricing',
+        label: content.cta.selfServe.heroLabel,
+        className: 'lp-btn lp-btn-primary',
+        iconSvg: SVG_ARROW_RIGHT,
+        smoothScrollTarget: 'pricing',
+      })
+    : renderCtaControl({
+        slot: 'hero',
+        consultFormUrl,
+        label: content.cta.mainLabel,
+        pendingLabel: content.cta.pendingLabel,
+        ariaSuffix: content.cta.externalLinkAriaSuffix,
+        className: 'lp-btn lp-btn-primary',
+        iconSvg: SVG_ARROW_RIGHT,
+      });
+
+  const finalCtaBtn = stripeCheckoutEnabled
+    ? renderSelfServeScrollCta({
+        slot: 'final',
+        href: '#pricing',
+        label: content.cta.selfServe.finalLabel,
+        className: 'lp-btn lp-btn-primary',
+        iconSvg: SVG_ARROW_RIGHT,
+        smoothScrollTarget: 'pricing',
+      })
+    : renderCtaControl({
+        slot: 'final',
+        consultFormUrl,
+        label: content.cta.finalLabel,
+        pendingLabel: content.cta.pendingLabel,
+        ariaSuffix: content.cta.externalLinkAriaSuffix,
+        className: 'lp-btn lp-btn-primary',
+        iconSvg: SVG_ARROW_RIGHT,
+      });
+
+  const heroCtaNote = stripeCheckoutEnabled
+    ? content.cta.selfServe.heroCtaNote
+    : content.hero.ctaNote;
+
+  const heroSubCtaHtml = stripeCheckoutEnabled
+    ? renderConsultSubCta({
+        slot: 'hero',
+        consultFormUrl,
+        prefix: content.cta.selfServe.subConsultHeroPrefix,
+        linkLabel: content.cta.selfServe.subConsultLinkLabel,
+        ariaSuffix: content.cta.externalLinkAriaSuffix,
+        className: 'lp-sub-cta-row',
+      })
+    : '';
+
+  const pricingSubCtaHtml = stripeCheckoutEnabled
+    ? renderConsultSubCta({
+        slot: 'pricing',
+        consultFormUrl,
+        prefix: content.cta.selfServe.subConsultPricingPrefix,
+        linkLabel: content.cta.selfServe.subConsultLinkLabel,
+        ariaSuffix: content.cta.externalLinkAriaSuffix,
+        className: 'lp-sub-cta-row lp-pricing-sub-cta',
+      })
+    : '';
+
+  const finalSubCtaHtml = stripeCheckoutEnabled
+    ? renderConsultSubCta({
+        slot: 'final',
+        consultFormUrl,
+        prefix: content.cta.selfServe.subConsultFinalPrefix,
+        linkLabel: content.cta.selfServe.subConsultLinkLabel,
+        ariaSuffix: content.cta.externalLinkAriaSuffix,
+        className: 'lp-sub-cta-row',
+      })
+    : '';
 
   const headline = content.hero.headline;
   const catchHtml = [
@@ -1219,32 +1327,87 @@ export function renderLpHtml(ctx: RenderPageContext): {
 
   const faqItemsHtml = content.faq.items
     .map(
-      (item) => [
-        '<details class="lp-faq-item">',
-        '  <summary class="lp-faq-question">',
-        `    <span class="lp-faq-q-mark" aria-hidden="true">${escapeHtml(content.ui.faqQPrefix)}</span>`,
-        `    <span class="lp-faq-q-text">${escapeHtml(item.question)}</span>`,
-        '    <span class="lp-faq-toggle-icon" aria-hidden="true"></span>',
-        '  </summary>',
-        '  <div class="lp-faq-answer">',
-        `    <span class="lp-faq-a-mark" aria-hidden="true">${escapeHtml(content.ui.faqAPrefix)}</span>`,
-        `    <p>${escapeHtml(item.answer)}</p>`,
-        '  </div>',
-        '</details>',
-      ].join('\n'),
+      (item) => {
+        const answerText = stripeCheckoutEnabled && item.selfServeAnswer
+          ? item.selfServeAnswer
+          : item.answer;
+        return [
+          '<details class="lp-faq-item">',
+          '  <summary class="lp-faq-question">',
+          `    <span class="lp-faq-q-mark" aria-hidden="true">${escapeHtml(content.ui.faqQPrefix)}</span>`,
+          `    <span class="lp-faq-q-text">${escapeHtml(item.question)}</span>`,
+          '    <span class="lp-faq-toggle-icon" aria-hidden="true"></span>',
+          '  </summary>',
+          '  <div class="lp-faq-answer">',
+          `    <span class="lp-faq-a-mark" aria-hidden="true">${escapeHtml(content.ui.faqAPrefix)}</span>`,
+          `    <p>${escapeHtml(answerText)}</p>`,
+          '  </div>',
+          '</details>',
+        ].join('\n');
+      },
     )
     .join('\n');
 
-  const pendingHintHtml = consultFormUrl
+  const pendingHintHtml = stripeCheckoutEnabled || consultFormUrl
     ? ''
     : `<p class="lp-cta-pending-note">${escapeHtml(content.cta.pendingNote)}</p>`;
+
+  const pricingLeadText = stripeCheckoutEnabled
+    ? content.pricing.selfServeLead
+    : content.pricing.lead;
+
+  const pricingCardHtml = stripeCheckoutEnabled
+    ? [
+        '        <div class="lp-pricing-grid lp-pricing-grid-checkout">',
+        '          <article class="lp-plan-card lp-plan-standard lp-plan-standard-checkout" data-pricing-plan="standard" data-billing-mode="self-serve">',
+        '            <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
+        `            <h3 class="lp-plan-name">${escapeHtml(content.pricing.standard.name)}</h3>`,
+        `            <p class="lp-plan-trial-pill">${escapeHtml(content.pricing.standard.selfServeTrialLabel)}</p>`,
+        '            <p class="lp-plan-price">',
+        `              <span class="lp-price-prefix">${escapeHtml(content.pricing.standard.pricePrefix)}</span>`,
+        `              <strong class="lp-price-amount">${escapeHtml(content.pricing.standard.priceAmount)}</strong>`,
+        `              <span class="lp-price-tax">${escapeHtml(content.pricing.standard.priceTax)}</span>`,
+        '            </p>',
+        `            <p class="lp-plan-yearly-price">${escapeHtml(content.pricing.standard.selfServeYearlySummary)}</p>`,
+        `            <p class="lp-plan-note">${escapeHtml(content.pricing.standard.selfServeDetails)}</p>`,
+        `            <div class="lp-checkout-actions" data-billing-checkout-group data-loading-label="${escapeHtml(content.cta.selfServe.loadingLabel)}" data-error-generic="${escapeHtml(content.cta.selfServe.errorGeneric)}" data-error-network="${escapeHtml(content.cta.selfServe.errorNetwork)}" data-error-invalid-url="${escapeHtml(content.cta.selfServe.errorInvalidUrl)}" data-error-unavailable="${escapeHtml(content.cta.selfServe.errorUnavailable)}">`,
+        `              <button type="button" class="lp-btn lp-btn-primary lp-checkout-btn lp-checkout-btn-monthly" data-billing-checkout="true" data-billing-plan="monthly" aria-busy="false"><span data-billing-btn-label>${escapeHtml(content.cta.selfServe.monthlyButtonLabel)}</span>${SVG_ARROW_RIGHT}</button>`,
+        `              <button type="button" class="lp-btn lp-checkout-btn lp-checkout-btn-yearly" data-billing-checkout="true" data-billing-plan="yearly" aria-busy="false"><span data-billing-btn-label>${escapeHtml(content.cta.selfServe.yearlyButtonLabel)}</span>${SVG_ARROW_RIGHT}</button>`,
+        '            </div>',
+        `            <p class="lp-checkout-trial-note">${escapeHtml(content.pricing.standard.selfServeTrialDisclosure)}</p>`,
+        `            <p class="lp-checkout-onboarding-note">${escapeHtml(content.pricing.standard.selfServeOnboardingNote)}</p>`,
+        '            <p class="lp-checkout-error" data-billing-error role="alert" aria-live="polite" hidden></p>',
+        pricingSubCtaHtml ? `            ${pricingSubCtaHtml}` : '',
+        '          </article>',
+        '        </div>',
+      ].filter(Boolean).join('\n')
+    : [
+        '        <div class="lp-pricing-grid">',
+        '          <article class="lp-plan-card lp-plan-standard" data-pricing-plan="standard">',
+        '            <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
+        `            <h3 class="lp-plan-name">${escapeHtml(content.pricing.standard.name)}</h3>`,
+        '            <p class="lp-plan-price">',
+        `              <span class="lp-price-prefix">${escapeHtml(content.pricing.standard.pricePrefix)}</span>`,
+        `              <strong class="lp-price-amount">${escapeHtml(content.pricing.standard.priceAmount)}</strong>`,
+        `              <span class="lp-price-tax">${escapeHtml(content.pricing.standard.priceTax)}</span>`,
+        '            </p>',
+        `            <p class="lp-plan-note">${escapeHtml(content.pricing.standard.details)}</p>`,
+        '          </article>',
+        '        </div>',
+      ].join('\n');
+
+  const finalLeadText = stripeCheckoutEnabled
+    ? content.finalCta.selfServeLead
+    : content.finalCta.lead;
 
   const html = [
     '<!DOCTYPE html>',
     '<html lang="ja">',
     renderHead({
       title: content.seo.lpTitle,
-      description: content.seo.lpDescription,
+      description: stripeCheckoutEnabled
+        ? content.seo.lpSelfServeDescription
+        : content.seo.lpDescription,
       canonicalUrl,
       ogImageUrl,
       isProd,
@@ -1253,7 +1416,7 @@ export function renderLpHtml(ctx: RenderPageContext): {
     }),
     '<body>',
     `  <a class="lp-skip-link" href="#main-content">${escapeHtml(content.ui.skipToMain)}</a>`,
-    renderHeader(content, consultFormUrl),
+    renderHeader(content, consultFormUrl, { stripeCheckoutEnabled, isTopPage: true }),
     '  <main id="main-content">',
     '    <section class="lp-hero" id="top">',
     `      ${SVG_HERO_STAGE_PC}`,
@@ -1278,7 +1441,8 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '            <div class="lp-hero-cta-wrap">',
     `              ${heroCta}`,
     '            </div>',
-    `            <p class="lp-cta-note">${escapeHtml(content.hero.ctaNote)}</p>`,
+    `            <p class="lp-cta-note">${escapeHtml(heroCtaNote)}</p>`,
+    heroSubCtaHtml ? `            ${heroSubCtaHtml}` : '',
     pendingHintHtml ? `            ${pendingHintHtml}` : '',
     '          </div>',
     '        </div>',
@@ -1353,20 +1517,9 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '',
     '    <section class="lp-section lp-surface-white" id="pricing">',
     '      <div class="lp-container">',
-    `        <h2 class="lp-section-title">${escapeHtml(content.pricing.heading)}</h2>`,
-    `        <p class="lp-section-lead">${escapeHtml(content.pricing.lead)}</p>`,
-    '        <div class="lp-pricing-grid">',
-    '          <article class="lp-plan-card lp-plan-standard" data-pricing-plan="standard">',
-    '            <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
-    `            <h3 class="lp-plan-name">${escapeHtml(content.pricing.standard.name)}</h3>`,
-    '            <p class="lp-plan-price">',
-    `              <span class="lp-price-prefix">${escapeHtml(content.pricing.standard.pricePrefix)}</span>`,
-    `              <strong class="lp-price-amount">${escapeHtml(content.pricing.standard.priceAmount)}</strong>`,
-    `              <span class="lp-price-tax">${escapeHtml(content.pricing.standard.priceTax)}</span>`,
-    '            </p>',
-    `            <p class="lp-plan-note">${escapeHtml(content.pricing.standard.details)}</p>`,
-    '          </article>',
-    '        </div>',
+    `        <h2 class="lp-section-title" data-pricing-heading tabindex="-1">${escapeHtml(content.pricing.heading)}</h2>`,
+    `        <p class="lp-section-lead">${escapeHtml(pricingLeadText)}</p>`,
+    pricingCardHtml,
     '      </div>',
     '    </section>',
     '',
@@ -1382,9 +1535,10 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '    <section class="lp-section lp-section-final" id="consult">',
     '      <div class="lp-container lp-final-inner">',
     `        <h2 class="lp-section-title lp-final-title">${escapeHtml(content.finalCta.heading)}</h2>`,
-    `        <p class="lp-final-lead">${escapeHtml(content.finalCta.lead)}</p>`,
+    `        <p class="lp-final-lead">${escapeHtml(finalLeadText)}</p>`,
     '        <div class="lp-cta-block lp-cta-block-center">',
     `          ${finalCtaBtn}`,
+    finalSubCtaHtml ? `          ${finalSubCtaHtml}` : '',
     pendingHintHtml ? `          ${pendingHintHtml}` : '',
     '        </div>',
     '      </div>',
@@ -1404,7 +1558,7 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '</html>',
   ].filter(Boolean).join('\n');
 
-  return { html, csp, demoMedia, consultFormUrl };
+  return { html, csp, demoMedia, consultFormUrl, stripeCheckoutEnabled };
 }
 
 export function renderPrivacyHtml(ctx: RenderPageContext): {
@@ -1420,6 +1574,7 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
   const contactFormUrl = resolveContactFormUrl(env, content);
   const contactEmail = resolveContactEmail(env);
   const contact = resolveContactTarget(env, consultFormUrl);
+  const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
   const csp = buildLpContentSecurityPolicy();
 
   const sectionsHtml = content.privacy.sections
@@ -1462,7 +1617,7 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
     }),
     '<body>',
     `  <a class="lp-skip-link" href="#main-content">${escapeHtml(content.ui.skipToMain)}</a>`,
-    renderHeader(content, consultFormUrl),
+    renderHeader(content, consultFormUrl, { stripeCheckoutEnabled, isTopPage: false }),
     '  <main id="main-content" class="lp-privacy-main">',
     '    <div class="lp-container">',
     '      <article class="lp-privacy-article">',
@@ -1504,6 +1659,7 @@ export function renderTokushohoHtml(ctx: RenderPageContext): {
   const contactFormUrl = resolveContactFormUrl(env, content);
   const footerContactEmail = resolveContactEmail(env);
   const tokushohoContactEmail = resolveTokushohoContactEmail(env, content);
+  const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
   const csp = buildLpContentSecurityPolicy();
   const fallbackText = content.tokushoho.disclosureOnRequestText;
 
@@ -1554,7 +1710,7 @@ export function renderTokushohoHtml(ctx: RenderPageContext): {
     }),
     '<body>',
     `  <a class="lp-skip-link" href="#main-content">${escapeHtml(content.ui.skipToMain)}</a>`,
-    renderHeader(content, consultFormUrl),
+    renderHeader(content, consultFormUrl, { stripeCheckoutEnabled, isTopPage: false }),
     '  <main id="main-content" class="lp-privacy-main">',
     '    <div class="lp-container">',
     '      <article class="lp-privacy-article lp-tokushoho-article">',
@@ -1599,6 +1755,7 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
   const footerContactEmail = resolveContactEmail(env);
   const officialLineUrl = resolveOfficialLineUrl(env);
   const referenceCode = formatThanksReferenceCode(sessionId);
+  const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
   const csp = buildLpContentSecurityPolicy();
   const thanks = content.signupThanks;
   const variant: 'monitor' | 'no_trial' | 'trial' =
@@ -1662,7 +1819,7 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
     }),
     '<body>',
     `  <a class="lp-skip-link" href="#main-content">${escapeHtml(content.ui.skipToMain)}</a>`,
-    renderHeader(content, consultFormUrl),
+    renderHeader(content, consultFormUrl, { stripeCheckoutEnabled, isTopPage: false }),
     '  <main id="main-content" class="lp-privacy-main lp-thanks-main">',
     '    <div class="lp-container">',
     '      <article class="lp-privacy-article lp-thanks-article" data-thanks-variant="' + variant + '">',

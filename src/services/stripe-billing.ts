@@ -116,6 +116,35 @@ export function resolveStripeBillingConfig(env: NodeJS.ProcessEnv = process.env)
   };
 }
 
+export interface SelfServeCheckoutReadiness {
+  enabled: boolean;
+  monthlyReady: boolean;
+  yearlyReady: boolean;
+  hasSecretKey: boolean;
+  publicOrigin: string | null;
+}
+
+export function resolveSelfServeCheckoutReadiness(
+  env: NodeJS.ProcessEnv = process.env,
+): SelfServeCheckoutReadiness {
+  const config = resolveStripeBillingConfig(env);
+  const publicOrigin = resolveBillingPublicOrigin(env);
+  const hasSecretKey = Boolean(config.secretKey);
+  const monthlyReady = Boolean(hasSecretKey && config.priceIdMonthly && publicOrigin);
+  const yearlyReady = Boolean(hasSecretKey && config.priceIdYearly && publicOrigin);
+  return {
+    enabled: monthlyReady && yearlyReady,
+    monthlyReady,
+    yearlyReady,
+    hasSecretKey,
+    publicOrigin,
+  };
+}
+
+export function isSelfServeCheckoutEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return resolveSelfServeCheckoutReadiness(env).enabled;
+}
+
 export function resolvePriceIdForPlan(
   config: StripeBillingConfig,
   plan: CliBillingPlan,
