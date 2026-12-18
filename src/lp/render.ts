@@ -1356,6 +1356,19 @@ export function renderLpHtml(ctx: RenderPageContext): {
     ? content.pricing.selfServeLead
     : content.pricing.lead;
 
+  const checkoutErrorGeneric = consultFormUrl
+    ? content.cta.selfServe.errorGeneric
+    : content.cta.selfServe.errorGenericNoConsult;
+  const checkoutErrorNetwork = consultFormUrl
+    ? content.cta.selfServe.errorNetwork
+    : content.cta.selfServe.errorNetworkNoConsult;
+  const checkoutErrorInvalidUrl = consultFormUrl
+    ? content.cta.selfServe.errorInvalidUrl
+    : content.cta.selfServe.errorInvalidUrlNoConsult;
+  const checkoutErrorUnavailable = consultFormUrl
+    ? content.cta.selfServe.errorUnavailable
+    : content.cta.selfServe.errorUnavailableNoConsult;
+
   const pricingCardHtml = stripeCheckoutEnabled
     ? [
         '        <div class="lp-pricing-grid lp-pricing-grid-checkout">',
@@ -1370,7 +1383,7 @@ export function renderLpHtml(ctx: RenderPageContext): {
         '            </p>',
         `            <p class="lp-plan-yearly-price">${escapeHtml(content.pricing.standard.selfServeYearlySummary)}</p>`,
         `            <p class="lp-plan-note">${escapeHtml(content.pricing.standard.selfServeDetails)}</p>`,
-        `            <div class="lp-checkout-actions" data-billing-checkout-group data-loading-label="${escapeHtml(content.cta.selfServe.loadingLabel)}" data-error-generic="${escapeHtml(content.cta.selfServe.errorGeneric)}" data-error-network="${escapeHtml(content.cta.selfServe.errorNetwork)}" data-error-invalid-url="${escapeHtml(content.cta.selfServe.errorInvalidUrl)}" data-error-unavailable="${escapeHtml(content.cta.selfServe.errorUnavailable)}">`,
+        `            <div class="lp-checkout-actions" data-billing-checkout-group data-loading-label="${escapeHtml(content.cta.selfServe.loadingLabel)}" data-error-generic="${escapeHtml(checkoutErrorGeneric)}" data-error-network="${escapeHtml(checkoutErrorNetwork)}" data-error-invalid-url="${escapeHtml(checkoutErrorInvalidUrl)}" data-error-unavailable="${escapeHtml(checkoutErrorUnavailable)}">`,
         `              <button type="button" class="lp-btn lp-btn-primary lp-checkout-btn lp-checkout-btn-monthly" data-billing-checkout="true" data-billing-plan="monthly" aria-busy="false"><span data-billing-btn-label>${escapeHtml(content.cta.selfServe.monthlyButtonLabel)}</span>${SVG_ARROW_RIGHT}</button>`,
         `              <button type="button" class="lp-btn lp-checkout-btn lp-checkout-btn-yearly" data-billing-checkout="true" data-billing-plan="yearly" aria-busy="false"><span data-billing-btn-label>${escapeHtml(content.cta.selfServe.yearlyButtonLabel)}</span>${SVG_ARROW_RIGHT}</button>`,
         '            </div>',

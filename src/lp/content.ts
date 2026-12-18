@@ -174,6 +174,10 @@ export interface LpContent {
       errorNetwork: string;
       errorInvalidUrl: string;
       errorUnavailable: string;
+      errorGenericNoConsult: string;
+      errorNetworkNoConsult: string;
+      errorInvalidUrlNoConsult: string;
+      errorUnavailableNoConsult: string;
     };
   };
   ui: {
@@ -393,6 +397,14 @@ export const DEFAULT_LP_CONTENT: LpContent = {
         '決済画面のURL確認に失敗しました。時間をおいて再度お試しいただくか、下の無料導入相談・デモフォームからお問い合わせください。',
       errorUnavailable:
         '現在オンライン申込の準備中です。下の無料導入相談・デモフォームからお問い合わせください。',
+      errorGenericNoConsult:
+        '決済画面の作成に失敗しました。時間をおいて再度お試しください。',
+      errorNetworkNoConsult:
+        '通信エラーが発生しました。通信環境をご確認のうえ再度お試しください。',
+      errorInvalidUrlNoConsult:
+        '決済画面のURL確認に失敗しました。時間をおいて再度お試しください。',
+      errorUnavailableNoConsult:
+        '現在オンライン申込の準備中です。しばらく時間をおいて再度お試しください。',
     },
   },
   ui: {

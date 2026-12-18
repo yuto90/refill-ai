@@ -1726,7 +1726,14 @@ test('Stripe self-serve mode renders monthly/yearly 30-day free trial Checkout C
     );
   }
 
-  // Without LP_CONSULT_FORM_URL (or with unsafe URL), Stripe mode still renders active checkout CTAs with no broken sub-CTA links
+  // With valid LP_CONSULT_FORM_URL, checkout error messages include consult form fallback guidance
+  assert.ok(
+    pricingHtml.includes('下の無料導入相談・デモフォームからお問い合わせください'),
+    'With valid LP_CONSULT_FORM_URL, checkout error guidance should reference the consult form',
+  );
+
+  // Without LP_CONSULT_FORM_URL (or with unsafe URL), Stripe mode still renders active checkout CTAs
+  // with no broken sub-CTA links and error messages that do NOT point to a non-existent consult form
   for (const badConsultUrl of [undefined, '', 'javascript:alert(1)', 'http://insecure.example.com/form']) {
     const noConsultApp = createLpPagesApp({
       env: {
@@ -1739,6 +1746,27 @@ test('Stripe self-serve mode renders monthly/yearly 30-day free trial Checkout C
     assert.ok(noConsultHtml.includes('data-billing-plan="yearly"'));
     assert.equal(noConsultHtml.includes('data-sub-cta='), false, 'Unset/unsafe consult URL must omit sub-CTA links');
     assert.equal(noConsultHtml.includes('data-cta-state="pending"'), false, 'Stripe mode must not render pending consult buttons');
+    assert.equal(
+      noConsultHtml.includes('下の無料導入相談・デモフォームからお問い合わせください'),
+      false,
+      'Without a rendered consult form, checkout error guidance must not reference a non-existent consult form',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-generic="決済画面の作成に失敗しました。時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, generic error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-network="通信エラーが発生しました。通信環境をご確認のうえ再度お試しください。"'),
+      'Without a rendered consult form, network error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-invalid-url="決済画面のURL確認に失敗しました。時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, invalid-url error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-unavailable="現在オンライン申込の準備中です。しばらく時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, unavailable error must use standalone retry guidance',
+    );
     if (badConsultUrl) {
       assert.equal(noConsultHtml.includes(badConsultUrl), false);
     }
@@ -1771,13 +1799,29 @@ test('Stripe partial or missing configuration safely falls back to consult CTA w
     { name: 'all Stripe env vars unset', env: { APP_ENV: 'staging', LP_CONSULT_FORM_URL: consultUrl, LP_SITE_URL: 'https://akiume.sagaraka.jp' } },
     { name: 'missing STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: '' } },
     { name: 'whitespace STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: '   ' } },
+    { name: 'malformed STRIPE_SECRET_KEY (invalid_key)', env: { ...baseValid, STRIPE_SECRET_KEY: 'invalid_key' } },
+    { name: 'publishable key passed as STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'pk_live_1234567890' } },
+    { name: 'too short STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'sk_test_12345' } },
+    { name: 'whitespace inside STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'sk_test_abc def' } },
     { name: 'missing STRIPE_PRICE_ID_MONTHLY', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: '' } },
+    { name: 'malformed STRIPE_PRICE_ID_MONTHLY (garbage)', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: 'garbage' } },
+    { name: 'too short STRIPE_PRICE_ID_MONTHLY', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: 'price_123' } },
     { name: 'missing STRIPE_PRICE_ID_YEARLY', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: '' } },
-    { name: 'missing all public origin env vars', env: { APP_ENV: 'staging', LP_CONSULT_FORM_URL: consultUrl, STRIPE_SECRET_KEY: 'sk_test_dummy', STRIPE_PRICE_ID_MONTHLY: 'price_m', STRIPE_PRICE_ID_YEARLY: 'price_y' } },
+    { name: 'malformed STRIPE_PRICE_ID_YEARLY (garbage)', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'garbage' } },
+    { name: 'product ID passed as STRIPE_PRICE_ID_YEARLY (prod_123456)', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'prod_123456' } },
+    { name: 'slash inside STRIPE_PRICE_ID_YEARLY', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'price_bad/slash' } },
+    { name: 'missing all public origin env vars', env: { APP_ENV: 'staging', LP_CONSULT_FORM_URL: consultUrl, STRIPE_SECRET_KEY: 'sk_test_dummy_key', STRIPE_PRICE_ID_MONTHLY: 'price_monthly_123', STRIPE_PRICE_ID_YEARLY: 'price_yearly_123' } },
     { name: 'insecure http PUBLIC_BASE_URL overrides LP_SITE_URL', env: { ...baseValid, PUBLIC_BASE_URL: 'http://akiume.sagaraka.jp' } },
     { name: 'non-bare-origin PUBLIC_BASE_URL with subpath', env: { ...baseValid, PUBLIC_BASE_URL: 'https://akiume.sagaraka.jp/app' } },
     { name: 'malformed LP_SITE_URL', env: { ...baseValid, LP_SITE_URL: 'not-a-valid-origin' } },
   ];
+
+  // Valid restricted key (rk_live_ / rk_test_) is also accepted
+  assert.equal(
+    resolveSelfServeCheckoutReadiness({ ...baseValid, STRIPE_SECRET_KEY: 'rk_live_valid_key_123456' }).enabled,
+    true,
+    'Valid rk_live_ restricted key must be accepted',
+  );
 
   for (const tc of incompleteCases) {
     assert.equal(
@@ -1880,4 +1924,34 @@ test('Stripe partial or missing configuration safely falls back to consult CTA w
   });
   assert.equal(noOriginCheckoutRes.status, 503);
   assert.equal((await noOriginCheckoutRes.json()).error, 'billing_not_configured');
+
+  // Malformed STRIPE_SECRET_KEY or STRIPE_PRICE_ID_YEARLY: LP falls back (0 checkout buttons, connect-src 'none')
+  // AND POST /api/billing/checkout returns 503 billing_not_configured
+  for (const [label, badEnv, planToCheck] of [
+    ['malformed STRIPE_SECRET_KEY', { ...baseValid, STRIPE_SECRET_KEY: 'invalid_key' }, 'monthly'],
+    ['malformed STRIPE_PRICE_ID_YEARLY (garbage)', { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'garbage' }, 'yearly'],
+    ['malformed STRIPE_PRICE_ID_YEARLY (prod_123456)', { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'prod_123456' }, 'yearly'],
+  ]) {
+    const badApp = createPublicApp({
+      env: badEnv,
+      stripeClient: mockStripeClient,
+    });
+    const badLpRes = await badApp.request('https://akiume.sagaraka.jp/');
+    assert.equal(badLpRes.status, 200, `${label}: GET / must return 200`);
+    assert.ok(
+      badLpRes.headers.get('content-security-policy')?.includes("connect-src 'none'"),
+      `${label}: GET / must emit connect-src 'none'`,
+    );
+    const badLpHtml = await badLpRes.text();
+    assert.equal(badLpHtml.includes('data-billing-checkout'), false, `${label}: GET / must render 0 checkout buttons`);
+    assert.ok(badLpHtml.includes(consultUrl), `${label}: GET / must fall back to consult form CTA`);
+
+    const badCheckoutRes = await badApp.request('https://akiume.sagaraka.jp/api/billing/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan: planToCheck }),
+    });
+    assert.equal(badCheckoutRes.status, 503, `${label}: POST /api/billing/checkout (${planToCheck}) must return 503`);
+    assert.equal((await badCheckoutRes.json()).error, 'billing_not_configured');
+  }
 });

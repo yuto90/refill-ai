@@ -171,27 +171,31 @@
   }
 
   function parseTrustedStripeCheckoutUrl(rawUrl) {
-    if (typeof rawUrl !== 'string') {
+    if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
       return null;
     }
-    const trimmed = rawUrl.trim();
-    if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    if (/[\u0000-\u001f\u007f\s\\]/.test(rawUrl)) {
+      return null;
+    }
+    if (/^https:\/\/[^/?#]*@/i.test(rawUrl)) {
+      return null;
+    }
+    if (!/^https:\/\/checkout\.stripe\.com(?:\/|\?|#|$)/i.test(rawUrl)) {
       return null;
     }
     let parsed;
     try {
-      parsed = new URL(trimmed);
+      parsed = new URL(rawUrl);
     } catch {
       return null;
     }
-    if (parsed.protocol !== 'https:') {
-      return null;
-    }
-    if (parsed.username !== '' || parsed.password !== '') {
-      return null;
-    }
-    const hostname = parsed.hostname.toLowerCase();
-    if (hostname !== 'checkout.stripe.com' && !hostname.endsWith('.stripe.com')) {
+    if (
+      parsed.protocol !== 'https:'
+      || parsed.hostname.toLowerCase() !== 'checkout.stripe.com'
+      || parsed.port !== ''
+      || parsed.username !== ''
+      || parsed.password !== ''
+    ) {
       return null;
     }
     return parsed.toString();
@@ -234,6 +238,8 @@
     }
 
     let inFlight = false;
+    let requestSeq = 0;
+    let activeController = null;
     let activeTimerId = null;
 
     function clearError() {
@@ -246,6 +252,29 @@
       if (!errorEl) return;
       errorEl.textContent = message;
       errorEl.hidden = false;
+    }
+
+    function clearRequestTimer(timerId) {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        if (activeTimerId === timerId) {
+          activeTimerId = null;
+        }
+      }
+    }
+
+    function restoreButtons() {
+      for (const btn of buttons) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-disabled');
+        btn.setAttribute('aria-busy', 'false');
+        btn.classList.remove('is-loading');
+        const labelEl = btn.querySelector('[data-billing-btn-label]');
+        const original = originalLabels.get(btn);
+        if (labelEl && typeof original === 'string') {
+          labelEl.textContent = original;
+        }
+      }
     }
 
     function setLoadingState(activeButton) {
@@ -265,31 +294,50 @@
       }
     }
 
-    function resetLoadingState() {
+    function resetForCurrentRequest(mySeq, myController, myTimerId) {
+      clearRequestTimer(myTimerId);
+      if (mySeq !== requestSeq) {
+        return false;
+      }
+      inFlight = false;
+      if (activeController === myController) {
+        activeController = null;
+      }
+      restoreButtons();
+      return true;
+    }
+
+    function cancelAndReset(shouldClearError) {
+      requestSeq += 1;
       inFlight = false;
       if (activeTimerId !== null) {
         window.clearTimeout(activeTimerId);
         activeTimerId = null;
       }
-      for (const btn of buttons) {
-        btn.disabled = false;
-        btn.removeAttribute('aria-disabled');
-        btn.setAttribute('aria-busy', 'false');
-        btn.classList.remove('is-loading');
-        const labelEl = btn.querySelector('[data-billing-btn-label]');
-        const original = originalLabels.get(btn);
-        if (labelEl && typeof original === 'string') {
-          labelEl.textContent = original;
+      if (activeController) {
+        const controllerToAbort = activeController;
+        activeController = null;
+        try {
+          controllerToAbort.abort();
+        } catch {
+          // Ignore abort failures
         }
+      }
+      restoreButtons();
+      if (shouldClearError) {
+        clearError();
       }
     }
 
+    window.addEventListener('pagehide', () => {
+      if (inFlight || activeController) {
+        cancelAndReset(false);
+      }
+    });
+
     window.addEventListener('pageshow', (event) => {
-      if (event.persisted || inFlight) {
-        resetLoadingState();
-        if (event.persisted) {
-          clearError();
-        }
+      if (event.persisted || inFlight || activeController) {
+        cancelAndReset(Boolean(event.persisted));
       }
     });
 
@@ -302,15 +350,24 @@
         return;
       }
 
+      const mySeq = requestSeq + 1;
+      requestSeq = mySeq;
+
       clearError();
       setLoadingState(button);
 
-      let controller = null;
+      let myController = null;
+      let myTimerId = null;
       if (typeof AbortController === 'function') {
-        controller = new AbortController();
-        activeTimerId = window.setTimeout(() => {
-          controller.abort();
+        myController = new AbortController();
+        activeController = myController;
+        myTimerId = window.setTimeout(() => {
+          if (mySeq !== requestSeq) {
+            return;
+          }
+          myController.abort();
         }, 20000);
+        activeTimerId = myTimerId;
       }
 
       let response;
@@ -324,13 +381,20 @@
           credentials: 'same-origin',
           body: JSON.stringify({ plan }),
         };
-        if (controller) {
-          fetchOptions.signal = controller.signal;
+        if (myController) {
+          fetchOptions.signal = myController.signal;
         }
         response = await window.fetch('/api/billing/checkout', fetchOptions);
       } catch {
-        resetLoadingState();
+        if (!resetForCurrentRequest(mySeq, myController, myTimerId)) {
+          return;
+        }
         showError(errorNetwork);
+        return;
+      }
+
+      if (mySeq !== requestSeq) {
+        clearRequestTimer(myTimerId);
         return;
       }
 
@@ -340,14 +404,17 @@
       } catch {
         data = null;
       } finally {
-        if (activeTimerId !== null) {
-          window.clearTimeout(activeTimerId);
-          activeTimerId = null;
-        }
+        clearRequestTimer(myTimerId);
+      }
+
+      if (mySeq !== requestSeq) {
+        return;
       }
 
       if (!response.ok) {
-        resetLoadingState();
+        if (!resetForCurrentRequest(mySeq, myController, myTimerId)) {
+          return;
+        }
         if (
           response.status === 503
           && data
@@ -364,11 +431,19 @@
       const rawUrl = data && typeof data === 'object' ? data.url : null;
       const safeUrl = parseTrustedStripeCheckoutUrl(rawUrl);
       if (!safeUrl) {
-        resetLoadingState();
+        if (!resetForCurrentRequest(mySeq, myController, myTimerId)) {
+          return;
+        }
         showError(errorInvalidUrl);
         return;
       }
 
+      if (mySeq !== requestSeq) {
+        return;
+      }
+      if (activeController === myController) {
+        activeController = null;
+      }
       window.location.assign(safeUrl);
     }
 
