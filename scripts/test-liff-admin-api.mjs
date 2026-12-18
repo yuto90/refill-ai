@@ -2237,3 +2237,43 @@ test('GET /admin/slots/preview returns all zeros for existing/blocked slots wher
     ignoreDurationFilter: false,
   });
 });
+
+test('GET /admin/slots/preview uses REFILL_NOTIFY_LIMIT for multi-batch date cutoff via HTTP API (Round 2 #1)', async () => {
+  // 2026-12-20 13:10 JST (04:10Z), slot 15:00 JST (cutoff 14:00 JST), REFILL_NOTIFY_LIMIT=3, delay=30m
+  const { app, store } = setupHarness({
+    now: new Date('2026-12-20T04:10:00Z'),
+    env: {
+      APPLICATION_REVIEW_TIMEOUT_MINUTES: '30',
+      REFILL_NOTIFY_LIMIT: '3',
+    },
+  });
+
+  await store.createMenu('shop-a', 'menu-60', { name: 'カット60', durationMinutes: 60, active: true });
+  for (let i = 1; i <= 4; i++) {
+    await store.createWaitlist('shop-a', `wl-r2-${i}`, {
+      targetDate: '2026-12-20',
+      userId: `Ucust-r2-date-${i}`,
+      menuId: 'menu-60',
+      createdAt: new Date(`2026-12-20T00:0${i}:00Z`),
+    });
+  }
+  await store.upsertWaitlistProfile('shop-a', 'Ucust-r2-flex-1', {
+    customerName: 'ゆるR2', visitType: 'new', menuId: 'menu-60',
+  });
+  await store.saveFlexWaitlist('shop-a', 'Ucust-r2-flex-1', ['holiday_afternoon'], new Date('2026-12-20T00:10:00Z'));
+
+  const res = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(res.status, 200);
+  assertSecurityHeaders(res);
+  assert.deepEqual(await res.json(), {
+    dateWaitlistCount: 4,
+    flexWaitlistCount: 0,
+    totalEligibleCount: 4,
+    totalAllWaitlistCount: 4,
+    ignoreDurationFilter: false,
+  });
+});
