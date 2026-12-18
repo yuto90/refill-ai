@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import { createPublicApp } from '../dist/index.js';
 import { refillCloudTaskId, refillTaskId } from '../dist/refill-task.js';
 import { createLiffAdminApi } from '../dist/routes/liff-admin-api.js';
 import { createLineWorker } from '../dist/routes/line-worker.js';
@@ -2283,22 +2284,101 @@ test('GET /admin/slots/preview uses REFILL_NOTIFY_LIMIT for multi-batch date cut
   });
 });
 
-test('Public API preview and private worker share resolveRefillNotifyLimit for REFILL_NOTIFY_LIMIT=5 and zero-padded 05 without flex waitlists (Round 4)', async () => {
-  // Verify shared parser edge cases (default 3, empty/whitespace -> 3, zero-padded/whitespace -> int, invalid -> throw)
-  assert.equal(resolveRefillNotifyLimit(undefined, {}), 3);
-  assert.equal(resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: '' }), 3);
-  assert.equal(resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: '   ' }), 3);
-  assert.equal(resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: '5' }), 5);
-  assert.equal(resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: ' 05 ' }), 5);
-  for (const bad of ['0', '-1', '1.5', 'abc', '1e2']) {
+test('Public API preview and private worker share resolveRefillNotifyLimit with exact startup & runtime parity across all boundaries (Round 4 & Round 5)', async () => {
+  // 1) Boundary parity between createLiffAdminApi (public service) and createLineWorker (private worker)
+  const validCases = [
+    [undefined, 3],
+    ['', 3],
+    ['   ', 3],
+    ['5', 5],
+    ['+5', 5],
+    ['05', 5],
+    [' 5 ', 5],
+    [' 05 ', 5],
+    ['1e1', 10],
+  ];
+  for (const [rawLimit, expected] of validCases) {
+    const env = createEnv({
+      ...(rawLimit !== undefined && { REFILL_NOTIFY_LIMIT: rawLimit }),
+      LINE_TASK_QUEUE: 'refill-test-queue',
+    });
+    assert.equal(resolveRefillNotifyLimit(undefined, env), expected);
+    const store = createInMemoryFirestoreAdapter();
+    // Both public service (createPublicApp / createLiffAdminApi) and private worker MUST initialize without throwing
+    assert.doesNotThrow(() => createPublicApp({
+      getStore: () => store,
+      env,
+      verifyToken: createVerifyToken(),
+      logError: () => {},
+    }));
+    assert.doesNotThrow(() => createLiffAdminApi({
+      getStore: () => store,
+      env,
+      verifyToken: createVerifyToken(),
+      logError: () => {},
+    }));
+    assert.doesNotThrow(() => createLineWorker('refill-test-queue', {
+      getStore: () => store,
+      push: async () => {},
+      enqueue: async () => {},
+      enqueueEscalation: async () => {},
+      enqueueTimeout: async () => {},
+      env,
+      logInfo: () => {},
+      logError: () => {},
+    }));
+  }
+
+  const invalidCases = ['0', '-1', '1.5', 'abc', 'Infinity', 'NaN', '9007199254740992'];
+  for (const badLimit of invalidCases) {
+    const env = createEnv({
+      REFILL_NOTIFY_LIMIT: badLimit,
+      LINE_TASK_QUEUE: 'refill-test-queue',
+    });
+    const store = createInMemoryFirestoreAdapter();
     assert.throws(
-      () => resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: bad }),
+      () => resolveRefillNotifyLimit(undefined, env),
       /REFILL_NOTIFY_LIMIT must be a positive integer/,
+      `resolveRefillNotifyLimit should reject ${badLimit}`,
+    );
+    assert.throws(
+      () => createPublicApp({
+        getStore: () => store,
+        env,
+        verifyToken: createVerifyToken(),
+        logError: () => {},
+      }),
+      /REFILL_NOTIFY_LIMIT must be a positive integer/,
+      `createPublicApp should reject ${badLimit}`,
+    );
+    assert.throws(
+      () => createLiffAdminApi({
+        getStore: () => store,
+        env,
+        verifyToken: createVerifyToken(),
+        logError: () => {},
+      }),
+      /REFILL_NOTIFY_LIMIT must be a positive integer/,
+      `createLiffAdminApi should reject ${badLimit}`,
+    );
+    assert.throws(
+      () => createLineWorker('refill-test-queue', {
+        getStore: () => store,
+        push: async () => {},
+        enqueue: async () => {},
+        enqueueEscalation: async () => {},
+        enqueueTimeout: async () => {},
+        env,
+        logInfo: () => {},
+        logError: () => {},
+      }),
+      /REFILL_NOTIFY_LIMIT must be a positive integer/,
+      `createLineWorker should reject ${badLimit}`,
     );
   }
 
-  // End-to-end parity across public API preview + slot registration + private line-worker initial push
-  for (const rawLimit of ['5', ' 05 ']) {
+  // 2) End-to-end parity across createPublicApp (/health + preview + slot registration) and private line-worker (/health + initial push)
+  for (const rawLimit of ['5', '+5', ' 05 ']) {
     const nowDate = new Date('2026-12-20T04:10:00Z'); // 13:10 JST
     const nowFn = () => new Date(nowDate.getTime());
     const store = createInMemoryFirestoreAdapter(nowFn);
@@ -2323,7 +2403,7 @@ test('Public API preview and private worker share resolveRefillNotifyLimit for R
 
     const enqueuedRefills = [];
     const workerPushes = [];
-    const publicApp = createLiffAdminApi({
+    const publicApp = createPublicApp({
       getStore: () => store,
       enqueueRefill: async (task) => { enqueuedRefills.push(task); },
       enqueueAutoClose: async () => {},
@@ -2346,6 +2426,12 @@ test('Public API preview and private worker share resolveRefillNotifyLimit for R
       logInfo: () => {},
       logError: () => {},
     });
+
+    // 0) Both public service and private worker return 200 on /health
+    const publicHealth = await publicApp.fetch(new Request('http://localhost/health'));
+    assert.equal(publicHealth.status, 200);
+    const workerHealth = await workerApp.request('/health');
+    assert.equal(workerHealth.status, 200);
 
     // 1) Public API preview (no flex waitlists, 5 same-date/same-menu waiting customers) -> MUST return 5
     const previewRes = await publicApp.fetch(

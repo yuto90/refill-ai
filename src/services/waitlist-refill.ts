@@ -533,24 +533,12 @@ export function resolveRefillNotifyLimit(
   override?: number,
   env: NodeJS.ProcessEnv = process.env,
 ): number {
-  if (override !== undefined) {
-    if (!Number.isSafeInteger(override) || override < 1) {
-      throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
-    }
-    return override;
-  }
-  const raw = env.REFILL_NOTIFY_LIMIT?.trim();
-  if (!raw) {
-    return DEFAULT_REFILL_NOTIFY_LIMIT;
-  }
-  if (!/^\d+$/.test(raw)) {
+  const rawLimit = env.REFILL_NOTIFY_LIMIT?.trim();
+  const resolved = override ?? (rawLimit ? Number(rawLimit) : DEFAULT_REFILL_NOTIFY_LIMIT);
+  if (!Number.isSafeInteger(resolved) || resolved < 1) {
     throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
   }
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
-  }
-  return parsed;
+  return resolved;
 }
 
 export interface PreviewSlotRefillRecipientsInput {
