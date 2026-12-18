@@ -1,361 +1,297 @@
-# 全機能の実機確認チェックリスト（LIFF 画面＋公式 LINE Push 通知）
+# E2E 検証・実機確認チェックリスト（自動 E2E スイート＋実機 LINE スモーク）
 
-[新店舗の導入手順](./onboarding.md) に沿って staging または prod へ開通した店舗の LIFF 画面と公式 LINE Push 通知を使い、お客さま役・スタッフ役それぞれの操作で全機能が期待どおりに動くか確認するためのチェックリストです。
+`refill-ai` の品質保証は、**「自動 E2E スイート（GitHub Actions `Run staging E2E` / `npm run e2e:lp` + 条件付き `npm run e2e:staging`）で自動検証する範囲」** と、**「初回オンボーディング・実機 LINE スモーク（手動）で確認する最小範囲」** の役割分担で運用します。
 
-> 本チェックリストでは機密値・実在のユーザー ID・個人情報を記載しません。コマンドや手順内の `<...>` は対象環境（staging / prod）の値に置き換えてください。
-
----
-
-## 0. 実施前の前提と準備
-
-### 確認に使う LINE アカウント
-
-| 役割 | 必要な状態 | 用途 |
-| --- | --- | --- |
-| **スタッフ役**（1〜最大 5 名） | 公式 LINE を友だち追加済み（手順 1 で管理 LIFF から ID をコピーし、公開＆ワーカー双方の `LINE_TENANT_STAFF_USER_IDS_<ID>` へ登録） | 管理 LIFF（`?view=admin`）でのメニュー管理・キャンセル枠登録・日別状況確認・枠の停止/再開・募集取り消し、応募確認画面（`?view=admin-review`）での **「OK（予約を確定する）」／「見送り（次の候補へ）」**、自動締切通知の受信 |
-| **お客さま役 A** | 公式 LINE を友だち追加済み、**スタッフ未登録** | 非スタッフのアクセス制御確認、初回プロフィール登録・希望日登録・確認/解除、応募確認画面（`?view=apply`）からの 1 タップ応募、スタッフ見送り後の挙動 |
-| **お客さま役 B** | 公式 LINE を友だち追加済み、スタッフ未登録 | 2 人目のキャンセル待ち登録・1 タップ応募、繰り上げ後のスタッフ OK（確定 Push 通知）確認 |
-| **お客さま役 C**（任意） | 公式 LINE を友だち追加済み、スタッフ未登録 | 確定時の他応募者への「埋まりました」通知、および全員見送り・タイムアウト時の次バッチ自動 Push 確認（既定 `REFILL_NOTIFY_LIMIT=3` のため、4 名以上登録するか検証環境で `REFILL_NOTIFY_LIMIT=1` 等に下げると次バッチ確認が容易） |
-
-> **時間条件の前提（実コード基準）**
-> - キャンセル枠の登録・Push 配信・応募受付は、対象枠の開始時刻が **現在時刻から 1 時間（60 分）以上先** の場合のみ動作します（1 時間未満の日時は登録拒否・応募締切）。
-> - 開始時刻の **1 時間前** になると Cloud Tasks の `/internal/slot-auto-close` により未確定の枠は自動で募集終了（`closedReason: auto_closed`）となります。
-> - スタッフの応募確認は既定 **30 分** 無回答で自動繰り上げ（`/internal/application-timeout`）されます。staging で短時間にタイムアウト動作を確認したい場合は、**公開サービス・非公開ワーカー双方** の `APPLICATION_REVIEW_TIMEOUT_MINUTES` を一時的に短い値（例: `2`）へ揃えて変更し、確認後に元へ戻してください。
-
-### 事前チェック
-
-- [ ] [docs/onboarding.md](./onboarding.md) の手順 1〜6 が完了し、`node scripts/check-tenant.mjs` の 7 項目が **`FAIL 0`**（専用リッチメニュー＋スタッフ ID 登録済みなら `結果: PASS 7 / FAIL 0 / SKIP 0`、既存リッチメニュー運用で項目 5 が `[SKIP]` なら `PASS 6 / FAIL 0 / SKIP 1`）であること。
-  - staging 例: `node scripts/check-tenant.mjs --env staging <店舗ID>`
-  - prod 例: `node scripts/check-tenant.mjs --env prod --project '<PROD_GCP_PROJECT_ID>' --region 'asia-northeast1' --public-service '<PROD_CLOUD_RUN_SERVICE>' --worker-service '<PROD_WORKER_SERVICE>' <店舗ID>`
-  - うまくいかないときの確認先: [docs/onboarding.md#6-scriptscheck-tenantmjs-で疎通確認7-項目](./onboarding.md#6-scriptscheck-tenantmjs-で疎通確認7-項目) の表を確認する。
-- [ ] 公開サービスで `POST /webhook/line`・`POST /webhook/line/<店舗ID>`・`/internal/*` がすべて **`HTTP 404`** を返すこと（確認コマンドは [セクション 11](#11-セキュリティログ確認) を参照）。
-- [ ] お客さま用 LIFF URL（`https://liff.line.me/<LIFF_ID>?tab=register`、または任意導入の 1 ボタンリッチメニュー「キャンセル待ち」→ `?tab=register`）と、公式 LINE 管理者だけが見られるエリア（LINE Official Account Manager の管理側・管理者向けメモ等）へ記載・共有したスタッフ管理 LIFF URL（`https://liff.line.me/<LIFF_ID>?view=admin`）が開ける状態になっていること。
+> - 本チェックリストでは機密値・実在のユーザー ID・個人情報を記載しません。コマンド例の変数値は対象環境（staging / prod）の値に置き換えて実行してください。
+> - **自動実行の前提**：`Deploy staging` 内の `Run staging E2E`（`.github/workflows/staging-e2e.yml`）では、`npm run e2e:lp` は常時実行されますが、`npm run e2e:staging` は `require_staging_flow: false` の条件付き実行です。GitHub `staging` Environment Secret `E2E_AUTH_SECRET` が未登録の場合は `::notice::Skipping npm run e2e:staging` でスキップして成功終了し得るため、**対象 run のステップログで 7 シナリオ実行 PASS（非スキップ）を確認できた場合のみ自動検証済み** とみなします（スキップ時は調整済み排他枠内でのローカル補完または開発者等による手動 `workflow_dispatch --ref staging -f require_staging_flow=true` が必要）。
 
 ---
 
-## 1. 未登録スタッフの「自分のスタッフ ID」コピー＆登録 → スタッフ画面アクセス確認
+## 役割分担サマリー
 
-- [ ] **未登録状態での `?view=admin` 表示とスタッフ ID コピー（スタッフ未登録アカウント）**: スタッフ登録前のアカウント（またはお客さま役 A）の LINE から `https://liff.line.me/<LIFF_ID>?view=admin` を開く。
-  - **期待結果**:
-    - **「スタッフ権限が未登録です」** 画面が表示され、店舗管理の操作は一切できないこと。
-    - 画面上に **「自分のスタッフ ID」**（読み取り専用入力欄）、**「スタッフ ID をコピー」** ボタン、**「お客さま画面へ戻る」** ボタンが表示されること。
-    - **「スタッフ ID をコピー」** をタップすると `スタッフ ID をコピーしました。管理者へ共有してください。`（または手動コピー用の選択状態案内）が表示されること。
-- [ ] **スタッフ ID 登録とスタッフ管理画面へのアクセス確認（スタッフ役）**:
-  1. コピーしたスタッフ ID を `scripts/onboard-tenant.sh --staff-ids-only --staff-ids '<STAFF_USER_ID>'` で公開サービス・非公開ワーカー双方へ登録し、`node scripts/check-tenant.mjs` の項目 7 が `PASS` になることを確認する。
-  2. 登録したスタッフ役の LINE から再度 `https://liff.line.me/<LIFF_ID>?view=admin` を開く。
-  - **期待結果**:
-    - **「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理` / `レポート` の 4 タブ、右上に **「お客さま画面」** リンク）が表示されること。
-    - 登録済みスタッフ役がお客さま画面（`?tab=register` / `?tab=manage`）を開いた場合でも、ヘッダ右上に **「スタッフ管理」** リンク等の管理画面への遷移導線が一切表示されないこと（管理画面へは公式 LINE 管理者限定エリアに共有した `?view=admin` URL の直接アクセス、または応募確認 Push カードから入る運用）。
-  - うまくいかないときの確認先: `check-tenant.mjs` の項目 6・7、および公開サービスと非公開ワーカー双方の `LINE_TENANT_STAFF_USER_IDS_<ID>` が一致しているか確認する。
+| 検証領域 | 担当 | 実行条件・タイミング | 主な担保内容 |
+| --- | --- | --- | --- |
+| **LP・プライバシーポリシー回帰** | 自動 E2E（`npm run e2e:lp`） | `staging` マージ毎に **常時自動実行**（`Deploy staging` → `Run staging E2E`）＋必要時ローカル | `/`・`/privacy` 4 ブレークポイントの DOM／レイアウト（横スクロール 0px）・主要アセット＆画像読み込み／主要アイコン `img.decode()`・ヘッダ／FAQ／デモ拡大モーダル＋スクショ 8 枚撮影 |
+| **LIFF 全画面＆LINE フロー回帰** | 自動 E2E（`npm run e2e:staging`） | `staging` マージ毎に **条件付き自動実行**（`E2E_AUTH_SECRET` 設定済み時に実行・非スキップ確認必須）＋必要時ローカル（排他枠）／手動 `workflow_dispatch` | 認証認可境界・メニュー 0 件自由入力＆管理・日付指定＆ゆる登録・実 Cloud Tasks Push・段階案内・応募／見送り／タイムアウト／OK 確定・自動解除・JST 1 日 1 回制限・レポート金額後入力・自動締切・LIFF 7 画面視覚チェック＆スクショ 14 枚撮影 |
+| **初回開通・実機 LINE 固有の確認** | **手動スモーク（本書 第 2 部）** | 新規店舗オンボーディング時（実店舗は `monthlyStats` 非加算の読み取り中心確認のみ、書き込みを伴う 1 周スモークはテスト専用店舗限定）・Flex／LIFF OAuth／実配信に関わる変更時 | `check-tenant.mjs` 疎通・実 LINE 友だち追加・実 LIFF OAuth ログイン遷移・スタッフ ID 登録・（テスト専用店舗限定）実 LINE トーク上の Flex 表示＆ボタン遷移・実端末 Push 到達・Cloud Run 実ログ PII 確認 |
 
 ---
 
-## 2. お客さま画面（`?tab=register`）：初回プロフィール入力・希望日登録・2 回目再利用
+## 第 1 部：自動 E2E スイートで自動検証される範囲（非スキップ確認前提）
 
-### 2-1. 店舗メニュー未登録（0 件）時の自由施術入力モード（初期状態で実施）
+`staging` へ PR がマージされると、`.github/workflows/deploy-staging.yml`（`Deploy staging`）が `merge` → `release` → `e2e`（`.github/workflows/staging-e2e.yml` の `Run staging E2E`）の順で実行します。実行前後には `scripts/check-health.sh` で配備公開リビジョンの一致を照合し、スクリーンショットと HTML レポートを Artifact `staging-e2e-artifacts-<run_id>-<run_attempt>`（14 日保持、`e2e-artifacts/lp/`, `e2e-artifacts/liff/`［`e2e:staging` 実行時］, `playwright-report/lp/`, `playwright-report/staging/`［`e2e:staging` 実行時］, 失敗時 `e2e-artifacts/lp/test-results/`・`e2e-artifacts/test-results/`・`test-results/`）へ保存します。
 
-> すでに店舗メニューを登録済みの場合は、この小節は「メニュー未登録のテスト店舗」で確認するか、2-2 のメニュー選択モードから実施してください。
+### ローカル補完実行コマンド（`refill-qa` / 開発者）
 
-- [ ] **メニュー 0 件の確認（スタッフ役）**: 管理画面（`?view=admin`）→ **「メニュー管理」** タブを開く。
-  - **期待結果**: `登録済みメニュー（0件）` と、`登録されているメニューはありません。メニュー未登録時は、お客さまが希望施術を自由入力する形式になります。` が表示されること。
-- [ ] **初回プロフィール入力〜希望日登録（お客さま役 A）**: `https://liff.line.me/<LIFF_ID>?tab=register`（または任意リッチメニューの **「キャンセル待ち」** ボタン）を開く。
-  1. **「初回登録（プロフィール＆ご希望日）」** フォームでお名前（例: `<テスト用のお名前>`、1〜100 文字）を入力する。
-  2. ご来店区分で **「新規（はじめて）」** または **「再来（2回目以降）」** を選択する。
-  3. **「ご希望の施術内容（必須・200文字以内）」** に自由入力（例: `カットとカラー`）を入力する。
-  4. **「ご希望日（本日から30日以内）」** で `<日付1>`（現在時刻から 2 時間以上先の枠を作る日）を選択し、**「この内容でキャンセル待ちを登録」** をタップする。
-  - **期待結果**:
-    - `<日付1> のキャンセル待ちを登録しました。空きが出たら LINE でお知らせします。` の完了バナーが表示され、保存済みプロフィールカード（「ご登録プロフィール」）＋「ご希望日を選択」画面へ切り替わること。
-    - 同じ `<日付1>` をもう一度選んで **「この希望日でキャンセル待ちを登録」** をタップすると重複エラー（`この希望日はすでにキャンセル待ち登録済みです。`）が返り、二重登録されないこと。
-  - うまくいかないときの確認先: 公開サービスの Cloud Run ログおよび Firestore の `tenants/<店舗ID>/waitlistProfiles`・`waitlists` を確認する。
+> **並行リセット競合の防止（必須）**：GitHub Actions の `concurrency: staging-e2e` は `.github/workflows/staging-e2e.yml` ジョブ間のみの排他であり、ローカルの `npm run e2e:staging` は参加しません。Actions の `Run staging E2E` や他のローカル実行と並行実行すると、双方の `beforeAll` / `afterAll` の `POST /api/liff/e2e-test-salon/_e2e/reset` が互いの枠・Push ログを消去します。
+> - ローカルでの `npm run e2e:staging` は、**開始から終了まで `staging` マージ・手動 `workflow_dispatch`・他のローカル実行を止められる調整済み排他枠内でのみ実施** してください。
+> - 未完了 run の確認は `e2e:lp` の前ではなく **`e2e:staging` 実行直前** に行い、排他確認・生シークレット検証・`npm run e2e:staging` 実行を **単一のサブシェル（先頭 `set -euo pipefail`）** 内で直結実行してください（API 取得失敗・GitHub API 1 ステータス 1,000 件上限到達・未完了 run 1 件以上・NUL バイト／形式違反・`cat` 失敗のいずれでも即非ゼロ終了し、`npm run e2e:staging` へ絶対に進みません）。
 
-### 2-2. 店舗メニュー登録あり時のメニュー選択モード＆2 回目再利用・変更
-
-- [ ] **メニュー追加と受付中／休止中の切替（スタッフ役）**:
-  1. 管理画面（`?view=admin`）→ **「メニュー管理」** タブで、`メニュー名` に `カット`、`所要時間（分）` で `45分` を選択し、**「メニューを追加」** をタップする。
-  2. 追加された `カット`（`所要時間：45分`・`受付中`）の **「休止にする」** → ステータスが `休止中` に変わることを確認 → **「受付中にする」** をタップして `受付中` に戻す。
-  - **期待結果**:
-    - 追加時に `メニュー「カット」を追加しました。`、切替時に `「カット」を休止中にしました。` → `「カット」を受付中にしました。` が表示され、一覧バッジも追従すること。
-- [ ] **メニュー選択での初回プロフィール入力＆希望日登録（お客さま役 B）**: `?tab=register` を開き、お名前・ご来店区分・ご希望のメニュー **「カット（45分）」**・ご希望日 `<日付1>` を選択して **「この内容でキャンセル待ちを登録」** をタップする。
-  - **期待結果**: 登録完了バナーが表示され、「確認・解除」タブに件数バッジが付くこと。
-- [ ] **2 回目以降のプロフィール再利用＆変更（お客さま役 A）**: `?tab=register` を開き直す。
-  - **期待結果**:
-    - メニュー未登録→登録ありへ切り替えた直後は `店舗のメニュー設定が更新されました。お手数ですが内容を再確認して保存してください。` の案内が表示され、**「カット（45分）」** を選んで **「プロフィールを保存する」** で更新できること。
-    - 有効なプロフィール保存済み状態で `?tab=register` を開くと初回入力が省略され、「ご登録プロフィール」と「ご希望日を選択」のみが表示されること。また **「変更」** ボタンからプロフィール内容を編集・保存できること。
-    - 後続テスト用に A・B ともに `<日付1>`・メニュー「カット」で待機状態にしておく。
-
----
-
-## 3. お客さま画面（`?tab=manage`）：登録中のキャンセル待ち一覧確認・解除
-
-- [ ] **登録一覧の確認と 1 件解除（お客さま役 A）**:
-  1. お客さま役 A が `<日付1>` とは別の日付（例: `<日付2>`）も追加でキャンセル待ち登録しておく。
-  2. LIFF 画面内の **「確認・解除」** タブ（または `https://liff.line.me/<LIFF_ID>?tab=manage`）を開く。
-  3. **「登録中のキャンセル待ち（N件）」** に表示された `<日付2>` の **「解除する」** → インライン確認 **「解除を確定」** をタップする。
-  - **期待結果**:
-    - `キャンセル待ちを解除しました。` バナーが表示され、一覧から `<日付2>` が消えて `<日付1>` のみ残ること。
-    - 全件解除した状態では `現在登録中のキャンセル待ちはありません。` と **「キャンセル待ちを登録する」** ボタンが表示されること。
-  - うまくいかないときの確認先: 公開サービスの Cloud Run ログおよび Firestore の `tenants/<店舗ID>/waitlists`（`status: cancelled`）を確認する。
-
----
-
-## 4. スタッフ管理画面（`?view=admin`）：キャンセル枠登録・日別状況確認・枠の停止／再開
-
-- [ ] **開始 1 時間未満の日時拒否確認（スタッフ役）**: `?view=admin` → **「枠登録」** タブで、現在時刻より 1 時間未満先の開始日時を選んで **「キャンセル枠を登録して募集開始」** をタップする。
-  - **期待結果**: 開始時刻の 1 時間前を過ぎているため登録できない旨のエラーバナーが表示され、登録されないこと。
-- [ ] **カレンダー＆時刻＆枠長ボタンでのキャンセル枠登録（スタッフ役）**:
-  1. **「枠登録」** タブで、`<日付1>` の現在時刻より **2 時間以上先** の時刻（例: 明日 10:00）をカレンダー＆時刻入力で選択する。
-  2. 枠長ボタンから **`60分`**（選択肢: `30分` / `45分` / `60分` / `90分` / `120分` および 15〜480 分の直接入力）を選択する。
-  3. **「キャンセル枠を登録して募集開始」** をタップする。
-  - **期待結果**:
-    - `<日付1> <時刻>（60分）のキャンセル枠を登録し、募集を開始しました。` バナーとともに **「日別状況」** タブへ遷移し、対象枠が `募集中` で表示されること。
-    - 登録と同時に、後続 [手順 5](#5-少人数-push-配信--お客さま応募確認画面viewapplyslotid-1-タップ応募) の少人数 Push 配信および [手順 10](#10-開始-1-時間前の自動締切internalslot-auto-close--slot_auto_closed-通知) の開始 1 時間前自動締切タスクが Cloud Tasks へ自動投入されること。
-- [ ] **日別状況確認（スタッフ役）**: **「日別状況」** タブで `<日付1>` を表示し（前日・翌日・今日を表示・最新状態に更新ボタン含む）、`キャンセル待ち`・`募集中の枠`・`確定済み`・`確認中の応募` の件数と **「登録済みの枠」** 一覧が実態と一致していること。
-- [ ] **枠の一時停止・再開（スタッフ役・任意確認）**: テスト用の別枠を 1 件登録し、**「日別状況」** の対象枠で **「一時停止」** → `募集を一時停止しました。`・ステータス `一時停止` を確認 → **「募集再開」** → `募集を再開しました。`・ステータス `募集中` に戻ることを確認する（確認後に **「募集取り消し」** で閉じておく）。
-
----
-
-## 5. 少人数 Push 配信 → お客さま応募確認画面（`?view=apply&slotId=...`）→ 1 タップ応募
-
-- [ ] **少人数 Push 配信の受信（お客さま役 A・B）**: [手順 4](#4-スタッフ管理画面viewadminキャンセル枠登録日別状況確認枠の停止再開) で `<日付1>` に 60 分枠を登録した直後、`<日付1>`・メニュー「カット（45分 ≦ 60分）」でキャンセル待ち登録しているお客さま役 A・B の公式 LINE を確認する。
-  - **期待結果**:
-    - 登録順の上位 `REFILL_NOTIFY_LIMIT` 名（既定 **3 名**）へ、空き枠案内の Flex カード（altText `キャンセル待ちの空き枠が出ました`、日時・枠長・メニュー名または希望施術、URI ボタン **「この枠に応募する」** → `https://liff.line.me/<LIFF_ID>?view=apply&slotId=<SLOT_ID>`）が Push 配信されること。
-  - うまくいかないときの確認先: 非公開ワーカーの Cloud Run ログ（`/internal/refill-notify` の実行有無）、Cloud Tasks キューの状態、公開＆ワーカー双方の `LINE_TENANT_LIFF_ID_<ID>`・`LINE_TENANT_ACCESS_TOKEN_<ID>` を確認する。
-- [ ] **応募確認画面での 1 タップ応募（お客さま役 A・B）**:
-  1. お客さま役 A が届いた Flex カードの **「この枠に応募する」** をタップする。
-     - **期待結果**: LIFF 画面 **「空き枠への応募確認」**（募集中のキャンセル枠の日時・枠長、保存済みの「応募者情報」、**「変更」** ボタン、**「この内容で応募する」** ボタン）が表示されること。
-  2. **「この内容で応募する」** を 1 タップする。
-     - **期待結果**:
-       - **「ご応募を受け付けました」** 画面（`お店のスタッフが確認次第、LINE にて結果をご連絡いたします。しばらくお待ちください。`、**「画面を閉じる」**・**「キャンセル待ち一覧を見る」** ボタン）が表示されること。
-       - 同じ案内の **「この枠に応募する」** を再度開くと `このキャンセル枠にはすでにご応募済みです。店舗からのご連絡をお待ちください。` とステータス `確認中` が表示され、二重応募できないこと。
-  3. 続いて、**お客さま役 B** も同じ枠の **「この枠に応募する」** → **「この内容で応募する」** をタップする（B は待機キュー `順番待ち` (`queued`) に入る）。
-     - **期待結果**: お客さま役 B にも **「ご応募を受け付けました」** 画面が表示されること。
-- [ ] **後からキャンセル待ち登録したお客さまへの募集中の枠案内（LIFF 画面内 1 タップ応募・新規 Push なし）**:
-  1. スタッフが別の日付 `<日付3>`（開始時刻が現在より **1 時間以上先**）にキャンセル枠を登録し、初回 Push 配信が一巡したあとで、まだ `<日付3>` にキャンセル待ち登録していないテスト用お客さま（例: お客さま役 C、または未登録の別日を使うお客さま役 A）が LIFF（`?tab=register`）から `<日付3>` にキャンセル待ち登録する（店舗メニュー登録あり時は登録メニューの所要時間以上の枠を用意する）。
-     - **期待結果**:
-       - 登録完了直後の画面に **「この日に募集中の空き枠があります」** カード（時間帯・枠長）と **「この枠に応募する」** ボタンが表示されること（新たな Push 通知は送られないこと）。
-       - **「確認・解除」** タブ（`?tab=manage`）を開いた場合も、`<日付3>` の待機カード内に同じ空き枠案内カードと **「この枠に応募する」** ボタンが表示されること。応募できる募集中の枠がない日付にはカードが表示されず従来どおりの表示であること。
-  2. 空き枠案内カードの **「この枠に応募する」** をタップし、遷移した応募確認画面（`?view=apply&slotId=<SLOT_ID>`）で **「この内容で応募する」** を 1 タップする。
-     - **期待結果**:
-       - 既存の応募フローどおり **「ご応募を受け付けました」** が表示され、スタッフに応募確認 Push が届き、スタッフの **「OK（予約を確定する）」** で確定通知が届くこと。
-  3. 確定後（および応募済み状態・埋まった枠・一時停止枠・開始 1 時間前を過ぎた枠の状態）で、お客さま画面の **「確認・解除」** タブ（`?tab=manage`）を開き直す。
-     - **期待結果**:
-       - 応募済み・確定済み（`reserved`）・募集終了（`closed`）・一時停止（`blocked`）・開始 1 時間前を過ぎた枠のカードが表示されなくなっていること。
-       - 店舗メニュー登録ありの場合、登録メニューの所要時間より短い枠のカードが表示されないこと（店舗メニュー未登録の自由記述メニューの場合は枠長に関わらず表示されること）。
-
----
-
-## 6. スタッフ応募確認 Push → 応募確認画面（`?view=admin-review&slotId=...&applicationId=...`）：「見送り」→ 繰り上げ／次バッチ自動 Push
-
-- [ ] **応募確認 Push の受信（登録スタッフ全員・最大 5 名）**: [手順 5](#5-少人数-push-配信--お客さま応募確認画面viewapplyslotid-1-タップ応募) でお客さま役 A が応募した直後、登録済みスタッフ（`LINE_TENANT_STAFF_USER_IDS_<ID>` の先頭最大 5 名）の公式 LINE を確認する。
-  - **期待結果**:
-    - 登録スタッフ全員へ Flex カード **「キャンセル枠への応募が届きました」**（日時・枠長・お客さま役 A のお名前・メニュー/希望施術・ご来店区分、`※30分以内にご回答がない場合は次の応募者へ自動で繰り上がります。`、URI ボタン **「応募を確認する（OK / 見送り）」** → `https://liff.line.me/<LIFF_ID>?view=admin-review&slotId=<SLOT_ID>&applicationId=<APPLICATION_ID>`）が Push 配信されること。
-    - 通知プレビュー（altText）にお客さま氏名や自由記述が含まれていないこと（`キャンセル枠への応募が届きました（<日時範囲>）`）。
-    - この時点では 2 人目（お客さま役 B）の確認 Push はまだ届いていないこと。
-  - うまくいかないときの確認先: `check-tenant.mjs` の項目 6・7、スタッフ側の公式 LINE ブロック状態、公開サービスの Cloud Run ログ（`staff_notify_push_failed` 等）を確認する。
-- [ ] **「見送り」操作による次応募者への自動繰り上げ（スタッフ役）**:
-  1. 届いたお客さま役 A の応募確認 Flex カードで **「応募を確認する（OK / 見送り）」** をタップし、LIFF 画面 **「応募内容の確認」**（対象枠・お名前・ご来店区分・メニュー/希望施術・確認期限、ボタン **「OK（予約を確定する）」**・**「見送り（次の候補へ）」**）を開く（管理画面 **「日別状況」** の **「確認する」** ボタンからも開けます）。
-  2. **「見送り（次の候補へ）」** → インライン確認 **「見送りを確定」** をタップする。
-  - **期待結果**:
-    - 画面に `見送り処理が完了し、次の応募者へ繰り上げました。` バナーが表示され、応募ステータスが `見送り` になること。
-    - 登録スタッフ全員へ、待機キューにいた **お客さま役 B** の応募確認 Flex カードが新しく Push 配信されること。
-    - 見送られた **お客さま役 A にはこの時点で個別通知が送られないこと**（後続の確定または募集終了時に一括通知される）。
-- [ ] **全員見送り時の次バッチ自動 Push（別枠・任意確認）**:
-  - 待機中の応募者が他にいない状態で最後の応募者を **「見送り（次の候補へ）」** → **「見送りを確定」** にし、同じ希望日に未通知のキャンセル待ち登録者が残っている場合（例: `REFILL_NOTIFY_LIMIT` より多い待機者を用意した枠で確認）:
-  - **期待結果**:
-    - 画面に `見送り処理が完了しました。` が表示されること。
-    - 未通知だった次のキャンセル待ち登録者（最大 `REFILL_NOTIFY_LIMIT` 名）へ、同じ枠の案内 Flex カードが自動 Push 配信されること（既通知・応募済みのユーザーへは重複送信されない）。
-
----
-
-## 7. 無回答タイムアウト（既定 30 分）による自動繰り上げ
-
-> 既定のタイムアウト時間は **30 分** です（環境変数 `APPLICATION_REVIEW_TIMEOUT_MINUTES`、未設定時は `APPLICATION_TIMEOUT_MINUTES` も参照）。staging で短時間に確認する場合は、**公開サービス・非公開ワーカー双方** の `APPLICATION_REVIEW_TIMEOUT_MINUTES` を一時的に `2` 等へ設定し、確認後に元へ戻してください。
-
-- [ ] **無回答タイムアウトの確認**: テスト用の枠に 2 名（例: A・B）が応募した状態で、1 人目の応募確認に対してスタッフが **OK も見送りも操作せずにタイムアウト分数が経過するまで待つ**。
-  - **期待結果**:
-    - 期限経過後に Cloud Tasks から `/internal/application-timeout` が実行され、2 人目の応募確認 Flex カードが登録スタッフ全員へ自動で Push 配信されること（待機応募者が尽きている場合は未通知のキャンセル待ちへ次バッチが自動 Push される）。
-    - タイムアウトになった 1 人目へはこの時点で個別通知が送られないこと。
-    - タイムアウト済みの 1 人目の応募確認画面（`?view=admin-review&...`）を開くと、ステータスが `期限切れ` となり `この応募は現在「期限切れ」のため、OK / 見送り操作は行えません。` と表示されて操作できないこと。
-  - うまくいかないときの確認先: 非公開ワーカーの Cloud Run ログ（`/internal/application-timeout` の実行状況）と Cloud Tasks キューのスケジュール済みタスクを確認する。
-
----
-
-## 8. スタッフ「OK（予約を確定する）」→ 確定通知＆他応募者まとめ「埋まりました」通知
-
-- [ ] **「OK」確定の実行（スタッフ役）**: [手順 6](#6-スタッフ応募確認-push--応募確認画面viewadmin-reviewslotidapplicationid見送り-繰り上げ次バッチ自動-push) で繰り上がった **お客さま役 B** の応募確認 Flex カードから **「応募を確認する（OK / 見送り）」** を開き、**「OK（予約を確定する）」** → インライン確認 **「OK で確定する」** をタップする。
-  - **期待結果**:
-    - 画面に `予約を確定しました。お客さまへ確定通知を送信しました。` バナーが表示され、応募ステータスが `予約確定` になること。
-    - **お客さま役 B** へ以下の確定通知 Flex カードが届くこと（altText: `キャンセル枠のご予約が確定しました（<M/D HH:MM〜HH:MM>）`）:
-      ```text
-      キャンセル枠のご予約が確定しました。
-      日時：<M/D HH:MM〜HH:MM>（<枠長>分）
-      メニュー：<メニュー名>（または 希望施術：<自由記述>）
-      ご来店をお待ちしております。
-      ```
-      カード下部に **「またゆるく待つ」** ボタン（`https://liff.line.me/<LIFF_ID>?tab=register&mode=flex`）が表示されること。
-    - **他応募者（手順 6 で見送られたお客さま役 A、および待機中・期限切れの他応募者全員）** へ以下の Push 通知がまとめて届くこと:
-      ```text
-      ご案内していたキャンセル枠（<M/D HH:MM〜HH:MM>）は埋まりました。
-      また空きが出た際にご案内いたします。
-      ```
-    - 別のスタッフ（または同じスタッフ）が同じ応募確認画面を開いても `予約確定`（別応募の画面では操作不可）と表示され二重確定できないこと。
-    - 管理画面 **「日別状況」** の `<日付1>` で対象枠が `予約確定` になっていること。
-
----
-
-## 9. スタッフ管理画面からの募集取り消し（応募者への募集終了通知含む）
-
-- [ ] **応募者あり状態での募集取り消し（スタッフ役・お客さま役 A）**:
-  1. スタッフが別日時（現在から 2 時間以上先）にキャンセル枠を 1 件登録し、お客さま役 A が応募しておく（スタッフが OK を押す前の `募集中` 状態）。
-  2. スタッフが管理画面（`?view=admin`）→ **「日別状況」** → 対象日を選択 → 対象枠の **「募集取り消し」** → インライン確認 **「募集を取り消す」** をタップする。
-  - **期待結果**:
-    - 画面に `募集を取り消しました。` バナーが表示され、対象枠のステータスが `募集終了` になること。
-    - 応募済みだった **お客さま役 A** へ以下の Push 通知が届くこと:
-      ```text
-      【キャンセル枠の募集終了のお知らせ】
-      日時：<M/D HH:MM〜HH:MM>
-      ご応募いただいたキャンセル枠は、埋まりましたため募集を終了いたしました。
-      また空きが出た際にご案内いたします。
-      ```
-    - 取り消し後に、お客さま役 A が案内カードの **「この枠に応募する」** を開くと `このキャンセル枠は募集を終了いたしました。また空きが出た際にご案内いたします。` と表示され応募できず、スタッフが届いていた応募確認画面を開いても操作できないこと。
-
----
-
-## 10. 開始 1 時間前の自動締切（`/internal/slot-auto-close` ＆ `slot_auto_closed` 通知）
-
-- [ ] **開始 1 時間前の自動締切確認**:
-  1. スタッフが、現在時刻の **約 65〜70 分後** を開始時刻とするキャンセル枠を登録する（例: 現在 13:55 なら 15:00 開始で登録 → 自動締切時刻 14:00）。
-  2. （任意）お客さま役 A が応募しておく（スタッフは OK しないまま待つ）。
-  3. 自動締切時刻（開始 1 時間前）を過ぎるまで待つ。
-  - **期待結果**:
-    - Cloud Tasks から非公開ワーカーの `/internal/slot-auto-close` が自動実行され、管理画面 **「日別状況」** で対象枠が `募集終了`（Firestore 上 `closedReason: auto_closed`）になること。
-    - 登録スタッフ（最大 5 名）へ `slot_auto_closed` のテキスト Push 通知が届くこと:
-      ```text
-      【誰も決まらず募集が終わりました】
-      日時：<M/D HH:MM〜HH:MM>（<枠長>分）
-      開始1時間前の締切時刻になったため、募集を終了しました。
-      ```
-    - 応募者がいた場合は、応募済みのお客さま全員へ以下の Push 通知が届くこと:
-      ```text
-      ご案内していたキャンセル枠（<M/D HH:MM〜HH:MM>）は募集を終了しました。
-      また空きが出た際にご案内いたします。
-      ```
-    - 締切後に他のお客さまが案内カードの **「この枠に応募する」** を開いても、募集終了／締切済みの案内が表示され応募できないこと。
-  - うまくいかないときの確認先: 非公開ワーカーの Cloud Run ログ（`/internal/slot-auto-close` の実行状況）と Cloud Tasks キューを確認する。
-
----
-
-## 11. セキュリティ＆ログ確認
-
-- [ ] **公開サービスの廃止・内部ルートがすべて HTTP 404 を返すこと**: 公開サービスの URL（`<PUBLIC_URL>`）に対して以下を実行する。
-
+1. **LP E2E（認証不要・排他不要）**：
 ```sh
-for path in \
-  /webhook/line \
-  "/webhook/line/<店舗ID>" \
-  /internal/refill-notify \
-  /internal/refill-escalate \
-  /internal/application-timeout \
-  /internal/slot-auto-close; do
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${PUBLIC_URL%/}${path}")
-  printf '%s -> HTTP %s\n' "$path" "$code"
-done
+E2E_BASE_URL="https://refill-ai-staging-viacaemjva-an.a.run.app"
+E2E_BASE_URL="$E2E_BASE_URL" npm run e2e:lp
 ```
 
-  - **期待結果**: 6 パスすべてが **`HTTP 404`** を返すこと（非公開ワーカーは `--ingress=internal --invoker-iam-check` で外部から直接到達不可）。
-- [ ] **他店舗・未登録店舗・非スタッフのアクセス制御（401 / 403 / 404）**:
-  - 無認証で `GET "${PUBLIC_URL%/}/api/liff/<店舗ID>/me"` を実行すると **`HTTP 401`** を返すこと。
-  - 未登録店舗 ID（例: `GET "${PUBLIC_URL%/}/liff/nonexistent-tenant"`、`GET "${PUBLIC_URL%/}/api/liff/nonexistent-tenant/config"`）が **`HTTP 404`** を返すこと。
-  - スタッフ未登録のお客さま役 A の ID トークンで `/api/liff/<店舗ID>/admin/summary`・`/api/liff/<店舗ID>/admin/report`・`/api/liff/<店舗ID>/admin/recoveries` 等を呼び出すと **`HTTP 403`** で拒否され、他店舗のログインチャネルで発行された ID トークンで別店舗の `/api/liff/<別店舗ID>/*` を呼び出すと **`HTTP 401`** で拒否されること。
-  - `curl -sSI "${PUBLIC_URL%/}/liff/<店舗ID>"` の応答ヘッダに `Content-Security-Policy`・`X-Content-Type-Options: nosniff`・`Cache-Control: no-store`・`Referrer-Policy: no-referrer` が含まれていること。
-- [ ] **Cloud Run ログに個人情報・機密値が出力されていないこと**: [付録: ログ確認コマンド早見表](#付録-ログ確認コマンド早見表) の `gcloud logging read` コマンドで公開サービスおよび非公開ワーカーの直近ログを確認する。
-  - **期待結果**:
-    - お客さま氏名・自由記述の施術内容・LINE ユーザー ID（`userId`）・ID トークン（`Authorization: Bearer ...`）・チャネルアクセストークンがログに一切含まれていないこと。
+2. **staging マルチユーザー E2E（調整済み排他枠内・単一サブシェルで排他確認＋生バイト検証＋実行）**：
+```sh
+(
+  set -euo pipefail
+  set +x
+
+  # 1. e2e:staging 実行直前の排他確認（API 失敗 / 1,000 件上限到達 / 未完了 run >= 1 で即中止）
+  active_total=0
+  for st in queued in_progress waiting pending requested; do
+    api_pages=$(gh api --paginate --slurp "repos/yuto90/refill-ai/actions/runs?per_page=100&status=${st}")
+    over_limit=$(printf '%s' "$api_pages" | jq '[.[].total_count // 0 | select(. >= 1000)] | length')
+    if [[ ! "$over_limit" =~ ^[0-9]+$ || "$over_limit" -gt 0 ]]; then
+      echo "Aborting local e2e:staging: status=${st} reached GitHub API 1000-run cap." >&2
+      exit 1
+    fi
+    count=$(printf '%s' "$api_pages" | jq '[.[].workflow_runs[]
+        | select(
+            .path == ".github/workflows/deploy-staging.yml"
+            or .path == ".github/workflows/staging-e2e.yml"
+            or .name == "Deploy staging"
+            or .name == "Staging E2E"
+          )
+      ] | length')
+    if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+      echo "Failed to inspect active staging runs for status=${st}" >&2
+      exit 1
+    fi
+    active_total=$((active_total + count))
+  done
+  if (( active_total > 0 )); then
+    echo "Aborting local e2e:staging: ${active_total} active Deploy staging / Staging E2E run(s) found." >&2
+    exit 1
+  fi
+
+  # 2. 生シークレット専用ファイル（権限 600・リポジトリ外、source 禁止）の生バイト検証
+  SECRET_FILE="/etc/refill-qa/e2e-auth-secret"
+  if [[ ! -f "$SECRET_FILE" || ! -r "$SECRET_FILE" ]]; then
+    echo "Secret file is missing or unreadable: ${SECRET_FILE}" >&2
+    exit 1
+  fi
+  node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    const buf = readFileSync(process.argv[1]);
+    if (buf.includes(0)) process.exit(1);
+    const val = buf.toString("utf8");
+    if (!/^[A-Za-z0-9._~+\/:=-]{32,}$/.test(val)) process.exit(1);
+  ' "$SECRET_FILE"
+
+  # 3. 検証通過後のみ cat の終了コードを直接評価して読み込み、e2e:staging を実行
+  E2E_AUTH_SECRET=$(cat "$SECRET_FILE")
+  export E2E_AUTH_SECRET
+  E2E_BASE_URL="https://refill-ai-staging-viacaemjva-an.a.run.app" \
+    E2E_TENANT_ID="e2e-test-salon" \
+    npm run e2e:staging
+)
+```
+
+### 1-1. LP 自動 E2E（`e2e/lp.spec.mjs`：10 テスト・8 スクショ・常時実行）
+
+- **`/`・`/privacy` の 4 ブレークポイント表示検証（8 テスト・8 スクショ）**：
+  - `375x812`・`390x844`・`1280x800`・`1440x900` の各ビューポートで HTTP 200・タイトル・`main#main-content` 可視・全 `<img>` の読み込み完了と有効寸法（`complete && naturalWidth > 0 && naturalHeight > 0`）・横スクロール 0px（`scrollWidth <= clientWidth`）・コンソール／ページ／HTTP 4xx-5xx／ネットワーク失敗 0 件を検証し、`e2e-artifacts/lp/` にフルページスクショ 8 枚（`lp-*.png`, `privacy-*.png`）を保存。
+- **主要アセット検証（1 テスト）**：
+  - `/` で `/lp/assets/styles.css`・`/lp/assets/lp.js` の HTTP 200・適用状態、イラスト画像（2 件以上）の読み込み完了、ヘッダ／フッタのインラインブランドロゴ SVG、およびヘッドアイコン群（`/lp/assets/favicon.svg`・`/lp/assets/apple-touch-icon.png`・`/lp/assets/og-image.png`）の実 Chromium `img.decode()` を検証。
+  - `/privacy` で `/lp/assets/styles.css` の HTTP 200、ヘッダ／フッタのインラインブランドロゴ SVG、および `/lp/assets/favicon.svg` の実 Chromium `img.decode()` を検証。
+- **インタラクティブ UI 検証（1 テスト）**：
+  - スティッキーヘッダのスクロール状態（`.is-scrolled`）、FAQ `<details.lp-faq-item>` の開閉と `aria-expanded` 同期、デモ拡大モーダル `#lp-demo-dialog` の開閉（閉じるボタン＆`Escape` キー）を検証。
+- ※LP 自動 E2E は **DOM・レイアウト（横スクロール 0px）・エラー 0 件・全 `<img>` 読み込み完了＆主要ヘッドアイコンの `img.decode()` 検証＋フルページスクショ 8 枚撮影** であり、画像ピクセル差分比較（visual regression diff）は行いません。配色・文字詰め等のデザイン見た目確認は Artifact スクショの目視確認と区別してください。
+
+### 1-2. staging マルチユーザー LIFF／LINE フロー自動 E2E（`e2e/staging-flow.spec.mjs`：全 7 シナリオ直列・LIFF 14 スクショ・条件付き自動実行）
+
+- **実行環境と安全境界**：
+  - 通常操作・データ変更・リセットの対象は staging 専用テスト店舗 **`e2e-test-salon` のみ**（`default`・`demo-salon`・`prod` ホストは操作対象外・拒否。シナリオ 1 で `demo-salon` に対する `e2e.*` トークンの `401` 遮断と `POST /api/liff/demo-salon/_e2e/reset` の `404` 遮断という拒否境界確認のみを行う）。
+  - テストアカウント：スタッフ `Ue2e_staff_1`（`E2E_STAFF_USER_ID` 既定値）、顧客 `Ue2e_cust_a`（E2Eテスト花子 / 再来）・`Ue2e_cust_b`（E2Eテスト太郎 / 新規）・`Ue2e_cust_c`（E2Eテスト美咲 / 再来）（JST 日跨ぎ時の正の対照用 `Ue2e_cust_d`）。
+  - `beforeAll` / `afterAll` の双方で `POST /api/liff/e2e-test-salon/_e2e/reset` を呼び出し、テストデータを自動初期化・クリーンアップする。
+  - `test.use({ trace: 'off' })` により署名済み `e2e.*` トークンを Playwright trace に残さない。
+  - `e2e/helpers/liff-test-client.mjs` が `https://static.line-scdn.net/liff/edge/2/sdk.js` を同一オリジン限定でモック差し替えし、Push 配信は実 Cloud Tasks → 非公開ワーカー（`/internal/refill-notify` 等）経由で `e2e-test-salon` 専用 Push キャプチャ（`GET /api/liff/e2e-test-salon/_e2e/push-logs`）へ記録・検証する。
+
+| # | シナリオ | 自動検証される具体内容 |
+| --- | --- | --- |
+| **1** | **認証・認可境界** | 未認証 `401`（`/me`, `/admin/summary`, `/_e2e/reset`）、改ざん `e2e.*` トークン `401`、非スタッフ `403`（`/admin/*`, `/_e2e/*`）、保護テナント `demo-salon` への `e2e.*` トークン `401` 遮断（偽造署名含む）＆ `POST /api/liff/demo-salon/_e2e/reset` `404` 遮断確認、非スタッフ `?view=admin` で「スタッフ権限が未登録です」表示 |
+| **2** | **プロフィール登録（0 件自由入力）＆メニュー管理** | 初期メニュー 0 件（`hasMenus: false`）での顧客 A 自由記述プロフィール＋キャンセル待ち登録、管理 LIFF（`?view=admin&section=menus`）でのメニュー追加（`カット＋カラー` 60 分 9,800 円・`ヘッドスパ` 30 分 単価未設定）・単価保存／クリア・休止／受付中トグルと `/config` 公開メニュー反映 |
+| **3** | **日付指定＆ゆる登録フルライフサイクル** | 顧客 A のプロフィール再設定＆日付指定キャンセル待ち登録、顧客 B・C のゆる登録（6 マス全選択→60 日有効期限検証→確認・解除タブ「延長（今日から60日）」で `version`/`updatedAt`/`expiresAt` 更新確認→`?flex=stop` で停止→再登録） |
+| **4** | **枠登録→実 Cloud Tasks 初回 Push→段階案内→応募→見送り／タイムアウト繰り上げ** | スタッフ管理 LIFF からの枠登録（対象者プレビュー「日付指定 1 人」「ゆる登録 2 人」確認）→非公開ワーカー `/internal/refill-notify` からの初回日付指定 Push（`source: 'worker'`・LIFF URI・PII 非含有、B/C 未通知確認）→`/_e2e/trigger`（`refill-escalate`）で B/C へゆる登録 Flex 通知（`?flex=stop` ボタン・PII 非含有）→B/A/C が `?view=apply` から応募→スタッフ応募確認 Push（`ゆる登録から`・altText/URI PII 非含有）→管理確認画面（`?view=admin-review`）で B「見送り」→A 繰り上げ→`/_e2e/trigger`（`application-timeout`）で A タイムアウト→C 繰り上げ |
+| **5** | **スタッフ OK 確定→自動解除→JST 1 日 1 回制限→回復売上レポート＆UI 金額後入力** | 管理確認画面で C を「OK（予約を確定する）」→勝者 C へ予約確定 Flex（「またゆるく待つ」ボタン `?tab=register&mode=flex`・PII 非含有）＆他応募者 A/B へ「埋まりました」通知（PII 非含有）→勝者 C の日付指定＆ゆる登録双方の自動解除確認→Slot 2 作成による JST 1 日 1 回制限検証（A 受信・同日既通知 B 非重複、JST 日跨ぎ時は `Slot 2b`＋顧客 D で厳密検証）→管理レポート画面（`?view=admin&section=report`）で金額未入力（`¥0` / `金額未入力：1件`）へ `5500` をブラウザ入力・保存→KPI `¥5,500`・`金額未入力：0件`・API `amountSource: 'manual'` 反映確認 |
+| **6** | **開始 1 時間前の自動締切** | Slot 3 作成＋顧客 B 応募→`/_e2e/trigger`（`slot-auto-close`）で `status: 'closed'` / `closedReason: 'auto_closed'` / `closedApplicationCount: 1`、応募画面 `canApply: false` (`slot_closed`)、顧客 B・スタッフ双方への自動締切 Push（PII 非含有）を検証 |
+| **7** | **LIFF 7 画面 × 2 ビューポート視覚検証（14 スクショ）** | `customer-register`（`?tab=register`）・`customer-flex`（`?tab=register&mode=flex`）・`customer-manage`（`?tab=manage`）・`customer-apply`（`?view=apply&slotId=...`）・`admin-summary`（`?view=admin&section=summary`）・`admin-menus`（`?view=admin&section=menus`）・`admin-report`（`?view=admin&section=report`）の計 7 画面 × `390x844` / `1280x800` で HTTP 200 応答・主要可視要素の表示・横スクロール 0px・コンソール／ページ／HTTP／ネットワークエラー 0 件を検証し、`e2e-artifacts/liff/` に 14 枚のフルページスクショを保存 |
+
+- ※LIFF シナリオ 7 は **7 画面 × 2 ビューポートの HTTP 200 応答・主要可視要素の表示・横スクロール 0px・エラー 0 件の検証＋フルページスクショ 14 枚撮影** であり、LP のような明示的な画像 `img.decode()` チェックや画像ピクセル差分比較は行いません。デザイン細部の見た目確認は Artifact スクショの目視確認と区別してください。
+
+### 1-3. 自動 E2E でモック化されている境界（第 2 部で実機確認する理由）
+
+- LIFF SDK（`static.line-scdn.net/liff/edge/2/sdk.js`）および LINE ログイン OAuth 画面遷移はモック化されている。
+- LINE Messaging API への実外部送信は `e2e-test-salon` 専用 Push キャプチャに置換されている（実 LINE トーク画面での Flex レンダリング・実端末プッシュ通知到達は対象外）。
+- 30 分無応募の段階切替・30 分無回答タイムアウト・開始 1 時間前自動締切の待機時間は `POST /api/liff/e2e-test-salon/_e2e/trigger` で短縮している。
 
 ---
 
-## 12. 管理 LIFF「レポート」タブ（`?view=admin&section=report`）：月次集計・金額後入力・通知 ON/OFF
+## 第 2 部：初回オンボーディング・実機 LINE スモーク（手動）で確認する最小範囲
 
-- [ ] **直接 URL での「レポート」タブ表示＆今月の累計確認（スタッフ役）**: 登録済みスタッフ役の LINE から `https://liff.line.me/<LIFF_ID>?view=admin&section=report` を開く（または管理画面から **「レポート」** タブをタップする）。
-  - **期待結果**:
-    - 直接 **「レポート」** タブが開き、今月（JST）の **回復金額の合計**・**埋まった枠**・**募集した枠（埋まり率）**・**応募数**・**新規 / 再来**・**キャンセル待ち登録** が表示されること。
-    - **「月別の推移（直近6か月）」** にデータのない月を含め 6 か月分（データなし月は `0件 / ¥0`）が表示され、月をタップまたは **「前月」** / **「翌月」** で過去月へ切り替えられること。
-    - 確定実績が 0 件の月を表示してもエラーや空白にならず、キャンセル待ち登録の増加数や枠登録への前向きな案内が表示されること。
-    - 画面および API レスポンスにお客さま氏名・LINE `userId` が含まれていないこと。
-- [ ] **金額の後入力・修正・クリアによる即時反映（スタッフ役）**: 自由記入メニューや単価未設定メニューで確定した枠（`金額未入力` 表示）の金額欄に任意の整数（例: `8800`）を入力し **「保存」** をタップする。
-  - **期待結果**:
-    - 保存直後に **回復金額の合計** が増え、**「金額未入力」** の件数が 1 件減り、6 か月推移の該当月にも反映されること。
-    - 続けて **「クリア」** をタップすると金額が `金額未入力` に戻り、合計金額と未入力件数が即座に再計算されること（過去月でも同様に修正・反映できること）。
-- [ ] **月次レポート通知 ON/OFF スイッチの永続化（スタッフ役）**: **「月次レポート通知の設定」** で **「毎月1日のレポート通知」** スイッチ（初期値 `ON`）を `OFF` へ切り替えて画面を開き直し、再度 `ON` に戻す。
-  - **期待結果**:
-    - `OFF` にすると毎月 1 日の通知が停止される旨の説明が表示され、画面を開き直しても `OFF` 状態が保持されていること（`ON` に戻すと再度 `ON` が保持されること）。
-- [ ] **非スタッフによるレポート画面遮断（スタッフ未登録アカウント）**: スタッフ未登録のお客さま役 A の LINE から `https://liff.line.me/<LIFF_ID>?view=admin&section=report` を開く。
-  - **期待結果**:
-    - レポート画面や売上数字は一切表示されず、既存の **「スタッフ権限が未登録です」**（自分のスタッフ ID コピー画面）が表示されること。
+[新店舗の導入手順](./onboarding.md) に沿って staging または prod へ開通した店舗で、自動 E2E のモック外となる **実 LINE チャネル・実 LIFF OAuth・実端末 Flex／Push 到達** を最小手順で確認します。
+
+### 実施前の前提と副作用隔離ルール（`monthlyStats`・`recoveries` 保護・必須）
+
+- **`monthlyStats` および `recoveries` への永久加算の注意**：
+  - キャンセル待ち登録（`waitlistAdded`）・枠作成（`slotsPosted`）・応募（`applications`）は実行時点で Firestore の `monthlyStats` に加算され、**待ち解除や募集取り消しを行っても減算されない**（本番実店舗の月次レポートの募集数・応募数・埋まり率に試験データが残る）。
+  - さらにスタッフの **「OK（予約を確定する）」** 操作は枠を `reserved` にし `recoveries` へ永久記録され取り消せないため、月次レポートの確定件数・回復金額にも試験データが永久残留する。
+- **店舗種別ごとの実施範囲（厳守）**：
+  - **実店舗（本番開通直後・稼働店舗）**：`monthlyStats`・`recoveries` を一切加算しない **読み取り中心の非破壊確認のみ** とし、**手順 2-1（`check-tenant.mjs`・非公開境界・セキュリティヘッダ）、手順 2-2（実 LINE 友だち追加・実 LIFF OAuth・スタッフ ID 登録・管理画面／メニュー・プロフィール画面の表示確認）、および手順 2-4（Cloud Run 実ログ確認）** のみを実施する。**手順 2-3（待ち登録・枠作成・応募・`OK 確定`）は実店舗では一切実行しないこと。**
+  - **テスト専用店舗（staging テスト店舗や本番実運用データから分離された検証専用店舗）**：月次集計が実運用データと混ざらないため、**手順 2-1〜2-4 のすべて（手順 2-3 の 1 周スモーク含む）** を実施可。
+- **実機 LINE アカウント（最小 2 台・役割厳密分離）**：
+  - **スタッフ役**（公式 LINE 友だち追加済み。手順 2-2 で管理 LIFF から自分のスタッフ ID をコピーし登録するアカウント）
+  - **お客さま役**（公式 LINE 友だち追加済み・**スタッフ未登録を維持するアカウント**。スタッフ ID 登録時に誤って含めないこと）
+- **時間条件（実コード基準）**：キャンセル枠の登録・Push 配信・応募受付は、対象枠の開始時刻が **現在時刻から 1 時間（60 分）以上先** の場合のみ動作する。
+
+### 2-1. 開通・チャネル設定＆非公開境界の確認（実店舗・テスト店舗共通・非破壊）
+
+まず対象環境（staging または prod）の変数を設定する（`PUBLIC_URL` は対象環境の公開 Cloud Run サービス URL を `gcloud run services describe` で取得する）。
+
+```sh
+TENANT_ID="your-salon-id"
+GCP_PROJECT_ID="your-gcp-project-id"
+GCP_REGION="asia-northeast1"
+PUBLIC_SERVICE="your-public-service"   # staging 例: refill-ai-staging
+WORKER_SERVICE="your-worker-service"   # staging 例: refill-staging-smoke
+PUBLIC_URL=$(gcloud run services describe "$PUBLIC_SERVICE" \
+  --project="$GCP_PROJECT_ID" --region="$GCP_REGION" --format='value(status.url)')
+```
+
+- [ ] **`node scripts/check-tenant.mjs` の必須項目が実際に `PASS`（かつ `FAIL 0`）であること**：
+  - `check-tenant.mjs` は、`GCP_PROJECT_ID` や `--public-service` が未指定だと項目 6（`LINE_TENANT_LIFF_ID_*`）や項目 7（`LINE_TENANT_STAFF_USER_IDS_*`）が `SKIP` になり、既定リッチメニュー未設定時は項目 5 が `SKIP`、スタッフ未登録（0 名）時は項目 7 が `SKIP` になる。**`FAIL 0` 単独で合格とせず、必要な確認項目が実際に `PASS` していることを確認すること**（項目 1〜4・6 は必須 `PASS`、専用リッチメニュー未導入時のみ項目 5 の `SKIP` を許容、スタッフ登録前は項目 7 の `SKIP` を許容し手順 2-2 のスタッフ登録後に再実行して項目 7 が `PASS` になることを確認）。
+  ```sh
+  # staging の場合
+  node scripts/check-tenant.mjs --env staging \
+    --project "$GCP_PROJECT_ID" \
+    --region "$GCP_REGION" \
+    --public-service "$PUBLIC_SERVICE" \
+    --worker-service "$WORKER_SERVICE" \
+    "$TENANT_ID"
+
+  # prod の場合（--env prod と prod プロジェクト・サービス名を明示）
+  node scripts/check-tenant.mjs --env prod \
+    --project "$GCP_PROJECT_ID" \
+    --region "$GCP_REGION" \
+    --public-service "$PUBLIC_SERVICE" \
+    --worker-service "$WORKER_SERVICE" \
+    "$TENANT_ID"
+  ```
+  - うまくいかないときの確認先：[docs/onboarding.md#6-scriptscheck-tenantmjs-で疎通確認7-項目](./onboarding.md#6-scriptscheck-tenantmjs-で疎通確認7-項目)
+- [ ] **公開サービスの廃止ルートおよび非公開ワーカー専用ルートがすべて `HTTP 404` を返すこと**：
+  ```sh
+  # 廃止ルート（/webhook/line*, /internal/line-receipt）および非公開ワーカー専用ルート（/internal/*）
+  for path in \
+    /webhook/line \
+    "/webhook/line/${TENANT_ID}" \
+    /internal/line-receipt \
+    /internal/refill-notify \
+    /internal/refill-escalate \
+    /internal/application-timeout \
+    /internal/slot-auto-close \
+    /internal/monthly-report; do
+    code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${PUBLIC_URL%/}${path}")
+    printf '%s -> HTTP %s\n' "$path" "$code"
+  done
+  ```
+  - 8 パスすべてが `HTTP 404` を返すこと（非公開ワーカーは `--ingress=internal --invoker-iam-check` で外部から直接到達不可）。
+- [ ] **セキュリティヘッダ＆未認証遮断の確認**：
+  - `GET "${PUBLIC_URL%/}/api/liff/${TENANT_ID}/me"`（無認証）が `HTTP 401`、未登録店舗 `GET "${PUBLIC_URL%/}/liff/nonexistent-tenant"` が `HTTP 404` を返すこと。
+  - `curl -sSI "${PUBLIC_URL%/}/liff/${TENANT_ID}"` の応答ヘッダに `Content-Security-Policy`・`X-Content-Type-Options: nosniff`・`Cache-Control: no-store`・`Referrer-Policy: no-referrer` が含まれること。
+
+### 2-2. 実 LINE 友だち追加・実 LIFF OAuth 遷移・スタッフ ID 登録（実店舗・テスト店舗共通・`monthlyStats` 非加算）
+
+- [ ] **実 LINE からの LIFF 初回 OAuth 遷移＆未登録スタッフ遮断（お客さま役／登録前スタッフ役）**：
+  1. 公式 LINE を友だち追加した端末から `https://liff.line.me/<LIFF_ID>?view=admin` を開く（任意導入リッチメニュー利用時はリッチメニュー「キャンセル待ち」→ `?tab=register` の表示遷移も確認。**実店舗では登録ボタンを押さず画面表示のみ確認する**）。
+  2. LINE の初回権限同意（OAuth）後に LIFF が正常に開き、未登録アカウントでは **「スタッフ権限が未登録です」** と **「自分のスタッフ ID」**・**「スタッフ ID をコピー」** ボタンが表示され、店舗管理操作ができないこと。
+  3. スタッフとして登録するアカウントの ID だけをコピーする（お客さま役として使うアカウントの ID は登録せず、未登録状態を維持する）。
+- [ ] **スタッフ ID 登録と管理画面・設定表示の確認（スタッフ役）**：
+  - **重要（全置換の注意）**：`scripts/onboard-tenant.sh --staff-ids-only` は追記ではなく、公開サービス・非公開ワーカー双方の `LINE_TENANT_STAFF_USER_IDS_<ID>` を **全置換** する。既存スタッフがいる店舗で追加・変更する場合は、**残す既存スタッフ全員分＋追加分の ID をカンマ区切り（最大 5 名）ですべて指定** すること（詳細手順：[docs/onboarding.md#4-スタッフ-id-の取得と登録最大-5-名](./onboarding.md#4-スタッフ-id-の取得と登録最大-5-名)）。
+  ```sh
+  # 有効にしたいスタッフ全員分の ID をカンマ区切りで指定（1〜5 名、お客さま役 ID は含めない）
+  STAFF_USER_IDS="Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+  # staging の場合（prod の場合は --env prod を指定）
+  bash scripts/onboard-tenant.sh --env staging \
+    --project "$GCP_PROJECT_ID" \
+    --region "$GCP_REGION" \
+    --public-service "$PUBLIC_SERVICE" \
+    --worker-service "$WORKER_SERVICE" \
+    "$TENANT_ID" \
+    --staff-ids-only \
+    --staff-ids "$STAFF_USER_IDS"
+  ```
+  1. 登録後に手順 2-1 の `node scripts/check-tenant.mjs` を再実行し、**項目 7（`LINE_TENANT_STAFF_USER_IDS_*`）が `PASS`** になることを確認する。
+  2. 登録済みスタッフ役の LINE から `https://liff.line.me/<LIFF_ID>?view=admin` を開き、**「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理` / `レポート` の 4 タブ）および登録済みメニュー一覧が正常に表示されること（実店舗ではここで試験枠を作成しない）。
+  3. 同じスタッフ役でお客さま画面（`?tab=register` / `?tab=manage`）を開いても、ヘッダに「スタッフ管理」等の管理画面遷移導線が露出せず、設定済みメニュー選択肢（または 0 件時の自由入力欄）が正常に表示されること。
+
+### 2-3. 【テスト専用店舗限定・実店舗禁止】実 LINE トーク画面の Flex Message 表示・ボタン遷移・実端末 Push 到達（1 周スモーク）
+
+> **重要**：本節の全手順（1. 待ち登録、2. 枠登録、3. 応募、4. `OK 確定`）は `monthlyStats` および `recoveries` に永久加算されるため、**本番実店舗では一切実行せず、月次集計が実運用データと混ざらないテスト専用店舗（staging テスト店舗や本番から分離された検証専用店舗）のみで実施してください。**
+
+1. [ ] **お客さまキャンセル待ち登録（お客さま役）**：
+   - お客さま役の LINE から `https://liff.line.me/<LIFF_ID>?tab=register` を開き、テスト用お名前・ご来店区分・メニュー（**店舗メニュー登録ありの場合は後続の 60 分枠に収まる所要時間 60 分以下のメニューを選択**。メニュー未登録時は自由記述）・ご希望日 `<日付1>`（現在から 2 時間以上先の枠を作る日）を登録する。
+2. [ ] **枠登録→実 LINE Push 受信＆Flex 表示確認（スタッフ役→お客さま役）**：
+   - スタッフ役が `?view=admin` の **「枠登録」** タブから `<日付1>` の現在より 2 時間以上先の枠（`60分`、またはお客さま役が選んだメニューの所要時間以上の枠長）を登録する。
+   - お客さま役の **実 LINE トーク画面** に空き枠案内の Flex カード（altText `キャンセル待ちの空き枠が出ました`、日時・枠長・ボタン **「この枠に応募する」**）が届き、文字切れ・レイアウト崩れがないこと。
+3. [ ] **実 Flex ボタン遷移からの 1 タップ応募→スタッフ応募確認 Flex 受信（お客さま役→スタッフ役）**：
+   - お客さま役が Flex カードの **「この枠に応募する」** をタップして LIFF（`?view=apply&slotId=<SLOT_ID>`）へ遷移し、**「この内容で応募する」** をタップする。
+   - 登録スタッフ全員（最大 5 名）の **実 LINE トーク画面** に応募確認 Flex カード **「キャンセル枠への応募が届きました」**（ボタン **「応募を確認する（OK / 見送り）」**）が届くこと。
+   - スマートフォンの通知プレビュー（altText）にお客さま氏名や自由記述が含まれていないこと（`キャンセル枠への応募が届きました（<日時範囲>）`）。
+4. [ ] **スタッフ OK 確定→確定 Flex 表示＆「またゆるく待つ」遷移（スタッフ役→お客さま役）**：
+   - スタッフ役が Flex カードの **「応募を確認する（OK / 見送り）」** から LIFF（`?view=admin-review&...`）を開き、**「OK（予約を確定する）」** → **「OK で確定する」** をタップする。
+   - お客さま役の **実 LINE トーク画面** に予約確定 Flex カードが届き、下部の **「またゆるく待つ」** ボタンからゆる登録画面（`?tab=register&mode=flex`）へ遷移できること。
+5. [ ] **スモーク後の後処理**：
+   - 途中で未確定のまま残した試験枠があれば管理画面 **「日別状況」** から **「募集取り消し」** で閉じる。
+   - お客さま役の `?tab=manage` で試験キャンセル待ち・ゆる登録をすべて解除し、試験用に一時追加したダミーメニューがあれば削除または休止にする。
+
+### 2-4. Cloud Run 実ログの個人情報・機密値非出力確認（実店舗・テスト店舗共通・非破壊）
+
+- [ ] [付録: ログ確認コマンド早見表](#付録-ログ確認コマンド早見表) の `gcloud logging read` で公開サービス・非公開ワーカー双方の直近ログを確認し、お客さま氏名・自由記述の施術内容・LINE `userId`・ID トークン（`Authorization: Bearer ...`）・チャネルアクセストークンが一切出力されていないこと。
 
 ---
 
-## 13. ゆる登録（2/3 お客さま 6 マス操作 ＆ 3/3 段階案内・30 分後切替・1 日 1 回制限・確定時自動解除）
+## 第 3 部：必要時のみ手動確認する補足シナリオ（テスト専用店舗限定）
 
-> 30 分無応募時の段階切替（`/internal/refill-escalate`）を staging で短時間に確認したい場合は、**公開サービス・非公開ワーカー双方** の `APPLICATION_REVIEW_TIMEOUT_MINUTES` を一時的に短い値（例: `2`）へ揃えて変更し、確認後に元へ戻してください。
+以下は単体テスト／API テストまたは自動 E2E（非スキップ時）でロジックを担保していますが、実機 LINE の Flex 表示や実 Cloud Tasks の実時間スケジュールを追加確認したい場合のみ、**テスト専用店舗（本番実店舗では禁止）** で実施します。
 
-### 13-1. お客さま画面でのゆる登録・延長・解除・`?flex=stop` 停止（2/3）
-
-- [ ] **6 マス選択でのゆる登録（お客さま役 B・C）**: `https://liff.line.me/<LIFF_ID>?tab=register&mode=flex`（または登録タブ内のゆる登録切替）を開く。
-  1. 6 マス（`平日 午前`・`平日 午後`・`平日 夜`・`土日祝 午前`・`土日祝 午後`・`土日祝 夜`）からテスト対象枠に合うマス（例: **`土日祝 午前`**）を選んで保存する（プロフィール未登録時はプロフィールも同時登録）。
-  - **期待結果**:
-    - ゆる登録が保存され、有効期限（登録日から 60 日後）が表示されること。
-    - 確認・解除タブ（`?tab=manage`）に現在のゆる登録マスと有効期限が表示され、**「延長する」** で有効期限が 60 日後に更新されること。
-- [ ] **確認画面・停止リンク（`?flex=stop`）からの解除（お客さま役 C）**:
-  1. `https://liff.line.me/<LIFF_ID>?flex=stop` を開く（または後述のゆる登録案内カードの **「この案内を止める」** をタップする）。
-  2. 表示された確認操作からゆる登録を停止・解除する。
-  - **期待結果**:
-    - ゆる登録が解除され、`?tab=manage` にゆる登録が表示されなくなること（解除後に再テストするため、必要に応じて再度 `土日祝 午前` で登録し直しておく）。
-
-### 13-2. 日付指定優先 → 30 分後ゆる登録切替・1 日 1 回制限・確定時自動解除（3/3）
-
-- [ ] **日付指定優先と 30 分無応募時の段階案内（お客さま役 A・B・C、スタッフ役）**:
-  1. テスト準備：お客さま役 A が土曜 `<日付D>` に**日付指定**で登録し、お客さま役 B・C が **`土日祝 午前`** で**ゆる登録**しておく（店舗メニューありの場合は枠長以下のメニューをプロフィールに設定）。
-  2. スタッフ役が管理画面（`?view=admin`）から `<日付D>` の `10:00`（`60分`・開始 2 時間以上先）のキャンセル枠を登録する。
-  - **期待結果（フェーズ 1：日付指定優先）**:
-    - 直後の Push は **お客さま役 A のみ** に届き、ゆる登録のみの B・C にはまだ届かないこと。
-    - A に届く案内カードには「ゆる登録からのご案内です」や「この案内を止める」ボタンが付かないこと（従来どおり）。
-  3. お客さま役 A が応募しないまま、待機分数（既定 30 分、検証時 `APPLICATION_REVIEW_TIMEOUT_MINUTES` の分数）が経過するまで待つ。
-  - **期待結果（フェーズ 2：30 分後ゆる登録へ切替）**:
-    - Cloud Tasks から非公開ワーカーの `/internal/refill-escalate` → `/internal/refill-notify`（次バッチ）が実行され、**お客さま役 B（および C）** に空き枠案内 Flex カードが届くこと。
-    - ゆる登録経由の案内カードに **「ゆる登録（土日祝 午前）からのご案内です」** の一文、**「この枠に応募する」** ボタン（`?view=apply&slotId=<SLOT_ID>`）、および **「この案内を止める」** ボタン（`https://liff.line.me/<LIFF_ID>?flex=stop`）が表示されること。
-    - 日付指定が 0 人の別枠（例: 別の土日祝 午前）を登録した場合は、30 分待たずに直ちにゆる登録の対象者へ案内が届くこと。
-- [ ] **スタッフ応募カードの「ゆる登録から」表示と確定時の自動解除・カードボタン（お客さま役 B・スタッフ役）**:
-  1. お客さま役 B が届いたゆる登録案内カードの **「この枠に応募する」** から 1 タップ応募する。
-  - **期待結果**:
-    - 登録スタッフ全員へ届く応募確認 Flex カードに **「ゆる登録から」** の表示が付いていること（日付指定経由の応募カードには付かないこと）。
-  2. スタッフ役が **「OK（予約を確定する）」** で確定する。
-  - **期待結果**:
-    - お客さま役 B へ予約確定 Flex カードが届き、下部に **「またゆるく待つ」** ボタン（`https://liff.line.me/<LIFF_ID>?tab=register&mode=flex`）が表示されること。
-    - お客さま役 B の `?tab=manage` を開くと、**ゆる登録が自動で解除されていること**（日付指定経由で予約確定した場合も、ゆる登録を持っていれば同様に自動解除されること）。
-    - **「またゆるく待つ」** ボタンをタップすると、ゆる登録画面（`?tab=register&mode=flex`）が開くこと。
-- [ ] **1 日 1 回制限（JST 基準）の確認（お客さま役 C・スタッフ役）**:
-  1. 同じ日（JST）にもう 1 枠、日付指定 0 人の `土日祝 午前` 枠（例: `<日付D>` `11:00`）をスタッフが登録する。
-  - **期待結果**:
-    - 同日（JST）にすでにゆる登録経由の案内を受け取ったお客さまには二重に届かず、その日にまだゆる登録経由の案内を受けていない別のお客さまへ届くこと。
-    - なお、日付指定経由の案内を受けた人は 1 日 1 回制限のカウントに含まれないこと。
+- **ゆる登録の Flex 表示と停止導線**（ロジック＆UI は `e2e/staging-flow.spec.mjs` シナリオ 3〜5 で検証、実トーク描画のみ補足確認）：テスト専用店舗でお客さま役が `?tab=register&mode=flex` で 6 マスから登録し、日付指定 0 人の該当時間帯枠をスタッフが登録した際、実 LINE トークに **「ゆる登録（<時間帯>）からのご案内です」** と **「この案内を止める」** ボタン（`?flex=stop`）が崩れず表示され、タップで停止できること。
+- **枠の一時停止／再開・募集取り消し**（API／サービス挙動は `scripts/test-liff-admin-api.mjs`・`scripts/test-application-flow.mjs` で単体検証、ブラウザ実機導線は必要時確認）：`?view=admin` → **「日別状況」** で別テスト枠の **「一時停止」** → **「募集再開」** および応募者あり状態での **「募集取り消し」**（応募者への募集終了 Push 到達）を確認。
+- **後からキャンセル待ち登録時の空き枠カード案内**（API 返却は `scripts/test-liff-customer-api.mjs` および `e2e/staging-flow.spec.mjs` シナリオ 4 で検証、UI カード表示は必要時確認）：募集中の枠がある日付へ未登録のお客さまが後から `?tab=register` で登録した際、新規 Push なしで画面内および `?tab=manage` に **「この日に募集中の空き枠があります」** カードが表示され応募できること。
+- **月次レポート通知 ON/OFF スイッチ**（API／永続化ロジックは `scripts/test-liff-admin-api.mjs`・`scripts/test-monthly-report.mjs` で単体検証。なお `e2e/staging-flow.spec.mjs` シナリオ 5 のブラウザ操作は回復金額の後入力・KPI 反映を検証）：`?view=admin&section=report` で **「毎月1日のレポート通知」** スイッチを `OFF` → 画面開き直しで保持確認 → `ON` へ戻す。
+- **実時間待機でのタイムアウト／段階切替／自動締切確認（隔離された検証専用サービス／キュー限定）**：
+  - 自動 E2E（`e2e/staging-flow.spec.mjs`）は `/_e2e/trigger` で待機時間を短縮検証しているため、実 Cloud Tasks の遅延スケジュールそのものを実機確認したい場合のみ実施する。
+  - 共有 staging 上で `APPLICATION_REVIEW_TIMEOUT_MINUTES` を一時短縮すると、同一サービス上の他店舗や後続の自動 E2E（`staging-e2e.yml`）へ影響し、投入済み Cloud Tasks に固定された `scheduleTime` も残るため、**タイムアウト短縮検証は隔離された検証専用サービス／キューでのみ実施する**。
+  - **変更前の記録→実施→復元手順**：
+    1. 変更前に公開サービス・非公開ワーカー双方で `APPLICATION_REVIEW_TIMEOUT_MINUTES` の **現在の設定有無（未設定か設定済みか）と値** を記録する。
+    2. 双方を同じ短縮値（例: `2`）へ変更して動作確認し、**投入済みテストタスクがすべて完了したことを確認** する。
+    3. 確認後、変更前の記録どおり双方を復元する（元が **未設定** だった場合は `--remove-env-vars=APPLICATION_REVIEW_TIMEOUT_MINUTES` で削除復元、値が設定されていた場合は元の値へ `--update-env-vars` で復元）。
+    4. 復元後の新リビジョン配信と環境変数の一致を確認してから隔離を解除する。
+  - なお、2 分短縮でのタイムアウト動作スモークと、既定 30 分設定での実時間確認は別確認として区別し混同しないこと。開始 1 時間前自動締切（`/internal/slot-auto-close`）は現在時刻の約 65〜70 分後開始の枠で確認する。
 
 ---
 
 ## 付録: ログ確認コマンド早見表
 
-うまくいかないときの原因調査やセキュリティ確認には、以下のコマンドで直近のログを確認できます（`<GCP_PROJECT_ID>`・`<PUBLIC_SERVICE>`・`<WORKER_SERVICE>` は staging または prod の値に置き換えてください）。
+うまくいかないときの原因調査やセキュリティ確認には、以下のコマンドで直近のログを確認できます（変数は手順 2-1 と同様に staging または prod の実値へ設定してください）。
 
 ```sh
+GCP_PROJECT_ID="your-gcp-project-id"
+PUBLIC_SERVICE="your-public-service"
+WORKER_SERVICE="your-worker-service"
+
 # 公開サービス（LIFF ページ・LIFF API・即時 Push 通知）の直近ログ
 gcloud logging read \
-  "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"<PUBLIC_SERVICE>\"" \
-  --project='<GCP_PROJECT_ID>' --freshness=30m --limit=30 \
+  "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${PUBLIC_SERVICE}\"" \
+  --project="$GCP_PROJECT_ID" --freshness=30m --limit=30 \
   --format='value(timestamp,severity,textPayload,jsonPayload)'
 
-# 非公開ワーカー（少人数 Push・タイムアウト繰り上げ・自動締切）の直近ログ
+# 非公開ワーカー（少人数 Push・段階案内・タイムアウト繰り上げ・自動締切）の直近ログ
 gcloud logging read \
-  "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"<WORKER_SERVICE>\"" \
-  --project='<GCP_PROJECT_ID>' --freshness=30m --limit=30 \
+  "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${WORKER_SERVICE}\"" \
+  --project="$GCP_PROJECT_ID" --freshness=30m --limit=30 \
   --format='value(timestamp,severity,textPayload,jsonPayload)'
 ```
