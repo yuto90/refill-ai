@@ -132,7 +132,12 @@ if (args[0] === 'secrets' && args[1] === 'describe') {
     process.exit(Number(process.env.MOCK_DESCRIBE_ERROR_CODE || '1'));
   }
   if (!state.secrets[name]) {
-    process.stderr.write(`ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/${project}/secrets/${name}] not found.\n`);
+    const customNf = process.env.MOCK_NOT_FOUND_MSG;
+    if (customNf) {
+      process.stderr.write(customNf + '\n');
+    } else {
+      process.stderr.write(`ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/${project}/secrets/${name}] not found.\n`);
+    }
     process.exit(1);
   }
   process.stdout.write(`projects/${project}/secrets/${name}\n`);
@@ -752,6 +757,9 @@ describe_error_cases=(
   "unavail|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: transient backend outage|UNAVAILABLE"
   "unavail-not-found|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream endpoint not found|upstream endpoint not found"
   "cred-not-found|1|Failed to load credential file: [/tmp/missing.json]. File /tmp/missing.json was not found.|Failed to load credential file"
+  "other-project-not-found|1|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/other-staging-project/secrets/e2e-auth-secret] not found.|other-staging-project"
+  "unavail-embedded-not-found|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream returned NOT_FOUND: Secret [e2e-auth-secret] not found.|upstream returned NOT_FOUND"
+  "word-boundary-foundry|1|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [e2e-auth-secret] not foundry.|not foundry."
 )
 
 for case_spec in "${describe_error_cases[@]}"; do
@@ -807,6 +815,32 @@ if (createCalls.length !== 0) {
   done
 done
 echo "PASS: non-secret-NOT_FOUND gcloud secrets describe errors (incl. credential/endpoint not found) preserve exit code & stderr with 0 create calls"
+
+# ---------------------------------------------------------------------------
+# 5f. Positive target-secret NOT_FOUND formats (project ID, project number, short name) all create cleanly
+# ---------------------------------------------------------------------------
+positive_not_found_msgs=(
+  "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/refill-staging-fixture/secrets/e2e-auth-secret] not found."
+  "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found."
+  "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [e2e-auth-secret] not found."
+  "NOT_FOUND: Secret [e2e-auth-secret] was not found"
+)
+for nf_msg in "${positive_not_found_msgs[@]}"; do
+  reset_state
+  env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+    MOCK_NOT_FOUND_MSG="$nf_msg" \
+    STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+    STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+    bash "$setup_script" >/dev/null
+  node --input-type=module -e '
+import { readFileSync } from "node:fs";
+const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+if (!state.secrets["e2e-auth-secret"] || state.secrets["e2e-auth-secret"].versions.length !== 1) {
+  throw new Error("expected secret to be created with 1 version for valid NOT_FOUND format");
+}
+'
+done
+echo "PASS: valid target-secret NOT_FOUND formats (project ID, project number, short name) create secret cleanly"
 
 # ---------------------------------------------------------------------------
 # 6. Project resolution from gcloud config + custom SA overrides

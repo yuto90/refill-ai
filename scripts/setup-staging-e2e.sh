@@ -470,6 +470,32 @@ EOF
   exit 0
 fi
 
+is_target_secret_not_found() {
+  local stderr_text=$1
+  local line captured_proj captured_secret
+  local full_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[projects/([^/]+)/secrets/([^]]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found\.?$'
+  local short_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[([^]/]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found\.?$'
+
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ $full_re ]]; then
+      captured_proj="${BASH_REMATCH[2]}"
+      captured_secret="${BASH_REMATCH[3]}"
+      if [[ "$captured_secret" == "$SECRET_NAME" ]]; then
+        if [[ "$captured_proj" == "$GCP_PROJECT_ID" || "$captured_proj" =~ ^[0-9]+$ ]]; then
+          return 0
+        fi
+      fi
+    elif [[ "$line" =~ $short_re ]]; then
+      captured_secret="${BASH_REMATCH[2]}"
+      if [[ "$captured_secret" == "$SECRET_NAME" ]]; then
+        return 0
+      fi
+    fi
+  done <<< "$stderr_text"
+  return 1
+}
+
 # 5. Idempotent Secret Manager setup (create only on target-secret NOT_FOUND; propagate all other describe errors immediately).
 secret_exists=0
 describe_rc=0
@@ -477,8 +503,7 @@ describe_err=$(gcloud secrets describe "$SECRET_NAME" --project="$GCP_PROJECT_ID
 if (( describe_rc == 0 )); then
   secret_exists=1
 else
-  secret_not_found_regex='NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[(projects/[A-Za-z0-9-]+/secrets/)?'"${SECRET_NAME}"'\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found'
-  if [[ "$describe_err" =~ $secret_not_found_regex ]]; then
+  if is_target_secret_not_found "$describe_err"; then
     secret_exists=0
   else
     if [[ -n "$describe_err" ]]; then
