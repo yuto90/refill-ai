@@ -2832,6 +2832,7 @@ test('PR #182 Round 2 Regression: /_e2e/trigger refill-escalate preserves active
   const busyJson = await readJson(busyRes);
   assert.equal(busyJson.ok, true);
   assert.equal(busyJson.result.status, 'busy');
+  assert.equal(busyJson.evaluatedAt, clock.toISOString());
   assert.equal(enqueuedRefills.length, 0, 'Must not enqueue batch 2 while batch 1 lease is active');
 
   const dispatchAfterBusy = await baseStore.getRefillDispatch(
@@ -2851,7 +2852,7 @@ test('PR #182 Round 2 Regression: /_e2e/trigger refill-escalate preserves active
   assert.equal(completeResults.length, 1);
   assert.equal(completeResults[0].applied, true, 'Original worker completeRefillDispatch must commit applied: true');
 
-  // Now refill-escalate MUST succeed and enqueue batch 2!
+  // Now refill-escalate MUST succeed, expose evaluatedAt at candidate evaluation time, and enqueue batch 2!
   const escalateRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
     method: 'POST',
     headers: {
@@ -2863,7 +2864,125 @@ test('PR #182 Round 2 Regression: /_e2e/trigger refill-escalate preserves active
   assert.equal(escalateRes.status, 200);
   const escalateJson = await readJson(escalateRes);
   assert.equal(escalateJson.ok, true);
+  assert.equal(escalateJson.evaluatedAt, clock.toISOString());
   assert.equal(escalateJson.result.status, 'enqueued');
   assert.equal(escalateJson.result.batchNumber, 2);
   assert.equal(enqueuedRefills.length, 1);
+});
+
+test('PR #182 Round 4 Regression: /_e2e/trigger refill-escalate returns evaluatedAt matching candidate evaluation timestamp even if clock advances before HTTP response', async () => {
+  let currentNow = new Date('2026-12-18T14:50:00.000Z'); // 2026-12-18 23:50:00 JST
+  const now = () => currentNow;
+  const env = baseStagingE2eEnv();
+  const baseStore = createInMemoryFirestoreAdapter(now);
+
+  await baseStore.resetTenantForE2e(TEST_TENANT);
+  const currentEpoch = await baseStore.getE2eResetEpoch(TEST_TENANT);
+
+  await baseStore.createMenu(TEST_TENANT, 'menu-1', { name: 'カット', durationMinutes: 60, active: true });
+  await baseStore.upsertWaitlistProfile(TEST_TENANT, CUSTOMER_USER_1, {
+    customerName: 'テスト花子',
+    visitType: 'returning',
+    menuId: 'menu-1',
+  });
+  await baseStore.registerWaitlist(TEST_TENANT, {
+    waitlistId: 'wl-r4-1',
+    targetDate: '2026-12-19',
+    userId: CUSTOMER_USER_1,
+    menuId: 'menu-1',
+  });
+  await baseStore.saveProfileAndFlexWaitlist(
+    TEST_TENANT,
+    CUSTOMER_USER_2,
+    { customerName: 'テスト太郎', visitType: 'new', menuId: 'menu-1' },
+    ['weekday_morning', 'weekday_afternoon', 'weekday_evening', 'holiday_morning', 'holiday_afternoon', 'holiday_evening'],
+    now(),
+  );
+  const slotId = '2026-12-19-0500';
+  await baseStore.createSlot(TEST_TENANT, slotId, {
+    startAt: new Date('2026-12-19T05:00:00.000Z'), // 2026-12-19 14:00 JST
+    durationMinutes: 60,
+    status: 'open',
+  });
+
+  // Simulate clock crossing JST midnight between candidate evaluation (23:59:55 JST) and response serialization (00:00:05 JST)
+  let advanceAfterEval = false;
+  const wrappedStore = new Proxy(baseStore, {
+    get(target, prop, receiver) {
+      if (prop === 'listActiveFlexWaitlistsByBand') {
+        return async (...args) => {
+          const res = await target.listActiveFlexWaitlistsByBand(...args);
+          if (advanceAfterEval) {
+            currentNow = new Date('2026-12-18T15:00:05.000Z'); // 2026-12-19 00:00:05 JST
+          }
+          return res;
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+
+  const enqueuedRefills = [];
+  const publicApp = createPublicApp({
+    getStore: () => wrappedStore,
+    enqueueRefill: async (task) => { enqueuedRefills.push(task); },
+    enqueueTimeout: async () => {},
+    enqueueAutoClose: async () => {},
+    now,
+    env,
+  });
+  const workerApp = createLineWorker(WORKER_QUEUE, {
+    getStore: () => wrappedStore,
+    enqueue: async (task) => { enqueuedRefills.push(task); },
+    enqueueEscalation: async () => {},
+    enqueueTimeout: async () => {},
+    now,
+    env,
+  });
+
+  const batch1Task = {
+    tenantId: TEST_TENANT,
+    slotId,
+    batchNumber: 1,
+    resumeTriggerId: currentEpoch,
+    e2eResetEpoch: currentEpoch,
+  };
+  const workerRes = await workerApp.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': refillCloudTaskId(batch1Task),
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': encodeURIComponent(slotId),
+      'X-Refill-Batch': '1',
+      'X-Refill-Resume-Trigger': encodeURIComponent(currentEpoch),
+      [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(currentEpoch),
+    },
+  });
+  assert.equal(workerRes.status, 204);
+
+  // Move clock to 2026-12-18 23:59:55 JST right before refill-escalate
+  currentNow = new Date('2026-12-18T14:59:55.000Z');
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+
+  advanceAfterEval = true;
+  const res = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staffToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ action: 'refill-escalate', slotId }),
+  });
+  assert.equal(res.status, 200);
+  const json = await readJson(res);
+  assert.equal(json.ok, true);
+  assert.equal(json.result.status, 'enqueued');
+  assert.equal(
+    json.evaluatedAt,
+    '2026-12-18T14:59:55.000Z',
+    'evaluatedAt must reflect the exact server timestamp used during candidate evaluation, not post-evaluation clock',
+  );
+  assert.equal(currentNow.toISOString(), '2026-12-18T15:00:05.000Z');
 });

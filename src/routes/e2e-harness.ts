@@ -185,14 +185,6 @@ export function createE2eHarnessApi({
     env,
   });
 
-  const escalate = createRefillEscalationProcessor({
-    getStore,
-    enqueue: effectiveEnqueueRefill,
-    escalationDelayMinutes: delayMinutes,
-    now,
-    env,
-  });
-
   const liffAuth = requireLiffAuth({
     ...authOptions,
     env,
@@ -405,19 +397,37 @@ export function createE2eHarnessApi({
             ok: true,
             action,
             batchNumber,
+            evaluatedAt: now().toISOString(),
             result: { status: 'busy' },
           });
         }
 
-        const result = await escalate({
+        const fallbackEvaluatedAt = now();
+        let candidateEvaluatedAt: Date | undefined;
+        const trackedEscalate = createRefillEscalationProcessor({
+          getStore,
+          enqueue: effectiveEnqueueRefill,
+          escalationDelayMinutes: delayMinutes,
+          now: () => {
+            const current = now();
+            if (!candidateEvaluatedAt) {
+              candidateEvaluatedAt = current;
+            }
+            return current;
+          },
+          env,
+        });
+        const result = await trackedEscalate({
           tenantId,
           slotId,
           batchNumber,
         });
+        const evaluatedAt = (candidateEvaluatedAt ?? fallbackEvaluatedAt).toISOString();
         return jsonResponse(c, {
           ok: true,
           action,
           batchNumber,
+          evaluatedAt,
           result,
         });
       }

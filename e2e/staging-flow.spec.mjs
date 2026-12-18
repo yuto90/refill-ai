@@ -1024,6 +1024,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
       { action: 'refill-escalate', slotId: slot2Id },
       { retryOnBusy: true, retryOnNotFound: true, maxRetries: 80, retryDelayMs: 500 },
     );
+    const slot2EscalateResponseJstDate = todayJst(client.serverNow());
     expect(slot2Escalate.ok).toBe(true);
 
     const slot2InitialJstDate = todayJst(new Date(slot2PushA.createdAt));
@@ -1041,6 +1042,31 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         'Customer B must not receive a second flex push on the same JST date',
       ).toBe(false);
     } else {
+      if (slot2Escalate.result.status === 'enqueued') {
+        // Before waiting for batch 2 delivery, prove escalation itself evaluated strictly after
+        // JST midnight rollover (both evaluatedAt and HTTP response Date JST dates must differ
+        // from flexNotifiedJstDateB). This immediately catches erroneous same-day enqueue even
+        // when queue delay pushes batch 2 delivery across 00:00 JST into the next day.
+        expect(
+          typeof slot2Escalate.evaluatedAt,
+          'refill-escalate response must include evaluatedAt ISO timestamp',
+        ).toBe('string');
+        const slot2EscalateEvaluatedMs = Date.parse(slot2Escalate.evaluatedAt);
+        expect(
+          Number.isFinite(slot2EscalateEvaluatedMs),
+          `refill-escalate evaluatedAt must be a valid ISO timestamp (got ${String(slot2Escalate.evaluatedAt)})`,
+        ).toBe(true);
+        const slot2EscalateEvaluatedJstDate = todayJst(new Date(slot2EscalateEvaluatedMs));
+        expect(
+          slot2EscalateEvaluatedJstDate,
+          'same-day escalation unexpectedly enqueued batch 2 before JST midnight rollover (evaluatedAt JST date matched Slot 1)',
+        ).not.toBe(flexNotifiedJstDateB);
+        expect(
+          slot2EscalateResponseJstDate,
+          'same-day escalation unexpectedly enqueued batch 2 before JST midnight rollover (HTTP response Date JST date matched Slot 1)',
+        ).not.toBe(flexNotifiedJstDateB);
+      }
+
       // Either Slot 2 batch 1 ran on the new JST day, or JST midnight crossed before escalation
       // causing batch 2 to be enqueued for Customer B on the new JST day.
       const slot2PushB = await client.waitForPushLog({
