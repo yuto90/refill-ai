@@ -697,10 +697,8 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
       }
     }
 
-    // 5. Stale request race guard on pageshow (bfcache restore):
-    // Pending monthly POST before pageshow must NEVER override a subsequent yearly selection
-    // (tested both with real AbortController abort and with a late-resolving stale monthly promise).
-    const raceCollectors = attachRuntimeCollectors(page);
+    // 5a. Initial pageshow (persisted=false without prior pagehide) must NOT abort an in-flight checkout POST
+    const initialPageshowCollectors = attachRuntimeCollectors(page);
     const mockedCheckoutPages = async (route) => {
       await route.fulfill({
         status: 200,
@@ -709,6 +707,68 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
       });
     };
     await page.route('https://checkout.stripe.com/**', mockedCheckoutPages);
+    try {
+      await page.goto('/', { waitUntil: 'load' });
+      await monthlyBtn.scrollIntoViewIfNeeded();
+
+      let releaseInitialMonthly;
+      const initialMonthlyGate = new Promise((resolve) => {
+        releaseInitialMonthly = resolve;
+      });
+      let initialMonthlyAborted = false;
+      const initialMonthlyHandler = async (route) => {
+        await initialMonthlyGate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            url: 'https://checkout.stripe.com/c/pay/cs_test_monthly_initial_pageshow',
+            sessionId: 'cs_test_monthly_initial_pageshow',
+          }),
+        });
+      };
+      const onInitialRequestFailed = (req) => {
+        if (req.url().includes('/api/billing/checkout')) {
+          initialMonthlyAborted = true;
+        }
+      };
+      page.on('requestfailed', onInitialRequestFailed);
+      await page.route('**/api/billing/checkout', initialMonthlyHandler);
+      try {
+        await monthlyBtn.click();
+        await expect(monthlyBtn).toBeDisabled();
+        await expect(monthlyBtn).toHaveAttribute('aria-busy', 'true');
+        await expect(monthlyBtn).toContainText('決済画面へ移動中...');
+
+        // Fire initial-load pageshow (persisted=false) while POST is still in-flight
+        await page.evaluate(() => {
+          window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false }));
+        });
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 80)));
+
+        expect(initialMonthlyAborted, 'Initial pageshow(persisted=false) must NOT abort in-flight POST').toBe(false);
+        await expect(monthlyBtn).toBeDisabled();
+        await expect(yearlyBtn).toBeDisabled();
+        await expect(monthlyBtn).toHaveAttribute('aria-busy', 'true');
+        await expect(monthlyBtn).toContainText('決済画面へ移動中...');
+
+        // Release in-flight monthly POST and confirm redirect succeeds cleanly
+        releaseInitialMonthly();
+        await page.waitForURL('https://checkout.stripe.com/c/pay/cs_test_monthly_initial_pageshow');
+        await expect(page.locator('h1')).toHaveText('Mock Stripe Checkout');
+        assertNoRuntimeErrors(initialPageshowCollectors, '/ initial pageshow(persisted=false) checkout check');
+      } finally {
+        page.off('requestfailed', onInitialRequestFailed);
+        await page.unroute('**/api/billing/checkout', initialMonthlyHandler);
+      }
+    } finally {
+      initialPageshowCollectors.dispose();
+    }
+
+    // 5b. Stale request race guard on pageshow (bfcache restore):
+    // Pending monthly POST before pageshow must NEVER override a subsequent yearly selection
+    // (tested both with real AbortController abort and with a late-resolving stale monthly promise).
+    const raceCollectors = attachRuntimeCollectors(page);
     try {
       await page.goto('/', { waitUntil: 'load' });
       await monthlyBtn.scrollIntoViewIfNeeded();

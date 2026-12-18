@@ -241,6 +241,7 @@
     let requestSeq = 0;
     let activeController = null;
     let activeTimerId = null;
+    let hasLeftPage = false;
 
     function clearError() {
       if (!errorEl) return;
@@ -330,15 +331,18 @@
     }
 
     window.addEventListener('pagehide', () => {
+      hasLeftPage = true;
       if (inFlight || activeController) {
         cancelAndReset(false);
       }
     });
 
     window.addEventListener('pageshow', (event) => {
-      if (event.persisted || inFlight || activeController) {
-        cancelAndReset(Boolean(event.persisted));
+      if (!event.persisted && !hasLeftPage) {
+        return;
       }
+      hasLeftPage = false;
+      cancelAndReset(Boolean(event.persisted));
     });
 
     async function handleCheckoutClick(button) {
