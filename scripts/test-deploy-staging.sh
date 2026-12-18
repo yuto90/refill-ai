@@ -332,14 +332,22 @@ else
   rev="${revs[$rev_idx]}"
 fi
 out_path=''
+header_path=''
 write_fmt=''
 while (( $# > 0 )); do
   case "$1" in
     --output) out_path=$2; shift 2 ;;
+    --dump-header|-D) header_path=$2; shift 2 ;;
     --write-out) write_fmt=$2; shift 2 ;;
     *) shift ;;
   esac
 done
+if [[ -n "$header_path" ]]; then
+  printf 'HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Cloud-Run-Revision: %s\r\n\r\n' "$rev" > "$header_path"
+fi
+if [[ "${MOCK_CURL_TRUNCATE_FIRST:-0}" == '1' && "$idx" == '1' ]]; then
+  exit 18
+fi
 if [[ -n "$out_path" && "$out_path" != '/dev/null' ]]; then
   printf '{"status":"ok"}' > "$out_path"
 fi
@@ -365,6 +373,9 @@ MOCK_GH
   wf_counter="$fixture/wf-curl-counter"
   wf_gh_calls="$fixture/wf-gh-calls"
 
+  trusted_url='https://refill-staging-api-abc123-an.a.run.app'
+  trusted_worker_url='https://refill-staging-smoke-abc123-an.a.run.app'
+
   # 1. Non-workflow_dispatch (e.g. push via workflow_call) MUST reject empty or whitespace expected_revision.
   for bad_rev in '' '   '; do
     rm -f "$wf_counter" "$wf_out"
@@ -372,7 +383,8 @@ MOCK_GH
       cd "$repo_root"
       PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a' \
         EVENT_NAME=push TARGET_REF=refs/heads/staging \
-        INPUT_EXPECTED_REVISION="$bad_rev" INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
+        STAGING_CLOUD_RUN_SERVICE=refill-staging-api LINE_WORKER_URL="$trusted_worker_url" \
+        INPUT_EXPECTED_REVISION="$bad_rev" INPUT_BASE_URL="$trusted_url" \
         GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
     ); then
       echo "FAIL: before_health accepted empty/whitespace expected_revision under EVENT_NAME=push" >&2
@@ -386,32 +398,88 @@ MOCK_GH
     cd "$repo_root"
     PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a' \
       EVENT_NAME=workflow_dispatch TARGET_REF=refs/heads/main \
-      INPUT_EXPECTED_REVISION='' INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
+      STAGING_CLOUD_RUN_SERVICE=refill-staging-api LINE_WORKER_URL="$trusted_worker_url" \
+      INPUT_EXPECTED_REVISION='' INPUT_BASE_URL="$trusted_url" \
       GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
   ); then
     echo "FAIL: before_health accepted workflow_dispatch from refs/heads/main" >&2
     exit 1
   fi
 
-  # 3. Pre-E2E probe returning rev-b when rev-a is expected MUST fail even if request 2 returns rev-a.
+  # 2b. Untrusted base_url on workflow_dispatch (refs/heads/staging) MUST be rejected with 0 HTTP calls,
+  #     while a trusted staging origin derived from staging env vars succeeds.
+  for untrusted in 'https://evil.example.com' 'https://other-staging-xyz-an.a.run.app'; do
+    rm -f "$wf_counter" "$wf_out"
+    if (
+      cd "$repo_root"
+      PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a' \
+        EVENT_NAME=workflow_dispatch TARGET_REF=refs/heads/staging \
+        STAGING_CLOUD_RUN_SERVICE=refill-staging-api LINE_WORKER_URL="$trusted_worker_url" \
+        INPUT_EXPECTED_REVISION='' INPUT_BASE_URL="$untrusted" \
+        GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
+    ); then
+      echo "FAIL: before_health accepted untrusted base_url '$untrusted'" >&2
+      exit 1
+    fi
+    if [[ -e "$wf_counter" ]]; then
+      echo "FAIL: before_health made HTTP request for untrusted base_url '$untrusted'" >&2
+      exit 1
+    fi
+  done
+
+  # No trusted staging env vars configured -> MUST reject even if INPUT_BASE_URL is supplied (0 HTTP calls).
   rm -f "$wf_counter" "$wf_out"
   if (
     cd "$repo_root"
-    PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
-      EVENT_NAME=push TARGET_REF=refs/heads/staging \
-      INPUT_EXPECTED_REVISION='rev-a' INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
+    PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a' \
+      EVENT_NAME=workflow_dispatch TARGET_REF=refs/heads/staging \
+      VAR_STAGING_BASE_URL='' VAR_PUBLIC_SERVICE_URL='' STAGING_CLOUD_RUN_SERVICE='' LINE_WORKER_URL='' \
+      INPUT_EXPECTED_REVISION='' INPUT_BASE_URL="$trusted_url" \
       GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
   ); then
-    echo "FAIL: before_health passed despite first probe returning rev-b instead of rev-a" >&2
+    echo "FAIL: before_health accepted INPUT_BASE_URL when no trusted staging env vars exist" >&2
     exit 1
   fi
+  [[ ! -e "$wf_counter" ]]
+
+  # Trusted staging origin (even with trailing slash) on workflow_dispatch succeeds.
+  rm -f "$wf_counter" "$wf_out"
+  (
+    cd "$repo_root"
+    PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a' \
+      EVENT_NAME=workflow_dispatch TARGET_REF=refs/heads/staging \
+      STAGING_CLOUD_RUN_SERVICE=refill-staging-api LINE_WORKER_URL="$trusted_worker_url" \
+      INPUT_EXPECTED_REVISION='' INPUT_BASE_URL="${trusted_url}/" \
+      GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null
+  )
+  grep -qx "base_url=${trusted_url}" "$wf_out"
+  grep -qx 'expected_rev=rev-a' "$wf_out"
+
+  # 3. Pre-E2E probe returning rev-b when rev-a is expected MUST fail even if request 2 returns rev-a
+  #    (both normal 200 and truncated curl exit 18 with dumped rev-b header).
+  for trunc in 0 1; do
+    rm -f "$wf_counter" "$wf_out"
+    if (
+      cd "$repo_root"
+      PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
+        MOCK_CURL_TRUNCATE_FIRST="$trunc" \
+        EVENT_NAME=push TARGET_REF=refs/heads/staging \
+        STAGING_CLOUD_RUN_SERVICE=refill-staging-api LINE_WORKER_URL="$trusted_worker_url" \
+        INPUT_EXPECTED_REVISION='rev-a' INPUT_BASE_URL="$trusted_url" \
+        GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
+    ); then
+      echo "FAIL: before_health passed despite first probe returning rev-b (truncate=$trunc)" >&2
+      exit 1
+    fi
+    [[ "$(cat "$wf_counter")" == '1' ]]
+  done
 
   # 4. Post-E2E probe returning rev-b when rev-a is expected MUST fail even if request 2 returns rev-a.
   rm -f "$wf_counter"
   if (
     cd "$repo_root"
     PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
-      E2E_BASE_URL='https://refill-staging-api.a.run.app' \
+      E2E_BASE_URL="$trusted_url" \
       BEFORE_REV='rev-a' EXPECTED_REV='rev-a' \
       bash "$fixture/after_health.sh" >/dev/null 2>&1
   ); then
@@ -425,7 +493,8 @@ MOCK_GH
     cd "$repo_root"
     PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a,rev-a' \
       EVENT_NAME=push TARGET_REF=refs/heads/staging \
-      INPUT_EXPECTED_REVISION='rev-a' INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
+      STAGING_CLOUD_RUN_SERVICE=refill-staging-api LINE_WORKER_URL="$trusted_worker_url" \
+      INPUT_EXPECTED_REVISION='rev-a' INPUT_BASE_URL="$trusted_url" \
       GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null
   )
   grep -qx 'expected_rev=rev-a' "$wf_out"
@@ -434,7 +503,7 @@ MOCK_GH
   (
     cd "$repo_root"
     PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a,rev-a' \
-      E2E_BASE_URL='https://refill-staging-api.a.run.app' \
+      E2E_BASE_URL="$trusted_url" \
       BEFORE_REV='rev-a' EXPECTED_REV='rev-a' \
       bash "$fixture/after_health.sh" >/dev/null
   )
@@ -446,6 +515,7 @@ MOCK_GH
   fi
   node --input-type=module -e '
 import http from "node:http";
+import net from "node:net";
 import { execFile } from "node:child_process";
 
 const [repoRoot, afterScript] = process.argv.slice(1);
@@ -585,6 +655,85 @@ await withServer(
     if (r.code !== 0) throw new Error(`FAIL: prod-style /health without revision header should succeed: ${r.stderr}`);
   },
 );
+
+// Case G: Truncated 503 with Content-Length mismatch + X-Cloud-Run-Revision: rev-b (real curl exit 18)
+// followed by 200/rev-a MUST fail immediately after 1 request (in both check-health.sh and after_health.sh).
+async function withRawTcpServer(handlers, fn) {
+  let reqCount = 0;
+  const server = net.createServer((socket) => {
+    let handled = false;
+    socket.on("data", () => {
+      if (handled) return;
+      handled = true;
+      const handler = handlers[Math.min(reqCount, handlers.length - 1)];
+      reqCount += 1;
+      handler(socket);
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    return await fn(baseUrl, () => reqCount);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+}
+
+const sendTruncated503RevB = (socket) => {
+  socket.write(
+    "HTTP/1.1 503 Service Unavailable\r\n" +
+      "Content-Type: text/plain\r\n" +
+      "Content-Length: 1000\r\n" +
+      "X-Cloud-Run-Revision: rev-b\r\n" +
+      "Connection: close\r\n\r\n" +
+      "partial",
+  );
+  socket.end();
+};
+const sendTruncated503NoRev = (socket) => {
+  socket.write(
+    "HTTP/1.1 503 Service Unavailable\r\n" +
+      "Content-Type: text/plain\r\n" +
+      "Content-Length: 1000\r\n" +
+      "Connection: close\r\n\r\n" +
+      "partial",
+  );
+  socket.end();
+};
+const sendOk200RevA = (socket) => {
+  const payload = JSON.stringify({ status: "ok" });
+  socket.write(
+    "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: application/json\r\n" +
+      `Content-Length: ${Buffer.byteLength(payload)}\r\n` +
+      "Cache-Control: no-store\r\n" +
+      "X-Content-Type-Options: nosniff\r\n" +
+      "X-Cloud-Run-Revision: rev-a\r\n" +
+      "Connection: close\r\n\r\n" +
+      payload,
+  );
+  socket.end();
+};
+
+await withRawTcpServer([sendTruncated503RevB, sendOk200RevA], async (url, count) => {
+  const r = await runBash(checkHealth, [url, "rev-a"]);
+  if (r.code === 0) throw new Error("FAIL: truncated 503/rev-b (curl exit 18) -> 200/rev-a must fail in check-health.sh");
+  if (count() !== 1) throw new Error(`FAIL: expected 1 request on truncated 503/rev-b, got ${count()}`);
+});
+
+await withRawTcpServer([sendTruncated503RevB, sendOk200RevA], async (url, count) => {
+  const r = await runBash(afterScript, [], { E2E_BASE_URL: url, BEFORE_REV: "rev-a", EXPECTED_REV: "rev-a" });
+  if (r.code === 0) throw new Error("FAIL: truncated 503/rev-b (curl exit 18) -> 200/rev-a must fail in after_health.sh");
+  if (count() !== 1) throw new Error(`FAIL: expected 1 request in after_health.sh on truncated 503/rev-b, got ${count()}`);
+});
+
+// Truncated 503 WITHOUT revision header (curl exit 18) -> 200/rev-a MUST still retry and succeed.
+await withRawTcpServer([sendTruncated503NoRev, sendOk200RevA], async (url, count) => {
+  const r = await runBash(checkHealth, [url, "rev-a"]);
+  if (r.code !== 0) throw new Error(`FAIL: truncated 503 without rev header -> 200/rev-a should succeed: ${r.stderr}`);
+  if (count() !== 2) throw new Error(`FAIL: expected 2 requests on transient truncated 503, got ${count()}`);
+});
 ' -- "$repo_root" "$fixture/after_health.sh"
 
   # 6. deploy-staging.yml release stale-rerun guard aborts when GITHUB_RUN_ATTEMPT > 1 and tip != GITHUB_SHA.

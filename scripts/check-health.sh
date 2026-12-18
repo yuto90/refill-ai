@@ -23,18 +23,58 @@ if [[ ! "$retry_delay" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
 fi
 
 body=$(mktemp)
-trap 'rm -f "$body"' EXIT
+header_file=$(mktemp)
+trap 'rm -f "$body" "$header_file"' EXIT
 
 first_observed_rev=''
 
 for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
   : > "$body"
+  : > "$header_file"
   curl_rc=0
   # Use a plain single-attempt GET without built-in curl retries, credentials, or redirects.
   response=$(curl -q --silent --show-error \
     --connect-timeout 5 --max-time 10 \
+    --dump-header "$header_file" \
     --output "$body" --write-out '%{http_code}\n%{header_json}' \
     "${url%/}/health") || curl_rc=$?
+
+  # Always inspect any received response headers BEFORE checking curl_rc or retrying,
+  # so truncated responses (e.g. curl exit 18) with mismatched/duplicate revision headers abort immediately.
+  header_revs=()
+  if [[ -s "$header_file" ]]; then
+    while IFS= read -r raw_line; do
+      raw_line="${raw_line%$'\r'}"
+      if [[ "$raw_line" =~ ^[Xx]-[Cc][Ll][Oo][Uu][Dd]-[Rr][Uu][Nn]-[Rr][Ee][Vv][Ii][Ss][Ii][Oo][Nn]:(.*)$ ]]; then
+        val="${BASH_REMATCH[1]}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        header_revs+=("$val")
+      fi
+    done < "$header_file"
+  fi
+
+  if (( ${#header_revs[@]} > 1 )); then
+    echo "Multiple X-Cloud-Run-Revision headers observed (${#header_revs[@]}) in response headers (curl exit ${curl_rc})" >&2
+    exit 1
+  fi
+  if (( ${#header_revs[@]} == 1 )); then
+    raw_rev="${header_revs[0]}"
+    if [[ -z "$raw_rev" || ! "$raw_rev" =~ ^[a-z0-9-]+$ ]]; then
+      echo "Invalid X-Cloud-Run-Revision header observed in response headers (curl exit ${curl_rc}): ${raw_rev}" >&2
+      exit 1
+    fi
+    if (( has_expected == 1 )) && [[ "$raw_rev" != "$expected_rev" ]]; then
+      echo "Mismatched X-Cloud-Run-Revision observed in response headers (curl exit ${curl_rc}): expected=${expected_rev}, observed=${raw_rev}" >&2
+      exit 1
+    fi
+    if [[ -z "$first_observed_rev" ]]; then
+      first_observed_rev="$raw_rev"
+    elif [[ "$raw_rev" != "$first_observed_rev" ]]; then
+      echo "X-Cloud-Run-Revision changed across retries (curl exit ${curl_rc}): first=${first_observed_rev}, observed=${raw_rev}" >&2
+      exit 1
+    fi
+  fi
 
   if (( curl_rc != 0 )); then
     if (( attempt < max_attempts )); then

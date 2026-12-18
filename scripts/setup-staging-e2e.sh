@@ -470,10 +470,23 @@ EOF
   exit 0
 fi
 
-# 5. Idempotent Secret Manager setup (create if missing; rotate only when --rotate is specified).
+# 5. Idempotent Secret Manager setup (create only on Not Found; propagate other describe errors immediately).
 secret_exists=0
-if gcloud secrets describe "$SECRET_NAME" --project="$GCP_PROJECT_ID" </dev/null >/dev/null 2>&1; then
+describe_rc=0
+describe_err=$(gcloud secrets describe "$SECRET_NAME" --project="$GCP_PROJECT_ID" </dev/null 2>&1 >/dev/null) || describe_rc=$?
+if (( describe_rc == 0 )); then
   secret_exists=1
+else
+  describe_err_lower=$(printf '%s' "$describe_err" | tr '[:upper:]' '[:lower:]')
+  if [[ "$describe_err_lower" == *not_found* || "$describe_err_lower" == *'not found'* || "$describe_err_lower" == *'does not exist'* ]]; then
+    secret_exists=0
+  else
+    if [[ -n "$describe_err" ]]; then
+      printf '%s\n' "$describe_err" >&2
+    fi
+    printf 'エラー: Secret Manager (%s) の存在確認 (gcloud secrets describe) に失敗しました（終了コード: %s）。元のエラーを保持して中断します。\n' "$SECRET_NAME" "$describe_rc" >&2
+    exit "$describe_rc"
+  fi
 fi
 
 secret_action=''

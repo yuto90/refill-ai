@@ -126,6 +126,10 @@ if (args[0] === 'config' && args[1] === 'get-value' && args[2] === 'project') {
 
 if (args[0] === 'secrets' && args[1] === 'describe') {
   const name = args[2];
+  if (process.env.MOCK_DESCRIBE_ERROR_MSG) {
+    process.stderr.write(process.env.MOCK_DESCRIBE_ERROR_MSG + '\n');
+    process.exit(Number(process.env.MOCK_DESCRIBE_ERROR_CODE || '1'));
+  }
   if (!state.secrets[name]) {
     process.stderr.write(`NOT_FOUND: ${name}\n`);
     process.exit(1);
@@ -138,7 +142,7 @@ if (args[0] === 'secrets' && args[1] === 'create') {
   const name = args[2];
   if (state.secrets[name]) {
     process.stderr.write(`ALREADY_EXISTS: ${name}\n`);
-    process.exit(1);
+    process.exit(18);
   }
   state.secrets[name] = {
     project: getFlag('--project='),
@@ -738,6 +742,61 @@ for (const svcName of ["refill-staging-api", "refill-staging-smoke"]) {
 }
 '
 echo "PASS: non-ENABLED latest version aborts with 0 mutations without --rotate, and recovers with --rotate"
+
+# ---------------------------------------------------------------------------
+# 5e. Transient gcloud secrets describe failure (e.g. UNAVAILABLE, exit 17):
+#     MUST NOT call secrets create, MUST preserve original exit code and UNAVAILABLE error (normal & --rotate)
+# ---------------------------------------------------------------------------
+for mode in no-rotate rotate; do
+  reset_state
+  node --input-type=module -e '
+import { readFileSync, writeFileSync } from "node:fs";
+const secretV1 = process.argv[1];
+const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+state.secrets["e2e-auth-secret"] = {
+  project: "refill-staging-fixture",
+  replicationPolicy: "user-managed",
+  locations: "asia-northeast1",
+  versions: [secretV1],
+  versionStates: ["ENABLED"],
+  iamBindings: [],
+};
+writeFileSync(process.env.MOCK_STATE, JSON.stringify(state, null, 2));
+' -- "$SECRET_V1"
+
+  extra=()
+  if [[ "$mode" == 'rotate' ]]; then
+    extra=(--rotate)
+  fi
+  unavail_out="$fixture/describe-unavail-${mode}.out"
+  rc=0
+  env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+    MOCK_DESCRIBE_ERROR_MSG='ERROR: (gcloud.secrets.describe) UNAVAILABLE: transient backend outage' \
+    MOCK_DESCRIBE_ERROR_CODE=17 \
+    STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+    STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+    bash "$setup_script" "${extra[@]}" >"$unavail_out" 2>&1 || rc=$?
+  if (( rc != 17 )); then
+    echo "FAIL [describe UNAVAILABLE ($mode)]: expected original exit code 17, got $rc" >&2
+    cat "$unavail_out" >&2
+    exit 1
+  fi
+  if ! grep -q 'UNAVAILABLE' "$unavail_out"; then
+    echo "FAIL [describe UNAVAILABLE ($mode)]: original UNAVAILABLE error message was lost:" >&2
+    cat "$unavail_out" >&2
+    exit 1
+  fi
+  assert_zero_mutating_calls "describe UNAVAILABLE ($mode)"
+  node --input-type=module -e '
+import { readFileSync } from "node:fs";
+const calls = readFileSync(process.env.MOCK_CALLS, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const createCalls = calls.filter((c) => c.args[0] === "secrets" && c.args[1] === "create");
+if (createCalls.length !== 0) {
+  throw new Error(`expected 0 secrets create calls on describe UNAVAILABLE, got ${createCalls.length}`);
+}
+'
+done
+echo "PASS: gcloud secrets describe UNAVAILABLE propagates exit 17 & original error with 0 create calls"
 
 # ---------------------------------------------------------------------------
 # 6. Project resolution from gcloud config + custom SA overrides

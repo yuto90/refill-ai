@@ -100,39 +100,77 @@ jobs:
             exit 1
           fi
 
-          base_url=$(trim "${INPUT_BASE_URL:-}")
-          if [[ -z "$base_url" ]]; then
-            base_url=$(trim "${VAR_STAGING_BASE_URL:-}")
-          fi
-          if [[ -z "$base_url" ]]; then
-            base_url=$(trim "${VAR_PUBLIC_SERVICE_URL:-}")
-          fi
-          if [[ -z "$base_url" ]]; then
-            worker_svc=$(trim "${STAGING_WORKER_SERVICE:-refill-staging-smoke}")
-            public_svc=$(trim "${STAGING_CLOUD_RUN_SERVICE:-}")
-            worker_url=$(trim "${LINE_WORKER_URL:-}")
-            worker_url="${worker_url%/}"
-            if [[ -n "$public_svc" && "$worker_url" == "https://${worker_svc}-"*.a.run.app ]]; then
-              suffix="${worker_url#https://${worker_svc}}"
-              base_url="https://${public_svc}${suffix}"
-            fi
-          fi
-          while [[ "$base_url" == */ ]]; do
-            base_url="${base_url%/}"
-          done
+          normalize_origin() {
+            local origin
+            origin=$(trim "$1")
+            while [[ "$origin" == */ ]]; do
+              origin="${origin%/}"
+            done
+            printf '%s' "$origin"
+          }
 
-          if [[ -z "$base_url" ]]; then
-            echo "ERROR: Staging base URL could not be resolved. Set STAGING_BASE_URL in the staging environment or pass base_url." >&2
+          validate_staging_origin() {
+            local label=$1
+            local candidate=$2
+            if [[ ! "$candidate" =~ ^https://[^/[:space:]]+$ ]]; then
+              echo "::error::${label} must be an https:// origin without a path: ${candidate}" >&2
+              exit 1
+            fi
+            local lower_origin
+            lower_origin=$(printf '%s' "$candidate" | tr '[:upper:]' '[:lower:]')
+            if [[ "$lower_origin" == *prod* ]]; then
+              echo "::error::Refusing to run staging E2E against a prod-like ${label}: ${candidate}" >&2
+              exit 1
+            fi
+          }
+
+          trusted_origins=()
+          add_trusted_origin() {
+            local candidate
+            candidate=$(normalize_origin "$1")
+            [[ -n "$candidate" ]] || return 0
+            validate_staging_origin "trusted staging origin" "$candidate"
+            local existing
+            for existing in "${trusted_origins[@]+"${trusted_origins[@]}"}"; do
+              if [[ "$existing" == "$candidate" ]]; then
+                return 0
+              fi
+            done
+            trusted_origins+=("$candidate")
+          }
+
+          add_trusted_origin "${VAR_STAGING_BASE_URL:-}"
+          add_trusted_origin "${VAR_PUBLIC_SERVICE_URL:-}"
+          worker_svc=$(trim "${STAGING_WORKER_SERVICE:-refill-staging-smoke}")
+          public_svc=$(trim "${STAGING_CLOUD_RUN_SERVICE:-}")
+          worker_url=$(normalize_origin "${LINE_WORKER_URL:-}")
+          if [[ -n "$public_svc" && "$worker_url" == "https://${worker_svc}-"*.a.run.app ]]; then
+            suffix="${worker_url#https://${worker_svc}}"
+            add_trusted_origin "https://${public_svc}${suffix}"
+          fi
+
+          if (( ${#trusted_origins[@]} == 0 )); then
+            echo "::error::No trusted staging origin could be derived from staging environment variables (STAGING_BASE_URL, PUBLIC_SERVICE_URL, or STAGING_CLOUD_RUN_SERVICE + LINE_WORKER_URL)." >&2
             exit 1
           fi
-          if [[ ! "$base_url" =~ ^https://[^/[:space:]]+$ ]]; then
-            echo "ERROR: Staging base URL must be an https:// origin without a path: ${base_url}" >&2
-            exit 1
-          fi
-          lower_url=$(printf '%s' "$base_url" | tr '[:upper:]' '[:lower:]')
-          if [[ "$lower_url" == *prod* ]]; then
-            echo "ERROR: Refusing to run staging E2E against a prod-like URL: ${base_url}" >&2
-            exit 1
+
+          input_url=$(normalize_origin "${INPUT_BASE_URL:-}")
+          if [[ -n "$input_url" ]]; then
+            validate_staging_origin "base_url" "$input_url"
+            matched=0
+            for allowed in "${trusted_origins[@]}"; do
+              if [[ "$input_url" == "$allowed" ]]; then
+                matched=1
+                break
+              fi
+            done
+            if (( matched == 0 )); then
+              echo "::error::Untrusted base_url rejected: '${input_url}' does not match any trusted staging origin from the staging environment." >&2
+              exit 1
+            fi
+            base_url="$input_url"
+          else
+            base_url="${trusted_origins[0]}"
           fi
           printf 'Resolved staging base URL: %s\n' "$base_url"
 
