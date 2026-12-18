@@ -2,17 +2,17 @@
 
 `yuto90/refill-ai` の未完了 Issue で `status:in-staging` が付いているものを対象にする。各判定は **Issue 番号と staging のマージ SHA の組** で一度だけ記録する。
 
-本プロジェクトは現行の **LIFF 駆動＋自動 E2E（GitHub Actions `Deploy staging` → `Run staging E2E` を主軸とし、必要時に開発者等による手動 `staging-e2e.yml` 再実行または `refill-qa` ローカル実行で補完）** を検証の基本とする。
+本プロジェクトは現行の **LIFF 駆動＋自動 E2E（GitHub Actions `Deploy staging` → `Run staging E2E` を主軸とし、必要時に開発者等による手動 `staging-e2e.yml` 再実行または調整済み排他枠内での `refill-qa` ローカル実行で補完）** を検証の基本とする。
 
 ---
 
 ## 1. GitHub Actions 主軸の検証手順（第一確認）
 
 1. Issue に記録された PR、マージ SHA、および `Deploy staging`（`.github/workflows/deploy-staging.yml`）の該当 `push` run を照合する。
-2. 以下の全ジョブが **対象マージ SHA（`headSha`）で成功** していることを確認する。
-   - `merge`（`Identify the merged staging PR`）
-   - `release`（`Apply Terraform and deploy Cloud Run`）— ログから `Deployed public revision: <revision>`（例: `refill-ai-staging-...`）と `Public staging URL: <url>`（例: `https://refill-ai-staging-viacaemjva-an.a.run.app`）を取得する。
-   - `e2e`（`Run staging E2E`）— `.github/workflows/staging-e2e.yml` を `workflow_call` 呼び出し。
+2. 対象マージ SHA（`headSha`）の `Deploy staging` run で、以下のジョブ結果を確認する。
+   - `merge`（`Identify the merged staging PR`）：**必須成功**
+   - `release`（`Apply Terraform and deploy Cloud Run`）：**必須成功** — ログから `Deployed public revision: <revision>`（例: `refill-ai-staging-...`）と `Public staging URL: <url>`（例: `https://refill-ai-staging-viacaemjva-an.a.run.app`）を取得する。
+   - `e2e`（`Run staging E2E` — `.github/workflows/staging-e2e.yml` を `workflow_call` 呼び出し）：成功かつ対象変更に必要なスイートが非スキップ PASS であれば、第 3 節の E2E 充足条件 **(A)** を満たす。`e2e:staging` スキップ等により未充足（または再実行が必要）な場合は、第 3 節の条件 **(B)**（開発者等による手動 `workflow_dispatch`）または条件 **(C)**（調整済み排他枠内での `refill-qa` ローカル補完実行）で充足できる。
 3. `Run staging E2E` ジョブのログで以下をすべて確認する。
    - **対象 SHA・配備リビジョンの前後一致**：`Resolve staging base URL and verify /health before E2E` と `Verify staging /health and serving revision after E2E` 双方で `scripts/check-health.sh` が成功し、`Revision comparison: MATCH (expected=..., before=..., after=...)` が記録されていること。別リビジョンへの切り替わりや欠落・不一致があれば、機能不具合の差し戻し（`status:qa-failed`）にはせず、**判定保留（`status:needs-human`、差し戻しカウンタ非加算）** として開発者に知らせる。
    - **LP E2E 結果**：`Run LP E2E suite`（`npm run e2e:lp -- --reporter=list,html`）で 10/10 テストが PASS していること（DOM・レイアウト横スクロール 0px・コンソール／ネットワークエラー 0 件・画像読み込み／デコード検証＋フルページスクショ 8 枚撮影。画像ピクセル差分比較は行わないため、デザイン微調整等の見た目確認は Artifact 目視と区別する）。
@@ -41,11 +41,12 @@
        -f expected_revision="$EXPECTED_REVISION"
      ```
      任意入力：`require_staging_flow`（`true` で `e2e:staging` 未実行時に失敗扱い）、`base_url`（`staging` Environment 変数から導出される信頼済みオリジンのみ許可、`prod` を含む URL は拒否）、`expected_revision`。ワークフロー内のジョブレベル `concurrency`（`group: staging-e2e`, `cancel-in-progress: false`, `queue: max`）により Actions 内の並列実行は直列化される。
-   - **手動 run を QA 証跡として採用する必須条件**（すべて満たす場合のみ採用可）：
-     1. 手動 run の `headSha` が対象 PR のマージコミット SHA と完全一致していること（後続コミット上の別 SHA で走った run は採用しない）。
-     2. `expected_revision` が元の自動 `Deploy staging` の `Deployed public revision` と一致し、実行前後の `/health` 照合が `MATCH` していること。
-     3. 対象変更に必要なスイート（LIFF／LINE フロー系なら `e2e:staging`）がスキップされずに PASS していること。
-   - `staging` → `main` 昇格前で `workflow_dispatch` が利用できない場合、または開発者による手動起動を待たず QA 側で補完検証する場合は、次節の `refill-qa` ローカル補完実行を行う。
+   - **手動 run を QA 証跡として採用する必須条件（第 3 節の条件 (B)）**：
+     1. 元の自動 `Deploy staging` run で `merge`・`release` が対象マージ SHA に対して成功していること。
+     2. 手動 run の `headSha` が対象 PR のマージコミット SHA と完全一致していること（後続コミット上の別 SHA で走った run は採用しない）。
+     3. `expected_revision` が元の自動 `Deploy staging` の `Deployed public revision` と一致し、実行前後の `/health` 照合が `MATCH` していること。
+     4. 対象変更に必要なスイート（LIFF／LINE フロー系なら `e2e:lp` および `e2e:staging`）がスキップされずに PASS していること。
+   - `staging` → `main` 昇格前で `workflow_dispatch` が利用できない場合、または開発者による手動起動を待たず QA 側で補完検証する場合は、次節の `refill-qa` ローカル補完実行（条件 (C)）を行う。
 
 ---
 
@@ -53,18 +54,41 @@
 
 `Deploy staging` の `Run staging E2E` で補完が必要な場合、または対象 Issue 固有の再現・ビルド・単体テスト確認を行う場合は、`refill-qa` の隔離環境で対象マージ SHA をチェックアウトして以下を実行する。
 
-### 必須前提条件：`e2e-test-salon` の排他確認（並行リセット競合の防止）
+### 必須前提条件：`e2e-test-salon` の排他枠確保と直前チェック（並行リセット競合の防止）
 
-GitHub Actions の `concurrency: staging-e2e` は `.github/workflows/staging-e2e.yml` ジョブ間のみを直列化する仕組みであり、VM ローカルで実行する `npm run e2e:staging` はこの排他制御に参加しない。Actions の `Run staging E2E`（または他のローカル実行）と並行して `npm run e2e:staging` を走らせると、双方の `beforeAll` / `afterAll` の `POST /api/liff/e2e-test-salon/_e2e/reset` が互いの枠・Push ログを消去し、偽 FAIL による誤差し戻しを引き起こす。
+GitHub Actions の `concurrency: staging-e2e` は `.github/workflows/staging-e2e.yml` ジョブ間のみを直列化する仕組みであり、VM ローカルで実行する `npm run e2e:staging` はこの排他制御に参加しない。Actions の `Run staging E2E` や他のローカル実行と並行して `npm run e2e:staging` を走らせると、双方の `beforeAll` / `afterAll` の `POST /api/liff/e2e-test-salon/_e2e/reset` が互いの枠・Push ログを消去し、偽 FAIL による誤差し戻しを引き起こす。
 
-**ローカルで `npm run e2e:staging` を実行する直前に、必ず以下で自動・手動の Actions run が実行中／待機中でないこと、および他のローカル実行がないことを確認すること。**
+また、実行前の一覧照会だけでは **開始後の `staging` マージ・手動 `workflow_dispatch`・別 VM 実行による割り込み** を防げない。したがって以下を厳守する。
+
+1. **調整済み排他枠内でのみ実施**：ローカルでの `npm run e2e:staging` は、開始から終了まで `staging` マージ・手動 `workflow_dispatch`・他のローカル `e2e:staging` 実行を止められる調整済み排他枠内でのみ実施する（排他枠を確保できない場合はローカル補完を行わず、開発者へ調整を依頼または `status:needs-human` 保留とする）。
+2. **`e2e:staging` 実行直前に全未完了 run が 0 件であることを API 照会で確認**（`e2e:lp` の前ではなく **`e2e:staging` の直前** に実行する）。`gh run list --workflow staging-e2e.yml` は `main` 未登録時に HTTP 404 になるため使用せず、全ワークフロー run を対象に 5 つの未完了ステータス（`queued`, `in_progress`, `waiting`, `pending`, `requested`）をページネーション込みで漏れなく集計し、API 失敗時または 1 件でも未完了があれば即中止する。
 
 ```sh
-gh run list --repo yuto90/refill-ai --workflow deploy-staging.yml --limit 5
-gh run list --repo yuto90/refill-ai --workflow staging-e2e.yml --limit 5
+(
+  set -euo pipefail
+  active_total=0
+  for st in queued in_progress waiting pending requested; do
+    count=$(gh api --paginate --slurp "repos/yuto90/refill-ai/actions/runs?per_page=100&status=${st}" \
+      | jq '[.[].workflow_runs[]
+          | select(
+              .path == ".github/workflows/deploy-staging.yml"
+              or .path == ".github/workflows/staging-e2e.yml"
+              or .name == "Deploy staging"
+              or .name == "Staging E2E"
+            )
+        ] | length')
+    if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+      echo "Failed to inspect active staging runs for status=${st}" >&2
+      exit 1
+    fi
+    active_total=$((active_total + count))
+  done
+  if (( active_total > 0 )); then
+    echo "Aborting local e2e:staging: ${active_total} active Deploy staging / Staging E2E run(s) found." >&2
+    exit 1
+  fi
+)
 ```
-
-進行中（`in_progress` / `queued`）の run がある場合は完了を待ってから実行する。
 
 ### 実行手順
 
@@ -90,13 +114,27 @@ gh run list --repo yuto90/refill-ai --workflow staging-e2e.yml --limit 5
    ```
 
 4. **staging マルチユーザー E2E 補完実行**（`e2e-test-salon` 専用・全 7 シナリオ・LIFF 14 スクショ）：
+   - まず上記の **調整済み排他枠の確認および直前 `gh api` 未完了 run 0 件チェック** を必ず実行し、通過した場合のみ以下へ進む。
+   - シークレットファイルは `source` せず、生のシークレット文字列のみを格納した専用ファイル（例: `/etc/refill-qa/e2e-auth-secret`、権限 `600`、リポジトリ外。配置手順は `bots/SETUP.md` 参照）からデータとして読み込み、形式検証に失敗した場合は Playwright を起動せず即終了する。
    ```sh
-   set +x
-   # 権限 600 のリポジトリ外 env ファイルから E2E_AUTH_SECRET を読み込む（手順は bots/SETUP.md 参照）
-   set -a
-   source "/opt/refill-qa/e2e.env"
-   set +a
-   E2E_BASE_URL="$E2E_BASE_URL" E2E_TENANT_ID="e2e-test-salon" npm run e2e:staging
+   (
+     set -euo pipefail
+     set +x
+     SECRET_FILE="/etc/refill-qa/e2e-auth-secret"
+     if [[ ! -f "$SECRET_FILE" || ! -r "$SECRET_FILE" ]]; then
+       echo "Secret file is missing or unreadable: ${SECRET_FILE}" >&2
+       exit 1
+     fi
+     raw_secret=$(cat "$SECRET_FILE"; printf 'x')
+     E2E_AUTH_SECRET="${raw_secret%x}"
+     unset raw_secret
+     if [[ ${#E2E_AUTH_SECRET} -lt 32 || ! "$E2E_AUTH_SECRET" =~ ^[A-Za-z0-9._~+/:=-]+$ ]]; then
+       echo "Invalid E2E_AUTH_SECRET in ${SECRET_FILE}" >&2
+       exit 1
+     fi
+     export E2E_AUTH_SECRET
+     E2E_BASE_URL="$E2E_BASE_URL" E2E_TENANT_ID="e2e-test-salon" npm run e2e:staging
+   )
    ```
    - テスト対象は `E2E_TENANT_ID=e2e-test-salon`・`E2E_STAFF_USER_ID=Ue2e_staff_1`・顧客役 `Ue2e_cust_a` / `Ue2e_cust_b` / `Ue2e_cust_c`（JST 日跨ぎ時の対照 `Ue2e_cust_d`）。
    - 通常操作・データ変更・リセットの対象は **`e2e-test-salon` のみ** であり、保護テナント `demo-salon` に対してはシナリオ 1 で認証・認可境界の拒否確認（`e2e.*` トークンによる `401` 遮断および `POST /api/liff/demo-salon/_e2e/reset` の `404` 遮断の確認のみ）しか行わない。本番環境には一切アクセスしない。
@@ -137,19 +175,20 @@ gh run list --repo yuto90/refill-ai --workflow staging-e2e.yml --limit 5
 | --- | --- | --- | --- |
 | **PASS** | `status:in-staging` → `status:ready-for-prod` | 変更なし | 下記「PASS の必須条件」をすべて満たす場合 |
 | **FAIL（機能不具合による差し戻し）** | 1・2 回目：`status:in-staging` → `status:qa-failed`<br>3 回目（3/3 到達）：`status:in-staging` → `status:needs-human` | **+1**（記録済みの異なる失敗 SHA を数えて更新） | 対象リビジョン・検証環境が正常に特定でき、実行したテスト／自動 E2E／受け入れ条件で **コード・仕様の不具合** を確認した場合 |
-| **保留 / 要人手確認（NEEDS-HUMAN）** | `status:in-staging` → `status:needs-human` | **加算しない** | 下記「保留 / `status:needs-human` の限定条件」に該当する場合（環境・証跡不足、リビジョン切り替わり、実機 LINE 固有の確認等）。機能不具合ではないため `status:qa-failed` にせず、未検証のまま PASS にもしない |
+| **保留 / 要人手確認（NEEDS-HUMAN）** | `status:in-staging` → `status:needs-human` | **加算しない** | 下記「保留 / `status:needs-human` の限定条件」に該当する場合（環境・証跡不足、排他枠確保不可、リビジョン切り替わり、実機 LINE 固有の確認等）。機能不具合ではないため `status:qa-failed` にせず、未検証のまま PASS にもしない |
 
 #### PASS（`status:ready-for-prod`）の必須条件
 
-以下をすべて満たす場合、`status:in-staging` を外して `status:ready-for-prod` を付け、開発者の承認を待つ。
+以下 **1〜4 をすべて満たす場合**、`status:in-staging` を外して `status:ready-for-prod` を付け、開発者の承認を待つ。
 
-1. 対象 Issue の PR・マージ SHA と `Deploy staging`（`merge` → `release` → `e2e`）の成功が一致していること（手動 `staging-e2e.yml` run を補完採用する場合は、元の `Deploy staging` の `merge`・`release` 成功＋手動 run の `headSha`・`expected_revision` 完全一致・前後 `/health` MATCH をすべて満たすこと）。
-2. 検証前後の配信リビジョン一致（自動／手動 `Run staging E2E` の前後 `check-health.sh` MATCH、ローカル補完実行時は前後の `bash scripts/check-health.sh "$E2E_BASE_URL" "$EXPECTED_REVISION"` MATCH）。
-3. 変更範囲に対応する自動 E2E が **スキップされずに PASS** していること：
-   - LP 系変更：`e2e:lp`（10/10 PASS）
-   - LIFF／LINE フロー系変更：`e2e:lp`（10/10 PASS）かつ `e2e:staging`（7/7 PASS。`Run staging E2E` で `::notice::Skipping npm run e2e:staging` になっていないこと、または開発者等による手動 `staging-e2e.yml` run／`refill-qa` ローカル補完実行で 7/7 PASS していること）
-4. 独立ビルド（`npm run build`）および全単体テスト（`node --test scripts/test-*.mjs`）が PASS していること（対象変更に応じて `test-deploy-staging.sh` / `test-deploy-prod.sh` / `test-setup-staging-e2e.sh` も PASS）。
-5. 対象 Issue の受け入れ条件がすべて満たされていること。
+1. **デプロイ成功（前提）**：対象 Issue の PR・マージ SHA に対する自動 `Deploy staging`（`push` run）で、`merge`（`Identify the merged staging PR`）および `release`（`Apply Terraform and deploy Cloud Run`）が対象マージ SHA（`headSha`）で成功し、`Deployed public revision` と `Public staging URL` が確定していること。
+2. **E2E 検証の充足（以下の (A)〜(C) のいずれか 1 つで充足）**：
+   変更対象に必要なスイート（LP 系変更は `e2e:lp` 10/10 PASS、LIFF／LINE フロー系変更は `e2e:lp` 10/10 PASS かつ `e2e:staging` 7/7 非スキップ PASS）について、以下のいずれかを満たすこと。
+   - **(A) 元の自動 `Deploy staging` 内 `Run staging E2E` の成功**：対象マージ SHA の `Deploy staging` run で `e2e`（`Run staging E2E`）が成功し、必要スイートがスキップされずに PASS かつ実行前後の `/health`（`scripts/check-health.sh`）が配備公開リビジョンと `MATCH` していること。
+   - **(B) 開発者／権限保有者による手動 `Staging E2E`（`workflow_dispatch --ref staging`）の成功**：手動 run の `headSha` が対象マージ SHA と完全一致、`expected_revision` が配備公開リビジョンと一致、必要スイートがスキップされずに PASS かつ実行前後の `/health` が `MATCH` していること。
+   - **(C) 調整済み排他枠内での `refill-qa` VM ローカル補完実行の成功**：対象マージ SHA をチェックアウトした環境で、排他確認（直前 `gh api` 未完了 run 0 件）を通過したうえで必要スイートを全 PASS し、実行前後それぞれの `bash scripts/check-health.sh "$E2E_BASE_URL" "$EXPECTED_REVISION"` が配備公開リビジョンと `MATCH` し、証跡を PR コメントへ保存していること。
+3. **独立ビルド＆単体テスト**：`npm run build` および `node --test scripts/test-*.mjs` が PASS していること（対象変更に応じて `test-deploy-staging.sh` / `test-deploy-prod.sh` / `test-setup-staging-e2e.sh` も PASS）。
+4. **受け入れ条件**：対象 Issue の受け入れ条件がすべて満たされていること。
 
 #### 機能不具合 FAIL 時の再実行ルール
 
@@ -165,8 +204,8 @@ gh run list --repo yuto90/refill-ai --workflow staging-e2e.yml --limit 5
    - 実 LIFF SDK での LINE ログイン OAuth 遷移・実友だち追加・実リッチメニュー導線
    - 実 LINE Messaging API 経由の Push 通知到達・実端末の通知プレビュー確認
    - 新規店舗オンボーディングにおける実 LINE チャネル設定・アクセストークン開通確認
-2. **自動 E2E が前提条件不足・外部障害・リビジョン切り替わり等で未検証・実行不能な場合**：
-   - GitHub `staging` Environment に `E2E_AUTH_SECRET` が未登録のため `Run staging E2E` で `e2e:staging` が `::notice::` スキップされ、かつ手動 `staging-e2e.yml` run も `refill-qa` ローカル補完実行も実施できない場合
+2. **自動 E2E が前提条件不足・排他枠確保不可・外部障害・リビジョン切り替わり等で未検証・実行不能な場合**：
+   - 上記条件 (A)〜(C) のいずれでも必要スイート（特に `e2e:staging`）を非スキップで実行・確認できない場合（例：`E2E_AUTH_SECRET` 未登録で Actions がスキップし、手動 run も調整済み排他枠内でのローカル補完も実施できない場合）
    - 検証前後に別リビジョンへ切り替わり対象を特定できない場合、または GCP／Cloud Run／GitHub Actions 障害等で検証不能な場合
 
 ---
@@ -184,13 +223,14 @@ gh run list --repo yuto90/refill-ai --workflow staging-e2e.yml --limit 5
 
 ## 5. PR コメント証跡テンプレート
 
-各項目の `<...>` を実測結果どおり記入する（PASS 固定・チェック済み固定にせず、`PASS` / `FAIL（失敗箇所・原因）` / `SKIPPED（理由）` / `NOT RUN（前段失敗等）` / `Artifact なし・期限切れ` をそのまま記載する）。
+各項目の `<...>` を実測結果どおり記入する（PASS 固定・チェック済み固定にせず、`PASS` / `FAIL（失敗箇所・原因）` / `SKIPPED（理由）` / `NOT RUN（前段失敗等）` / `補完不能（理由）` / `Artifact なし・期限切れ` をそのまま記載する）。
 
 ```markdown
 ## staging QA 検証結果（Ref #<ISSUE_NUMBER>）
 
 - **対象 PR**: #<PR_NUMBER>
 - **対象マージ SHA**: `<MERGE_SHA>`
+- **採用した E2E 充足経路**: `<(A) 自動 Deploy staging 内 Run staging E2E | (B) 手動 Staging E2E (workflow_dispatch) | (C) refill-qa ローカル補完実行 | 未充足>`
 - **判定**: `<PASS (status:ready-for-prod) | FAIL (status:qa-failed, 差し戻し <N>/3) | FAIL (status:needs-human, 差し戻し 3/3 上限到達) | NEEDS-HUMAN (status:needs-human, 保留・カウンタ非加算)>`
 
 ### 1. Deploy staging（自動 push run） / リビジョン照合
@@ -199,7 +239,7 @@ gh run list --repo yuto90/refill-ai --workflow staging-e2e.yml --limit 5
   - `Apply Terraform and deploy Cloud Run` (`release`): `<success | failure | skipped | cancelled>`
   - `Run staging E2E` (`e2e`): `<success | failure | skipped | not run>`
 - **配備公開リビジョン**: `<refill-ai-staging-... | 未取得>`
-- **リビジョン前後一致（`scripts/check-health.sh`）**: `<MATCH | MISMATCH | NOT RUN>`（before: `<rev | ->` / after: `<rev | ->`）
+- **自動 `Run staging E2E` リビジョン前後一致（`scripts/check-health.sh`）**: `<MATCH | MISMATCH | NOT RUN>`（before: `<rev | ->` / after: `<rev | ->`）
 
 ### 2. GitHub Actions `Run staging E2E`（自動 run / 必要時は手動補完 run）
 - **自動 `Deploy staging` 内 `Run staging E2E`**:
@@ -208,16 +248,18 @@ gh run list --repo yuto90/refill-ai --workflow staging-e2e.yml --limit 5
   - **Artifact**: `<staging-e2e-artifacts-<run_id>-<run_attempt> (Artifact ID: <ID>) | Artifact なし・期限切れ>`
 - **手動 `Staging E2E`（`workflow_dispatch --ref staging`、開発者等による補完時のみ記入 / 未使用時は `未実施`）**:
   - **手動 run URL**: `<MANUAL_RUN_URL | 未実施>`
-  - **`headSha` 一致 / `expected_revision` 前後一致**: `<一致・MATCH | 不一致（不採用） | 未実施>`
-  - **LP E2E / staging E2E 結果**: `<PASS / PASS (スキップなし) | FAIL (<詳細>) | SKIPPED | 未実施>`
+  - **`headSha`（実値・対象マージ SHA との照合）**: `<MANUAL_HEAD_SHA (一致 | 不一致・不採用) | 未実施>`
+  - **`expected_revision`（実値・前後 `/health` 照合）**: `<EXPECTED_REV (MATCH: before=<rev> / after=<rev> | MISMATCH | NOT RUN) | 未実施>`
+  - **`e2e:lp`（`npm run e2e:lp`）**: `<PASS (10/10) | FAIL (<詳細>) | NOT RUN | 未実施>`
+  - **`e2e:staging`（`npm run e2e:staging`）**: `<PASS (7/7, スキップなし) | FAIL (<詳細>) | SKIPPED (<理由>) | NOT RUN | 未実施>`
   - **Artifact**: `<staging-e2e-artifacts-<run_id>-<run_attempt> (Artifact ID: <ID>) | Artifact なし・期限切れ | 未実施>`
 
 ### 3. `refill-qa` ローカル補完実行（実施時のみ / 未使用時は `未実施`）
-- **実行前排他確認（Actions / 他ローカル `e2e:staging` 非稼働）**: `<確認済み | 未実施>`
-- **`scripts/check-health.sh` 前後照合**: `<MATCH (before: <rev> / after: <rev>) | MISMATCH | 未実施>`
-- **`npm run e2e:lp`**: `<PASS (10/10) | FAIL (<詳細>) | 未実施（Actions 結果で充足）>`
-- **`npm run e2e:staging`**: `<PASS (7/7, e2e-test-salon 前後リセット確認) | FAIL (<詳細>) | 未実施（Actions 結果で充足）>`
-- **非公開境界 404 確認（廃止ルート `/webhook/line*`・`/internal/line-receipt`、内部専用 `/internal/*`、`demo-salon/_e2e/reset`）**: `<PASS | FAIL (<詳細>) | 対象外>`
+- **実行前排他確認（調整済み排他枠＋直前 `gh api` 未完了 run 0 件）**: `<確認済み | 補完不能（理由：排他枠確保不可・他 run 稼働中等） | 未実施>`
+- **`scripts/check-health.sh` 前後照合**: `<MATCH (before: <rev> / after: <rev>) | MISMATCH | NOT RUN | 未実施>`
+- **`npm run e2e:lp`**: `<PASS (10/10) | FAIL (<詳細>) | NOT RUN | 未実施（Actions 結果で充足） | 補完不能 (<理由>)>`
+- **`npm run e2e:staging`**: `<PASS (7/7, e2e-test-salon 前後リセット確認) | FAIL (<詳細>) | NOT RUN | 未実施（Actions 結果で充足） | 補完不能（理由：排他枠確保不可・シークレット未配備等）>`
+- **非公開境界 404 確認（廃止ルート `/webhook/line*`・`/internal/line-receipt`、内部専用 `/internal/*`、`demo-salon/_e2e/reset`）**: `<PASS | FAIL (<詳細>) | NOT RUN | 対象外>`
 
 ### 4. 独立ビルド＆単体テスト
 - **`npm run build`**: `<PASS | FAIL (<詳細>) | NOT RUN>`
@@ -227,5 +269,5 @@ gh run list --repo yuto90/refill-ai --workflow staging-e2e.yml --limit 5
 ### 5. 受け入れ条件・判定理由
 - [ ] `<受け入れ条件 1 — 達成時のみ [x] に変更、未達・未検証は [ ] のまま理由併記>`
 - [ ] `<受け入れ条件 2>`
-- **判定理由**: `<PASS / 機能不具合 FAIL / 保留（実機 LINE 限定項目・未検証理由・リビジョン不一致等）の根拠を簡潔に記載>`
+- **判定理由**: `<PASS / 機能不具合 FAIL / 保留（実機 LINE 限定項目・未検証理由・排他枠確保不可・リビジョン不一致等）の根拠を簡潔に記載>`
 ```

@@ -6,9 +6,9 @@ GitHub Issue を作業の正本とし、状態ラベルは一つだけ付ける�
 | --- | --- | --- | --- |
 | 設計 | 設計・Issue管理Bot | 開発者との要件合意 | `status:ready-for-dev` |
 | 実装 | 実装Bot | `status:ready-for-dev` または `status:qa-failed` | `status:in-progress` → 対象 SHA のデプロイ成功後に `status:in-staging` |
-| 検証 | E2E動作検証Bot | `status:in-staging` と同じ SHA のデプロイ成功記録 | PASS は `status:ready-for-prod`、FAIL は2回まで `status:qa-failed`、3回目は `status:needs-human` |
+| 検証 | E2E動作検証Bot | `status:in-staging` と同じ SHA のデプロイ成功記録 | PASS は `status:ready-for-prod`、機能不具合 FAIL は2回まで `status:qa-failed`（3回目で `status:needs-human`）、証跡不足・実機 LINE 固有の確認は保留 `status:needs-human`（カウンタ非加算） |
 
-各担当の目的と手順は同じディレクトリの `*/SOUL.md` および `runbooks/*.md` にある。Orca の Bot ホームの Files で対象の SOUL.md を確認する。リポジトリ内のファイルを変更しただけで、以前作成した Bot の設定が更新されることはない。
+各担当の目的と手順は同じディレクトリの `*/SOUL.md` および `runbooks/*.md` にある。Orca の Bot ホームの Files で対象の SOUL.md を確認する。**リポジトリ内のファイルを変更しただけで、以前作成した Bot の設定や定期実行プロンプトが自動更新されることはない。** 特に既存 `E2E動作検証Bot` の SOUL／定期プロンプトは旧 Webhook 手順・一律 FAIL カウンタ加算のまま残っているため、後述「引き継ぎルールの登録」の移行手順に沿って `bots/runbooks/qa.md` 準拠へ切り替えてから有効化すること。
 
 ## Mac で使う既存の Bot
 
@@ -107,15 +107,17 @@ GCP 権限を持つ管理者が staging プロジェクトに対して `scripts/
    - シークレットをローテーションする場合は `--rotate` を付けて再実行し、後続の GitHub Secret および `refill-qa` 側の値も同時に更新する。
    - **誤爆防止ガードの実態（`scripts/setup-staging-e2e.sh`）**：主ガードとして ① `APP_ENV=prod`（`production` / `prod` を含む値）の拒否（実行時は `APP_ENV=staging` を明示）、② `prod` を含むプロジェクト ID・サービス名・SA・シークレット名の拒否、③ 保護テナント（`default`, `demo-salon`）の拒否を `--dry-run` 含め即座に行う。加えて `--project` と `STAGING_GCP_PROJECT_ID` が両方未指定の分岐では `PROD_GCP_PROJECT_ID` の存在も拒否する。
 3. **GitHub Actions `staging` Environment Secret への同期**：
-   - 上記と同じ `$STAGING_PROJECT_ID`・`$SECRET_NAME`・`$REPO` を使い、シークレット取得の成功と形式妥当性（非空・32 文字以上・空白／改行を含まないこと）を平文表示なしで検証してから、対象リポジトリ `-R "$REPO"` の `staging` Environment へ標準入力経由で登録する。
+   - 上記と同じ `$STAGING_PROJECT_ID`・`$SECRET_NAME`・`$REPO` を使い、シークレット取得の成功と形式妥当性（非空・32 文字以上・改行／空白／制御文字／シェル評価文字を含まない安全なトークン文字種）を平文表示なしで検証してから、対象リポジトリ `-R "$REPO"` の `staging` Environment へ標準入力経由で登録する。
    ```sh
    (
      set -euo pipefail
      set +x
-     secret_val=$(gcloud secrets versions access latest \
+     raw_secret=$(gcloud secrets versions access latest \
        --secret="$SECRET_NAME" \
-       --project="$STAGING_PROJECT_ID")
-     if [[ ${#secret_val} -lt 32 || "$secret_val" =~ [[:space:][:cntrl:]] ]]; then
+       --project="$STAGING_PROJECT_ID"; printf 'x')
+     secret_val="${raw_secret%x}"
+     unset raw_secret
+     if [[ ${#secret_val} -lt 32 || ! "$secret_val" =~ ^[A-Za-z0-9._~+/:=-]+$ ]]; then
        echo "Fetched E2E_AUTH_SECRET is empty or invalid" >&2
        exit 1
      fi
@@ -126,41 +128,65 @@ GCP 権限を持つ管理者が staging プロジェクトに対して `scripts/
 
 ### 2. `refill-qa` への `E2E_AUTH_SECRET` 受け渡しルール
 
-- `refill-qa` ローカル補完実行で `npm run e2e:staging` を動かす場合、管理者は **リポジトリ外の専用パス**（例: `/opt/refill-qa/e2e.env`）へ、作成前から他ユーザーに読めない状態で `refill-qa` ユーザー所有・権限 `600` の env ファイルを作成して渡す。
+- `refill-qa` ローカル補完実行で `npm run e2e:staging` を動かす場合、管理者は **リポジトリ外の専用パス**（例: `/etc/refill-qa/e2e-auth-secret`）へ、**生のシークレット文字列のみ** を格納するファイルを作成する（`E2E_AUTH_SECRET=...` のようなシェル代入文を書いたり `source` で評価したりしない）。
+- 既存のシークレットファイルを壊さないよう、**Secret Manager からの取得と形式検証に成功した後にのみ**、`umask 077` 下で同ディレクトリ内の一時ファイル（権限 `600`・`refill-qa` 所有）へ書き込み、`mv` でアトミック置換する。
   ```sh
   (
     set -euo pipefail
     set +x
     QA_USER="refill-qa"
     QA_GROUP="refill-qa"
-    QA_ENV_FILE="/opt/refill-qa/e2e.env"
+    QA_SECRET_DIR="/etc/refill-qa"
+    QA_SECRET_FILE="${QA_SECRET_DIR}/e2e-auth-secret"
+    tmp_file=""
+    trap 'rm -f "${tmp_file:-}"' EXIT
 
-    umask 077
-    install -d -m 700 -o "$QA_USER" -g "$QA_GROUP" "$(dirname "$QA_ENV_FILE")"
-    install -m 600 -o "$QA_USER" -g "$QA_GROUP" /dev/null "$QA_ENV_FILE"
-
-    secret_val=$(gcloud secrets versions access latest \
+    raw_secret=$(gcloud secrets versions access latest \
       --secret="$SECRET_NAME" \
-      --project="$STAGING_PROJECT_ID")
-    if [[ ${#secret_val} -lt 32 || "$secret_val" =~ [[:space:][:cntrl:]] ]]; then
+      --project="$STAGING_PROJECT_ID"; printf 'x')
+    secret_val="${raw_secret%x}"
+    unset raw_secret
+    if [[ ${#secret_val} -lt 32 || ! "$secret_val" =~ ^[A-Za-z0-9._~+/:=-]+$ ]]; then
       echo "Fetched E2E_AUTH_SECRET is empty or invalid" >&2
       exit 1
     fi
-    printf 'E2E_AUTH_SECRET=%s\n' "$secret_val" > "$QA_ENV_FILE"
+
+    umask 077
+    install -d -m 700 -o "$QA_USER" -g "$QA_GROUP" "$QA_SECRET_DIR"
+    tmp_file=$(mktemp "${QA_SECRET_DIR}/.e2e-auth-secret.XXXXXX")
+    chown "${QA_USER}:${QA_GROUP}" "$tmp_file"
+    chmod 600 "$tmp_file"
+    printf '%s' "$secret_val" > "$tmp_file"
+    mv -f "$tmp_file" "$QA_SECRET_FILE"
+    tmp_file=""
   )
   ```
-- `refill-qa` 側で読み込んで補完実行するときは、コマンドライン引数や履歴・ログへ平文を出さず環境変数経由で渡す（実行前に Actions 側の `staging-e2e.yml` が稼働中でないことを確認。詳細は `bots/runbooks/qa.md` 参照）：
+- `refill-qa` 側で読み込んで補完実行するときは、`source` せず生データとして変数に読み込み、形式検証を通過した場合のみ `npm run e2e:staging` を起動する。**実行は必ず調整済み排他枠内で行い、`e2e:staging` 実行直前に全未完了 Actions run が 0 件であることを `gh api` で確認する**（排他確認コマンドは `bots/runbooks/qa.md` 第 2 節を参照）：
   ```sh
-  set +x
-  set -a
-  source "/opt/refill-qa/e2e.env"
-  set +a
-  E2E_BASE_URL="https://refill-ai-staging-viacaemjva-an.a.run.app" \
-    E2E_TENANT_ID="e2e-test-salon" \
-    npm run e2e:staging
+  (
+    set -euo pipefail
+    set +x
+    SECRET_FILE="/etc/refill-qa/e2e-auth-secret"
+    if [[ ! -f "$SECRET_FILE" || ! -r "$SECRET_FILE" ]]; then
+      echo "Secret file is missing or unreadable: ${SECRET_FILE}" >&2
+      exit 1
+    fi
+    raw_secret=$(cat "$SECRET_FILE"; printf 'x')
+    E2E_AUTH_SECRET="${raw_secret%x}"
+    unset raw_secret
+    if [[ ${#E2E_AUTH_SECRET} -lt 32 || ! "$E2E_AUTH_SECRET" =~ ^[A-Za-z0-9._~+/:=-]+$ ]]; then
+      echo "Invalid E2E_AUTH_SECRET in ${SECRET_FILE}" >&2
+      exit 1
+    fi
+    export E2E_AUTH_SECRET
+    E2E_BASE_URL="https://refill-ai-staging-viacaemjva-an.a.run.app" \
+      E2E_TENANT_ID="e2e-test-salon" \
+      npm run e2e:staging
+  )
   ```
 - **厳守事項**：
   - リポジトリ配下への配置・平文コミット・一時ファイル残置は厳禁。
+  - シークレットファイルの `source` 実行を禁止する（生文字列ファイルとして読み取り検証のみ行う）。
   - チャット・PR コメント・Issue・ログ・標準出力・シェル履歴に `E2E_AUTH_SECRET` や署名済み `e2e.*` トークンを一切出力しない（`set -x` 禁止）。
   - 設計・実装ロールのワーカー環境へは共有しない。
 
@@ -183,7 +209,15 @@ GCP 権限を持つ管理者が staging プロジェクトに対して `scripts/
 - `orca automations create` の `--provider`、`--project` と `--precheck` を使い、実装なら `orca-next-issue.sh implementer`、検証なら `orca-next-issue.sh qa` を指定します。対象 Issue の作成者、現在の状態、ラベルを付けた人または App を確認します。
 - Orca の Automations で環境ごとに登録先と有効状態を確認します。Mac のスリープや Docker の停止中は自動処理も停止します。
 
-ロール別認証・main 保護の確認後、該当ルールを Orca の Automations で有効にする。最初の1件は開発者が追跡し、Issue 番号、PR、マージ SHA、Deploy staging の release ジョブ、QA の判定を順に照合する。`in-progress` のままセッションが中断した場合は既存作業と PR を確認し、その作業を再開する。調査中は同じ Issue へ二重にワーカーを割り当てない。
+### 既存 `E2E動作検証Bot` の SOUL／定期プロンプトを新 QA ランブックへ切り替える移行手順
+
+既存の `E2E動作検証Bot`（および `bots/qa-verifier-bot/SOUL.md` から初期作成した Orca Bot・定期実行プロンプト）は、**旧 Webhook 手順および全 FAIL 一律カウンタ加算の指示のまま残っており、`bots/runbooks/qa.md` の更新だけでは自動切替されない**。新 QA 運用（自動 E2E 主軸）を有効化する前に、必ず以下の切替を行うこと。
+
+1. `orca automations list` および Orca の Bot ホーム Files で、既存の `E2E動作検証Bot` の `SOUL.md` と定期実行プロンプトの内容を確認する。
+2. 対象 Bot の `SOUL.md` および定期実行プロンプトを最新の `bots/runbooks/qa.md` 準拠へ更新する（旧 Webhook 記述を削除し、GitHub Actions `Deploy staging` → `Run staging E2E` 主軸＋必要時手動／ローカル補完の充足条件、および **機能不具合による差し戻し `status:qa-failed`［カウンタ加算］と証跡不足・リビジョン不一致・実機 LINE 固有の保留 `status:needs-human`［カウンタ非加算］の分離** を明示する）。
+3. 更新完了後に最初の 1 件の Issue で開発者が追跡し、Issue 番号・PR・マージ SHA・`Deploy staging`（`release`・`Run staging E2E`）・QA の PR コメント証跡とラベル判定が新ランブックどおり動作することを確認してから、定期実行を有効化する。
+
+ロール別認証・main 保護・上記切替の確認後、該当ルールを Orca の Automations で有効にする。`in-progress` のままセッションが中断した場合は既存作業と PR を確認し、その作業を再開する。調査中は同じ Issue へ二重にワーカーを割り当てない。
 
 ## Linux VM に移行する場合
 
