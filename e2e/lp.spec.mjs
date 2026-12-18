@@ -25,13 +25,12 @@ function resolveArtifactDir(testInfo) {
   return fromEnv && fromEnv.length > 0 ? fromEnv : DEFAULT_ARTIFACT_DIR;
 }
 
-function attachRuntimeCollectors(page, baseURL) {
+function attachRuntimeCollectors(page) {
   const consoleErrors = [];
   const pageErrors = [];
   const httpErrors = [];
   const failedRequests = [];
-  const responsesByPathname = new Map();
-  const targetOrigin = baseURL ? new URL(baseURL).origin : null;
+  const responsesByOriginAndPath = new Map();
 
   const onConsole = (msg) => {
     if (msg.type() === 'error') {
@@ -48,9 +47,12 @@ function attachRuntimeCollectors(page, baseURL) {
     const url = response.url();
     try {
       const parsed = new URL(url);
-      if (!targetOrigin || parsed.origin === targetOrigin) {
-        responsesByPathname.set(parsed.pathname, status);
+      let byPath = responsesByOriginAndPath.get(parsed.origin);
+      if (!byPath) {
+        byPath = new Map();
+        responsesByOriginAndPath.set(parsed.origin, byPath);
       }
+      byPath.set(parsed.pathname, status);
     } catch {
       // Ignore non-standard URLs
     }
@@ -74,7 +76,10 @@ function attachRuntimeCollectors(page, baseURL) {
     pageErrors,
     httpErrors,
     failedRequests,
-    responsesByPathname,
+    getStatusForPath(pathname, pageUrl) {
+      const resolvedOrigin = new URL(pageUrl).origin;
+      return responsesByOriginAndPath.get(resolvedOrigin)?.get(pathname);
+    },
     dispose() {
       page.off('console', onConsole);
       page.off('pageerror', onPageError);
@@ -145,15 +150,91 @@ async function assertInlineBrandLogosVisible(page, pageLabel) {
   expect(footerBox.height, `${pageLabel}: footer brand SVG height > 0`).toBeGreaterThan(0);
 }
 
+async function assertHeadImageAssetValid(page, assetPath, expectedContentType, label) {
+  const assetUrl = new URL(assetPath, page.url()).toString();
+  const res = await page.request.get(assetUrl);
+  expect(res.status(), `${label} (${assetUrl}) must return HTTP 200`).toBe(200);
+  expect(
+    res.headers()['content-type'] ?? '',
+    `${label} (${assetUrl}) must have content-type ${expectedContentType}`,
+  ).toContain(expectedContentType);
+  const body = await res.body();
+  expect(body.byteLength, `${label} (${assetUrl}) response body must be non-empty`).toBeGreaterThan(0);
+
+  if (expectedContentType === 'image/svg+xml') {
+    const svgText = body.toString('utf8');
+    const svgCheck = await page.evaluate((xml) => {
+      const parsed = new DOMParser().parseFromString(xml, 'image/svg+xml');
+      const parserError = parsed.querySelector('parsererror');
+      return {
+        hasParserError: Boolean(parserError),
+        parserErrorText: parserError?.textContent?.trim() ?? null,
+        rootLocalName: parsed.documentElement?.localName ?? null,
+        rootNamespace: parsed.documentElement?.namespaceURI ?? null,
+      };
+    }, svgText);
+    expect(
+      svgCheck.hasParserError,
+      `${label} (${assetUrl}) must parse as valid SVG XML: ${svgCheck.parserErrorText ?? ''}`,
+    ).toBe(false);
+    expect(svgCheck.rootLocalName, `${label} (${assetUrl}) must have <svg> root element`).toBe('svg');
+    expect(
+      svgCheck.rootNamespace,
+      `${label} (${assetUrl}) must use the SVG XML namespace`,
+    ).toBe('http://www.w3.org/2000/svg');
+  }
+
+  // Load the asset through Chromium's real Image decoder to catch corrupted/undecodable binaries or SVGs.
+  const decodeCheck = await page.evaluate(
+    (src) =>
+      new Promise((resolve) => {
+        const img = new Image();
+        const finish = (ok, reason) =>
+          resolve({
+            ok,
+            reason,
+            complete: img.complete,
+            naturalWidth: img.naturalWidth,
+            naturalHeight: img.naturalHeight,
+          });
+        img.addEventListener('load', () => {
+          if (typeof img.decode === 'function') {
+            img
+              .decode()
+              .then(() => finish(true, null))
+              .catch((err) => finish(false, `decode() rejected: ${err?.message ?? String(err)}`));
+          } else {
+            finish(true, null);
+          }
+        });
+        img.addEventListener('error', () => finish(false, 'image load error event fired'));
+        img.src = src;
+      }),
+    assetUrl,
+  );
+  expect(
+    decodeCheck.ok,
+    `${label} (${assetUrl}) must decode cleanly in Chromium: ${decodeCheck.reason ?? ''}`,
+  ).toBe(true);
+  expect(decodeCheck.complete, `${label} (${assetUrl}) must report complete === true`).toBe(true);
+  expect(
+    decodeCheck.naturalWidth,
+    `${label} (${assetUrl}) must decode with naturalWidth > 0`,
+  ).toBeGreaterThan(0);
+  expect(
+    decodeCheck.naturalHeight,
+    `${label} (${assetUrl}) must decode with naturalHeight > 0`,
+  ).toBeGreaterThan(0);
+}
+
 test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
   for (const target of PAGES) {
     for (const bp of BREAKPOINTS) {
       test(`${target.path} renders cleanly with 0px horizontal overflow at ${bp.label}`, async ({
         page,
-        baseURL,
       }, testInfo) => {
         await page.setViewportSize({ width: bp.width, height: bp.height });
-        const collectors = attachRuntimeCollectors(page, baseURL);
+        const collectors = attachRuntimeCollectors(page);
 
         const response = await page.goto(target.path, { waitUntil: 'load' });
         expect(response, `${target.path} must return a response`).not.toBeNull();
@@ -187,22 +268,21 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
 
   test('loads core LP assets (CSS, JS, illustrations, inline logo SVGs, favicon, icons) without broken resources', async ({
     page,
-    baseURL,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
 
     // 1. Verify / assets
-    const lpCollectors = attachRuntimeCollectors(page, baseURL);
+    const lpCollectors = attachRuntimeCollectors(page);
     const lpResponse = await page.goto('/', { waitUntil: 'load' });
     expect(lpResponse, '/ must return a response').not.toBeNull();
     expect(lpResponse.status(), '/ must return HTTP 200').toBe(200);
 
     expect(
-      lpCollectors.responsesByPathname.get('/lp/assets/styles.css'),
+      lpCollectors.getStatusForPath('/lp/assets/styles.css', page.url()),
       '/lp/assets/styles.css must load with HTTP 200',
     ).toBe(200);
     expect(
-      lpCollectors.responsesByPathname.get('/lp/assets/lp.js'),
+      lpCollectors.getStatusForPath('/lp/assets/lp.js', page.url()),
       '/lp/assets/lp.js must load with HTTP 200',
     ).toBe(200);
 
@@ -238,35 +318,28 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
       '/lp/assets/og-image.png',
     );
 
-    const ogImagePath = new URL(headAssets.ogImage, baseURL).pathname;
+    const ogImagePath = new URL(headAssets.ogImage, page.url()).pathname;
     const assetChecks = [
-      { assetPath: headAssets.favicon, expectedContentType: 'image/svg+xml' },
-      { assetPath: headAssets.appleTouchIcon, expectedContentType: 'image/png' },
-      { assetPath: ogImagePath, expectedContentType: 'image/png' },
+      { label: '/ favicon', assetPath: headAssets.favicon, expectedContentType: 'image/svg+xml' },
+      { label: '/ apple-touch-icon', assetPath: headAssets.appleTouchIcon, expectedContentType: 'image/png' },
+      { label: '/ og:image', assetPath: ogImagePath, expectedContentType: 'image/png' },
     ];
 
     for (const check of assetChecks) {
-      const res = await page.request.get(check.assetPath);
-      expect(res.status(), `${check.assetPath} must return HTTP 200`).toBe(200);
-      expect(
-        res.headers()['content-type'] ?? '',
-        `${check.assetPath} must have content-type ${check.expectedContentType}`,
-      ).toContain(check.expectedContentType);
-      const body = await res.body();
-      expect(body.byteLength, `${check.assetPath} response body must be non-empty`).toBeGreaterThan(0);
+      await assertHeadImageAssetValid(page, check.assetPath, check.expectedContentType, check.label);
     }
 
     assertNoRuntimeErrors(lpCollectors, '/ asset check');
     lpCollectors.dispose();
 
     // 2. Verify /privacy assets
-    const privacyCollectors = attachRuntimeCollectors(page, baseURL);
+    const privacyCollectors = attachRuntimeCollectors(page);
     const privacyResponse = await page.goto('/privacy', { waitUntil: 'load' });
     expect(privacyResponse, '/privacy must return a response').not.toBeNull();
     expect(privacyResponse.status(), '/privacy must return HTTP 200').toBe(200);
 
     expect(
-      privacyCollectors.responsesByPathname.get('/lp/assets/styles.css'),
+      privacyCollectors.getStatusForPath('/lp/assets/styles.css', page.url()),
       '/privacy must load /lp/assets/styles.css with HTTP 200',
     ).toBe(200);
     await waitForPageAssetsReady(page);
@@ -274,15 +347,15 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
 
     const privacyFavicon = await page.locator('link[rel="icon"]').getAttribute('href');
     expect(privacyFavicon, '/privacy must declare favicon').toBe('/lp/assets/favicon.svg');
+    await assertHeadImageAssetValid(page, privacyFavicon, 'image/svg+xml', '/privacy favicon');
     assertNoRuntimeErrors(privacyCollectors, '/privacy asset check');
   });
 
   test('verifies interactive UI on /: sticky header scroll state, FAQ toggle + aria-expanded sync, and demo zoom dialog', async ({
     page,
-    baseURL,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
-    const collectors = attachRuntimeCollectors(page, baseURL);
+    const collectors = attachRuntimeCollectors(page);
 
     const response = await page.goto('/', { waitUntil: 'load' });
     expect(response, '/ must return a response').not.toBeNull();
@@ -377,11 +450,12 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
         });
       };
 
-      const expectedOrigin = new URL(baseURL).origin;
-      const rootDocumentMatcher = (url) => url.origin === expectedOrigin && url.pathname === '/';
+      const resolvedPageUrl = new URL(page.url());
+      const rootDocumentMatcher = (url) =>
+        url.origin === resolvedPageUrl.origin && url.pathname === resolvedPageUrl.pathname;
       await page.route(rootDocumentMatcher, routeHandler);
       try {
-        const reloadRes = await page.goto('/', { waitUntil: 'load' });
+        const reloadRes = await page.goto(resolvedPageUrl.toString(), { waitUntil: 'load' });
         expect(reloadRes?.status()).toBe(200);
       } finally {
         await page.unroute(rootDocumentMatcher, routeHandler);
