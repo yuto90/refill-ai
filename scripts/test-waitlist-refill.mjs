@@ -41,7 +41,13 @@ import {
   createRefillEscalationProcessor,
   createSlotAutoCloseProcessor,
   createWaitlistRefill,
+  previewSlotRefillRecipients,
 } from '../dist/services/waitlist-refill.js';
+import {
+  findOpenSlotsForDate,
+  findOpenSlotsForFlexWaitlist,
+  findOpenSlotsForWaitlists,
+} from '../dist/services/open-slot-finder.js';
 
 const baseNow = new Date('2026-01-01T14:30:00Z');
 const tenantId = 'salon-a';
@@ -8253,6 +8259,1025 @@ test('Round 31: multi-recipient B=200+UNAVAILABLE(T+0s), D=200(T+20s), B=409(T+3
     headers: escalateHeaders({ tenantId: tenantId2, slotId: slot2, batchNumber: 1, scheduleAtMs: t0 + 30 * 60_000 + 20_000 }),
   })).status, 204);
   assert.equal(enqueuedNotify.length, beforeEnq + 1);
+});
+
+test('ignoreDurationFilter skips duration exclusion across initial/next-batch/30m-flex-escalation while preserving core guards', async () => {
+  // 2026-03-07 is Saturday (holiday). 01:00Z = 10:00 JST (holiday_morning).
+  const t0 = Date.parse('2026-03-07T01:00:00Z');
+  let clock = new Date(t0);
+  const now = () => new Date(clock.getTime());
+  const store = createInMemoryFirestoreAdapter(now);
+  const tenantId = 'salon-ignore-dur';
+
+  await store.createMenu(tenantId, 'menu-60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createMenu(tenantId, 'menu-120', { name: 'フル120', durationMinutes: 120, active: true });
+  await store.createMenu(tenantId, 'menu-paused', { name: '休止メニュー', durationMinutes: 30, active: false });
+
+  const slotStartAt = new Date('2026-03-07T05:00:00Z'); // 14:00 JST -> holiday_afternoon
+  const slotIgnore = 'slot-ignore-60';
+  const slotStrict = 'slot-strict-60';
+  const slotBlocked = 'slot-blocked-ignore-60';
+  await store.createSlot(tenantId, slotIgnore, {
+    startAt: slotStartAt,
+    durationMinutes: 60,
+    ignoreDurationFilter: true,
+  });
+  await store.createSlot(tenantId, slotStrict, {
+    startAt: slotStartAt,
+    durationMinutes: 60,
+  });
+  await store.createSlot(tenantId, slotBlocked, {
+    startAt: slotStartAt,
+    durationMinutes: 60,
+    ignoreDurationFilter: true,
+  });
+  await store.setSlotBlocked(tenantId, slotBlocked, true);
+
+  // Date waitlists:
+  // - u-date-1: 120m (active)
+  // - u-date-2: 120m (active) -> for next-batch test
+  // - u-date-paused: 30m (inactive) -> MUST stay excluded even when ignoreDurationFilter=true
+  // - u-date-deleted: nonexistent menu -> MUST stay excluded
+  await store.createWaitlist(tenantId, 'w-d1', {
+    targetDate: '2026-03-07', userId: 'u-date-1', menuId: 'menu-120', createdAt: new Date(t0 + 1),
+  });
+  await store.createWaitlist(tenantId, 'w-d2', {
+    targetDate: '2026-03-07', userId: 'u-date-2', menuId: 'menu-120', createdAt: new Date(t0 + 2),
+  });
+  await store.createWaitlist(tenantId, 'w-dp', {
+    targetDate: '2026-03-07', userId: 'u-date-paused', menuId: 'menu-paused', createdAt: new Date(t0 + 3),
+  });
+  await store.createWaitlist(tenantId, 'w-dx', {
+    targetDate: '2026-03-07', userId: 'u-date-deleted', menuId: 'menu-deleted', createdAt: new Date(t0 + 4),
+  });
+
+  // Flex waitlists on holiday_afternoon:
+  // - u-flex-120: 120m active -> eligible ONLY when ignoreDurationFilter=true
+  // - u-flex-paused: inactive menu -> MUST stay excluded
+  // - u-flex-daily: 120m active, already notified today -> MUST stay excluded
+  // - u-flex-expired: 120m active, expired -> MUST stay excluded
+  // - u-date-1: also has flex waitlist -> MUST NOT be double-counted or notified via flex
+  await store.upsertWaitlistProfile(tenantId, 'u-flex-120', { customerName: 'ゆる120', visitType: 'new', menuId: 'menu-120' });
+  await store.saveFlexWaitlist(tenantId, 'u-flex-120', ['holiday_afternoon'], new Date(t0 + 10));
+
+  await store.upsertWaitlistProfile(tenantId, 'u-flex-paused', { customerName: 'ゆる休止', visitType: 'new', menuId: 'menu-paused' });
+  await store.saveFlexWaitlist(tenantId, 'u-flex-paused', ['holiday_afternoon'], new Date(t0 + 11));
+
+  await store.upsertWaitlistProfile(tenantId, 'u-flex-daily', { customerName: 'ゆる済', visitType: 'new', menuId: 'menu-120' });
+  await store.saveFlexWaitlist(tenantId, 'u-flex-daily', ['holiday_afternoon'], new Date(t0 + 12));
+  await store.markFlexWaitlistNotified(tenantId, 'u-flex-daily', '2026-03-07');
+
+  await store.upsertWaitlistProfile(tenantId, 'u-flex-expired', { customerName: 'ゆる期限切', visitType: 'new', menuId: 'menu-120' });
+  await store.saveFlexWaitlist(tenantId, 'u-flex-expired', ['holiday_afternoon'], new Date(t0 - 70 * 86_400_000));
+
+  await store.upsertWaitlistProfile(tenantId, 'u-date-1', { customerName: '日付兼ゆる', visitType: 'returning', menuId: 'menu-60' });
+  await store.saveFlexWaitlist(tenantId, 'u-date-1', ['holiday_afternoon'], new Date(t0 + 13));
+
+  const pushed = [];
+  const enqueuedNotify = [];
+  const enqueuedEscalations = [];
+  const push = async (t, to, messages) => {
+    pushed.push({ tenantId: t, to, messages });
+  };
+  const refill = createWaitlistRefill({
+    getStore: () => store,
+    push,
+    enqueueEscalation: async (task) => { enqueuedEscalations.push(task); },
+    escalationDelayMinutes: 30,
+    now,
+    limit: 1,
+    resolveApplyUri: (t, s) => `https://liff.line.me/1657000001-TestLiff?view=apply&slotId=${s}&t=${t}`,
+  });
+  const triggerNext = createNextRefillBatchTrigger({
+    getStore: () => store,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+    now,
+  });
+  const escalate = createRefillEscalationProcessor({
+    getStore: () => store,
+    enqueue: async (task) => { enqueuedNotify.push(task); },
+    enqueueEscalation: async (task) => { enqueuedEscalations.push(task); },
+    escalationDelayMinutes: 30,
+    now,
+  });
+
+  // 1) Strict slot (60m, ignoreDurationFilter omitted) -> 0 eligible recipients (all valid users want 120m)
+  await refill({ tenantId, slotId: slotStrict, batchNumber: 1 });
+  assert.equal(pushed.length, 0);
+
+  // 2) Blocked slot (even with ignoreDurationFilter=true) -> 0 notifications
+  await refill({ tenantId, slotId: slotBlocked, batchNumber: 1 });
+  assert.equal(pushed.length, 0);
+
+  // 3) ignoreDurationFilter=true Batch 1 -> notifies u-date-1 (120m)
+  await refill({ tenantId, slotId: slotIgnore, batchNumber: 1 });
+  assert.deepEqual(pushed.map((p) => p.to), ['u-date-1']);
+  assert.equal(enqueuedEscalations.length, 1);
+
+  // 4) u-date-1 applies and is rejected -> next batch trigger enqueues Batch 2 -> notifies u-date-2 (120m)
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-ig-1',
+    slotId: slotIgnore,
+    userId: 'u-date-1',
+    customerName: '日付1',
+    visitType: 'returning',
+    menuId: 'menu-120',
+  });
+  const rejected = await store.rejectApplication(tenantId, { slotId: slotIgnore, applicationId: 'app-ig-1' });
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.exhausted, true);
+
+  const nextRes = await triggerNext({
+    tenantId,
+    slotId: slotIgnore,
+    triggerApplicationId: 'app-ig-1',
+    targetBatchNumber: rejected.nextBatchTargetNumber,
+  });
+  assert.deepEqual(nextRes, { status: 'enqueued', batchNumber: 2 });
+  await refill(enqueuedNotify.shift());
+  assert.deepEqual(pushed.map((p) => p.to), ['u-date-1', 'u-date-2']);
+
+  // 5) 30 minutes pass with no application from u-date-2 -> escalation switches to flex and notifies u-flex-120!
+  //    (u-date-paused, u-date-deleted, u-flex-paused, u-flex-daily, u-flex-expired, u-date-1 are ALL excluded)
+  clock = new Date(t0 + 31 * 60_000);
+  const escRes = await escalate({ tenantId, slotId: slotIgnore, batchNumber: 2 });
+  assert.deepEqual(escRes, { status: 'enqueued', batchNumber: 3 });
+  await refill(enqueuedNotify.shift());
+  assert.deepEqual(pushed.map((p) => p.to), ['u-date-1', 'u-date-2', 'u-flex-120']);
+
+  // 6) Further escalation finds no more recipients (guards kept all ineligible users out)
+  clock = new Date(t0 + 62 * 60_000);
+  const escDone = await escalate({ tenantId, slotId: slotIgnore, batchNumber: 3 });
+  assert.deepEqual(escDone, { status: 'no_more_recipients' });
+
+  // 7) Lead-time guard (< 60m before start) still blocks delivery even with ignoreDurationFilter=true
+  const slotTooClose = 'slot-too-close-ignore';
+  await store.createSlot(tenantId, slotTooClose, {
+    startAt: new Date(clock.getTime() + 30 * 60_000),
+    durationMinutes: 60,
+    ignoreDurationFilter: true,
+  });
+  await refill({ tenantId, slotId: slotTooClose, batchNumber: 1 });
+  assert.deepEqual(pushed.map((p) => p.to), ['u-date-1', 'u-date-2', 'u-flex-120']);
+});
+
+test('open-slot-finder skips duration filter ONLY for slots with ignoreDurationFilter=true while keeping other guards', async () => {
+  const now = new Date('2026-03-07T01:00:00Z'); // 2026-03-07 10:00 JST (Saturday = holiday)
+  const store = createInMemoryFirestoreAdapter(() => now);
+  const tenantId = 'salon-osf-ignore';
+
+  await store.createMenu(tenantId, 'menu-60', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createMenu(tenantId, 'menu-120', { name: 'カラーカット', durationMinutes: 120, active: true });
+
+  await store.createSlot(tenantId, 'slot-strict-60', {
+    startAt: new Date('2026-03-07T03:00:00Z'), // 12:00 JST (holiday_afternoon)
+    durationMinutes: 60,
+  });
+  await store.createSlot(tenantId, 'slot-ignore-60', {
+    startAt: new Date('2026-03-07T04:00:00Z'), // 13:00 JST (holiday_afternoon)
+    durationMinutes: 60,
+    ignoreDurationFilter: true,
+  });
+  await store.createSlot(tenantId, 'slot-ignore-blocked', {
+    startAt: new Date('2026-03-07T05:00:00Z'), // 14:00 JST
+    durationMinutes: 60,
+    ignoreDurationFilter: true,
+  });
+  await store.setSlotBlocked(tenantId, 'slot-ignore-blocked', true);
+  await store.createSlot(tenantId, 'slot-ignore-applied', {
+    startAt: new Date('2026-03-07T06:00:00Z'), // 15:00 JST
+    durationMinutes: 60,
+    ignoreDurationFilter: true,
+  });
+  await store.submitApplication(tenantId, {
+    applicationId: 'app-osf-1',
+    slotId: 'slot-ignore-applied',
+    userId: 'u-120',
+    customerName: '申込済',
+    visitType: 'new',
+    menuId: 'menu-120',
+  });
+  await store.createSlot(tenantId, 'slot-ignore-too-close', {
+    startAt: new Date('2026-03-07T01:30:00Z'), // 10:30 JST (30m ahead)
+    durationMinutes: 60,
+    ignoreDurationFilter: true,
+  });
+
+  // 120-min customer (date search) sees ONLY slot-ignore-60
+  const dateSlotsFor120 = await findOpenSlotsForDate({
+    store,
+    tenantId,
+    targetDate: '2026-03-07',
+    userId: 'u-120',
+    menuId: 'menu-120',
+    now,
+  });
+  assert.deepEqual(dateSlotsFor120.map((s) => s.slotId), ['slot-ignore-60']);
+
+  // 60-min customer (date search) sees both strict and ignore open slots
+  const dateSlotsFor60 = await findOpenSlotsForDate({
+    store,
+    tenantId,
+    targetDate: '2026-03-07',
+    userId: 'u-60',
+    menuId: 'menu-60',
+    now,
+  });
+  assert.deepEqual(dateSlotsFor60.map((s) => s.slotId), ['slot-strict-60', 'slot-ignore-60', 'slot-ignore-applied']);
+
+  // 120-min customer (flex search) sees ONLY slot-ignore-60
+  const flexSlotsFor120 = await findOpenSlotsForFlexWaitlist({
+    store,
+    tenantId,
+    userId: 'u-120',
+    bands: ['holiday_afternoon'],
+    menuId: 'menu-120',
+    now,
+  });
+  assert.deepEqual(flexSlotsFor120.map((s) => s.slotId), ['slot-ignore-60']);
+});
+
+test('previewSlotRefillRecipients matches actual refill eligibility with deduplication, inactive-menu exclusion, and JST daily cap', async () => {
+  const now = new Date('2026-03-07T01:00:00Z'); // 2026-03-07 10:00 JST (Saturday)
+  const store = createInMemoryFirestoreAdapter(() => now);
+  const tenantId = 'salon-preview-match';
+
+  await store.createMenu(tenantId, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createMenu(tenantId, 'm120', { name: 'フル120', durationMinutes: 120, active: true });
+  await store.createMenu(tenantId, 'm-off', { name: '休止', durationMinutes: 30, active: false });
+
+  // Date waitlists on 2026-03-07:
+  // u1: 60m date + holiday_afternoon flex -> counted ONCE (date), NOT in flex
+  await store.createWaitlist(tenantId, 'w1', { targetDate: '2026-03-07', userId: 'u1', menuId: 'm60', createdAt: new Date(now.getTime() + 1) });
+  await store.upsertWaitlistProfile(tenantId, 'u1', { customerName: 'U1', visitType: 'new', menuId: 'm60' });
+  await store.saveFlexWaitlist(tenantId, 'u1', ['holiday_afternoon'], new Date(now.getTime() + 1));
+
+  // u2: 120m date (earlier) + 60m date (later) -> eligible in BOTH filtered and unfiltered (counted ONCE)
+  await store.createWaitlist(tenantId, 'w2a', { targetDate: '2026-03-07', userId: 'u2', menuId: 'm120', createdAt: new Date(now.getTime() + 2) });
+  await store.createWaitlist(tenantId, 'w2b', { targetDate: '2026-03-07', userId: 'u2', menuId: 'm60', createdAt: new Date(now.getTime() + 3) });
+
+  // u3: 120m date only + holiday_afternoon flex (with 60m profile) -> NOT eligible when filtered (date waitlist suppresses flex!), eligible ONLY when ignoreDurationFilter=true
+  await store.createWaitlist(tenantId, 'w3', { targetDate: '2026-03-07', userId: 'u3', menuId: 'm120', createdAt: new Date(now.getTime() + 4) });
+  await store.upsertWaitlistProfile(tenantId, 'u3', { customerName: 'U3', visitType: 'new', menuId: 'm60' });
+  await store.saveFlexWaitlist(tenantId, 'u3', ['holiday_afternoon'], new Date(now.getTime() + 4));
+
+  // u4: inactive menu date -> excluded always
+  await store.createWaitlist(tenantId, 'w4', { targetDate: '2026-03-07', userId: 'u4', menuId: 'm-off', createdAt: new Date(now.getTime() + 5) });
+
+  // Flex-only users on holiday_afternoon:
+  // u5: 60m -> eligible always
+  await store.upsertWaitlistProfile(tenantId, 'u5', { customerName: 'U5', visitType: 'new', menuId: 'm60' });
+  await store.saveFlexWaitlist(tenantId, 'u5', ['holiday_afternoon'], new Date(now.getTime() + 6));
+
+  // u6: 120m -> eligible ONLY when ignoreDurationFilter=true
+  await store.upsertWaitlistProfile(tenantId, 'u6', { customerName: 'U6', visitType: 'new', menuId: 'm120' });
+  await store.saveFlexWaitlist(tenantId, 'u6', ['holiday_afternoon'], new Date(now.getTime() + 7));
+
+  // u7: 60m, already notified today (JST 1/day cap) -> excluded always
+  await store.upsertWaitlistProfile(tenantId, 'u7', { customerName: 'U7', visitType: 'new', menuId: 'm60' });
+  await store.saveFlexWaitlist(tenantId, 'u7', ['holiday_afternoon'], new Date(now.getTime() + 8));
+  await store.markFlexWaitlistNotified(tenantId, 'u7', '2026-03-07');
+
+  // u8: inactive menu flex -> excluded always
+  await store.upsertWaitlistProfile(tenantId, 'u8', { customerName: 'U8', visitType: 'new', menuId: 'm-off' });
+  await store.saveFlexWaitlist(tenantId, 'u8', ['holiday_afternoon'], new Date(now.getTime() + 9));
+
+  // u9: expired flex -> excluded always
+  await store.upsertWaitlistProfile(tenantId, 'u9', { customerName: 'U9', visitType: 'new', menuId: 'm60' });
+  await store.saveFlexWaitlist(tenantId, 'u9', ['holiday_afternoon'], new Date(now.getTime() - 65 * 86_400_000));
+
+  const startAt = new Date('2026-03-07T05:00:00Z'); // 14:00 JST (holiday_afternoon)
+
+  // Filtered 60m preview: date = {u1, u2} (2), flex = {u5} (1), total = 3, all = {u1,u2,u3} + {u5,u6} = 5
+  const filtered60 = await previewSlotRefillRecipients(store, {
+    tenantId,
+    startAt,
+    slotDurationMinutes: 60,
+    ignoreDurationFilter: false,
+    now,
+  });
+  assert.deepEqual(filtered60, {
+    dateWaitlistCount: 2,
+    flexWaitlistCount: 1,
+    totalEligibleCount: 3,
+    totalAllWaitlistCount: 5,
+    ignoreDurationFilter: false,
+  });
+
+  // Unfiltered 60m preview: date = {u1, u2, u3} (3), flex = {u5, u6} (2), total = 5, all = 5
+  const unfiltered60 = await previewSlotRefillRecipients(store, {
+    tenantId,
+    startAt,
+    slotDurationMinutes: 60,
+    ignoreDurationFilter: true,
+    now,
+  });
+  assert.deepEqual(unfiltered60, {
+    dateWaitlistCount: 3,
+    flexWaitlistCount: 2,
+    totalEligibleCount: 5,
+    totalAllWaitlistCount: 5,
+    ignoreDurationFilter: true,
+  });
+
+  // 30m slot (filtered): 0 eligible, totalAllWaitlistCount = 5
+  const filtered30 = await previewSlotRefillRecipients(store, {
+    tenantId,
+    startAt,
+    slotDurationMinutes: 30,
+    ignoreDurationFilter: false,
+    now,
+  });
+  assert.deepEqual(filtered30, {
+    dateWaitlistCount: 0,
+    flexWaitlistCount: 0,
+    totalEligibleCount: 0,
+    totalAllWaitlistCount: 5,
+    ignoreDurationFilter: false,
+  });
+});
+
+test('previewSlotRefillRecipients enforces slot cutoff and escalation delay cutoff consistently with real delivery (Round 1 #1)', async () => {
+  // 2026-03-07 is Saturday (holiday). Slot at 15:00 JST = 06:00Z (holiday_afternoon), cutoff at 14:00 JST = 05:00Z.
+  const startAt = new Date('2026-03-07T06:00:00Z');
+  const baseCreated = new Date('2026-03-07T01:00:00Z');
+  const store = createInMemoryFirestoreAdapter(() => baseCreated);
+  const tenantId = 'salon-preview-cutoff';
+
+  await store.createMenu(tenantId, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createMenu(tenantId, 'm120', { name: 'フル120', durationMinutes: 120, active: true });
+
+  // Scenario A: 1 date waitlist (60m) + 1 flex waitlist (60m)
+  await store.createWaitlist(tenantId, 'w-d1', {
+    targetDate: '2026-03-07', userId: 'u-date-1', menuId: 'm60', createdAt: baseCreated,
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-flex-1', { customerName: 'ゆる1', visitType: 'new', menuId: 'm60' });
+  await store.saveFlexWaitlist(tenantId, 'u-flex-1', ['holiday_afternoon'], baseCreated);
+
+  // 13:45 JST (04:45Z): 13:45 + 30m = 14:15 >= 14:00 cutoff -> flex unreachable via escalation!
+  const at1345 = new Date('2026-03-07T04:45:00Z');
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId, startAt, slotDurationMinutes: 60, ignoreDurationFilter: false, now: at1345, escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 1,
+      totalAllWaitlistCount: 1,
+      ignoreDurationFilter: false,
+    },
+  );
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId, startAt, slotDurationMinutes: 60, ignoreDurationFilter: true, now: at1345, escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 1,
+      totalAllWaitlistCount: 1,
+      ignoreDurationFilter: true,
+    },
+  );
+
+  // 13:30 JST (04:30Z): exact boundary 13:30 + 30m = 14:00 >= 14:00 cutoff -> flex unreachable!
+  const at1330 = new Date('2026-03-07T04:30:00Z');
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId, startAt, slotDurationMinutes: 60, ignoreDurationFilter: false, now: at1330, escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 1,
+      totalAllWaitlistCount: 1,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  // 13:15 JST (04:15Z): 13:15 + 30m = 13:45 < 14:00 cutoff -> both date and flex reachable!
+  const at1315 = new Date('2026-03-07T04:15:00Z');
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId, startAt, slotDurationMinutes: 60, ignoreDurationFilter: false, now: at1315, escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 1,
+      totalEligibleCount: 2,
+      totalAllWaitlistCount: 2,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  // Custom configured env escalation delay (10m) at 13:45 JST: 13:55 < 14:00 -> flex reachable!
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId,
+      startAt,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: false,
+      now: at1345,
+      env: { APPLICATION_REVIEW_TIMEOUT_MINUTES: '10' },
+    }),
+    {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 1,
+      totalEligibleCount: 2,
+      totalAllWaitlistCount: 2,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  // 14:00 JST (exact cutoff) and 14:05 JST (past cutoff) -> all zeros
+  for (const cutoffNow of [new Date('2026-03-07T05:00:00Z'), new Date('2026-03-07T05:05:00Z')]) {
+    assert.deepEqual(
+      await previewSlotRefillRecipients(store, {
+        tenantId, startAt, slotDurationMinutes: 60, ignoreDurationFilter: false, now: cutoffNow, escalationDelayMinutes: 30,
+      }),
+      {
+        dateWaitlistCount: 0,
+        flexWaitlistCount: 0,
+        totalEligibleCount: 0,
+        totalAllWaitlistCount: 0,
+        ignoreDurationFilter: false,
+      },
+    );
+  }
+
+  // Scenario B: 0 date waitlists + 1 flex waitlist at 13:45 JST -> flex is sent immediately in Batch 1!
+  const tenantFlexOnly = 'salon-preview-flex-only';
+  await store.createMenu(tenantFlexOnly, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.upsertWaitlistProfile(tenantFlexOnly, 'u-flex-only', { customerName: 'ゆる単体', visitType: 'new', menuId: 'm60' });
+  await store.saveFlexWaitlist(tenantFlexOnly, 'u-flex-only', ['holiday_afternoon'], baseCreated);
+
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantFlexOnly, startAt, slotDurationMinutes: 60, ignoreDurationFilter: false, now: at1345, escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 1,
+      totalEligibleCount: 1,
+      totalAllWaitlistCount: 1,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  // Scenario C: 1 date waitlist (120m only) + 1 flex waitlist (60m) at 13:45 JST on 60m slot
+  // - ignoreDurationFilter=false: date=0 -> flex sent immediately (date=0, flex=1, totalEligible=1),
+  //   while totalAllWaitlistCount=1 (ignoreDurationFilter=true sends date=1 first, flex blocked by cutoff)
+  const tenantMixed = 'salon-preview-mixed-cutoff';
+  await store.createMenu(tenantMixed, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createMenu(tenantMixed, 'm120', { name: 'フル120', durationMinutes: 120, active: true });
+  await store.createWaitlist(tenantMixed, 'w-d120', {
+    targetDate: '2026-03-07', userId: 'u-d120', menuId: 'm120', createdAt: baseCreated,
+  });
+  await store.upsertWaitlistProfile(tenantMixed, 'u-f60', { customerName: 'ゆる60', visitType: 'new', menuId: 'm60' });
+  await store.saveFlexWaitlist(tenantMixed, 'u-f60', ['holiday_afternoon'], baseCreated);
+
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantMixed, startAt, slotDurationMinutes: 60, ignoreDurationFilter: false, now: at1345, escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 1,
+      totalEligibleCount: 1,
+      totalAllWaitlistCount: 1,
+      ignoreDurationFilter: false,
+    },
+  );
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantMixed, startAt, slotDurationMinutes: 60, ignoreDurationFilter: true, now: at1345, escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 1,
+      totalAllWaitlistCount: 1,
+      ignoreDurationFilter: true,
+    },
+  );
+});
+
+test('previewSlotRefillRecipients discrete batch-time simulation handles multi-batch date cutoff, flex expiry before switch, and JST midnight rollover (Round 2 #1 & #2)', async () => {
+  // 1) Multi-batch date cutoff: 13:10 JST preview, 15:00 JST start (cutoff 14:00 JST), notifyLimit=3, delay=30m
+  //    4 date waitlists + 1 flex waitlist -> Batch 1 (13:10, 3 date) -> Batch 2 (13:40, 1 date) -> Batch 3 (14:10 >= 14:00 cutoff -> flex excluded!)
+  const startAt1500 = new Date('2026-03-07T06:00:00Z'); // 15:00 JST Saturday (holiday_afternoon)
+  const at1310 = new Date('2026-03-07T04:10:00Z'); // 13:10 JST
+  const createdBase = new Date('2026-03-07T01:00:00Z');
+  const store = createInMemoryFirestoreAdapter(() => createdBase);
+
+  const tenantMulti = 'salon-r2-multi-batch';
+  await store.createMenu(tenantMulti, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  for (let i = 1; i <= 4; i++) {
+    await store.createWaitlist(tenantMulti, `w-mb-${i}`, {
+      targetDate: '2026-03-07',
+      userId: `u-mb-date-${i}`,
+      menuId: 'm60',
+      createdAt: new Date(createdBase.getTime() + i * 1000),
+    });
+  }
+  await store.upsertWaitlistProfile(tenantMulti, 'u-mb-flex-1', {
+    customerName: 'ゆるMB1', visitType: 'new', menuId: 'm60',
+  });
+  await store.saveFlexWaitlist(tenantMulti, 'u-mb-flex-1', ['holiday_afternoon'], createdBase);
+
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantMulti,
+      startAt: startAt1500,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: false,
+      now: at1310,
+      limit: 3,
+      escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 4,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 4,
+      totalAllWaitlistCount: 4,
+      ignoreDurationFilter: false,
+    },
+  );
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantMulti,
+      startAt: startAt1500,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: true,
+      now: at1310,
+      limit: 3,
+      escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 4,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 4,
+      totalAllWaitlistCount: 4,
+      ignoreDurationFilter: true,
+    },
+  );
+
+  // Adding 3 more date waitlists (total 7) -> only 2 batches (6 users) fit before 14:00 cutoff (13:10, 13:40)
+  for (let i = 5; i <= 7; i++) {
+    await store.createWaitlist(tenantMulti, `w-mb-${i}`, {
+      targetDate: '2026-03-07',
+      userId: `u-mb-date-${i}`,
+      menuId: 'm60',
+      createdAt: new Date(createdBase.getTime() + i * 1000),
+    });
+  }
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantMulti,
+      startAt: startAt1500,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: false,
+      now: at1310,
+      limit: 3,
+      escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 6,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 6,
+      totalAllWaitlistCount: 6,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  // 2) Flex expiring before batch switch:
+  //    13:10 preview, flex expires at 13:20 JST (04:20Z).
+  //    - With 1 date waitlist: flex batch is at 13:40 -> expired -> flexWaitlistCount=0
+  //    - With 0 date waitlists: flex batch is immediate at 13:10 -> active -> flexWaitlistCount=1
+  const expiresAt1320 = Date.parse('2026-03-07T04:20:00Z');
+  const savedFor1320Expiry = new Date(expiresAt1320 - 60 * 86_400_000);
+
+  const tenantExpWithDate = 'salon-r2-exp-with-date';
+  await store.createMenu(tenantExpWithDate, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createWaitlist(tenantExpWithDate, 'w-exp-1', {
+    targetDate: '2026-03-07', userId: 'u-exp-date-1', menuId: 'm60', createdAt: createdBase,
+  });
+  await store.upsertWaitlistProfile(tenantExpWithDate, 'u-exp-flex-1', {
+    customerName: '期限直前ゆる', visitType: 'new', menuId: 'm60',
+  });
+  await store.saveFlexWaitlist(tenantExpWithDate, 'u-exp-flex-1', ['holiday_afternoon'], savedFor1320Expiry);
+
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantExpWithDate,
+      startAt: startAt1500,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: false,
+      now: at1310,
+      limit: 3,
+      escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 1,
+      totalAllWaitlistCount: 1,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  const tenantExpFlexOnly = 'salon-r2-exp-flex-only';
+  await store.createMenu(tenantExpFlexOnly, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.upsertWaitlistProfile(tenantExpFlexOnly, 'u-exp-flex-only', {
+    customerName: '即時ゆる', visitType: 'new', menuId: 'm60',
+  });
+  await store.saveFlexWaitlist(tenantExpFlexOnly, 'u-exp-flex-only', ['holiday_afternoon'], savedFor1320Expiry);
+
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantExpFlexOnly,
+      startAt: startAt1500,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: false,
+      now: at1310,
+      limit: 3,
+      escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 1,
+      totalEligibleCount: 1,
+      totalAllWaitlistCount: 1,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  // 3) JST midnight rollover:
+  //    23:50 JST on 2026-03-07 (Day D = 2026-03-07, UTC 14:50Z),
+  //    slot at 02:00 JST on 2026-03-08 (Day D+1 = 2026-03-08 Sunday = holiday_morning, UTC 17:00Z, cutoff 01:00 JST).
+  //    Flex user already notified on Day D (both flexDailyNotifications doc and lastNotifiedJstDate='2026-03-07').
+  //    - With 1 date waitlist: Batch 1 at 23:50 (Day D), Batch 2 at 00:20 (Day D+1) -> daily cap resets -> flexWaitlistCount=1, total=2!
+  //    - With 0 date waitlists: Batch 1 at 23:50 (Day D) -> blocked by Day D daily cap -> flexWaitlistCount=0, total=0!
+  const at2350DayD = new Date('2026-03-07T14:50:00Z'); // 2026-03-07 23:50 JST
+  const startAt0200DayD1 = new Date('2026-03-07T17:00:00Z'); // 2026-03-08 02:00 JST (Sunday -> holiday_morning)
+
+  const tenantMidnightWithDate = 'salon-r2-midnight-date';
+  await store.createMenu(tenantMidnightWithDate, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createMenu(tenantMidnightWithDate, 'm120', { name: 'フル120', durationMinutes: 120, active: true });
+  await store.createWaitlist(tenantMidnightWithDate, 'w-mid-1', {
+    targetDate: '2026-03-08', userId: 'u-mid-date-1', menuId: 'm60', createdAt: createdBase,
+  });
+  await store.upsertWaitlistProfile(tenantMidnightWithDate, 'u-mid-flex-1', {
+    customerName: '日またぎゆる', visitType: 'new', menuId: 'm60',
+  });
+  await store.saveFlexWaitlist(tenantMidnightWithDate, 'u-mid-flex-1', ['holiday_morning'], createdBase);
+  await store.claimFlexDailyNotification(tenantMidnightWithDate, {
+    userId: 'u-mid-flex-1',
+    jstDate: '2026-03-07',
+    dispatchId: 'disp-prior-day-d',
+    slotId: 'slot-prior-day-d',
+    retryKey: 'retry-prior-day-d',
+  });
+  await store.markFlexWaitlistNotified(tenantMidnightWithDate, 'u-mid-flex-1', '2026-03-07');
+
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantMidnightWithDate,
+      startAt: startAt0200DayD1,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: false,
+      now: at2350DayD,
+      limit: 3,
+      escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 1,
+      totalEligibleCount: 2,
+      totalAllWaitlistCount: 2,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  // Without date waitlist -> immediate 23:50 (Day D) delivery -> blocked by Day D cap -> 0
+  const tenantMidnightFlexOnly = 'salon-r2-midnight-flex';
+  await store.createMenu(tenantMidnightFlexOnly, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.upsertWaitlistProfile(tenantMidnightFlexOnly, 'u-mid-flex-only', {
+    customerName: '当日制限中ゆる', visitType: 'new', menuId: 'm60',
+  });
+  await store.saveFlexWaitlist(tenantMidnightFlexOnly, 'u-mid-flex-only', ['holiday_morning'], createdBase);
+  await store.claimFlexDailyNotification(tenantMidnightFlexOnly, {
+    userId: 'u-mid-flex-only',
+    jstDate: '2026-03-07',
+    dispatchId: 'disp-prior-day-d2',
+    slotId: 'slot-prior-day-d2',
+    retryKey: 'retry-prior-day-d2',
+  });
+  await store.markFlexWaitlistNotified(tenantMidnightFlexOnly, 'u-mid-flex-only', '2026-03-07');
+
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantMidnightFlexOnly,
+      startAt: startAt0200DayD1,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: false,
+      now: at2350DayD,
+      limit: 3,
+      escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 0,
+      totalAllWaitlistCount: 0,
+      ignoreDurationFilter: false,
+    },
+  );
+
+  // Cache isolation across Day D vs Day D+1:
+  // 1 date waitlist with 120m menu + 1 flex waitlist with 60m menu notified on Day D, previewing 60m slot at 23:50 Day D:
+  // - ignoreDurationFilter=false: filtered date=0 -> flex checked at 23:50 (Day D) -> blocked -> totalEligible=0
+  // - totalAllWaitlistCount (ignoreDurationFilter=true): date=1 at 23:50 -> flex checked at 00:20 (Day D+1) -> eligible -> totalAll=2
+  const tenantMidnightMixed = 'salon-r2-midnight-mixed';
+  await store.createMenu(tenantMidnightMixed, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createMenu(tenantMidnightMixed, 'm120', { name: 'フル120', durationMinutes: 120, active: true });
+  await store.createWaitlist(tenantMidnightMixed, 'w-mid-120', {
+    targetDate: '2026-03-08', userId: 'u-mid-d120', menuId: 'm120', createdAt: createdBase,
+  });
+  await store.upsertWaitlistProfile(tenantMidnightMixed, 'u-mid-f60', {
+    customerName: '日またぎ混在ゆる', visitType: 'new', menuId: 'm60',
+  });
+  await store.saveFlexWaitlist(tenantMidnightMixed, 'u-mid-f60', ['holiday_morning'], createdBase);
+  await store.claimFlexDailyNotification(tenantMidnightMixed, {
+    userId: 'u-mid-f60',
+    jstDate: '2026-03-07',
+    dispatchId: 'disp-prior-day-d3',
+    slotId: 'slot-prior-day-d3',
+    retryKey: 'retry-prior-day-d3',
+  });
+
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId: tenantMidnightMixed,
+      startAt: startAt0200DayD1,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: false,
+      now: at2350DayD,
+      limit: 3,
+      escalationDelayMinutes: 30,
+    }),
+    {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 0,
+      totalAllWaitlistCount: 2,
+      ignoreDurationFilter: false,
+    },
+  );
+});
+
+test('previewSlotRefillRecipients stops date-batch escalation when store has no active flex waitlist at batchTime (Round 3 #1)', async () => {
+  const startAt1500 = new Date('2026-03-07T06:00:00Z'); // 15:00 JST Saturday (cutoff 14:00 JST)
+  const at1310 = new Date('2026-03-07T04:10:00Z'); // 13:10 JST
+  const createdBase = new Date('2026-03-07T01:00:00Z');
+  const store = createInMemoryFirestoreAdapter(() => createdBase);
+
+  const seedFourDateWaitlists = async (tenantId) => {
+    await store.createMenu(tenantId, 'm60', { name: 'カット60', durationMinutes: 60, active: true });
+    for (let i = 1; i <= 4; i++) {
+      await store.createWaitlist(tenantId, `w-r3-${i}`, {
+        targetDate: '2026-03-07',
+        userId: `u-r3-date-${i}`,
+        menuId: 'm60',
+        createdAt: new Date(createdBase.getTime() + i * 1000),
+      });
+    }
+  };
+
+  // (a) Date-only store (0 flex waitlists) -> stops after Batch 1 (limit=3)
+  const tenantNoFlex = 'salon-r3-no-flex';
+  await seedFourDateWaitlists(tenantNoFlex);
+  for (const ignoreDurationFilter of [false, true]) {
+    assert.deepEqual(
+      await previewSlotRefillRecipients(store, {
+        tenantId: tenantNoFlex,
+        startAt: startAt1500,
+        slotDurationMinutes: 60,
+        ignoreDurationFilter,
+        now: at1310,
+        limit: 3,
+        escalationDelayMinutes: 30,
+      }),
+      {
+        dateWaitlistCount: 3,
+        flexWaitlistCount: 0,
+        totalEligibleCount: 3,
+        totalAllWaitlistCount: 3,
+        ignoreDurationFilter,
+      },
+    );
+  }
+
+  // (b) Sole flex waitlist expires at 13:20 JST -> at 13:40 Batch 2, hasAnyActiveFlexWaitlist is false -> stops at 3!
+  const tenantExpiringFlex = 'salon-r3-expiring-flex';
+  await seedFourDateWaitlists(tenantExpiringFlex);
+  const expiresAt1320 = Date.parse('2026-03-07T04:20:00Z');
+  const savedFor1320Expiry = new Date(expiresAt1320 - 60 * 86_400_000);
+  await store.upsertWaitlistProfile(tenantExpiringFlex, 'u-r3-flex-exp', {
+    customerName: '失効ゆる', visitType: 'new', menuId: 'm60',
+  });
+  await store.saveFlexWaitlist(tenantExpiringFlex, 'u-r3-flex-exp', ['weekday_morning'], savedFor1320Expiry);
+  for (const ignoreDurationFilter of [false, true]) {
+    assert.deepEqual(
+      await previewSlotRefillRecipients(store, {
+        tenantId: tenantExpiringFlex,
+        startAt: startAt1500,
+        slotDurationMinutes: 60,
+        ignoreDurationFilter,
+        now: at1310,
+        limit: 3,
+        escalationDelayMinutes: 30,
+      }),
+      {
+        dateWaitlistCount: 3,
+        flexWaitlistCount: 0,
+        totalEligibleCount: 3,
+        totalAllWaitlistCount: 3,
+        ignoreDurationFilter,
+      },
+    );
+  }
+
+  // (c) Another band (weekday_morning) has an active flex waitlist at 13:40 -> Batch 2 runs -> 4 date recipients!
+  const tenantOtherBandFlex = 'salon-r3-other-band-flex';
+  await seedFourDateWaitlists(tenantOtherBandFlex);
+  await store.upsertWaitlistProfile(tenantOtherBandFlex, 'u-r3-flex-other', {
+    customerName: '別マス有効ゆる', visitType: 'new', menuId: 'm60',
+  });
+  await store.saveFlexWaitlist(tenantOtherBandFlex, 'u-r3-flex-other', ['weekday_morning'], createdBase);
+  for (const ignoreDurationFilter of [false, true]) {
+    assert.deepEqual(
+      await previewSlotRefillRecipients(store, {
+        tenantId: tenantOtherBandFlex,
+        startAt: startAt1500,
+        slotDurationMinutes: 60,
+        ignoreDurationFilter,
+        now: at1310,
+        limit: 3,
+        escalationDelayMinutes: 30,
+      }),
+      {
+        dateWaitlistCount: 4,
+        flexWaitlistCount: 0,
+        totalEligibleCount: 4,
+        totalAllWaitlistCount: 4,
+        ignoreDurationFilter,
+      },
+    );
+  }
+});
+
+test('open-slot-finder, preview, and refill consistently exclude paused/deleted menus even for ignoreDurationFilter=true slots (Round 3 #2)', async () => {
+  const now = new Date('2026-03-07T01:00:00Z'); // 2026-03-07 10:00 JST (Saturday)
+  const startAt = new Date('2026-03-07T05:00:00Z'); // 14:00 JST (holiday_afternoon)
+  const store = createInMemoryFirestoreAdapter(() => now);
+  const tenantId = 'salon-r3-paused-menu';
+
+  // Store has another active menu (m60), a 120m menu that will be paused, and another active 120m menu
+  await store.createMenu(tenantId, 'm60-active', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createMenu(tenantId, 'm120-paused', { name: '休止フル120', durationMinutes: 120, active: true });
+  await store.createMenu(tenantId, 'm120-active', { name: '有効フル120', durationMinutes: 120, active: true });
+
+  // Customer registers date waitlist + flex waitlist with m120-paused BEFORE staff pauses it
+  await store.createWaitlist(tenantId, 'w-paused-date', {
+    targetDate: '2026-03-07', userId: 'u-paused-date', menuId: 'm120-paused', createdAt: now,
+  });
+  await store.upsertWaitlistProfile(tenantId, 'u-paused-flex', {
+    customerName: '休止ゆる', visitType: 'new', menuId: 'm120-paused',
+  });
+  await store.saveFlexWaitlist(tenantId, 'u-paused-flex', ['holiday_afternoon'], now);
+
+  // Staff pauses m120-paused
+  await store.setMenuActive(tenantId, 'm120-paused', false);
+
+  // 1) Preview with ignoreDurationFilter=true -> 0 eligible (paused menu excluded)
+  assert.deepEqual(
+    await previewSlotRefillRecipients(store, {
+      tenantId,
+      startAt,
+      slotDurationMinutes: 60,
+      ignoreDurationFilter: true,
+      now,
+    }),
+    {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 0,
+      totalAllWaitlistCount: 0,
+      ignoreDurationFilter: true,
+    },
+  );
+
+  // Register 60m slot with ignoreDurationFilter=true and strict 60m slot
+  await store.createSlot(tenantId, 'slot-r3-ignore-60', {
+    startAt,
+    durationMinutes: 60,
+    ignoreDurationFilter: true,
+  });
+  await store.createSlot(tenantId, 'slot-r3-strict-60', {
+    startAt: new Date('2026-03-07T06:00:00Z'), // 15:00 JST (holiday_afternoon)
+    durationMinutes: 60,
+  });
+
+  // 2) Real refill delivery sends 0 notifications to paused-menu users
+  const pushed = [];
+  const refill = createWaitlistRefill({
+    getStore: () => store,
+    push: async (t, to) => { pushed.push({ t, to }); },
+    now: () => now,
+    resolveApplyUri: (t, s) => `https://liff.line.me/1657000001-TestLiff?view=apply&slotId=${s}&t=${t}`,
+  });
+  await refill({ tenantId, slotId: 'slot-r3-ignore-60', batchNumber: 1 });
+  assert.deepEqual(pushed, []);
+
+  // 3) open-slot-finder excludes paused and deleted menus for BOTH date and flex (with and without preloaded menus)
+  const preloadedMenus = await store.listMenus(tenantId);
+  for (const menusOpt of [preloadedMenus, undefined]) {
+    assert.deepEqual(
+      await findOpenSlotsForDate({
+        store,
+        tenantId,
+        targetDate: '2026-03-07',
+        userId: 'u-paused-date',
+        menuId: 'm120-paused',
+        ...(menusOpt !== undefined && { menus: menusOpt }),
+        now,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      await findOpenSlotsForWaitlists({
+        store,
+        tenantId,
+        userId: 'u-paused-date',
+        targets: [
+          { targetDate: '2026-03-07', menuId: 'm120-paused' },
+          { targetDate: '2026-03-07', menuId: 'm-deleted-nonexistent' },
+        ],
+        ...(menusOpt !== undefined && { menus: menusOpt }),
+        now,
+      }),
+      [[], []],
+    );
+    assert.deepEqual(
+      await findOpenSlotsForFlexWaitlist({
+        store,
+        tenantId,
+        userId: 'u-paused-flex',
+        bands: ['holiday_afternoon'],
+        menuId: 'm120-paused',
+        ...(menusOpt !== undefined && { menus: menusOpt }),
+        now,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      await findOpenSlotsForFlexWaitlist({
+        store,
+        tenantId,
+        userId: 'u-deleted-flex',
+        bands: ['holiday_afternoon'],
+        menuId: 'm-deleted-nonexistent',
+        ...(menusOpt !== undefined && { menus: menusOpt }),
+        now,
+      }),
+      [],
+    );
+  }
+
+  // 4) Active 120m menu customer still receives ONLY slot-r3-ignore-60 (not slot-r3-strict-60)
+  const activeDateSlots = await findOpenSlotsForDate({
+    store,
+    tenantId,
+    targetDate: '2026-03-07',
+    userId: 'u-active-120',
+    menuId: 'm120-active',
+    menus: preloadedMenus,
+    now,
+  });
+  assert.deepEqual(activeDateSlots.map((s) => s.slotId), ['slot-r3-ignore-60']);
+
+  const activeFlexSlots = await findOpenSlotsForFlexWaitlist({
+    store,
+    tenantId,
+    userId: 'u-active-120',
+    bands: ['holiday_afternoon'],
+    menuId: 'm120-active',
+    menus: preloadedMenus,
+    now,
+  });
+  assert.deepEqual(activeFlexSlots.map((s) => s.slotId), ['slot-r3-ignore-60']);
 });
 
 

@@ -295,11 +295,15 @@ test('customer.js and admin.js cover all #102 customer and #103 staff API endpoi
     assert.ok(customerSrc.includes(snippet), `customer.js should call ${snippet}`);
   }
 
-  // #103 Staff Admin API endpoints + non-staff ID copy UI
+  // #103 Staff Admin API endpoints + non-staff ID copy UI + #174 preview/escape hatch
   for (const snippet of [
     "'/me'",
     '/admin/summary?date=',
+    '/admin/slots/preview?',
     "'/admin/slots'",
+    'ignoreDurationFilter',
+    '時間条件を無視して待機者全員に送る',
+    'この枠の長さに入るキャンセル待ちは現在 0 人です',
     '/admin/slots/${encodeURIComponent(slot.id)}/block',
     '/admin/slots/${encodeURIComponent(slot.id)}/cancel',
     '/admin/slots/${encodeURIComponent(slotId)}/applications/${encodeURIComponent(applicationId)}',
@@ -3717,4 +3721,291 @@ test('Async concurrency guards: /me completion never unlocks subsequent PUT, del
   assert.equal(newFormBodies[2].requireExisting, true);
   assert.equal(newFormBodies[2].expectedRevisionToken, 'rev-other-client-1');
   assert.equal(serverFlexNewRace.revisionToken, 'rev-other-client-2');
+});
+
+test('Admin slot registration form renders recipient preview, zero-recipient guidance, stale-response guard, error resilience, and ignoreDurationFilter reset', async (t) => {
+  function createFakeNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const dataset = {};
+    const classSet = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      children: [],
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      readOnly: false,
+      required: false,
+      dataset,
+      style: {},
+      classList: {
+        toggle(name, force) {
+          if (force) classSet.add(name);
+          else classSet.delete(name);
+        },
+        contains(name) {
+          return classSet.has(name);
+        },
+      },
+      get className() {
+        return [...classSet].join(' ');
+      },
+      set className(val) {
+        classSet.clear();
+        for (const token of String(val || '').split(/\s+/).filter(Boolean)) {
+          classSet.add(token);
+        }
+      },
+      get firstChild() {
+        return this.children[0] ?? null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        return child;
+      },
+      setAttribute(name, val) {
+        attrs.set(name, String(val));
+        if (name.startsWith('data-')) {
+          const camel = name
+            .slice(5)
+            .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          dataset[camel] = String(val);
+        }
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      addEventListener(event, fn) {
+        listeners.set(event, fn);
+      },
+      _attrs: attrs,
+      _listeners: listeners,
+    };
+  }
+
+  function collectNodes(rootNode) {
+    const out = [];
+    const visit = (n) => {
+      if (!n) return;
+      out.push(n);
+      for (const child of n.children || []) visit(child);
+    };
+    visit(rootNode);
+    return out;
+  }
+
+  function textOf(rootNode) {
+    return collectNodes(rootNode).map((n) => n.textContent || '').join('\n');
+  }
+
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => createFakeNode(tag),
+    createTextNode: (text) => ({ tagName: '#TEXT', textContent: String(text), children: [] }),
+  };
+  t.after(() => {
+    globalThis.document = prevDocument;
+  });
+
+  const previewRequests = [];
+  const postBodies = [];
+  let previewHandler = async (params) => {
+    const dur = Number(params.get('durationMinutes'));
+    const ignore = params.get('ignoreDurationFilter') === 'true';
+    if (dur === 30 && !ignore) {
+      return {
+        dateWaitlistCount: 0,
+        flexWaitlistCount: 0,
+        totalEligibleCount: 0,
+        totalAllWaitlistCount: 4,
+        ignoreDurationFilter: false,
+      };
+    }
+    if (ignore) {
+      return {
+        dateWaitlistCount: 2,
+        flexWaitlistCount: 2,
+        totalEligibleCount: 4,
+        totalAllWaitlistCount: 4,
+        ignoreDurationFilter: true,
+      };
+    }
+    return {
+      dateWaitlistCount: 2,
+      flexWaitlistCount: 1,
+      totalEligibleCount: 3,
+      totalAllWaitlistCount: 4,
+      ignoreDurationFilter: false,
+    };
+  };
+
+  const api = {
+    async get(path) {
+      if (path === '/me') return { userId: 'U_STAFF_1', isStaff: true };
+      if (path.startsWith('/admin/slots/preview?')) {
+        const params = new URLSearchParams(path.split('?')[1]);
+        previewRequests.push(Object.fromEntries(params.entries()));
+        return previewHandler(params);
+      }
+      if (path.startsWith('/admin/summary?date=')) {
+        const date = decodeURIComponent(path.split('date=')[1]);
+        return {
+          date,
+          targetDate: date,
+          waitingCount: 0,
+          openCount: 1,
+          reservedCount: 0,
+          blockedCount: 0,
+          closedCount: 0,
+          reviewingApplicationCount: 0,
+          slots: [],
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    },
+    async post(path, body) {
+      if (path === '/admin/slots') {
+        postBodies.push(body);
+        return {
+          status: 'created',
+          slotId: 'slot-test-1',
+          startAt: '2026-12-20T05:00:00.000Z',
+          durationMinutes: body.durationMinutes,
+          ignoreDurationFilter: body.ignoreDurationFilter,
+        };
+      }
+      throw new Error(`Unexpected POST ${path}`);
+    },
+  };
+
+  const root = createFakeNode('div');
+  await mountAdminView({
+    root,
+    api,
+    route: parseRoute('?view=admin'),
+    navigate: () => {},
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1) Initial mount renders 1+ eligible preview with date/flex breakdown, checkbox OFF
+  assert.equal(previewRequests.length, 1);
+  assert.equal(previewRequests[0].durationMinutes, '60');
+  assert.equal(previewRequests[0].ignoreDurationFilter, 'false');
+  const previewBox = collectNodes(root).find((n) => n.getAttribute?.('id') === 'admin-slot-preview');
+  assert.ok(previewBox);
+  assert.equal(previewBox.getAttribute('data-preview-state'), 'eligible');
+  const initialPreviewText = textOf(previewBox);
+  assert.ok(initialPreviewText.includes('合計 3 人'));
+  assert.ok(initialPreviewText.includes('日付指定 2 人・ゆる登録 1 人'));
+  const ignoreCheckbox = collectNodes(root).find((n) => n.getAttribute?.('id') === 'admin-slot-ignore-duration');
+  assert.ok(ignoreCheckbox);
+  assert.equal(ignoreCheckbox.checked, false);
+
+  // 2) Switch duration pill to 30m -> debounced preview shows 0-recipient guidance + totalAllWaitlistCount (4人)
+  const pill30 = collectNodes(root).find((n) => n.dataset?.minutes === '30');
+  assert.ok(pill30);
+  pill30._listeners.get('click')();
+  await new Promise((r) => setTimeout(r, 310));
+  assert.equal(previewRequests.length, 2);
+  assert.equal(previewRequests[1].durationMinutes, '30');
+  assert.equal(previewBox.getAttribute('data-preview-state'), 'zero');
+  const zeroText = textOf(previewBox);
+  assert.ok(zeroText.includes('この枠の長さに入るキャンセル待ちは現在 0 人です'));
+  assert.ok(zeroText.includes('対象 4 人'));
+  assert.ok(zeroText.includes('枠長を広げて'));
+  assert.ok(zeroText.includes('後から登録されたキャンセル待ちを待つ'));
+
+  // 3) Toggle ignoreDurationFilter checkbox ON -> immediate preview shows 4人
+  ignoreCheckbox.checked = true;
+  ignoreCheckbox._listeners.get('change')({ target: ignoreCheckbox });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(previewRequests.length, 3);
+  assert.equal(previewRequests[2].ignoreDurationFilter, 'true');
+  assert.equal(previewBox.getAttribute('data-preview-state'), 'eligible');
+  const ignoreText = textOf(previewBox);
+  assert.ok(ignoreText.includes('合計 4 人'));
+  assert.ok(ignoreText.includes('日付指定 2 人・ゆる登録 2 人'));
+
+  // 4) Stale preview response guard: slow older request resolving AFTER newer request MUST NOT overwrite UI
+  let resolveSlow;
+  const slowPromise = new Promise((resolveFn) => { resolveSlow = resolveFn; });
+  let callIndex = 0;
+  previewHandler = async (params) => {
+    callIndex += 1;
+    if (callIndex === 1) {
+      await slowPromise;
+      return {
+        dateWaitlistCount: 99,
+        flexWaitlistCount: 0,
+        totalEligibleCount: 99,
+        totalAllWaitlistCount: 99,
+        ignoreDurationFilter: false,
+      };
+    }
+    return {
+      dateWaitlistCount: 1,
+      flexWaitlistCount: 1,
+      totalEligibleCount: 2,
+      totalAllWaitlistCount: 4,
+      ignoreDurationFilter: params.get('ignoreDurationFilter') === 'true',
+    };
+  };
+  // Toggle OFF -> triggers callIndex=1 (slow, hangs on slowPromise)
+  ignoreCheckbox.checked = false;
+  ignoreCheckbox._listeners.get('change')({ target: ignoreCheckbox });
+  await new Promise((r) => setTimeout(r, 10));
+  // Toggle ON -> triggers callIndex=2 (fast, resolves immediately with 2人)
+  ignoreCheckbox.checked = true;
+  ignoreCheckbox._listeners.get('change')({ target: ignoreCheckbox });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(textOf(previewBox).includes('合計 2 人'));
+  // Now resolve stale callIndex=1 (99人) -> MUST be discarded!
+  resolveSlow();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(textOf(previewBox).includes('合計 2 人'));
+  assert.equal(textOf(previewBox).includes('99'), false);
+
+  // 5) Preview error does NOT break form submission, AND POST sends ignoreDurationFilter: true
+  previewHandler = async () => {
+    throw new Error('temporary failure');
+  };
+  const pill90 = collectNodes(root).find((n) => n.dataset?.minutes === '90');
+  pill90._listeners.get('click')();
+  await new Promise((r) => setTimeout(r, 310));
+  assert.equal(previewBox.getAttribute('data-preview-state'), 'error');
+  assert.ok(textOf(previewBox).includes('枠の登録自体はそのまま行えます'));
+
+  // Submit form while preview is in error state -> succeeds with ignoreDurationFilter: true!
+  const form = collectNodes(root).find((n) => n.tagName === 'FORM');
+  form._listeners.get('submit')({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(postBodies.length, 1);
+  assert.equal(postBodies[0].durationMinutes, 90);
+  assert.equal(postBodies[0].ignoreDurationFilter, true);
+
+  // 6) Returning to register tab resets ignoreDurationFilter checkbox back to OFF (false)
+  previewHandler = async () => ({
+    dateWaitlistCount: 1,
+    flexWaitlistCount: 0,
+    totalEligibleCount: 1,
+    totalAllWaitlistCount: 1,
+    ignoreDurationFilter: false,
+  });
+  const registerTab = collectNodes(root).find((n) => n.getAttribute?.('role') === 'tab' && n.textContent === '枠登録');
+  assert.ok(registerTab);
+  registerTab._listeners.get('click')();
+  await new Promise((r) => setTimeout(r, 30));
+  const resetCheckbox = collectNodes(root).find((n) => n.getAttribute?.('id') === 'admin-slot-ignore-duration');
+  assert.ok(resetCheckbox);
+  assert.equal(resetCheckbox.checked, false);
 });

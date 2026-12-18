@@ -7,6 +7,7 @@ import {
   createStoreAdmin,
   formatSlotAutoClosedStaffMessage,
   formatSlotClosedApplicantMessage,
+  parseSlotRegistrationSpec,
   StoreAdminError,
 } from '../dist/services/store-admin.js';
 
@@ -294,4 +295,79 @@ test('supports optional menu priceYen validation, update, clear, and idempotent 
   assert.equal((await admin.registerSlot('salon-a', { date: '2026-04-02', time: '10:00', durationMinutes: 60 })).status, 'created');
   assert.equal((await admin.registerSlot('salon-a', { date: '2026-04-02', time: '10:00', durationMinutes: 60 })).status, 'exists');
   assert.equal((await repository.getMonthlyReport('salon-a', '2026-04')).slotsPosted, 1);
+});
+
+test('registerSlot persists and returns ignoreDurationFilter (default false, explicit false, true) with backward compatibility', async () => {
+  const now = () => new Date('2026-05-01T00:00:00Z'); // 2026-05-01 09:00 JST
+  const repository = createInMemoryFirestoreAdapter(now);
+  const admin = createStoreAdmin({ getAdmin: () => repository, now });
+
+  // 1. Omitted -> defaults to false, stored without ignoreDurationFilter: true
+  const defaultRes = await admin.registerSlot('salon-a', {
+    date: '2026-05-01',
+    time: '11:00',
+    durationMinutes: 60,
+  });
+  assert.equal(defaultRes.status, 'created');
+  assert.equal(defaultRes.ignoreDurationFilter, false);
+  const defaultStored = await repository.getSlot('salon-a', defaultRes.slotId);
+  assert.equal(defaultStored?.ignoreDurationFilter, undefined);
+
+  // 2. Explicit false -> returns false, stored without ignoreDurationFilter: true
+  const falseRes = await admin.registerSlot('salon-a', {
+    date: '2026-05-01',
+    time: '12:00',
+    durationMinutes: 60,
+    ignoreDurationFilter: false,
+  });
+  assert.equal(falseRes.status, 'created');
+  assert.equal(falseRes.ignoreDurationFilter, false);
+  const falseStored = await repository.getSlot('salon-a', falseRes.slotId);
+  assert.equal(falseStored?.ignoreDurationFilter, undefined);
+
+  // 3. Explicit true -> returns true and persists ignoreDurationFilter: true across getSlot/listSlotsByDate/listOpenSlots
+  const trueRes = await admin.registerSlot('salon-a', {
+    date: '2026-05-01',
+    time: '13:00',
+    durationMinutes: 45,
+    ignoreDurationFilter: true,
+  });
+  assert.equal(trueRes.status, 'created');
+  assert.equal(trueRes.ignoreDurationFilter, true);
+  const trueStored = await repository.getSlot('salon-a', trueRes.slotId);
+  assert.equal(trueStored?.ignoreDurationFilter, true);
+
+  const byDate = await repository.listSlotsByDate('salon-a', '2026-05-01');
+  const byDateTrue = byDate.find((s) => s.id === trueRes.slotId);
+  const byDateDefault = byDate.find((s) => s.id === defaultRes.slotId);
+  assert.equal(byDateTrue?.ignoreDurationFilter, true);
+  assert.equal(byDateDefault?.ignoreDurationFilter, undefined);
+
+  const openSlots = await repository.listOpenSlots('salon-a', { fromDate: '2026-05-01', toDate: '2026-05-01' });
+  assert.equal(openSlots.find((s) => s.id === trueRes.slotId)?.ignoreDurationFilter, true);
+
+  // 4. Non-boolean ignoreDurationFilter throws TypeError
+  await assert.rejects(
+    admin.registerSlot('salon-a', {
+      date: '2026-05-01',
+      time: '14:00',
+      durationMinutes: 60,
+      ignoreDurationFilter: 'true',
+    }),
+    TypeError,
+  );
+
+  // 5. parseSlotRegistrationSpec enforces identical date/time/duration/lead-time validation
+  const spec = parseSlotRegistrationSpec(
+    { date: '2026-05-01', time: '10:00', durationMinutes: 60 },
+    { now: now(), requireLeadTime: true },
+  );
+  assert.equal(spec.slotId, 'slot-20260501-1000');
+  assert.throws(
+    () => parseSlotRegistrationSpec(
+      { date: '2026-05-01', time: '09:59', durationMinutes: 60 },
+      { now: now(), requireLeadTime: true },
+    ),
+    (err) => err instanceof StoreAdminError && err.code === 'slot_too_close',
+  );
 });

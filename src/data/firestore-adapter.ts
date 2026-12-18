@@ -10,12 +10,14 @@ import {
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
   DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
+  fitsSlotDuration,
   hasRefillLeadTime,
   isAmountYen,
   isBookableMenu,
   isCustomerVisitType,
   isDuration,
   isFlexWaitlistBand,
+  isMenuEligibleForSlot,
   isScheduleDate,
   isScheduleDocumentId,
   isTenantId,
@@ -185,12 +187,13 @@ function readSlot(value: unknown): Slot | undefined {
     nextBatchLeaseUntil?: Date | Timestamp;
   }) | undefined;
   if (!slot) return undefined;
-  const { startAt, closedAt, nextBatchLeaseUntil, ...data } = slot;
+  const { startAt, closedAt, nextBatchLeaseUntil, ignoreDurationFilter, ...data } = slot;
   return {
     ...data,
     ...(startAt && { startAt: asDate(startAt) }),
     ...(closedAt && { closedAt: asDate(closedAt) }),
     ...(nextBatchLeaseUntil && { nextBatchLeaseUntil: asDate(nextBatchLeaseUntil) }),
+    ...(ignoreDurationFilter === true && { ignoreDurationFilter: true }),
   };
 }
 
@@ -1523,7 +1526,7 @@ class TenantAdapter implements AdminRepository {
         let resolvedMenuName = '';
         if (profile.menuId !== undefined) {
           const menu = rawMenu as Menu | undefined;
-          if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > durationMinutes) {
+          if (!isMenuEligibleForSlot(menu, durationMinutes, slot.ignoreDurationFilter === true)) {
             return { status: 'recipient_invalid' };
           }
           resolvedMenuId = profile.menuId;
@@ -1574,7 +1577,7 @@ class TenantAdapter implements AdminRepository {
       let resolvedDateMenuName: string | undefined;
       if (recipient?.menuId) {
         const menu = rawMenu as Menu | undefined;
-        if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > durationMinutes) {
+        if (!isMenuEligibleForSlot(menu, durationMinutes, slot.ignoreDurationFilter === true)) {
           return { status: 'recipient_invalid' };
         }
         resolvedDateMenuName = menu.name.trim();
@@ -2284,9 +2287,18 @@ class TenantAdapter implements AdminRepository {
     if (slot.startAt !== undefined && !(slot.startAt instanceof Date && Number.isFinite(slot.startAt.getTime()))) {
       throw new TypeError('startAt must be a valid Date');
     }
+    if (slot.ignoreDurationFilter !== undefined && typeof slot.ignoreDurationFilter !== 'boolean') {
+      throw new TypeError('ignoreDurationFilter must be a boolean');
+    }
+    const { ignoreDurationFilter, ...slotRest } = slot;
+    const data: Slot = {
+      status: 'open',
+      ...slotRest,
+      ...(ignoreDurationFilter === true && { ignoreDurationFilter: true }),
+    };
     return this.store.runTransaction(async (transaction) => {
       if (await transaction.get(path) !== undefined) return { status: 'exists' as const };
-      transaction.create(path, { status: 'open', ...slot });
+      transaction.create(path, data);
       if (slot.startAt !== undefined) {
         const statsPath = documentPath(tenantId, 'monthlyStats', jstYearMonth(slot.startAt));
         transaction.increment(statsPath, 'slotsPosted', 1, this.now());
@@ -2360,7 +2372,7 @@ class TenantAdapter implements AdminRepository {
   }
 
   async createSlot(
-    tenantId: string, slotId: string, { startAt, label, durationMinutes }: Omit<Slot, 'status'> = {},
+    tenantId: string, slotId: string, { startAt, label, durationMinutes, ignoreDurationFilter }: Omit<Slot, 'status'> = {},
   ): Promise<void> {
     const path = documentPath(tenantId, 'slots', slotId);
     if (durationMinutes !== undefined && !isDuration(durationMinutes)) {
@@ -2369,11 +2381,15 @@ class TenantAdapter implements AdminRepository {
     if (startAt !== undefined && !(startAt instanceof Date && Number.isFinite(startAt.getTime()))) {
       throw new TypeError('startAt must be a valid Date');
     }
+    if (ignoreDurationFilter !== undefined && typeof ignoreDurationFilter !== 'boolean') {
+      throw new TypeError('ignoreDurationFilter must be a boolean');
+    }
     const data: Slot = {
       status: 'open',
       ...(startAt && { startAt }),
       ...(label !== undefined && { label }),
       ...(durationMinutes !== undefined && { durationMinutes }),
+      ...(ignoreDurationFilter === true && { ignoreDurationFilter: true }),
     };
     if (!startAt) {
       await this.store.create(path, data);
@@ -2486,7 +2502,8 @@ class TenantAdapter implements AdminRepository {
   }
 
   async listMatchingWaitlists(
-    tenantId: string, { slotId, targetDate, slotDurationMinutes, excludeUserId, excludeUserIds, limit }: WaitlistMatchOptions,
+    tenantId: string,
+    { slotId, targetDate, slotDurationMinutes, ignoreDurationFilter = false, excludeUserId, excludeUserIds, limit }: WaitlistMatchOptions,
   ): Promise<StoredWaitlist[]> {
     const waitlistsPath = collectionPath(tenantId, 'waitlists');
     if (!isDuration(slotDurationMinutes)) return [];
@@ -2510,7 +2527,9 @@ class TenantAdapter implements AdminRepository {
     const menuIds = new Set(menuCandidates.map(({ menuId }) => menuId));
     const eligibleMenus = new Set(await Promise.all([...menuIds].map(async (id) => {
       const menu = await this.getMenu(tenantId, id);
-      return isDuration(menu?.durationMinutes) && menu.durationMinutes <= slotDurationMinutes ? id : undefined;
+      return isDuration(menu?.durationMinutes) && fitsSlotDuration(menu.durationMinutes, slotDurationMinutes, ignoreDurationFilter)
+        ? id
+        : undefined;
     })));
     const matched: StoredWaitlist[] = [
       ...menuCandidates.filter(({ menuId }) => eligibleMenus.has(menuId)),

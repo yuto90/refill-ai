@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { type FirestoreAdapter } from '../data/firestore-adapter.js';
 import { isStaleE2eEpochError } from './e2e-auth.js';
 import {
+  assertTenantId,
   effectiveSlotDuration,
   hasRefillLeadTime,
   isBookableMenu,
   isDuration,
+  isMenuEligibleForSlot,
   jstDateString,
   REFILL_LEAD_MINUTES,
   refillTargetDate,
@@ -13,7 +15,9 @@ import {
   type BeginRefillPushAttemptResult,
   type ClaimFlexDailyNotificationResult,
   type CloseSlotResult,
+  type FlexWaitlist,
   type FlexWaitlistBand,
+  type Menu,
   type RefillDispatch,
   type RefillNotificationSource,
   type RefillRecipient,
@@ -21,7 +25,9 @@ import {
   type RolloverFlexDailyNotificationResult,
   type Slot,
   type StoredApplication,
+  type StoredMenu,
   type StoredRefillDispatch,
+  type WaitlistProfile,
 } from '../data/types.js';
 import {
   refillEscalationTaskId,
@@ -290,6 +296,7 @@ async function revalidateFlexRecipient(
     targetDate,
     band,
     slotDuration,
+    ignoreDurationFilter = false,
     userId,
     currentNow,
   }: {
@@ -298,6 +305,7 @@ async function revalidateFlexRecipient(
     targetDate: string;
     band: FlexWaitlistBand;
     slotDuration: number;
+    ignoreDurationFilter?: boolean;
     userId: string;
     currentNow: Date;
   },
@@ -312,7 +320,7 @@ async function revalidateFlexRecipient(
   if (waitlists.some((w) => w.slotId === slotId || w.targetDate === targetDate)) return null;
   if (profile.menuId !== undefined) {
     const menu = await store.getMenu(tenantId, profile.menuId);
-    if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > slotDuration) return null;
+    if (!isMenuEligibleForSlot(menu, slotDuration, ignoreDurationFilter)) return null;
     return { userId, menuId: profile.menuId, menuName: menu.name.trim(), source: 'flex', band };
   }
   const menus = await store.listMenus(tenantId);
@@ -324,42 +332,66 @@ async function revalidateFlexRecipient(
 
 async function revalidateDateRecipient(
   store: FirestoreAdapter,
-  { tenantId, slotDuration, recipient }: { tenantId: string; slotDuration: number; recipient: RefillRecipient },
+  {
+    tenantId,
+    slotDuration,
+    ignoreDurationFilter = false,
+    recipient,
+  }: {
+    tenantId: string;
+    slotDuration: number;
+    ignoreDurationFilter?: boolean;
+    recipient: RefillRecipient;
+  },
 ): Promise<RefillRecipient | null> {
   if (!recipient.menuId) return recipient;
   const menu = await store.getMenu(tenantId, recipient.menuId);
-  if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > slotDuration) return null;
+  if (!isMenuEligibleForSlot(menu, slotDuration, ignoreDurationFilter)) return null;
   return { ...recipient, menuName: menu.name.trim() };
 }
 
-async function selectRefillCandidates(
+async function resolveCachedMenu(
+  store: FirestoreAdapter,
+  tenantId: string,
+  menuId: string,
+  menuCache: Map<string, Menu | undefined>,
+): Promise<Menu | undefined> {
+  if (menuCache.has(menuId)) {
+    return menuCache.get(menuId);
+  }
+  const menu = await store.getMenu(tenantId, menuId);
+  menuCache.set(menuId, menu);
+  return menu;
+}
+
+async function collectEligibleDateRecipients(
   store: FirestoreAdapter,
   {
     tenantId,
     slotId,
-    startAt,
+    targetDate,
     slotDuration,
+    ignoreDurationFilter = false,
     excluded,
     limit,
-    flexLimit = limit,
-    currentNow,
+    menuCache = new Map<string, Menu | undefined>(),
   }: {
     tenantId: string;
-    slotId: string;
-    startAt: Date;
+    slotId?: string;
+    targetDate: string;
     slotDuration: number;
+    ignoreDurationFilter?: boolean;
     excluded: ReadonlySet<string>;
     limit: number;
-    flexLimit?: number;
-    currentNow: Date;
+    menuCache?: Map<string, Menu | undefined>;
   },
-): Promise<SelectedRefillCandidates> {
-  const targetDate = refillTargetDate(startAt);
+): Promise<RefillRecipient[]> {
   const excludeUserIds = [...excluded];
   const matching = await store.listMatchingWaitlists(tenantId, {
-    slotId,
+    ...(slotId !== undefined && { slotId }),
     targetDate,
     slotDurationMinutes: slotDuration,
+    ...(ignoreDurationFilter && { ignoreDurationFilter: true }),
     ...(excludeUserIds.length > 0 && { excludeUserIds }),
   });
 
@@ -368,8 +400,8 @@ async function selectRefillCandidates(
   for (const { userId, menuId, freeTextMenu } of matching) {
     if (!userId || seen.has(userId)) continue;
     if (menuId !== undefined) {
-      const menu = await store.getMenu(tenantId, menuId);
-      if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > slotDuration) continue;
+      const menu = await resolveCachedMenu(store, tenantId, menuId, menuCache);
+      if (!isMenuEligibleForSlot(menu, slotDuration, ignoreDurationFilter)) continue;
       dateRecipients.push({ userId, menuId, menuName: menu.name.trim(), source: 'date' });
     } else {
       const label = freeTextMenu?.trim();
@@ -377,43 +409,99 @@ async function selectRefillCandidates(
       dateRecipients.push({ userId, menuId: '', menuName: label, source: 'date' });
     }
     seen.add(userId);
-    if (dateRecipients.length === limit) break;
+    if (dateRecipients.length >= limit) break;
   }
+  return dateRecipients;
+}
 
-  if (dateRecipients.length > 0) {
-    return { source: 'date', recipients: dateRecipients };
-  }
-
+async function collectEligibleFlexRecipients(
+  store: FirestoreAdapter,
+  {
+    tenantId,
+    slotId,
+    startAt,
+    targetDate,
+    slotDuration,
+    ignoreDurationFilter = false,
+    excluded,
+    seen = new Set<string>(),
+    limit,
+    currentNow,
+    activeFlex: preloadedActiveFlex,
+    dateWaitlistUserIds: preloadedDateUserIds,
+    menus: preloadedMenus,
+    menuCache,
+    profileCache = new Map<string, WaitlistProfile | undefined>(),
+    dailyNotifiedCache = new Map<string, boolean>(),
+  }: {
+    tenantId: string;
+    slotId?: string;
+    startAt: Date;
+    targetDate: string;
+    slotDuration: number;
+    ignoreDurationFilter?: boolean;
+    excluded: ReadonlySet<string>;
+    seen?: Set<string>;
+    limit: number;
+    currentNow: Date;
+    activeFlex?: FlexWaitlist[];
+    dateWaitlistUserIds?: string[];
+    menus?: StoredMenu[];
+    menuCache?: Map<string, Menu | undefined>;
+    profileCache?: Map<string, WaitlistProfile | undefined>;
+    dailyNotifiedCache?: Map<string, boolean>;
+  },
+): Promise<{ band: FlexWaitlistBand; recipients: RefillRecipient[] }> {
   const band = classifyFlexWaitlistBand(startAt);
-  const activeFlex = await store.listActiveFlexWaitlistsByBand(tenantId, band, currentNow);
+  const activeFlex = preloadedActiveFlex ?? await store.listActiveFlexWaitlistsByBand(tenantId, band, currentNow);
   if (activeFlex.length === 0) {
-    return { source: 'flex', band, recipients: [] };
+    return { band, recipients: [] };
   }
 
   const [dateWaitlistUserIds, menus] = await Promise.all([
-    store.listWaitingUserIdsByDate(tenantId, { targetDate, slotId }),
-    store.listMenus(tenantId),
+    preloadedDateUserIds !== undefined
+      ? Promise.resolve(preloadedDateUserIds)
+      : store.listWaitingUserIdsByDate(tenantId, { targetDate, ...(slotId !== undefined && { slotId }) }),
+    preloadedMenus !== undefined
+      ? Promise.resolve(preloadedMenus)
+      : store.listMenus(tenantId),
   ]);
   const dateUserSet = new Set(dateWaitlistUserIds);
-  const menuById = new Map(menus.map((menu) => [menu.id, menu]));
+  const resolvedMenuCache = menuCache ?? new Map<string, Menu | undefined>();
+  for (const menu of menus) {
+    if (!resolvedMenuCache.has(menu.id)) {
+      resolvedMenuCache.set(menu.id, menu);
+    }
+  }
   const hasStoreMenus = menus.some((menu) => isBookableMenu(menu));
   const todayJst = jstDateString(currentNow);
+  const localSeen = new Set(seen);
 
   const flexRecipients: RefillRecipient[] = [];
   for (const record of activeFlex) {
     const { userId } = record;
-    if (!userId || seen.has(userId)) continue;
+    if (!userId || localSeen.has(userId)) continue;
     if (record.expiresAt.getTime() <= currentNow.getTime()) continue;
     if (excluded.has(userId)) continue;
     if (dateUserSet.has(userId)) continue;
     if (record.lastNotifiedJstDate === todayJst) continue;
-    if (await store.hasFlexDailyNotification(tenantId, userId, todayJst)) continue;
+    const dailyCacheKey = `${todayJst}\0${userId}`;
+    let hasDaily = dailyNotifiedCache.get(dailyCacheKey);
+    if (hasDaily === undefined) {
+      hasDaily = await store.hasFlexDailyNotification(tenantId, userId, todayJst);
+      dailyNotifiedCache.set(dailyCacheKey, hasDaily);
+    }
+    if (hasDaily) continue;
 
-    const profile = await store.getWaitlistProfile(tenantId, userId);
+    let profile = profileCache.get(userId);
+    if (!profileCache.has(userId)) {
+      profile = await store.getWaitlistProfile(tenantId, userId);
+      profileCache.set(userId, profile);
+    }
     if (!profile) continue;
     if (profile.menuId !== undefined) {
-      const menu = menuById.get(profile.menuId) ?? await store.getMenu(tenantId, profile.menuId);
-      if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > slotDuration) continue;
+      const menu = await resolveCachedMenu(store, tenantId, profile.menuId, resolvedMenuCache);
+      if (!isMenuEligibleForSlot(menu, slotDuration, ignoreDurationFilter)) continue;
       flexRecipients.push({
         userId,
         menuId: profile.menuId,
@@ -433,9 +521,265 @@ async function selectRefillCandidates(
         band,
       });
     }
-    seen.add(userId);
-    if (flexRecipients.length >= flexLimit) break;
+    localSeen.add(userId);
+    if (flexRecipients.length >= limit) break;
   }
+
+  return { band, recipients: flexRecipients };
+}
+
+export const DEFAULT_REFILL_NOTIFY_LIMIT = 3;
+
+export function resolveRefillNotifyLimit(
+  override?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const rawLimit = env.REFILL_NOTIFY_LIMIT?.trim();
+  const resolved = override ?? (rawLimit ? Number(rawLimit) : DEFAULT_REFILL_NOTIFY_LIMIT);
+  if (!Number.isSafeInteger(resolved) || resolved < 1) {
+    throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
+  }
+  return resolved;
+}
+
+export interface PreviewSlotRefillRecipientsInput {
+  tenantId: string;
+  startAt: Date;
+  slotDurationMinutes: number;
+  ignoreDurationFilter?: boolean;
+  slotId?: string;
+  now?: Date;
+  limit?: number;
+  leadMinutes?: number;
+  escalationDelayMinutes?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface SlotRefillRecipientPreview {
+  dateWaitlistCount: number;
+  flexWaitlistCount: number;
+  totalEligibleCount: number;
+  totalAllWaitlistCount: number;
+  ignoreDurationFilter: boolean;
+}
+
+export async function previewSlotRefillRecipients(
+  store: FirestoreAdapter,
+  {
+    tenantId,
+    startAt,
+    slotDurationMinutes,
+    ignoreDurationFilter = false,
+    slotId,
+    now = new Date(),
+    limit,
+    leadMinutes = REFILL_LEAD_MINUTES,
+    escalationDelayMinutes,
+    env = process.env,
+  }: PreviewSlotRefillRecipientsInput,
+): Promise<SlotRefillRecipientPreview> {
+  assertTenantId(tenantId);
+  if (!(startAt instanceof Date) || !Number.isFinite(startAt.getTime())) {
+    throw new TypeError('startAt must be a valid Date');
+  }
+  if (!isDuration(slotDurationMinutes)) {
+    throw new TypeError('slotDurationMinutes must be a positive integer');
+  }
+  if (typeof ignoreDurationFilter !== 'boolean') {
+    throw new TypeError('ignoreDurationFilter must be a boolean');
+  }
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+    throw new TypeError('now must be a valid Date');
+  }
+  if (!Number.isSafeInteger(leadMinutes) || leadMinutes < 1) {
+    throw new TypeError('leadMinutes must be a positive integer');
+  }
+  const resolvedLimit = resolveRefillNotifyLimit(limit, env);
+
+  const delayMinutes = resolveRefillEscalationDelayMinutes(escalationDelayMinutes, env);
+  const escalationDelayMs = delayMinutes * 60_000;
+  const cutoffAtMs = slotAutoCloseAt(startAt, leadMinutes).getTime();
+  const nowMs = now.getTime();
+  if (nowMs >= cutoffAtMs) {
+    return {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 0,
+      totalAllWaitlistCount: 0,
+      ignoreDurationFilter,
+    };
+  }
+
+  const targetDate = refillTargetDate(startAt);
+  const band = classifyFlexWaitlistBand(startAt);
+  const [menus, dateWaitlistUserIds, activeFlex] = await Promise.all([
+    store.listMenus(tenantId),
+    store.listWaitingUserIdsByDate(tenantId, { targetDate, ...(slotId !== undefined && { slotId }) }),
+    store.listActiveFlexWaitlistsByBand(tenantId, band, now),
+  ]);
+  const menuCache = new Map<string, Menu | undefined>(menus.map((menu) => [menu.id, menu]));
+  const profileCache = new Map<string, WaitlistProfile | undefined>();
+  const dailyNotifiedCache = new Map<string, boolean>();
+  const hasAnyActiveFlexCache = new Map<number, boolean>();
+  const emptyExcluded = new Set<string>();
+
+  const hasActiveFlexAt = async (atMs: number): Promise<boolean> => {
+    const cached = hasAnyActiveFlexCache.get(atMs);
+    if (cached !== undefined) return cached;
+    const active = await store.hasAnyActiveFlexWaitlist(tenantId, new Date(atMs));
+    hasAnyActiveFlexCache.set(atMs, active);
+    return active;
+  };
+
+  const simulateForFilter = async (
+    filterIgnoreDuration: boolean,
+  ): Promise<{ dateWaitlistCount: number; flexWaitlistCount: number }> => {
+    const eligibleDateRecipients = await collectEligibleDateRecipients(store, {
+      tenantId,
+      ...(slotId !== undefined && { slotId }),
+      targetDate,
+      slotDuration: slotDurationMinutes,
+      ignoreDurationFilter: filterIgnoreDuration,
+      excluded: emptyExcluded,
+      limit: Number.POSITIVE_INFINITY,
+      menuCache,
+    });
+
+    const seen = new Set<string>();
+    let dateWaitlistCount = 0;
+    let flexWaitlistCount = 0;
+    let batchTimeMs = nowMs;
+    let batchIndex = 0;
+
+    // Date-waitlist batches: consume up to resolvedLimit recipients per batch until cutoff.
+    // Batch 2+ (batchIndex >= 1) requires at least one active flex waitlist in the store at
+    // batchTime, matching createRefillEscalationProcessor's `no_active_flex_waitlist` guard.
+    let dateOffset = 0;
+    while (dateOffset < eligibleDateRecipients.length && batchTimeMs < cutoffAtMs) {
+      if (batchIndex >= 1 && !(await hasActiveFlexAt(batchTimeMs))) {
+        return { dateWaitlistCount, flexWaitlistCount };
+      }
+      const batchEnd = Math.min(eligibleDateRecipients.length, dateOffset + resolvedLimit);
+      for (let i = dateOffset; i < batchEnd; i++) {
+        seen.add(eligibleDateRecipients[i]!.userId);
+      }
+      dateWaitlistCount += batchEnd - dateOffset;
+      dateOffset = batchEnd;
+      batchIndex += 1;
+      batchTimeMs += escalationDelayMs;
+    }
+
+    // Flex-waitlist batches: evaluate expiresAt and JST daily cap at each batch's actual batchTime.
+    while (batchTimeMs < cutoffAtMs) {
+      if (batchIndex >= 1 && !(await hasActiveFlexAt(batchTimeMs))) {
+        break;
+      }
+      const { recipients: flexBatch } = await collectEligibleFlexRecipients(store, {
+        tenantId,
+        ...(slotId !== undefined && { slotId }),
+        startAt,
+        targetDate,
+        slotDuration: slotDurationMinutes,
+        ignoreDurationFilter: filterIgnoreDuration,
+        excluded: emptyExcluded,
+        seen,
+        limit: resolvedLimit,
+        currentNow: new Date(batchTimeMs),
+        activeFlex,
+        dateWaitlistUserIds,
+        menus,
+        menuCache,
+        profileCache,
+        dailyNotifiedCache,
+      });
+      if (flexBatch.length === 0) break;
+      for (const recipient of flexBatch) {
+        seen.add(recipient.userId);
+      }
+      flexWaitlistCount += flexBatch.length;
+      batchIndex += 1;
+      batchTimeMs += escalationDelayMs;
+    }
+
+    return { dateWaitlistCount, flexWaitlistCount };
+  };
+
+  const allCounts = await simulateForFilter(true);
+  const totalAllWaitlistCount = allCounts.dateWaitlistCount + allCounts.flexWaitlistCount;
+
+  if (ignoreDurationFilter) {
+    return {
+      dateWaitlistCount: allCounts.dateWaitlistCount,
+      flexWaitlistCount: allCounts.flexWaitlistCount,
+      totalEligibleCount: totalAllWaitlistCount,
+      totalAllWaitlistCount,
+      ignoreDurationFilter: true,
+    };
+  }
+
+  const filteredCounts = await simulateForFilter(false);
+  return {
+    dateWaitlistCount: filteredCounts.dateWaitlistCount,
+    flexWaitlistCount: filteredCounts.flexWaitlistCount,
+    totalEligibleCount: filteredCounts.dateWaitlistCount + filteredCounts.flexWaitlistCount,
+    totalAllWaitlistCount,
+    ignoreDurationFilter: false,
+  };
+}
+
+async function selectRefillCandidates(
+  store: FirestoreAdapter,
+  {
+    tenantId,
+    slotId,
+    startAt,
+    slotDuration,
+    ignoreDurationFilter = false,
+    excluded,
+    limit,
+    flexLimit = limit,
+    currentNow,
+  }: {
+    tenantId: string;
+    slotId: string;
+    startAt: Date;
+    slotDuration: number;
+    ignoreDurationFilter?: boolean;
+    excluded: ReadonlySet<string>;
+    limit: number;
+    flexLimit?: number;
+    currentNow: Date;
+  },
+): Promise<SelectedRefillCandidates> {
+  const targetDate = refillTargetDate(startAt);
+  const menuCache = new Map<string, Menu | undefined>();
+  const dateRecipients = await collectEligibleDateRecipients(store, {
+    tenantId,
+    slotId,
+    targetDate,
+    slotDuration,
+    ignoreDurationFilter,
+    excluded,
+    limit,
+    menuCache,
+  });
+
+  if (dateRecipients.length > 0) {
+    return { source: 'date', recipients: dateRecipients };
+  }
+
+  const { band, recipients: flexRecipients } = await collectEligibleFlexRecipients(store, {
+    tenantId,
+    slotId,
+    startAt,
+    targetDate,
+    slotDuration,
+    ignoreDurationFilter,
+    excluded,
+    limit: flexLimit,
+    currentNow,
+    menuCache,
+  });
 
   return { source: 'flex', band, recipients: flexRecipients };
 }
@@ -447,7 +791,7 @@ export function createWaitlistRefill({
   escalationDelayMinutes,
   now = () => new Date(),
   env = process.env,
-  limit = Number(env.REFILL_NOTIFY_LIMIT ?? 3),
+  limit: rawLimit,
   resolveApplyUri,
   resolveFlexStopUri,
   logError = console.error,
@@ -463,7 +807,7 @@ export function createWaitlistRefill({
   resolveFlexStopUri?: (tenantId: string) => string;
   logError?: (message: string) => void;
 }) {
-  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
+  const limit = resolveRefillNotifyLimit(rawLimit, env);
   const delayMinutes = resolveRefillEscalationDelayMinutes(escalationDelayMinutes, env);
   return async (input: RefillTask): Promise<'busy' | 'retry' | void> => {
     const { tenantId, slotId, batchNumber } = input;
@@ -919,6 +1263,7 @@ export function createWaitlistRefill({
         slotId,
         startAt: slot.startAt,
         slotDuration,
+        ignoreDurationFilter: slot.ignoreDurationFilter === true,
         excluded,
         limit,
         flexLimit: Number.POSITIVE_INFINITY,
@@ -1353,6 +1698,7 @@ export function createWaitlistRefill({
           targetDate,
           band: effectiveBand,
           slotDuration: liveCheck.durationMinutes,
+          ignoreDurationFilter: liveCheck.slot.ignoreDurationFilter === true,
           userId: candidate.userId,
           currentNow: stepNow,
         });
@@ -1403,6 +1749,7 @@ export function createWaitlistRefill({
           targetDate,
           band: effectiveBand,
           slotDuration: liveCheck.durationMinutes,
+          ignoreDurationFilter: liveCheck.slot.ignoreDurationFilter === true,
           userId: verified.userId,
           currentNow: prePushNow,
         });
@@ -1958,6 +2305,7 @@ export function createWaitlistRefill({
           const verifiedDate = await revalidateDateRecipient(store, {
             tenantId,
             slotDuration: liveCheck.durationMinutes,
+            ignoreDurationFilter: liveCheck.slot.ignoreDurationFilter === true,
             recipient,
           });
           if (!verifiedDate) {
@@ -2391,6 +2739,7 @@ export function createNextRefillBatchTrigger({
       slotId,
       startAt: slot.startAt,
       slotDuration,
+      ignoreDurationFilter: slot.ignoreDurationFilter === true,
       excluded,
       limit: 1,
       currentNow,
@@ -2650,6 +2999,7 @@ export function createRefillEscalationProcessor({
       slotId,
       startAt: activeSlotStartAt,
       slotDuration: activeSlotDuration,
+      ignoreDurationFilter: activeSlot.ignoreDurationFilter === true,
       excluded,
       limit: 1,
       currentNow,

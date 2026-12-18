@@ -53,6 +53,7 @@ export interface Slot {
   startAt?: Date;
   label?: string;
   durationMinutes?: number;
+  ignoreDurationFilter?: boolean;
   applicationSequence?: number;
   refillBatchSequence?: number;
   nextBatchPendingTriggerId?: string;
@@ -84,6 +85,7 @@ export interface WaitlistMatchOptions {
   slotId?: string;
   targetDate: string;
   slotDurationMinutes: number;
+  ignoreDurationFilter?: boolean;
   excludeUserId?: string;
   excludeUserIds?: readonly string[];
   limit?: number;
@@ -139,6 +141,27 @@ export function effectiveSlotDuration(slot: Pick<Slot, 'durationMinutes'> | unde
 
 export function isBookableMenu(menu: Menu | undefined): menu is Menu {
   return menu !== undefined && menu.active !== false && isDuration(menu.durationMinutes);
+}
+
+export function fitsSlotDuration(
+  requiredDurationMinutes: number,
+  slotDurationMinutes: number,
+  ignoreDurationFilter = false,
+): boolean {
+  return ignoreDurationFilter === true || requiredDurationMinutes <= slotDurationMinutes;
+}
+
+export function isMenuEligibleForSlot(
+  menu: Menu | undefined,
+  slotDurationMinutes: number,
+  ignoreDurationFilter = false,
+): menu is Menu {
+  return (
+    isBookableMenu(menu)
+    && typeof menu.name === 'string'
+    && menu.name.trim().length > 0
+    && fitsSlotDuration(menu.durationMinutes, slotDurationMinutes, ignoreDurationFilter)
+  );
 }
 
 export function isScheduleDocumentId(id: unknown): id is string {
