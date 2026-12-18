@@ -962,6 +962,119 @@ test('GET /tokushoho returns 200 HTML with security headers, SEO metadata, all m
   }
 });
 
+test('LP_CONTACT_EMAIL enforces strict RFC 5322 dot-atom/domain validation and RFC 6068 percent-encoded mailto: hrefs across /, /privacy, and /tokushoho', async () => {
+  const consultUrl = 'https://forms.example.com/consult-fallback';
+
+  // 1. Malformed dot-atom / domain addresses must be rejected and fall back safely on /, /privacy, and /tokushoho
+  const invalidEmails = [
+    'first..last@example.com',
+    '.lead@example.com',
+    'trail.@example.com',
+    'user@-example.com',
+    'user@example-.com',
+    'user@example..com',
+    'user@example.c',
+    `${'a'.repeat(65)}@example.com`,
+    `user@${'a'.repeat(64)}.com`,
+  ];
+
+  for (const invalidEmail of invalidEmails) {
+    const app = createLpPagesApp({
+      env: {
+        APP_ENV: 'staging',
+        LP_CONSULT_FORM_URL: consultUrl,
+        LP_CONTACT_EMAIL: invalidEmail,
+      },
+    });
+
+    const lpHtml = await (await app.request('https://staging.example.com/')).text();
+    const lpFooter = lpHtml.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.equal(lpFooter.includes('lp-footer-email'), false, `/ footer must omit email for ${invalidEmail}`);
+    assert.equal(lpHtml.includes(invalidEmail), false, `/ must not emit invalid email ${invalidEmail}`);
+
+    const privacyHtml = await (await app.request('https://staging.example.com/privacy')).text();
+    const privacyMain = privacyHtml.match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+    assert.equal(privacyHtml.includes(invalidEmail), false, `/privacy must not emit invalid email ${invalidEmail}`);
+    assert.match(
+      privacyMain,
+      new RegExp(`<a class="lp-inline-link" href="${consultUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-contact-link="form"`),
+      `/privacy must fall back to consult form when LP_CONTACT_EMAIL=${invalidEmail}`,
+    );
+
+    const tokushohoHtml = await (await app.request('https://staging.example.com/tokushoho')).text();
+    const tokushohoMain = tokushohoHtml.match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+    assert.equal(tokushohoHtml.includes(invalidEmail), false, `/tokushoho must not emit invalid email ${invalidEmail}`);
+    assert.match(
+      tokushohoMain,
+      /<a class="lp-inline-link lp-tokushoho-email" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a>/,
+      `/tokushoho must fall back to default email when LP_CONTACT_EMAIL=${invalidEmail}`,
+    );
+  }
+
+  // 2. Literal % in local part (sales%41@example.com) must be percent-encoded to %25 in RFC 6068 mailto: href while preserving escaped text
+  const pctEmail = 'sales%41@example.com';
+  const pctApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONTACT_EMAIL: pctEmail,
+    },
+  });
+
+  for (const route of ['/', '/privacy', '/tokushoho']) {
+    const html = await (await pctApp.request(`https://staging.example.com${route}`)).text();
+    const footer = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.match(
+      footer,
+      /<a class="lp-footer-domain lp-footer-email" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+      `${route} footer must emit RFC 6068 mailto:sales%2541@example.com`,
+    );
+    assert.equal(html.includes('href="mailto:sales%41@example.com"'), false, `${route} must not emit unencoded % in mailto: href`);
+  }
+  const pctPrivacyMain = (await (await pctApp.request('https://staging.example.com/privacy')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    pctPrivacyMain,
+    /<a class="lp-inline-link" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+    '/privacy body must emit RFC 6068 mailto:sales%2541@example.com',
+  );
+  const pctTokushohoMain = (await (await pctApp.request('https://staging.example.com/tokushoho')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    pctTokushohoMain,
+    /<a class="lp-inline-link lp-tokushoho-email" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+    '/tokushoho table must emit RFC 6068 mailto:sales%2541@example.com',
+  );
+
+  // 3. Common valid address with + tag (user+tag@example.com) remains accepted and emits valid RFC 6068 mailto: href
+  const plusEmail = 'user+tag@example.com';
+  const plusApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONTACT_EMAIL: plusEmail,
+    },
+  });
+
+  for (const route of ['/', '/privacy', '/tokushoho']) {
+    const html = await (await plusApp.request(`https://staging.example.com${route}`)).text();
+    const footer = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.match(
+      footer,
+      /<a class="lp-footer-domain lp-footer-email" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+      `${route} footer must accept user+tag@example.com with valid RFC 6068 mailto: href`,
+    );
+  }
+  const plusPrivacyMain = (await (await plusApp.request('https://staging.example.com/privacy')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    plusPrivacyMain,
+    /<a class="lp-inline-link" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+    '/privacy body must accept user+tag@example.com',
+  );
+  const plusTokushohoMain = (await (await plusApp.request('https://staging.example.com/tokushoho')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    plusTokushohoMain,
+    /<a class="lp-inline-link lp-tokushoho-email" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+    '/tokushoho table must accept user+tag@example.com',
+  );
+});
+
 test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form (with LP_CONTACT_FORM_URL override & safe fallback), © 2026 sagaraka, while preserving LP_CONSULT_FORM_URL and /privacy body mailto:', async () => {
   const DEFAULT_CONTACT_FORM_URL =
     'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform';

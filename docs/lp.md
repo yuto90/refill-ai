@@ -94,13 +94,28 @@ LP 用の環境変数は `scripts/deploy-staging.sh` や `scripts/deploy-prod.sh
 
 ### Cloud Run への設定コマンド例（prod / `akiume.sagaraka.jp`）
 
-値にカンマ（`,`）が含まれる場合（住所等）や安全に環境変数を更新したい場合は、`gcloud` のカスタム区切り文字（`^@^` 等）または `--env-vars-file` の利用を推奨します。
+既存の Cloud Run サービスの環境変数（`APP_ENV`、LINE / LIFF 設定、Cloud Tasks 設定等）を保持したまま `LP_TOKUSHOHO_*` や `LP_CONTACT_EMAIL` を追加・更新するには、必ず **`--update-env-vars`** を使用します。
+
+> **カスタム区切り文字の選択と `--env-vars-file` 禁止ルール（厳守）**
+> - 値にカンマ（`,`）が含まれる場合（住所等）や複数キーをまとめて更新する場合は、gcloud のカスタム区切り文字（例：`^||^`）を指定してください。区切り文字は **設定するどの環境変数の値にも含まれない文字列** を選ぶこと（`@` はメールアドレスに含まれ、`,` は住所等に含まれるため区切り文字には使用不可）。
+> - **`--env-vars-file` は既存サービスの環境変数をすべて削除して置き換えるため、LP 項目だけの部分更新には絶対に使わないこと。**
+
+#### 既存サービスへ特商法 4 項目（`LP_CONTACT_EMAIL` + `LP_TOKUSHOHO_*`）を追加・更新する例
 
 ```sh
 gcloud run services update <PROD_CLOUD_RUN_SERVICE> \
   --project="<PROD_GCP_PROJECT_ID>" \
   --region="asia-northeast1" \
-  --update-env-vars="^@^LP_CONSULT_FORM_URL=https://docs.google.com/forms/d/e/EXAMPLE/viewform@LP_SITE_URL=https://akiume.sagaraka.jp@LP_CONTACT_EMAIL=sagaraka.office@gmail.com@LP_TOKUSHOHO_REPRESENTATIVE=<運営統括責任者氏名>@LP_TOKUSHOHO_ADDRESS=<所在地>@LP_TOKUSHOHO_PHONE=<電話番号>"
+  --update-env-vars="^||^LP_CONTACT_EMAIL=sagaraka.office@gmail.com||LP_TOKUSHOHO_REPRESENTATIVE=<運営統括責任者氏名>||LP_TOKUSHOHO_ADDRESS=<所在地>||LP_TOKUSHOHO_PHONE=<電話番号>"
+```
+
+#### 初回に `LP_CONSULT_FORM_URL`・`LP_SITE_URL` もまとめて設定する例
+
+```sh
+gcloud run services update <PROD_CLOUD_RUN_SERVICE> \
+  --project="<PROD_GCP_PROJECT_ID>" \
+  --region="asia-northeast1" \
+  --update-env-vars="^||^LP_CONSULT_FORM_URL=https://docs.google.com/forms/d/e/EXAMPLE/viewform||LP_SITE_URL=https://akiume.sagaraka.jp||LP_CONTACT_EMAIL=sagaraka.office@gmail.com||LP_TOKUSHOHO_REPRESENTATIVE=<運営統括責任者氏名>||LP_TOKUSHOHO_ADDRESS=<所在地>||LP_TOKUSHOHO_PHONE=<電話番号>"
 ```
 
 設定後は、本番またはステージングの `GET /tokushoho` を開いて表記内容・表示崩れ・フォールバック解除を確認してください。なお、`scripts/deploy-staging.sh` および `scripts/deploy-prod.sh` は `--update-env-vars` を用いるため、一度 Cloud Run へ設定した `LP_TOKUSHOHO_*` や `LP_CONTACT_EMAIL` は以降の通常デプロイでも維持されます。

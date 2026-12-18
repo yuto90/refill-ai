@@ -51,7 +51,10 @@ export interface RenderPageContext {
 }
 
 const VALID_HOST_PATTERN = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
-const VALID_EMAIL_PATTERN = /^[^\u0000-\u001f\u007f\s@<>'"\\?#,;]+@[^\u0000-\u001f\u007f\s@<>'"\\?#,;]+\.[^\u0000-\u001f\u007f\s@<>'"\\?#,;]+$/;
+const EMAIL_LOCAL_PART_PATTERN =
+  /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
+const EMAIL_DOMAIN_LABEL_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const EMAIL_TLD_PATTERN = /^(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,58}[A-Za-z0-9])$/i;
 const VIDEO_EXT_PATTERN = /\.(mp4|webm)$/i;
 const IMAGE_EXT_PATTERN = /\.(gif|webp|png|jpe?g)$/i;
 
@@ -386,10 +389,47 @@ export function parseSafeEmail(raw: string | undefined): string | null {
     return null;
   }
   const trimmed = raw.trim();
-  if (trimmed && trimmed.length <= 254 && VALID_EMAIL_PATTERN.test(trimmed)) {
-    return trimmed;
+  if (!trimmed || trimmed.length > 254) {
+    return null;
   }
-  return null;
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex <= 0 || atIndex !== trimmed.lastIndexOf('@')) {
+    return null;
+  }
+  const localPart = trimmed.slice(0, atIndex);
+  const domain = trimmed.slice(atIndex + 1);
+  if (localPart.length > 64 || domain.length === 0 || domain.length > 253) {
+    return null;
+  }
+  if (!EMAIL_LOCAL_PART_PATTERN.test(localPart)) {
+    return null;
+  }
+  const labels = domain.split('.');
+  if (labels.length < 2) {
+    return null;
+  }
+  for (const label of labels) {
+    if (!EMAIL_DOMAIN_LABEL_PATTERN.test(label)) {
+      return null;
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (!tld || !EMAIL_TLD_PATTERN.test(tld)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function buildMailtoHref(email: string): string {
+  const atIndex = email.lastIndexOf('@');
+  if (atIndex <= 0) {
+    return `mailto:${encodeURIComponent(email).replaceAll("'", '%27')}`;
+  }
+  const localPart = email.slice(0, atIndex);
+  const domain = email.slice(atIndex + 1);
+  const encodedLocal = encodeURIComponent(localPart).replaceAll("'", '%27');
+  const encodedDomain = encodeURIComponent(domain).replaceAll("'", '%27');
+  return `mailto:${encodedLocal}@${encodedDomain}`;
 }
 
 export function resolveContactEmail(env: NodeJS.ProcessEnv): string | null {
@@ -555,7 +595,7 @@ export function resolveContactTarget(
     return {
       kind: 'email',
       email,
-      href: `mailto:${email}`,
+      href: buildMailtoHref(email),
     };
   }
   if (consultFormUrl) {
@@ -1056,7 +1096,7 @@ function renderFooter(
     ? `<a class="lp-footer-link" href="/">${escapeHtml(content.ui.backToTopLabel)}</a>`
     : '';
   const emailHtml = contactEmail
-    ? `<a class="lp-footer-domain lp-footer-email" href="mailto:${escapeHtml(contactEmail)}" data-contact-link="email">${escapeHtml(contactEmail)}</a>`
+    ? `<a class="lp-footer-domain lp-footer-email" href="${escapeHtml(buildMailtoHref(contactEmail))}" data-contact-link="email">${escapeHtml(contactEmail)}</a>`
     : '';
   const separatorHtml = contactEmail
     ? `<span class="lp-footer-sep" aria-hidden="true">${escapeHtml(content.ui.footerDomainSeparator)}</span>`
@@ -1477,7 +1517,8 @@ export function renderTokushohoHtml(ctx: RenderPageContext): {
       } else if (row.dynamicSource === 'contactEmail') {
         if (tokushohoContactEmail) {
           const escapedEmail = escapeHtml(tokushohoContactEmail);
-          valueHtml = `<a class="lp-inline-link lp-tokushoho-email" href="mailto:${escapedEmail}" data-contact-link="email">${escapedEmail}</a>`;
+          const escapedHref = escapeHtml(buildMailtoHref(tokushohoContactEmail));
+          valueHtml = `<a class="lp-inline-link lp-tokushoho-email" href="${escapedHref}" data-contact-link="email">${escapedEmail}</a>`;
         } else {
           valueHtml = escapeHtml(fallbackText);
         }
