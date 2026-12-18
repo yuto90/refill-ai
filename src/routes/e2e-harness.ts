@@ -185,14 +185,6 @@ export function createE2eHarnessApi({
     env,
   });
 
-  const escalate = createRefillEscalationProcessor({
-    getStore,
-    enqueue: effectiveEnqueueRefill,
-    escalationDelayMinutes: delayMinutes,
-    now,
-    env,
-  });
-
   const liffAuth = requireLiffAuth({
     ...authOptions,
     env,
@@ -395,17 +387,47 @@ export function createE2eHarnessApi({
 
         const dispatchId = refillTaskId({ tenantId, slotId, batchNumber });
         const pastDate = new Date(now().getTime() - (delayMinutes + 5) * 60_000);
-        await store.backdateRefillDispatchEscalationForE2e(tenantId, dispatchId, pastDate);
+        const backdateResult = await store.backdateRefillDispatchEscalationForE2e(
+          tenantId,
+          dispatchId,
+          pastDate,
+        );
+        if (backdateResult === 'busy') {
+          return jsonResponse(c, {
+            ok: true,
+            action,
+            batchNumber,
+            evaluatedAt: now().toISOString(),
+            result: { status: 'busy' },
+          });
+        }
 
-        const result = await escalate({
+        const fallbackEvaluatedAt = now();
+        let candidateEvaluatedAt: Date | undefined;
+        const trackedEscalate = createRefillEscalationProcessor({
+          getStore,
+          enqueue: effectiveEnqueueRefill,
+          escalationDelayMinutes: delayMinutes,
+          now: () => {
+            const current = now();
+            if (!candidateEvaluatedAt) {
+              candidateEvaluatedAt = current;
+            }
+            return current;
+          },
+          env,
+        });
+        const result = await trackedEscalate({
           tenantId,
           slotId,
           batchNumber,
         });
+        const evaluatedAt = (candidateEvaluatedAt ?? fallbackEvaluatedAt).toISOString();
         return jsonResponse(c, {
           ok: true,
           action,
           batchNumber,
+          evaluatedAt,
           result,
         });
       }

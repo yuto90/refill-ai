@@ -3860,7 +3860,7 @@ class TenantAdapter implements AdminRepository {
     tenantId: string,
     dispatchId: string,
     pastDate: Date,
-  ): Promise<boolean> {
+  ): Promise<'updated' | 'busy' | 'not_found'> {
     const dispatchPath = documentPath(tenantId, 'refillDispatches', dispatchId);
     if (!(pastDate instanceof Date) || !Number.isFinite(pastDate.getTime())) {
       throw new TypeError('Invalid pastDate');
@@ -3869,7 +3869,14 @@ class TenantAdapter implements AdminRepository {
     return this.store.runTransaction(async (transaction) => {
       await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const dispatch = this.readRefillDispatch(await transaction.get(dispatchPath));
-      if (!dispatch) return false;
+      if (!dispatch) return 'not_found';
+      const currentNow = this.now();
+      if (
+        (dispatch.dispatchedAt === undefined || dispatch.escalationPending === true) &&
+        dispatch.leaseUntil.getTime() > currentNow.getTime()
+      ) {
+        return 'busy';
+      }
       const updatedRecipients = dispatch.recipients.map((recipient) => (
         typeof recipient.pushAttemptedAtMs === 'number' && Number.isFinite(recipient.pushAttemptedAtMs)
           ? { ...recipient, pushAttemptedAtMs: Math.min(recipient.pushAttemptedAtMs, pastMs) }
@@ -3884,7 +3891,7 @@ class TenantAdapter implements AdminRepository {
         ...(dispatch.dispatchedAt !== undefined && { dispatchedAt: new Date(pastMs) }),
       };
       transaction.update(dispatchPath, patch);
-      return true;
+      return 'updated';
     });
   }
 
