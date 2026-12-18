@@ -90,7 +90,6 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
     'アキウス',
     '1,900円',
     '初期費用130円',
-    'カット＋カラー',
   ]) {
     assert.equal(html.includes(forbiddenTypo), false, `LP HTML must not contain typo or non-generic term: ${forbiddenTypo}`);
   }
@@ -211,15 +210,48 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
     'weekend-evening': false,
   });
 
-  // Verify exactly 11 FAQ accordion items and insertion order
+  // Verify exactly 11 FAQ accordion items, insertion order, and Q/A pairing
+  const idxConsult = html.indexOf('<section class="lp-section lp-section-final" id="consult">');
+  assert.ok(idxConsult > idxFaq, 'Section #consult must appear after #faq');
+  const faqSectionHtml = html.slice(idxFaq, idxConsult);
+  const htmlOutsideFaq = html.slice(0, idxFaq) + html.slice(idxConsult);
+  assert.equal(
+    htmlOutsideFaq.includes('カット＋カラー'),
+    false,
+    'Non-FAQ LP sections (hero/step mocks, etc.) must keep industry-generic 90分コース without カット＋カラー',
+  );
+
   const faqMatches = [...html.matchAll(/<details class="lp-faq-item">/g)];
   assert.equal(faqMatches.length, 11, 'LP must render all 11 FAQ accordion items');
-  const faqQuestions = [...html.matchAll(/<span class="lp-faq-q-text">([^<]+)<\/span>/g)].map((m) => m[1]);
+  const faqItemBlocks = [...faqSectionHtml.matchAll(/<details class="lp-faq-item">([\s\S]*?)<\/details>/g)];
+  assert.equal(faqItemBlocks.length, 11, 'LP #faq section must render all 11 FAQ accordion blocks');
+  const faqPairs = faqItemBlocks.map((m, idx) => {
+    const qMatch = m[1].match(/<span class="lp-faq-q-text">([^<]+)<\/span>/);
+    const aMatch = m[1].match(/<div class="lp-faq-answer">[\s\S]*?<p>([^<]+)<\/p>/);
+    assert.ok(qMatch, `FAQ item #${idx + 1} must contain question text`);
+    assert.ok(aMatch, `FAQ item #${idx + 1} must contain answer text`);
+    return { question: qMatch[1], answer: aMatch[1] };
+  });
+  const faqQuestions = faqPairs.map((pair) => pair.question);
   assert.equal(faqQuestions.length, 11, 'LP must render 11 FAQ question texts');
-  assert.equal(faqQuestions[3], '複数メニューや所要時間の違いにも対応できますか？');
+  assert.deepEqual(faqPairs[3], {
+    question: 'メニューごとの所要時間の違いにも対応できますか？',
+    answer:
+      'はい。メニューごとに所要時間を登録しておくと、空いた枠の時間（例：60分・90分）を指定して募集したときに、その時間に収まるメニューを希望しているお客さまにだけ案内が届きます。カット＋カラーのような組み合わせのご希望は、応募内容を見て「OK・確定」か「見送り」を選べます。',
+  });
   assert.equal(faqQuestions[4], '最初のメニュー登録や初期設定は大変ですか？');
   assert.equal(faqQuestions[5], 'お客さまは日付を決めないと登録できませんか？');
   assert.equal(faqQuestions[6], '実際にどれくらい効果があったか分かりますか？');
+  assert.equal(
+    html.includes('複数メニューや所要時間の違いにも対応できますか？'),
+    false,
+    'FAQ #4 question must not retain legacy copy',
+  );
+  assert.equal(
+    html.includes('スタッフ側で空いた枠の時間（例：60分・90分など）を指定して募集でき'),
+    false,
+    'FAQ #4 answer must not retain legacy copy',
+  );
   assert.equal(
     html.includes('希望日を登録した方へ少人数ずつ通知するため'),
     false,
@@ -331,7 +363,8 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
     '普段の予約台帳と二重予約になりませんか？',
     '公式LINEの無料プラン（月200通）でも使えますか？',
     'はい、使えます。一斉配信ではなく希望日や希望の曜日・時間帯を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各店舗の公式LINEプラン枠を使用します）。',
-    '複数メニューや所要時間の違いにも対応できますか？',
+    'メニューごとの所要時間の違いにも対応できますか？',
+    'はい。メニューごとに所要時間を登録しておくと、空いた枠の時間（例：60分・90分）を指定して募集したときに、その時間に収まるメニューを希望しているお客さまにだけ案内が届きます。カット＋カラーのような組み合わせのご希望は、応募内容を見て「OK・確定」か「見送り」を選べます。',
     '最初のメニュー登録や初期設定は大変ですか？',
     'いいえ、手作業で入力していただく必要はありません。普段お使いのメニュー表（写真・スクリーンショット・PDF・文章など、メニュー名と所要時間・料金がわかるもの）を送っていただければ、初期のメニュー登録や設定はすべて運営が無料で代行します。導入後にご自身で追加・修正することもできます。',
     'お客さまは日付を決めないと登録できませんか？',
