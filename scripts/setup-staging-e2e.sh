@@ -251,8 +251,12 @@ while (( $# > 0 )); do
 done
 
 generated_secret=''
+describe_stderr_file=''
 cleanup() {
   unset generated_secret
+  if [[ -n "${describe_stderr_file:-}" ]]; then
+    rm -f "$describe_stderr_file"
+  fi
 }
 trap cleanup EXIT
 
@@ -487,26 +491,21 @@ resolve_project_number() {
 }
 
 is_target_secret_not_found() {
-  local stderr_text=$1
-  local line primary_line='' first_non_empty='' captured_proj captured_secret
+  local stderr_file=$1
+  local line primary_line='' captured_proj captured_secret
   local tail_re='(\.?|\.[[:space:]]+This command is authenticated[[:space:]].*)$'
   local full_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[projects/([^/]+)/secrets/([^]]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found'"${tail_re}"
   local short_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[([^]/]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found'"${tail_re}"
 
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
-    if [[ -z "$first_non_empty" && -n "$(trim "$line")" ]]; then
-      first_non_empty="$line"
+    if [[ -z "$(trim "$line")" || "$line" == WARNING:* ]]; then
+      continue
     fi
-    if [[ "$line" == ERROR:* ]]; then
-      primary_line="$line"
-      break
-    fi
-  done <<< "$stderr_text"
+    primary_line="$line"
+    break
+  done < "$stderr_file"
 
-  if [[ -z "$primary_line" ]]; then
-    primary_line="$first_non_empty"
-  fi
   [[ -n "$primary_line" ]] || return 1
 
   if [[ "$primary_line" =~ $full_re ]]; then
@@ -530,22 +529,25 @@ is_target_secret_not_found() {
 }
 
 # 5. Idempotent Secret Manager setup (create only on target-secret NOT_FOUND; propagate all other describe errors immediately).
+describe_stderr_file=$(mktemp)
 secret_exists=0
 describe_rc=0
-describe_err=$(gcloud secrets describe "$SECRET_NAME" --project="$GCP_PROJECT_ID" </dev/null 2>&1 >/dev/null) || describe_rc=$?
+gcloud secrets describe "$SECRET_NAME" --project="$GCP_PROJECT_ID" </dev/null >/dev/null 2>"$describe_stderr_file" || describe_rc=$?
 if (( describe_rc == 0 )); then
   secret_exists=1
 else
-  if is_target_secret_not_found "$describe_err"; then
+  if is_target_secret_not_found "$describe_stderr_file"; then
     secret_exists=0
   else
-    if [[ -n "$describe_err" ]]; then
-      printf '%s\n' "$describe_err" >&2
+    if [[ -s "$describe_stderr_file" ]]; then
+      cat "$describe_stderr_file" >&2
     fi
     printf 'エラー: Secret Manager (%s) の存在確認 (gcloud secrets describe) に失敗しました（終了コード: %s）。元のエラーを保持して中断します。\n' "$SECRET_NAME" "$describe_rc" >&2
     exit "$describe_rc"
   fi
 fi
+rm -f "$describe_stderr_file"
+describe_stderr_file=''
 
 secret_action=''
 if (( secret_exists == 0 )); then

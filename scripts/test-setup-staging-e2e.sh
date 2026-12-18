@@ -137,6 +137,10 @@ if (args[0] === 'projects' && args[1] === 'describe') {
 if (args[0] === 'secrets' && args[1] === 'describe') {
   const name = args[2];
   const project = getFlag('--project=');
+  if (process.env.MOCK_DESCRIBE_ERROR_RAW) {
+    process.stderr.write(process.env.MOCK_DESCRIBE_ERROR_RAW);
+    process.exit(Number(process.env.MOCK_DESCRIBE_ERROR_CODE || '1'));
+  }
   if (process.env.MOCK_DESCRIBE_ERROR_MSG) {
     process.stderr.write(process.env.MOCK_DESCRIBE_ERROR_MSG + '\n');
     process.exit(Number(process.env.MOCK_DESCRIBE_ERROR_CODE || '1'));
@@ -775,6 +779,9 @@ describe_error_cases=(
   $'multiline-unavail|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream returned:\nNOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found. This command is authenticated with an access token from the CLOUDSDK_AUTH_ACCESS_TOKEN environment variable.|UNAVAILABLE: upstream returned:'
   $'multiline-perm-denied|17|ERROR: (gcloud.secrets.describe) PERMISSION_DENIED: caller lacks permission:\nNOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found.|PERMISSION_DENIED: caller lacks permission:'
   $'multiline-wrong-proj-num|17|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/999999999999/secrets/e2e-auth-secret] not found.\nERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found.|projects/999999999999/secrets/e2e-auth-secret'
+  $'no-error-prefix-unavail|17|UNAVAILABLE: upstream proxy failed\nERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found.|UNAVAILABLE: upstream proxy failed'
+  $'no-error-prefix-perm|17|HTTP 403 / PERMISSION_DENIED: forbidden\nERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found.|HTTP 403 / PERMISSION_DENIED: forbidden'
+  $'no-error-prefix-wrong-proj-num|17|NOT_FOUND: Secret [projects/999999999999/secrets/e2e-auth-secret] not found.\nERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found.|projects/999999999999/secrets/e2e-auth-secret'
 )
 
 for case_spec in "${describe_error_cases[@]}"; do
@@ -864,6 +871,39 @@ for mode in no-rotate rotate; do
   grep -Fq "$proj_fail_msg" "$proj_fail_out"
   assert_zero_mutating_calls "projects describe failure ($mode)"
 done
+
+# Verify trailing blank line (\n\n) in gcloud secrets describe stderr is preserved byte-for-byte.
+for mode in no-rotate rotate; do
+  reset_state
+  extra=()
+  if [[ "$mode" == 'rotate' ]]; then
+    extra=(--rotate)
+  fi
+  raw_out="$fixture/describe-trailing-nl-${mode}.out"
+  raw_stderr=$'ERROR: (gcloud.secrets.describe) UNAVAILABLE: trailing blank line\n\n'
+  rc=0
+  env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+    MOCK_DESCRIBE_ERROR_RAW="$raw_stderr" \
+    MOCK_DESCRIBE_ERROR_CODE=17 \
+    STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+    STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+    bash "$setup_script" "${extra[@]}" >"$raw_out" 2>&1 || rc=$?
+  if (( rc != 17 )); then
+    echo "FAIL [trailing blank line ($mode)]: expected exit 17, got $rc" >&2
+    cat "$raw_out" >&2
+    exit 1
+  fi
+  node --input-type=module -e '
+import { readFileSync } from "node:fs";
+const [outPath, expectedPrefix] = process.argv.slice(1);
+const actual = readFileSync(outPath, "utf8");
+if (!actual.startsWith(expectedPrefix)) {
+  throw new Error(`Trailing blank line was stripped from stderr. Actual prefix: ${JSON.stringify(actual.slice(0, expectedPrefix.length + 20))}`);
+}
+' -- "$raw_out" "$raw_stderr"
+  assert_zero_mutating_calls "trailing blank line ($mode)"
+done
+echo "PASS: trailing blank lines in gcloud secrets describe stderr are preserved verbatim"
 
 # ---------------------------------------------------------------------------
 # 5f. Positive target-secret NOT_FOUND formats (project ID, project number, short name) all create cleanly
