@@ -242,6 +242,11 @@ export function requireLiffAuth(
 
   return async (c, next) => {
     const rawTenantId = resolveTenantId ? resolveTenantId(c) : c.req.param(tenantParam);
+    const idToken = parseBearerToken(c.req.header('authorization'));
+    if (isE2eTokenFormat(idToken) && !isE2eTenantAllowed(rawTenantId, env)) {
+      return authErrorResponse(c, 401, 'unauthorized');
+    }
+
     const configResult = tryResolveLiffConfig(rawTenantId, env);
     if (!configResult.ok) {
       if (configResult.kind === 'invalid_tenant') {
@@ -253,7 +258,6 @@ export function requireLiffAuth(
       return authErrorResponse(c, 503, 'liff_misconfigured');
     }
 
-    const idToken = parseBearerToken(c.req.header('authorization'));
     if (!idToken) {
       return authErrorResponse(c, 401, 'unauthorized');
     }

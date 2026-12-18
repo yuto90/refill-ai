@@ -10,7 +10,7 @@ import {
 } from '../dist/data/firestore-adapter.js';
 import { E2E_TENANT_SUBCOLLECTIONS } from '../dist/data/types.js';
 import { createPublicApp } from '../dist/index.js';
-import { refillTaskId } from '../dist/refill-task.js';
+import { refillCloudTaskId, refillTaskId } from '../dist/refill-task.js';
 import { createLineWorker } from '../dist/routes/line-worker.js';
 import {
   E2eConfigError,
@@ -837,9 +837,16 @@ test('POST /_e2e/reset deletes all 14 subcollections, initializes settings/repor
     assert.ok(json.deletedCollections[sub] >= 1, `Expected subcollection ${sub} to be deleted`);
   }
 
-  // Verify ONLY tenants/e2e-test-salon/settings/report remains for TEST_TENANT, with monthlyPushEnabled=false.
-  const remainingTestKeys = [...rawDocs.keys()].filter((k) => k.startsWith(`tenants/${TEST_TENANT}/`));
-  assert.deepEqual(remainingTestKeys, [`tenants/${TEST_TENANT}/settings/report`]);
+  // Verify ONLY settings/report (monthlyPushEnabled=false) and settings/e2e (resetEpoch) remain for TEST_TENANT.
+  const remainingTestKeys = [...rawDocs.keys()]
+    .filter((k) => k.startsWith(`tenants/${TEST_TENANT}/`))
+    .sort();
+  assert.deepEqual(remainingTestKeys, [
+    `tenants/${TEST_TENANT}/settings/e2e`,
+    `tenants/${TEST_TENANT}/settings/report`,
+  ]);
+  assert.equal(typeof json.resetEpoch, 'string');
+  assert.ok(json.resetEpoch.startsWith('e2e-'));
   const reportSettings = await store.getReportSettings(TEST_TENANT);
   assert.equal(reportSettings.monthlyPushEnabled, false);
   assert.equal(await dispatchStore.getDispatch(TEST_TENANT, '2026-03'), undefined);
@@ -913,15 +920,43 @@ test('GET /_e2e/push-logs returns logs in ascending createdAt order and supports
   assert.equal(sinceMsRes.status, 200);
   assert.deepEqual((await sinceMsRes.json()).logs.map((l) => l.messages[0].text), ['third']);
 
-  // Invalid query params -> 400
-  assert.equal(
-    (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/push-logs?since=not-a-date`, { headers: authHeader })).status,
-    400,
+  // Invalid query params -> 400 (including impossible calendar rollover dates & out-of-range times)
+  const invalidSinceValues = [
+    'not-a-date',
+    '2026-02-31',
+    '2026-02-30T00:00:00Z',
+    '2026-02-29T00:00:00Z',
+    '2026-04-31T12:00:00Z',
+    '2026-04-01T24:00:00Z',
+    '2026-04-01T00:60:00Z',
+    '2026-04-01T00:00:60Z',
+    '2026-04-01T09:00:00+25:00',
+    '2026-04-01T09:00:00+09:60',
+    '-1000',
+    '',
+  ];
+  for (const badSince of invalidSinceValues) {
+    const res = await publicApp.request(
+      `/api/liff/${TEST_TENANT}/_e2e/push-logs?since=${encodeURIComponent(badSince)}`,
+      { headers: authHeader },
+    );
+    assert.equal(res.status, 400, `Expected 400 for invalid since=${JSON.stringify(badSince)}`);
+  }
+
+  // Valid timezone offset (+09:00) and valid leap day (2024-02-29) -> 200
+  const tzRes = await publicApp.request(
+    `/api/liff/${TEST_TENANT}/_e2e/push-logs?since=${encodeURIComponent('2026-04-01T09:03:00+09:00')}`,
+    { headers: authHeader },
   );
-  assert.equal(
-    (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/push-logs?since=2026-02-31`, { headers: authHeader })).status,
-    400,
+  assert.equal(tzRes.status, 200);
+  assert.deepEqual((await tzRes.json()).logs.map((l) => l.messages[0].text), ['second', 'third']);
+  const leapRes = await publicApp.request(
+    `/api/liff/${TEST_TENANT}/_e2e/push-logs?since=${encodeURIComponent('2024-02-29T23:59:59Z')}`,
+    { headers: authHeader },
   );
+  assert.equal(leapRes.status, 200);
+  assert.equal((await leapRes.json()).logs.length, 3);
+
   assert.equal(
     (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/push-logs?toUserId=`, { headers: authHeader })).status,
     400,
@@ -1149,4 +1184,268 @@ test('POST /_e2e/trigger executes all 4 real actions deterministically without w
     true,
   );
   assert.equal(realLineCalls.length, 0, 'Real LINE API must never be called for e2e-test-salon or unaffected demo-salon');
+});
+
+test('Regression #1: Repeated /_e2e/reset + same slotId avoids Cloud Tasks code 6 (ALREADY_EXISTS) so Batch 2 is reliably delivered and captured on every run', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z'); // 09:00 JST (Wed)
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+  const seenCloudTaskIds = new Set();
+  const duplicateDrops = [];
+  const realLineCalls = [];
+
+  let worker;
+  // Mock Cloud Tasks queue that mirrors src/refill-task.ts:199:
+  // duplicate task IDs receive code 6 (ALREADY_EXISTS) and are silently dropped without delivery!
+  const mockCloudTasksEnqueueRefill = async (task) => {
+    const taskId = refillCloudTaskId(task);
+    if (seenCloudTaskIds.has(taskId)) {
+      duplicateDrops.push({ taskId, task });
+      return;
+    }
+    seenCloudTaskIds.add(taskId);
+    const res = await worker.request('/internal/refill-notify', {
+      method: 'POST',
+      headers: {
+        'X-CloudTasks-QueueName': WORKER_QUEUE,
+        'X-CloudTasks-TaskName': taskId,
+        'X-Refill-Tenant': task.tenantId,
+        'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
+        'X-Refill-Batch': String(task.batchNumber ?? 1),
+        ...(task.resumeTriggerId !== undefined && {
+          'X-Refill-Resume-Trigger': encodeURIComponent(task.resumeTriggerId),
+        }),
+      },
+    });
+    assert.equal(res.status, 204, `Worker must accept Cloud Task ${taskId}`);
+  };
+
+  worker = createLineWorker(WORKER_QUEUE, {
+    getStore: () => store,
+    push: async (tenantId, userId, messages, retryKey) => {
+      realLineCalls.push({ tenantId, userId, messages, retryKey });
+      return 'sent';
+    },
+    enqueue: mockCloudTasksEnqueueRefill,
+    enqueueEscalation: async () => {},
+    enqueueTimeout: async () => {},
+    now,
+    env,
+    refillNotifyLimit: 1,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    pushMessage: async (tenantId, userId, messages, retryKey) => {
+      realLineCalls.push({ tenantId, userId, messages, retryKey });
+      return 'sent';
+    },
+    enqueueRefill: mockCloudTasksEnqueueRefill,
+    enqueueTimeout: async () => {},
+    enqueueAutoClose: async () => {},
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const authHeaders = {
+    Authorization: `Bearer ${staffToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  const SAME_SLOT_ID = 'slot-reused-across-resets';
+  const epochs = [];
+
+  for (let run = 1; run <= 2; run++) {
+    // 1. Reset tenant state (generates fresh resetEpoch)
+    const resetRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${staffToken}` },
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = await resetRes.json();
+    epochs.push(resetJson.resetEpoch);
+
+    // 2. Seed menu, same slotId, Batch 1 date waitlist, and Batch 2 flex waitlist
+    await store.createMenu(TEST_TENANT, 'menu-cut', {
+      name: 'カット',
+      durationMinutes: 60,
+      priceYen: 6000,
+      active: true,
+    });
+    await store.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+      startAt: new Date('2026-04-01T05:00:00Z'), // 14:00 JST (weekday_afternoon)
+      durationMinutes: 60,
+    });
+    await store.registerWaitlist(TEST_TENANT, {
+      waitlistId: 'wl-date-1',
+      targetDate: '2026-04-01',
+      userId: CUSTOMER_USER_1,
+      menuId: 'menu-cut',
+    });
+    await store.upsertWaitlistProfile(TEST_TENANT, CUSTOMER_USER_2, {
+      customerName: '柔軟顧客',
+      visitType: 'returning',
+      menuId: 'menu-cut',
+    });
+    await store.saveFlexWaitlist(TEST_TENANT, CUSTOMER_USER_2, ['weekday_afternoon']);
+
+    // 3. Deliver Batch 1 using the same Cloud Tasks path
+    await mockCloudTasksEnqueueRefill({
+      tenantId: TEST_TENANT,
+      slotId: SAME_SLOT_ID,
+      batchNumber: 1,
+      resumeTriggerId: resetJson.resetEpoch,
+    });
+
+    // 4. Trigger refill-escalate for the SAME slotId -> Batch 2 must NOT hit ALREADY_EXISTS and MUST deliver to CUSTOMER_USER_2!
+    const escalateRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'refill-escalate', slotId: SAME_SLOT_ID }),
+    });
+    assert.equal(escalateRes.status, 200);
+    const escalateJson = await escalateRes.json();
+    assert.equal(escalateJson.result.status, 'enqueued');
+    assert.equal(escalateJson.result.batchNumber, 2);
+
+    // Verify Batch 2 push actually arrived in e2ePushLogs for CUSTOMER_USER_2!
+    const logsRes = await publicApp.request(
+      `/api/liff/${TEST_TENANT}/_e2e/push-logs?toUserId=${encodeURIComponent(CUSTOMER_USER_2)}`,
+      { headers: { Authorization: `Bearer ${staffToken}` } },
+    );
+    assert.equal(logsRes.status, 200);
+    const logsJson = await logsRes.json();
+    assert.equal(logsJson.logs.length, 1, `Run ${run}: Batch 2 push must be delivered and captured`);
+    assert.equal(logsJson.logs[0].source, 'worker');
+  }
+
+  assert.notEqual(epochs[0], epochs[1], 'Each /_e2e/reset must generate a distinct resetEpoch');
+  assert.equal(duplicateDrops.length, 0, 'Zero E2E tasks may be silently dropped by Cloud Tasks ALREADY_EXISTS');
+  assert.equal(realLineCalls.length, 0);
+
+  // Verify non-E2E tenant (demo-salon) preserves deterministic Cloud Tasks deduplication unchanged!
+  await store.createMenu(DEMO_TENANT, 'menu-demo', { name: 'デモ', durationMinutes: 60, active: true });
+  await store.createSlot(DEMO_TENANT, SAME_SLOT_ID, {
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+  });
+  await store.registerWaitlist(DEMO_TENANT, {
+    waitlistId: 'wl-demo-1',
+    targetDate: '2026-04-01',
+    userId: 'Udemo_user_1',
+    menuId: 'menu-demo',
+  });
+  await mockCloudTasksEnqueueRefill({ tenantId: DEMO_TENANT, slotId: SAME_SLOT_ID, batchNumber: 1 });
+  await mockCloudTasksEnqueueRefill({ tenantId: DEMO_TENANT, slotId: SAME_SLOT_ID, batchNumber: 1 });
+  assert.equal(duplicateDrops.length, 1, 'Non-E2E tenant duplicate Cloud Task ID must still be deduplicated');
+});
+
+test('Regression #2: Disabled E2E returns 401 (never 404) for e2e.* token even when tenant LIFF config is missing', async () => {
+  const now = () => new Date('2026-04-01T00:00:00Z');
+  const validToken = issueE2eToken({
+    secret: TEST_SECRET,
+    sub: STAFF_USER,
+    tenantId: TEST_TENANT,
+    now,
+  });
+
+  // Neither env has LINE_TENANT_LIFF_ID_E2E_TEST_SALON or LINE_TENANT_LIFF_ID_UNCONFIGURED_SHOP configured!
+  const disabledUnconfiguredEnvs = [
+    { label: 'APP_ENV=prod without tenant LIFF config', env: { APP_ENV: 'prod' } },
+    { label: 'APP_ENV unset without tenant LIFF config', env: {} },
+    {
+      label: 'APP_ENV=staging with E2E enabled for e2e-test-salon, targeting unconfigured other tenant',
+      env: baseStagingE2eEnv(),
+    },
+  ];
+
+  for (const { label, env } of disabledUnconfiguredEnvs) {
+    let lineVerifyCalls = 0;
+    const app = createPublicApp({
+      getStore: () => createInMemoryFirestoreAdapter(now),
+      fetch: async () => {
+        lineVerifyCalls++;
+        return new Response(JSON.stringify({ sub: STAFF_USER }), { status: 200 });
+      },
+      now,
+      env,
+    });
+
+    const targetTenant = env.APP_ENV === 'staging' ? 'unconfigured-shop' : TEST_TENANT;
+
+    // e2e.* token -> MUST be 401 (not 404!), and LINE Verify API must NOT be called.
+    const e2eRes = await app.request(`/api/liff/${targetTenant}/me`, {
+      headers: { Authorization: `Bearer ${validToken}` },
+    });
+    assert.equal(e2eRes.status, 401, `${label}: e2e.* token must return 401 before LIFF config check`);
+    assert.equal(lineVerifyCalls, 0);
+
+    // Normal non-e2e token (or unauthenticated) on unconfigured tenant -> preserves existing 404 behavior!
+    const normalRes = await app.request(`/api/liff/${targetTenant}/me`, {
+      headers: { Authorization: 'Bearer normal-liff-token' },
+    });
+    assert.equal(normalRes.status, 404, `${label}: normal token on unconfigured tenant keeps 404`);
+    assert.equal(lineVerifyCalls, 0);
+  }
+});
+
+test('Regression #4: POST /_e2e/trigger slot-auto-close succeeds with leadMinutes=0 as well as leadMinutes=60', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+
+  for (const leadMinutes of [0, 60]) {
+    const store = createInMemoryFirestoreAdapter(now);
+    const publicApp = createPublicApp({
+      getStore: () => store,
+      leadMinutes,
+      now,
+      env,
+      logInfo: () => {},
+      logError: () => {},
+    });
+
+    await store.createMenu(TEST_TENANT, 'menu-cut', {
+      name: 'カット',
+      durationMinutes: 60,
+      priceYen: 6000,
+      active: true,
+    });
+    await store.createSlot(TEST_TENANT, 'slot-lead-test', {
+      startAt: new Date('2026-04-01T04:00:00Z'), // 4h in future
+      durationMinutes: 60,
+    });
+    await store.submitApplication(TEST_TENANT, {
+      applicationId: 'app-lead-1',
+      slotId: 'slot-lead-test',
+      userId: CUSTOMER_USER_1,
+      customerName: '締切テスト',
+      visitType: 'new',
+      menuId: 'menu-cut',
+      leadMinutes,
+    });
+
+    const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+    const res = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${staffToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: 'slot-auto-close', slotId: 'slot-lead-test' }),
+    });
+    assert.equal(res.status, 200, `leadMinutes=${leadMinutes}: HTTP 200 expected`);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.equal(json.result.status, 'closed', `leadMinutes=${leadMinutes}: must close instead of not_due`);
+    assert.equal(json.result.closedReason, 'auto_closed');
+    assert.equal(json.result.closedApplicationCount, 1);
+    assert.equal((await store.getSlot(TEST_TENANT, 'slot-lead-test'))?.status, 'closed');
+  }
 });

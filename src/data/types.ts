@@ -550,8 +550,14 @@ export interface E2ePushLogFilter {
   since?: Date;
 }
 
+export interface E2eTenantSettings {
+  resetEpoch: string;
+  updatedAt?: Date;
+}
+
 export interface E2eTenantResetSummary {
   deletedCollections: Record<E2eTenantSubcollection, number>;
   totalDeleted: number;
   reportSettings: ReportSettings;
+  resetEpoch: string;
 }

@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import type { FirestoreAdapter } from '../data/firestore-adapter.js';
 import type { E2ePushSource } from '../data/types.js';
+import type { RefillTask } from '../refill-task.js';
 import { isE2eTenantAllowed } from './e2e-auth.js';
 import {
   validatePushMessageInput,
@@ -52,6 +54,52 @@ export function createE2eAwarePushMessage({
       ...(typeof retryKey === 'string' && retryKey.length > 0 ? { retryKey } : {}),
       createdAt: now(),
       source,
+    });
+  };
+}
+
+export interface E2eEnqueueRefillOptions {
+  getStore: () => Pick<FirestoreAdapter, 'getE2eResetEpoch'>;
+  fallbackEnqueue: (task: RefillTask) => Promise<void>;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Scopes Cloud Tasks refill-notify task names with the tenant's per-reset E2E epoch
+ * ONLY for staging E2E-allowed tenants after `/_e2e/reset`.
+ *
+ * This prevents repeated E2E runs using the same slotId from silently colliding with
+ * Cloud Tasks `code 6 (ALREADY_EXISTS)` task-name tombstones while preserving exact
+ * intra-run deduplication and leaving prod and non-E2E tenants completely untouched.
+ */
+export function createE2eAwareEnqueueRefill({
+  getStore,
+  fallbackEnqueue,
+  env = process.env,
+}: E2eEnqueueRefillOptions): (task: RefillTask) => Promise<void> {
+  return async function enqueueRefillWithE2eEpoch(task: RefillTask): Promise<void> {
+    if (!isE2eTenantAllowed(task.tenantId, env)) {
+      return fallbackEnqueue(task);
+    }
+    const epoch = await getStore().getE2eResetEpoch(task.tenantId);
+    if (!epoch) {
+      return fallbackEnqueue(task);
+    }
+    const currentResume = task.resumeTriggerId;
+    let scopedResume: string;
+    if (currentResume === undefined) {
+      scopedResume = epoch;
+    } else if (currentResume === epoch || currentResume.startsWith(`${epoch}-`)) {
+      scopedResume = currentResume;
+    } else {
+      const combined = `${epoch}-${currentResume}`;
+      scopedResume = Buffer.byteLength(combined, 'utf8') <= 120
+        ? combined
+        : `${epoch}-${createHash('sha256').update(currentResume).digest('hex').slice(0, 32)}`;
+    }
+    return fallbackEnqueue({
+      ...task,
+      resumeTriggerId: scopedResume,
     });
   };
 }

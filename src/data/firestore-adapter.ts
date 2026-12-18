@@ -43,6 +43,7 @@ import {
   type E2ePushLog,
   type E2ePushLogFilter,
   type E2eTenantResetSummary,
+  type E2eTenantSettings,
   type E2eTenantSubcollection,
   type FlexDailyNotification,
   type FlexWaitlist,
@@ -92,7 +93,7 @@ interface Collections {
   applications: Application;
   recoveries: Recovery;
   monthlyStats: MonthlyStats;
-  settings: ReportSettings;
+  settings: ReportSettings | E2eTenantSettings;
   reportDispatches: { month?: string };
   e2ePushLogs: E2ePushLog;
 }
@@ -3713,6 +3714,14 @@ class TenantAdapter implements AdminRepository {
     return logs;
   }
 
+  async getE2eResetEpoch(tenantId: string): Promise<string | undefined> {
+    const path = documentPath(tenantId, 'settings', 'e2e');
+    const raw = await this.store.get(path);
+    if (!raw || typeof raw !== 'object') return undefined;
+    const epoch = (raw as Partial<E2eTenantSettings>).resetEpoch;
+    return isScheduleDocumentId(epoch) ? epoch : undefined;
+  }
+
   async resetTenantForE2e(tenantId: string): Promise<E2eTenantResetSummary> {
     assertTenantId(tenantId);
     const deletedCollections = {} as Record<E2eTenantSubcollection, number>;
@@ -3723,10 +3732,19 @@ class TenantAdapter implements AdminRepository {
       totalDeleted += deleted;
     }
     const reportSettings = await this.setReportSettings(tenantId, { monthlyPushEnabled: false });
+    const resetEpoch = `e2e-${randomUUID()}`;
+    const e2eSettingsPath = documentPath(tenantId, 'settings', 'e2e');
+    await this.store.runTransaction(async (transaction) => {
+      transaction.set(e2eSettingsPath, {
+        resetEpoch,
+        updatedAt: this.now(),
+      });
+    });
     return {
       deletedCollections,
       totalDeleted,
       reportSettings,
+      resetEpoch,
     };
   }
 
@@ -3794,7 +3812,7 @@ class TenantAdapter implements AdminRepository {
     if (!(adjustedStartAt instanceof Date) || !Number.isFinite(adjustedStartAt.getTime())) {
       throw new TypeError('Invalid adjustedStartAt');
     }
-    if (!isDuration(leadMinutes)) {
+    if (typeof leadMinutes !== 'number' || !Number.isFinite(leadMinutes) || leadMinutes < 0) {
       throw new TypeError('Invalid leadMinutes');
     }
     return this.store.runTransaction(async (transaction) => {

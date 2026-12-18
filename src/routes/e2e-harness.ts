@@ -2,7 +2,6 @@ import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { getRuntimeFirestoreAdapter, type FirestoreAdapter } from '../data/firestore-adapter.js';
 import {
-  isDuration,
   isScheduleDocumentId,
   isYearMonth,
   REFILL_LEAD_MINUTES,
@@ -14,6 +13,7 @@ import {
 } from '../refill-task.js';
 import type { ApplicationFlow } from '../services/application-flow.js';
 import { isE2eTenantAllowed } from '../services/e2e-auth.js';
+import { createE2eAwareEnqueueRefill } from '../services/e2e-push-capture.js';
 import {
   getLiffAuth,
   requireLiffAuth,
@@ -35,7 +35,7 @@ const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const EPOCH_MS_PATTERN = /^\d{1,16}(?![\s\S])/;
 const ISO_DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?![\s\S])/;
 const ISO_DATETIME_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})(?![\s\S])/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))(?![\s\S])/;
 
 type JsonStatus = 200 | 400 | 401 | 403 | 404 | 413 | 500;
 
@@ -82,6 +82,16 @@ function describeError(error: unknown): { kind: string; status?: number | null }
   return { kind: 'unknown' };
 }
 
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
 function parseSinceParam(raw: string): Date | undefined {
   if (EPOCH_MS_PATTERN.test(raw)) {
     const ms = Number(raw);
@@ -92,18 +102,44 @@ function parseSinceParam(raw: string): Date | undefined {
 
   const dateOnlyMatch = ISO_DATE_ONLY_PATTERN.exec(raw);
   if (dateOnlyMatch) {
-    const ms = Date.parse(raw);
-    if (!Number.isFinite(ms)) return undefined;
-    const date = new Date(ms);
-    return date.toISOString().slice(0, 10) === raw ? date : undefined;
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    if (!isValidCalendarDate(year, month, day)) return undefined;
+    return new Date(Date.UTC(year, month - 1, day));
   }
 
-  if (!ISO_DATETIME_PATTERN.test(raw)) {
+  const dtMatch = ISO_DATETIME_PATTERN.exec(raw);
+  if (!dtMatch) {
     return undefined;
   }
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return undefined;
-  return new Date(ms);
+  const year = Number(dtMatch[1]);
+  const month = Number(dtMatch[2]);
+  const day = Number(dtMatch[3]);
+  const hour = Number(dtMatch[4]);
+  const minute = Number(dtMatch[5]);
+  const second = dtMatch[6] !== undefined ? Number(dtMatch[6]) : 0;
+  const fracRaw = dtMatch[7];
+  const tzToken = dtMatch[8]!;
+  const tzSign = dtMatch[9];
+  const tzHour = dtMatch[10] !== undefined ? Number(dtMatch[10]) : 0;
+  const tzMinute = dtMatch[11] !== undefined ? Number(dtMatch[11]) : 0;
+
+  if (!isValidCalendarDate(year, month, day)) return undefined;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+    return undefined;
+  }
+  if (tzToken !== 'Z' && (tzHour < 0 || tzHour > 23 || tzMinute < 0 || tzMinute > 59)) {
+    return undefined;
+  }
+
+  const fracMs = fracRaw !== undefined ? Number(fracRaw.slice(0, 3).padEnd(3, '0')) : 0;
+  const offsetMinutes = tzToken === 'Z'
+    ? 0
+    : (tzSign === '+' ? 1 : -1) * (tzHour * 60 + tzMinute);
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, fracMs) - offsetMinutes * 60_000;
+  if (!Number.isFinite(utcMs)) return undefined;
+  return new Date(utcMs);
 }
 
 async function readJsonObject(
@@ -135,14 +171,20 @@ export function createE2eHarnessApi({
   logInfo = console.log,
   logError = console.error,
 }: E2eHarnessApiOptions) {
-  const effectiveLeadMinutes = leadMinutes !== undefined && isDuration(leadMinutes)
-    ? leadMinutes
-    : REFILL_LEAD_MINUTES;
+  const effectiveLeadMinutes =
+    typeof leadMinutes === 'number' && Number.isFinite(leadMinutes) && leadMinutes >= 0
+      ? leadMinutes
+      : REFILL_LEAD_MINUTES;
   const delayMinutes = resolveRefillEscalationDelayMinutes(escalationDelayMinutes, env);
+  const effectiveEnqueueRefill = createE2eAwareEnqueueRefill({
+    getStore,
+    fallbackEnqueue: enqueueRefill,
+    env,
+  });
 
   const escalate = createRefillEscalationProcessor({
     getStore,
-    enqueue: enqueueRefill,
+    enqueue: effectiveEnqueueRefill,
     escalationDelayMinutes: delayMinutes,
     now,
     env,
@@ -212,6 +254,7 @@ export function createE2eHarnessApi({
         reportSettings: {
           monthlyPushEnabled: summary.reportSettings.monthlyPushEnabled,
         },
+        resetEpoch: summary.resetEpoch,
       });
     } catch (error) {
       logError(JSON.stringify({
@@ -368,7 +411,7 @@ export function createE2eHarnessApi({
         if (!isScheduleDocumentId(slotId)) {
           return jsonResponse(c, { error: 'invalid_params' }, 400);
         }
-        const adjustedStartAt = new Date(now().getTime() + (effectiveLeadMinutes - 1) * 60_000);
+        const adjustedStartAt = new Date(now().getTime() + effectiveLeadMinutes * 60_000 - 60_000);
         await store.moveSlotStartAtIntoAutoCloseWindowForE2e(
           tenantId,
           slotId,

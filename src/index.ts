@@ -21,7 +21,10 @@ import {
   createE2eAwareTokenVerifier,
   resolveE2eAuthConfig,
 } from './services/e2e-auth.js';
-import { createE2eAwarePushMessage } from './services/e2e-push-capture.js';
+import {
+  createE2eAwareEnqueueRefill,
+  createE2eAwarePushMessage,
+} from './services/e2e-push-capture.js';
 import {
   createLiffIdTokenVerifier,
   type LiffAuthMiddlewareOptions,
@@ -103,6 +106,12 @@ export function createPublicApp({
     now,
   });
 
+  const effectiveEnqueueRefill = createE2eAwareEnqueueRefill({
+    getStore,
+    fallbackEnqueue: enqueueRefill,
+    env,
+  });
+
   const notifier = staffNotifier ?? createStaffNotifier({
     pushMessage: effectivePushMessage,
     env,
@@ -111,7 +120,7 @@ export function createPublicApp({
 
   const triggerNextBatch = createNextRefillBatchTrigger({
     getStore,
-    enqueue: enqueueRefill,
+    enqueue: effectiveEnqueueRefill,
     now,
   });
 
@@ -210,7 +219,7 @@ export function createPublicApp({
   app.route('/', createLiffAdminApi({
     getStore,
     pushMessage: effectivePushMessage,
-    enqueueRefill,
+    enqueueRefill: effectiveEnqueueRefill,
     enqueueTimeout,
     enqueueAutoClose,
     staffNotifier: notifier,
@@ -229,7 +238,7 @@ export function createPublicApp({
       getStore,
       applicationFlow: flow,
       pushMessage: effectivePushMessage,
-      enqueueRefill,
+      enqueueRefill: effectiveEnqueueRefill,
       ...(monthlyReportDispatchStore !== undefined && { monthlyReportDispatchStore }),
       ...(leadMinutes !== undefined && { leadMinutes }),
       authOptions: mergedAuthOptions,

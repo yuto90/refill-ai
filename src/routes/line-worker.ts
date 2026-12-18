@@ -8,7 +8,10 @@ import {
 } from '../refill-task.js';
 import { createApplicationFlow } from '../services/application-flow.js';
 import { assertE2eSafetyForStartup } from '../services/e2e-auth.js';
-import { createE2eAwarePushMessage } from '../services/e2e-push-capture.js';
+import {
+  createE2eAwareEnqueueRefill,
+  createE2eAwarePushMessage,
+} from '../services/e2e-push-capture.js';
 import { pushMessage } from '../services/line-messaging.js';
 import {
   createMonthlyReportService,
@@ -71,8 +74,14 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
     now,
   });
 
+  const effectiveEnqueue = createE2eAwareEnqueueRefill({
+    getStore,
+    fallbackEnqueue: enqueue,
+    env,
+  });
+
   const notifier = staffNotifier ?? createStaffNotifier({ pushMessage: effectivePush, env, logError });
-  const triggerNextBatch = createNextRefillBatchTrigger({ getStore, enqueue, now });
+  const triggerNextBatch = createNextRefillBatchTrigger({ getStore, enqueue: effectiveEnqueue, now });
   const reviewTimeoutMinutes = env.APPLICATION_REVIEW_TIMEOUT_MINUTES?.trim()
     ? undefined
     : env.APPLICATION_TIMEOUT_MINUTES?.trim()
@@ -117,7 +126,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   });
   const escalate = createRefillEscalationProcessor({
     getStore,
-    enqueue,
+    enqueue: effectiveEnqueue,
     enqueueEscalation,
     ...(escalationDelayMinutes !== undefined && { escalationDelayMinutes }),
     now,
