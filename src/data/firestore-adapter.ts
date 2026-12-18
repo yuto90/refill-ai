@@ -391,12 +391,10 @@ export function evaluateBillingSignupLinkEligibility({
   signup,
   tenantId,
   existingBilling,
-  existingCurrentSignup,
 }: {
   signup: BillingSignup;
   tenantId: string;
   existingBilling: TenantBilling | undefined;
-  existingCurrentSignup?: BillingSignup;
 }): BillingSignupLinkEligibility {
   if (signup.linkedTenantId !== null && signup.linkedTenantId !== tenantId) {
     return {
@@ -449,7 +447,9 @@ export function evaluateBillingSignupLinkEligibility({
     };
   }
 
-  // Current contract is canceled and different -> only allow a strictly newer, unlinked, non-canceled signup.
+  // Current contract is canceled and different -> ONLY allow an unlinked, non-canceled signup
+  // when BOTH existingBilling.subscriptionCreatedAt and signup.subscriptionCreatedAt are known positive timestamps
+  // and signup.subscriptionCreatedAt > existingBilling.subscriptionCreatedAt (strictly newer).
   if (signup.linkedTenantId === tenantId || signup.status === 'canceled') {
     return {
       ok: false,
@@ -458,21 +458,12 @@ export function evaluateBillingSignupLinkEligibility({
     };
   }
 
-  const existingSubCreated = normalizeStripeEventCreated(
-    existingBilling.subscriptionCreatedAt ?? existingCurrentSignup?.subscriptionCreatedAt,
-  );
+  const existingSubCreated = normalizeStripeEventCreated(existingBilling.subscriptionCreatedAt);
   const incomingSubCreated = normalizeStripeEventCreated(signup.subscriptionCreatedAt);
-  if (existingSubCreated > 0) {
-    if (incomingSubCreated <= 0 || incomingSubCreated <= existingSubCreated) {
-      return {
-        ok: false,
-        status: 'stale_signup_for_tenant',
-        existingSubscriptionId: existingRef,
-      };
-    }
-  } else if (
-    existingCurrentSignup
-    && signup.createdAt.getTime() < existingCurrentSignup.createdAt.getTime()
+  if (
+    existingSubCreated <= 0
+    || incomingSubCreated <= 0
+    || incomingSubCreated <= existingSubCreated
   ) {
     return {
       ok: false,
@@ -4298,13 +4289,15 @@ class TenantAdapter implements AdminRepository {
       }
 
       const incomingSubCreatedAt = normalizeStripeEventCreated(input.subscriptionCreatedAt);
-      const existingSubCreatedAt = existing?.subscriptionCreatedAt ?? existingCreated;
+      const existingSubCreatedAt = normalizeStripeEventCreated(existing?.subscriptionCreatedAt);
       if (
         existing
         && isDifferentSubscription
-        && incomingSubCreatedAt > 0
-        && existingSubCreatedAt > 0
-        && incomingSubCreatedAt < existingSubCreatedAt
+        && (
+          incomingSubCreatedAt <= 0
+          || existingSubCreatedAt <= 0
+          || incomingSubCreatedAt <= existingSubCreatedAt
+        )
       ) {
         return { applied: false, billing: existing };
       }
@@ -4523,9 +4516,24 @@ class TenantAdapter implements AdminRepository {
         ?? input.fallbackTenantId
         ?? null;
 
-      // Distinguish "no billingSignups and no tenant resolved" from known-record skips
-      // so transient Stripe lookup failures (502/network) can release claimToken and return HTTP 503.
-      if (!isCheckoutSwitch && !existingSignup && !effectiveTenantId) {
+      const signupTerminalCanceled = Boolean(
+        existingSignup
+        && existingSignup.status === 'canceled'
+        && input.status !== 'canceled',
+      );
+
+      // Distinguish unresolved tenant cases BEFORE mutating billingSignups or tenant billing:
+      // 1) No billingSignups and no effectiveTenantId on subscription_sync
+      // 2) abortIfTenantUnresolved (e.g. Stripe lookup had a transient 502) and effectiveTenantId is still null
+      //    even when an unlinked billingSignups row exists (unless that signup is already known terminal canceled).
+      if (
+        !isCheckoutSwitch
+        && !effectiveTenantId
+        && (
+          !existingSignup
+          || (input.abortIfTenantUnresolved === true && !signupTerminalCanceled)
+        )
+      ) {
         return {
           status: 'tenant_unresolved',
           applied: false,
@@ -4607,11 +4615,6 @@ class TenantAdapter implements AdminRepository {
         | 'terminal_canceled'
         | 'unknown_subscription_created_at'
         | undefined;
-      const signupTerminalCanceled = Boolean(
-        existingSignup
-        && existingSignup.status === 'canceled'
-        && input.status !== 'canceled',
-      );
       // Never fabricate event.created as subscriptionCreatedAt for non-checkout events;
       // always preserve known subscriptionCreatedAt from Stripe / billingSignups / same-sub tenant.
       const inputSubCreatedAt = normalizeStripeEventCreated(input.subscriptionCreatedAt);
@@ -4769,20 +4772,24 @@ class TenantAdapter implements AdminRepository {
           skippedTenantReason = 'different_subscription';
         } else {
           const tenantCreated = existingTenantBilling?.lastStripeEventCreated ?? 0;
-          const existingSubCreatedAt = existingTenantBilling?.subscriptionCreatedAt ?? tenantCreated;
+          const existingSubCreatedAt = normalizeStripeEventCreated(existingTenantBilling?.subscriptionCreatedAt);
           // NEVER bypass timestamp guard on same subscription even for authoritativeSnapshot.
           const tenantOlder =
             Boolean(existingTenantBilling)
             && !tenantHasDifferentSub
             && incomingCreated > 0
             && incomingCreated < tenantCreated;
-          // Unified cross-subscription rule: NEVER regress to an older subscription (even if current subscription is canceled).
+          // Unified cross-subscription rule (consistent with CLI):
+          // NEVER replace a different subscription unless BOTH subscriptionCreatedAt timestamps are known
+          // positive values AND incomingSubCreatedAt > existingSubCreatedAt (strictly newer, never same-second).
           const differentSubOlderThanCurrent =
             Boolean(existingTenantBilling)
             && tenantHasDifferentSub
-            && incomingSubCreatedAt > 0
-            && existingSubCreatedAt > 0
-            && incomingSubCreatedAt < existingSubCreatedAt;
+            && (
+              incomingSubCreatedAt <= 0
+              || existingSubCreatedAt <= 0
+              || incomingSubCreatedAt <= existingSubCreatedAt
+            );
           const tenantTerminalCanceled =
             Boolean(existingTenantBilling)
             && !tenantHasDifferentSub
@@ -4945,19 +4952,10 @@ class TenantAdapter implements AdminRepository {
       }
 
       const existingBilling = readTenantBilling(await transaction.get(billingPath), tenantId);
-      const existingCurrentSignup =
-        existingBilling
-        && !existingBilling.subscriptionCreatedAt
-        && existingBilling.checkoutSessionId
-        && existingBilling.checkoutSessionId !== checkoutSessionId
-          ? readBillingSignup(await transaction.get(billingSignupPath(existingBilling.checkoutSessionId)))
-          : undefined;
-
       const eligibility = evaluateBillingSignupLinkEligibility({
         signup,
         tenantId,
         existingBilling,
-        existingCurrentSignup,
       });
       if (!eligibility.ok) {
         if (eligibility.status === 'already_linked_other_tenant') {

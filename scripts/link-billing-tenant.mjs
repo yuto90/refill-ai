@@ -192,19 +192,10 @@ export async function linkBillingToTenant({
   }
 
   const existingBilling = await store.getTenantBilling(tenantId);
-  const existingCurrentSignup =
-    existingBilling
-    && !existingBilling.subscriptionCreatedAt
-    && existingBilling.checkoutSessionId
-    && existingBilling.checkoutSessionId !== sessionId
-      ? await store.getBillingSignup(existingBilling.checkoutSessionId)
-      : undefined;
-
   const eligibility = evaluateBillingSignupLinkEligibility({
     signup,
     tenantId,
     existingBilling,
-    existingCurrentSignup,
   });
   if (!eligibility.ok) {
     if (eligibility.status === 'already_linked_other_tenant') {
