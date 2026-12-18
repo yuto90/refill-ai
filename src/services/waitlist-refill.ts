@@ -527,6 +527,32 @@ async function collectEligibleFlexRecipients(
   return { band, recipients: flexRecipients };
 }
 
+export const DEFAULT_REFILL_NOTIFY_LIMIT = 3;
+
+export function resolveRefillNotifyLimit(
+  override?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (override !== undefined) {
+    if (!Number.isSafeInteger(override) || override < 1) {
+      throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
+    }
+    return override;
+  }
+  const raw = env.REFILL_NOTIFY_LIMIT?.trim();
+  if (!raw) {
+    return DEFAULT_REFILL_NOTIFY_LIMIT;
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
+  }
+  return parsed;
+}
+
 export interface PreviewSlotRefillRecipientsInput {
   tenantId: string;
   startAt: Date;
@@ -579,10 +605,7 @@ export async function previewSlotRefillRecipients(
   if (!Number.isSafeInteger(leadMinutes) || leadMinutes < 1) {
     throw new TypeError('leadMinutes must be a positive integer');
   }
-  const resolvedLimit = limit ?? Number(env.REFILL_NOTIFY_LIMIT ?? 3);
-  if (!Number.isSafeInteger(resolvedLimit) || resolvedLimit < 1) {
-    throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
-  }
+  const resolvedLimit = resolveRefillNotifyLimit(limit, env);
 
   const delayMinutes = resolveRefillEscalationDelayMinutes(escalationDelayMinutes, env);
   const escalationDelayMs = delayMinutes * 60_000;
@@ -779,7 +802,7 @@ export function createWaitlistRefill({
   escalationDelayMinutes,
   now = () => new Date(),
   env = process.env,
-  limit = Number(env.REFILL_NOTIFY_LIMIT ?? 3),
+  limit: rawLimit,
   resolveApplyUri,
   resolveFlexStopUri,
   logError = console.error,
@@ -795,7 +818,7 @@ export function createWaitlistRefill({
   resolveFlexStopUri?: (tenantId: string) => string;
   logError?: (message: string) => void;
 }) {
-  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('REFILL_NOTIFY_LIMIT must be a positive integer');
+  const limit = resolveRefillNotifyLimit(rawLimit, env);
   const delayMinutes = resolveRefillEscalationDelayMinutes(escalationDelayMinutes, env);
   return async (input: RefillTask): Promise<'busy' | 'retry' | void> => {
     const { tenantId, slotId, batchNumber } = input;

@@ -49,6 +49,7 @@ import {
 import {
   createNextRefillBatchTrigger,
   previewSlotRefillRecipients,
+  resolveRefillNotifyLimit,
 } from '../services/waitlist-refill.js';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
@@ -235,6 +236,7 @@ export function createLiffAdminApi({
     : env.APPLICATION_TIMEOUT_MINUTES?.trim()
       ? resolveApplicationTimeoutMinutes(undefined, env)
       : undefined;
+  const refillNotifyLimit = resolveRefillNotifyLimit(undefined, env);
 
   const flow = applicationFlow ?? createApplicationFlow({
     getStore,
@@ -468,6 +470,7 @@ export function createLiffAdminApi({
       ignoreDurationFilter,
       slotId: spec.slotId,
       now: currentNow,
+      limit: refillNotifyLimit,
       env,
     });
 

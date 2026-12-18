@@ -4,10 +4,15 @@ import { test } from 'node:test';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
 import { refillCloudTaskId, refillTaskId } from '../dist/refill-task.js';
 import { createLiffAdminApi } from '../dist/routes/liff-admin-api.js';
+import { createLineWorker } from '../dist/routes/line-worker.js';
 import { createRefillNotifyHandler } from '../dist/routes/refill-notify.js';
 import { createApplicationFlow } from '../dist/services/application-flow.js';
 import { createLineMessagingClient, LineMessagingError } from '../dist/services/line-messaging.js';
-import { createNextRefillBatchTrigger, createWaitlistRefill } from '../dist/services/waitlist-refill.js';
+import {
+  createNextRefillBatchTrigger,
+  createWaitlistRefill,
+  resolveRefillNotifyLimit,
+} from '../dist/services/waitlist-refill.js';
 
 const SHOP_A_LIFF_ID = '2001234567-ShopALiff';
 const SHOP_B_LIFF_ID = '2009876543-ShopBLiff';
@@ -2276,4 +2281,112 @@ test('GET /admin/slots/preview uses REFILL_NOTIFY_LIMIT for multi-batch date cut
     totalAllWaitlistCount: 4,
     ignoreDurationFilter: false,
   });
+});
+
+test('Public API preview and private worker share resolveRefillNotifyLimit for REFILL_NOTIFY_LIMIT=5 and zero-padded 05 without flex waitlists (Round 4)', async () => {
+  // Verify shared parser edge cases (default 3, empty/whitespace -> 3, zero-padded/whitespace -> int, invalid -> throw)
+  assert.equal(resolveRefillNotifyLimit(undefined, {}), 3);
+  assert.equal(resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: '' }), 3);
+  assert.equal(resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: '   ' }), 3);
+  assert.equal(resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: '5' }), 5);
+  assert.equal(resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: ' 05 ' }), 5);
+  for (const bad of ['0', '-1', '1.5', 'abc', '1e2']) {
+    assert.throws(
+      () => resolveRefillNotifyLimit(undefined, { REFILL_NOTIFY_LIMIT: bad }),
+      /REFILL_NOTIFY_LIMIT must be a positive integer/,
+    );
+  }
+
+  // End-to-end parity across public API preview + slot registration + private line-worker initial push
+  for (const rawLimit of ['5', ' 05 ']) {
+    const nowDate = new Date('2026-12-20T04:10:00Z'); // 13:10 JST
+    const nowFn = () => new Date(nowDate.getTime());
+    const store = createInMemoryFirestoreAdapter(nowFn);
+    const sharedEnv = createEnv({
+      REFILL_NOTIFY_LIMIT: rawLimit,
+      APPLICATION_REVIEW_TIMEOUT_MINUTES: '30',
+      LINE_TASK_QUEUE: 'refill-test-queue',
+    });
+
+    await store.createMenu('shop-a', 'menu-60', { name: 'カット60', durationMinutes: 60, active: true });
+    const expectedUserIds = [];
+    for (let i = 1; i <= 5; i++) {
+      const userId = `Ucust-r4-${i}`;
+      expectedUserIds.push(userId);
+      await store.createWaitlist('shop-a', `wl-r4-${i}`, {
+        targetDate: '2026-12-20',
+        userId,
+        menuId: 'menu-60',
+        createdAt: new Date(`2026-12-20T00:0${i}:00Z`),
+      });
+    }
+
+    const enqueuedRefills = [];
+    const workerPushes = [];
+    const publicApp = createLiffAdminApi({
+      getStore: () => store,
+      enqueueRefill: async (task) => { enqueuedRefills.push(task); },
+      enqueueAutoClose: async () => {},
+      enqueueTimeout: async () => {},
+      now: nowFn,
+      env: sharedEnv,
+      logError: () => {},
+      verifyToken: createVerifyToken(),
+    });
+    const workerApp = createLineWorker('refill-test-queue', {
+      getStore: () => store,
+      push: async (tenantId, to, messages) => {
+        workerPushes.push({ tenantId, to, messages });
+      },
+      enqueue: async () => {},
+      enqueueEscalation: async () => {},
+      enqueueTimeout: async () => {},
+      now: nowFn,
+      env: sharedEnv,
+      logInfo: () => {},
+      logError: () => {},
+    });
+
+    // 1) Public API preview (no flex waitlists, 5 same-date/same-menu waiting customers) -> MUST return 5
+    const previewRes = await publicApp.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60', {
+        headers: authHeaders(TOKENS.staffA),
+      }),
+    );
+    assert.equal(previewRes.status, 200);
+    assertSecurityHeaders(previewRes);
+    assert.deepEqual(await previewRes.json(), {
+      dateWaitlistCount: 5,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 5,
+      totalAllWaitlistCount: 5,
+      ignoreDurationFilter: false,
+    });
+
+    // 2) Register slot via public API -> enqueues Batch 1
+    const postRes = await publicApp.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/slots', {
+        method: 'POST',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify({ date: '2026-12-20', time: '15:00', durationMinutes: 60 }),
+      }),
+    );
+    assert.equal(postRes.status, 201);
+    assert.equal(enqueuedRefills.length, 1);
+
+    // 3) Private worker executes Batch 1 -> MUST push to all 5 customers (exact match with preview!)
+    const task = enqueuedRefills[0];
+    const workerRes = await workerApp.request('/internal/refill-notify', {
+      method: 'POST',
+      headers: {
+        'X-CloudTasks-QueueName': 'refill-test-queue',
+        'X-CloudTasks-TaskName': refillCloudTaskId(task),
+        'X-Refill-Tenant': task.tenantId,
+        'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
+        'X-Refill-Batch': String(task.batchNumber),
+      },
+    });
+    assert.equal(workerRes.status, 204);
+    assert.deepEqual(workerPushes.map((p) => p.to), expectedUserIds);
+  }
 });
