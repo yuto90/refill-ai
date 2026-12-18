@@ -137,6 +137,8 @@ export interface LpContent {
     privacyDescription: string;
     tokushohoTitle: string;
     tokushohoDescription: string;
+    signupThanksTitle: string;
+    signupThanksDescription: string;
     siteName: string;
     ogImagePath: string;
     ogImageAlt: string;
@@ -274,6 +276,33 @@ export interface LpContent {
     defaultContactEmail: string;
     rows: readonly TokushohoRowConfig[];
   };
+  signupThanks: {
+    heading: string;
+    lead: string;
+    onboardingNotice: string;
+    lineCardTitle: string;
+    lineBasicIdLabel: string;
+    lineBasicId: string;
+    lineButtonLabel: string;
+    lineHelpNote: string;
+    stepsHeading: string;
+    steps: readonly string[];
+    referenceLabel: string;
+    referenceNote: string;
+    trialReminder: string;
+    monitor: {
+      heading: string;
+      lead: string;
+      description: string;
+      trialReminder: string;
+    };
+    noTrial: {
+      heading: string;
+      lead: string;
+      description: string;
+      trialReminder: string;
+    };
+  };
 }
 
 export const DEFAULT_LP_CONTENT: LpContent = {
@@ -295,6 +324,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     tokushohoTitle: '特定商取引法に基づく表記｜アキウメ',
     tokushohoDescription:
       'アキウメ（Sagaraka）の特定商取引法に基づく表記（販売事業者情報・販売価格・支払方法・サービス提供時期・解約条件等）をご案内します。',
+    signupThanksTitle: 'お申し込み完了｜アキウメ',
+    signupThanksDescription:
+      'アキウメの30日間無料お試しにお申し込みいただきありがとうございます。公式LINEを友だち追加して初期設定へお進みください。',
     siteName: 'アキウメ',
     ogImagePath: '/lp/assets/og-image.png',
     ogImageAlt: 'アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。',
@@ -751,5 +783,36 @@ export const DEFAULT_LP_CONTENT: LpContent = {
         value: 'LINE公式アカウントおよびLINEアプリが動作するスマートフォン・主要Webブラウザ',
       },
     ],
+  },
+  signupThanks: {
+    heading: '30日間無料お試しのお申し込みを受け付けました',
+    lead: 'お申し込みありがとうございます。初期設定をスムーズに進めるため、下記のアキウメ運営用公式LINEを友だち追加してください。',
+    onboardingNotice: '店舗名とメニュー表のスクショを送るだけで初期設定を運営が代行します',
+    lineCardTitle: 'アキウメ運営用 公式LINE',
+    lineBasicIdLabel: 'LINE ID',
+    lineBasicId: '@575jzzcj',
+    lineButtonLabel: 'アキウメ運営用公式LINEを友だち追加',
+    lineHelpNote: '友だち追加後、トーク画面で「店舗名」と「メニュー表のスクショ（または写真・URL）」をお送りください。最短当日〜翌営業日目安で初期設定を完了します。',
+    stepsHeading: 'ご利用開始までの3ステップ',
+    steps: [
+      '上のボタンからアキウメ運営用公式LINE（@575jzzcj）を友だち追加してください。',
+      '店舗名とメニュー表のスクショを送るだけで初期設定を運営が代行します。',
+      '初期設定完了のご案内が届いたら、今の公式LINEにURLを1つ置くだけですぐに始められます。',
+    ],
+    referenceLabel: 'お問い合わせ用参照コード',
+    referenceNote: '公式LINEでご連絡いただく際にあわせてお伝えいただくと確認がスムーズです。',
+    trialReminder: '30日間の無料お試し期間中はいつでも解約でき、解約金はかかりません。お支払い方法の変更や解約は、開通後のスタッフ管理画面からいつでもお手続きいただけます。',
+    monitor: {
+      heading: 'モニター継続プランのお申し込み・お支払い設定が完了しました',
+      lead: 'ご利用ありがとうございます。お支払い設定が完了しました。ご不明点や設定変更のご相談は、下記のアキウメ運営用公式LINEよりお気軽にご連絡ください。',
+      description: 'アキウメのモニター継続プランにお申し込みいただきありがとうございます。お支払い設定が完了しました。',
+      trialReminder: '解約金はかかりません。お支払い方法の変更や解約は、スタッフ管理画面からいつでもお手続きいただけます。',
+    },
+    noTrial: {
+      heading: 'お申し込み・お支払い設定が完了しました',
+      lead: 'お申し込みありがとうございます。初期設定やご利用開始のご案内を進めるため、下記のアキウメ運営用公式LINEよりご連絡ください。',
+      description: 'アキウメにお申し込みいただきありがとうございます。公式LINEより初期設定へお進みください。',
+      trialReminder: '解約金はかかりません。お支払い方法の変更や解約は、開通後のスタッフ管理画面からいつでもお手続きいただけます。',
+    },
   },
 };

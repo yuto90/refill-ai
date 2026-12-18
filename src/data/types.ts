@@ -584,3 +584,201 @@ export interface E2eTenantResetSummary {
   reportSettings: ReportSettings;
   resetEpoch: string;
 }
+
+export const BILLING_PLAN_TYPES = ['free_monitor', 'monthly', 'yearly', 'monitor'] as const;
+export type BillingPlanType = (typeof BILLING_PLAN_TYPES)[number];
+
+const BILLING_PLAN_TYPE_SET: ReadonlySet<string> = new Set(BILLING_PLAN_TYPES);
+
+export function isBillingPlanType(value: unknown): value is BillingPlanType {
+  return typeof value === 'string' && BILLING_PLAN_TYPE_SET.has(value);
+}
+
+export const BILLING_STATUSES = [
+  'free_monitor',
+  'trialing',
+  'active',
+  'past_due',
+  'unpaid',
+  'canceled',
+] as const;
+export type BillingStatus = (typeof BILLING_STATUSES)[number];
+
+const BILLING_STATUS_SET: ReadonlySet<string> = new Set(BILLING_STATUSES);
+
+export function isBillingStatus(value: unknown): value is BillingStatus {
+  return typeof value === 'string' && BILLING_STATUS_SET.has(value);
+}
+
+export const STRIPE_CHECKOUT_SESSION_ID_PATTERN = /^cs_(?:test|live)_[A-Za-z0-9_]{8,128}(?![\s\S])/;
+export const STRIPE_EVENT_ID_PATTERN = /^evt_[A-Za-z0-9_]{8,128}(?![\s\S])/;
+export const STRIPE_CUSTOMER_ID_PATTERN = /^cus_[A-Za-z0-9_]{4,128}(?![\s\S])/;
+export const STRIPE_SUBSCRIPTION_ID_PATTERN = /^sub_[A-Za-z0-9_]{4,128}(?![\s\S])/;
+
+export function isStripeCheckoutSessionId(value: unknown): value is string {
+  return typeof value === 'string' && STRIPE_CHECKOUT_SESSION_ID_PATTERN.test(value);
+}
+
+export function isStripeEventId(value: unknown): value is string {
+  return typeof value === 'string' && STRIPE_EVENT_ID_PATTERN.test(value);
+}
+
+export interface BillingSignup {
+  checkoutSessionId: string;
+  stripeCustomerId: string;
+  stripeSubscriptionId: string | null;
+  planType: BillingPlanType;
+  planTypeResolved?: boolean;
+  status: BillingStatus;
+  trialEnd: Date | null;
+  currentPeriodEnd: Date | null;
+  cancelAtPeriodEnd: boolean;
+  storeName: string | null;
+  customerEmail: string | null;
+  linkedTenantId: string | null;
+  subscriptionCreatedAt?: number;
+  lastStripeEventCreated: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface UpsertBillingSignupInput {
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  planType?: BillingPlanType;
+  planTypeResolved?: boolean;
+  status: BillingStatus;
+  trialEnd?: Date | null;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+  storeName?: string | null;
+  customerEmail?: string | null;
+  linkedTenantId?: string | null;
+  subscriptionCreatedAt?: number;
+  stripeEventCreated?: number;
+  preserveCanceled?: boolean;
+  authoritativeSnapshot?: boolean;
+}
+
+export interface TenantBilling {
+  tenantId: string;
+  stripeCustomerId: string | null;
+  stripeSubscriptionId: string | null;
+  planType: BillingPlanType;
+  planTypeResolved?: boolean;
+  status: BillingStatus;
+  trialEnd: Date | null;
+  currentPeriodEnd: Date | null;
+  cancelAtPeriodEnd: boolean;
+  checkoutSessionId: string | null;
+  subscriptionCreatedAt?: number;
+  lastStripeEventCreated: number;
+  updatedAt: Date;
+}
+
+export interface UpsertTenantBillingInput {
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  planType?: BillingPlanType;
+  planTypeResolved?: boolean;
+  status: BillingStatus;
+  trialEnd?: Date | null;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+  checkoutSessionId?: string | null;
+  subscriptionCreatedAt?: number;
+  stripeEventCreated?: number;
+  preserveCanceled?: boolean;
+  allowSubscriptionSwitch?: boolean;
+  authoritativeSnapshot?: boolean;
+}
+
+export interface StripeWebhookEvent {
+  eventId: string;
+  type: string;
+  status: 'processing' | 'completed';
+  stripeCreated: number;
+  claimToken?: string;
+  claimedAt: Date;
+  completedAt?: Date;
+}
+
+export type ClaimStripeWebhookEventResult =
+  | { status: 'claimed'; claimToken: string }
+  | { status: 'already_completed' }
+  | { status: 'in_progress' };
+
+export type StripeBillingSyncMode = 'checkout_completed' | 'subscription_sync';
+
+export interface SyncStripeBillingInput {
+  mode: StripeBillingSyncMode;
+  checkoutSessionId?: string | null;
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  metadataTenantId?: string | null;
+  fallbackTenantId?: string | null;
+  planType?: BillingPlanType;
+  planTypeResolved?: boolean;
+  status: BillingStatus;
+  trialEnd?: Date | null;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+  storeName?: string | null;
+  customerEmail?: string | null;
+  subscriptionCreatedAt?: number;
+  stripeEventCreated: number;
+  preserveCanceled?: boolean;
+  authoritativeSnapshot?: boolean;
+  webhookClaim?: {
+    eventId: string;
+    claimToken: string;
+  };
+}
+
+export type SyncStripeBillingResult =
+  | {
+      status: 'synced';
+      applied: boolean;
+      tenantId: string | null;
+      signup?: BillingSignup;
+      billing?: TenantBilling;
+      skippedTenantReason?:
+        | 'different_subscription'
+        | 'older_event'
+        | 'terminal_canceled'
+        | 'unknown_subscription_created_at';
+    }
+  | {
+      status: 'same_second_conflict';
+      applied: false;
+      tenantId: string | null;
+      subscriptionId: string;
+    }
+  | {
+      status: 'needs_subscription_created_at';
+      applied: false;
+      tenantId: string;
+      subscriptionId: string;
+    }
+  | {
+      status: 'tenant_unresolved';
+      applied: false;
+      subscriptionId: string | null;
+    }
+  | {
+      status: 'tenant_mismatch';
+      applied: false;
+      linkedTenantId: string;
+    }
+  | {
+      status: 'stale_claim';
+      applied: false;
+    };
+
+export type LinkBillingSignupResult =
+  | { status: 'linked'; signup: BillingSignup; billing: TenantBilling }
+  | { status: 'already_linked_same_tenant'; signup: BillingSignup; billing: TenantBilling }
+  | { status: 'already_linked_other_tenant'; linkedTenantId: string }
+  | { status: 'tenant_already_has_other_subscription'; existingSubscriptionId: string }
+  | { status: 'stale_signup_for_tenant'; existingSubscriptionId: string }
+  | { status: 'signup_not_found' };

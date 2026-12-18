@@ -25,6 +25,7 @@
 | `GET /` | アキウメ紹介 LP（業種汎用・PC＋390px モバイル最適化） | サーバー側で HTML を生成（`text/html; charset=utf-8`、`Cache-Control: public, max-age=300`） |
 | `GET /privacy` | プライバシーポリシー | LP フッターと相互リンク（`Cache-Control: public, max-age=300`） |
 | `GET /tokushoho` | 特定商取引法に基づく表記 | LP フッターと相互リンク（`Cache-Control: public, max-age=300`）。運営統括責任者・所在地・電話番号は環境変数から安全に表示し、未設定時は「ご請求をいただいた場合、遅滞なく開示いたします。」へフォールバック |
+| `GET /signup/thanks` | 30 日間無料お試し申込完了サンクス画面 | 環境にかかわらず常に `noindex, nofollow`（`<meta name="robots">`＋`X-Robots-Tag`）・`Cache-Control: no-store`。アキウメ運営用公式 LINE（`https://lin.ee/vywUXpXy` / `@575jzzcj`）友だち追加ボタンと初期設定代行案内、妥当な `session_id` 時のみ短縮参照コード（PII 非表示）を表示 |
 | `GET /robots.txt` | クローラー制御 | `APP_ENV=prod` のみ `Allow: /`、それ以外は `Disallow: /` |
 | `GET /lp/assets/<ファイル名>` | LP 専用静的アセット | 許可リスト方式（`Cache-Control: no-cache`・`X-Content-Type-Options: nosniff`）。未登録名・サブディレクトリ・`..`・`%` はすべて 404 |
 
@@ -42,7 +43,7 @@
 | `demo.mp4` / `demo.webm` / `demo.gif` / `demo.webp` / `demo-poster.png` | 各メディア MIME | 任意の動画・GIF デモ差し替え用 |
 
 > **検索インデックス制御について**
-> `APP_ENV=prod` 以外の環境（staging やローカル等）では、`/`・`/privacy`・`/tokushoho` に `<meta name="robots" content="noindex, nofollow">` を出力し、`/robots.txt` も `Disallow: /` を返します。本番（`APP_ENV=prod`）では `noindex` を出力せず `/robots.txt` も `Allow: /` になります。
+> `APP_ENV=prod` 以外の環境（staging やローカル等）では、`/`・`/privacy`・`/tokushoho` に `<meta name="robots" content="noindex, nofollow">` を出力し、`/robots.txt` も `Disallow: /` を返します。本番（`APP_ENV=prod`）では `noindex` を出力せず `/robots.txt` も `Allow: /` になります。なお、`/signup/thanks` は環境にかかわらず常に `<meta name="robots" content="noindex, nofollow">` および `X-Robots-Tag: noindex, nofollow` を付与します。
 
 > **CSP について**
 > Google Fonts（`Noto Sans JP`）読み込みのため `style-src 'self' https://fonts.googleapis.com` と `font-src 'self' https://fonts.gstatic.com` のみを最小限許可しています。`script-src 'self'` は維持し、外部 JS や解析タグは一切読み込みません。
@@ -88,6 +89,9 @@ LP 用の環境変数は `scripts/deploy-staging.sh` や `scripts/deploy-prod.sh
 | `LP_TOKUSHOHO_REPRESENTATIVE` | `/tokushoho` の「運営統括責任者」欄に表示する責任者氏名 | 前後空白をトリムして非空なら HTML エスケープ済みテキストで直接表示。未設定・空文字・空白のみの場合は「`ご請求をいただいた場合、遅滞なく開示いたします。`」へフォールバック |
 | `LP_TOKUSHOHO_ADDRESS` | `/tokushoho` の「所在地」欄に表示する事業者所在地 | 前後空白をトリムして非空なら HTML エスケープ済みテキストで直接表示。未設定・空文字・空白のみの場合は「`ご請求をいただいた場合、遅滞なく開示いたします。`」へフォールバック |
 | `LP_TOKUSHOHO_PHONE` | `/tokushoho` の「電話番号」欄に表示する連絡先電話番号 | 前後空白をトリムして非空なら HTML エスケープ済みテキストで直接表示（プロトコル注入・表示崩れ防止のため `tel:` リンク化しない）。未設定・空文字・空白のみの場合は「`ご請求をいただいた場合、遅滞なく開示いたします。`」へフォールバック |
+| `LP_OFFICIAL_LINE_URL` | `/signup/thanks` に表示するアキウメ運営用公式 LINE 友だち追加ボタンの URL | `https://` のみ有効。未設定・空白・不正値のときは既定値 `https://lin.ee/vywUXpXy`（ベーシック ID `@575jzzcj`）へフォールバック |
+
+> Stripe セルフサーブ課金（`POST /api/billing/checkout`・`POST /webhook/stripe`・管理 LIFF Customer Portal）用の環境変数（`STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID_*`）およびハイブリッド開通手順は [`docs/onboarding.md`](./onboarding.md) の「Stripe 課金・ハイブリッド開通運用」を参照してください。Cloud Run へ環境変数を追加・更新する際も、下記と同じ `--update-env-vars` とカスタム区切り文字（値に含まれない `^||^` 等）を使用し、`--env-vars-file` は使用しないでください。
 
 > **個人情報・シークレットの取り扱いルール（厳守）**
 > 実在の運営統括責任者氏名・所在地・電話番号などの個人情報は、ソースコード・テスト・ドキュメント・コメントを含め **Git リポジトリへ一切コミットしないこと**。必ず Cloud Run の環境変数（`LP_TOKUSHOHO_REPRESENTATIVE` / `LP_TOKUSHOHO_ADDRESS` / `LP_TOKUSHOHO_PHONE`）としてデプロイ環境へ直接設定してください。
