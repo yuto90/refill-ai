@@ -489,8 +489,9 @@ resolve_project_number() {
 is_target_secret_not_found() {
   local stderr_text=$1
   local line captured_proj captured_secret
-  local full_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[projects/([^/]+)/secrets/([^]]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found\.?$'
-  local short_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[([^]/]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found\.?$'
+  local tail_re='(\.?|\.[[:space:]]+This command is authenticated[[:space:]].*)$'
+  local full_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[projects/([^/]+)/secrets/([^]]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found'"${tail_re}"
+  local short_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[([^]/]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found'"${tail_re}"
 
   while IFS= read -r line; do
     line="${line%$'\r'}"

@@ -769,6 +769,7 @@ describe_error_cases=(
   "cred-not-found|1|Failed to load credential file: [/tmp/missing.json]. File /tmp/missing.json was not found.|Failed to load credential file"
   "other-project-not-found|1|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/other-staging-project/secrets/e2e-auth-secret] not found.|other-staging-project"
   "other-project-number-not-found|17|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/999999999999/secrets/e2e-auth-secret] not found.|projects/999999999999/secrets/e2e-auth-secret"
+  "other-project-number-auth-suffix|17|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/999999999999/secrets/e2e-auth-secret] not found. This command is authenticated as user@example.com which is the active account specified by the [core/account] property.|projects/999999999999/secrets/e2e-auth-secret"
   "unavail-embedded-not-found|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream returned NOT_FOUND: Secret [e2e-auth-secret] not found.|upstream returned NOT_FOUND"
   "word-boundary-foundry|1|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [e2e-auth-secret] not foundry.|not foundry."
 )
@@ -860,25 +861,37 @@ done
 positive_not_found_msgs=(
   "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/refill-staging-fixture/secrets/e2e-auth-secret] not found."
   "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found."
+  "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found. This command is authenticated with an access token from the CLOUDSDK_AUTH_ACCESS_TOKEN environment variable."
+  "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found. This command is authenticated as user@example.com which is the active account specified by the [core/account] property."
   "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [e2e-auth-secret] not found."
   "NOT_FOUND: Secret [e2e-auth-secret] was not found"
 )
 for nf_msg in "${positive_not_found_msgs[@]}"; do
-  reset_state
-  env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
-    MOCK_NOT_FOUND_MSG="$nf_msg" \
-    STAGING_GCP_PROJECT_ID=refill-staging-fixture \
-    STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
-    bash "$setup_script" >/dev/null
-  node --input-type=module -e '
+  for mode in no-rotate rotate; do
+    reset_state
+    extra=()
+    if [[ "$mode" == 'rotate' ]]; then
+      extra=(--rotate)
+    fi
+    env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+      MOCK_PROJECT_NUMBER=123456789012 \
+      MOCK_NOT_FOUND_MSG="$nf_msg" \
+      STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+      STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+      bash "$setup_script" "${extra[@]}" >/dev/null
+    node --input-type=module -e '
 import { readFileSync } from "node:fs";
 const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+const calls = readFileSync(process.env.MOCK_CALLS, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const createCalls = calls.filter((c) => c.args[0] === "secrets" && c.args[1] === "create");
+if (createCalls.length !== 1) throw new Error(`expected 1 secrets create call, got ${createCalls.length}`);
 if (!state.secrets["e2e-auth-secret"] || state.secrets["e2e-auth-secret"].versions.length !== 1) {
   throw new Error("expected secret to be created with 1 version for valid NOT_FOUND format");
 }
 '
+  done
 done
-echo "PASS: valid target-secret NOT_FOUND formats (project ID, project number, short name) create secret cleanly"
+echo "PASS: valid target-secret NOT_FOUND formats (incl. real gcloud auth suffixes, normal & --rotate) create secret cleanly"
 
 # ---------------------------------------------------------------------------
 # 6. Project resolution from gcloud config + custom SA overrides
