@@ -812,6 +812,13 @@ export function createStagingE2eClient(
       updateServerClockOffset(response.headers);
     }
 
+    const rawDateHeader = response.headers.get('date');
+    const responseDateHeader = typeof rawDateHeader === 'string' && rawDateHeader.trim().length > 0
+      ? rawDateHeader.trim()
+      : null;
+    const parsedResponseDateMs = responseDateHeader !== null ? Date.parse(responseDateHeader) : Number.NaN;
+    const responseDateMs = Number.isFinite(parsedResponseDateMs) ? parsedResponseDateMs : null;
+
     const text = await response.text();
     let json = null;
     let jsonParseError = false;
@@ -840,6 +847,8 @@ export function createStagingE2eClient(
       status: response.status,
       ok: response.ok,
       headers: response.headers,
+      responseDateHeader,
+      responseDateMs,
       json,
       jsonParseError,
       text,
@@ -956,7 +965,11 @@ export function createStagingE2eClient(
           await sleep(retryDelayMs);
           continue;
         }
-        return res.json;
+        return {
+          ...res.json,
+          responseDateHeader: res.responseDateHeader,
+          responseDateMs: res.responseDateMs,
+        };
       } catch (error) {
         if (isTransientFetchError(error) && attempt < maxRetries) {
           attempt += 1;

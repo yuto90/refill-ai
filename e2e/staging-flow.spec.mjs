@@ -1024,7 +1024,6 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
       { action: 'refill-escalate', slotId: slot2Id },
       { retryOnBusy: true, retryOnNotFound: true, maxRetries: 80, retryDelayMs: 500 },
     );
-    const slot2EscalateResponseJstDate = todayJst(client.serverNow());
     expect(slot2Escalate.ok).toBe(true);
 
     const slot2InitialJstDate = todayJst(new Date(slot2PushA.createdAt));
@@ -1044,9 +1043,8 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     } else {
       if (slot2Escalate.result.status === 'enqueued') {
         // Before waiting for batch 2 delivery, prove escalation itself evaluated strictly after
-        // JST midnight rollover (both evaluatedAt and HTTP response Date JST dates must differ
-        // from flexNotifiedJstDateB). This immediately catches erroneous same-day enqueue even
-        // when queue delay pushes batch 2 delivery across 00:00 JST into the next day.
+        // JST midnight rollover using BOTH evaluatedAt AND the final trigger HTTP response's own
+        // Date header (without body-streaming elapsed time or fallback to prior clock offsets).
         expect(
           typeof slot2Escalate.evaluatedAt,
           'refill-escalate response must include evaluatedAt ISO timestamp',
@@ -1061,9 +1059,19 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
           slot2EscalateEvaluatedJstDate,
           'same-day escalation unexpectedly enqueued batch 2 before JST midnight rollover (evaluatedAt JST date matched Slot 1)',
         ).not.toBe(flexNotifiedJstDateB);
+
+        expect(
+          typeof slot2Escalate.responseDateHeader === 'string' && slot2Escalate.responseDateHeader.length > 0,
+          'refill-escalate final HTTP response must include a Date header',
+        ).toBe(true);
+        expect(
+          typeof slot2Escalate.responseDateMs === 'number' && Number.isFinite(slot2Escalate.responseDateMs),
+          `refill-escalate final HTTP response Date header must be parseable (got ${String(slot2Escalate.responseDateHeader)})`,
+        ).toBe(true);
+        const slot2EscalateResponseJstDate = todayJst(new Date(slot2Escalate.responseDateMs));
         expect(
           slot2EscalateResponseJstDate,
-          'same-day escalation unexpectedly enqueued batch 2 before JST midnight rollover (HTTP response Date JST date matched Slot 1)',
+          'same-day escalation unexpectedly enqueued batch 2 before JST midnight rollover (HTTP response Date header JST date matched Slot 1)',
         ).not.toBe(flexNotifiedJstDateB);
       }
 
