@@ -2025,6 +2025,42 @@ button {
   border-top: 1px solid var(--border-hairline);
 }
 
+.lp-tokushoho-dl {
+  margin-top: 24px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.lp-tokushoho-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.lp-tokushoho-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.lp-tokushoho-row dt {
+  font-size: 0.875rem;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.lp-tokushoho-row dd {
+  font-size: var(--text-body);
+  line-height: 1.75;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.lp-tokushoho-email {
+  overflow-wrap: anywhere;
+}
+
 /* ===========================
    Tablet (>= 768px)
    =========================== */
@@ -2303,6 +2339,17 @@ button {
 
   .lp-privacy-article {
     padding: 44px 48px;
+  }
+
+  .lp-tokushoho-row {
+    grid-template-columns: 220px minmax(0, 1fr);
+    gap: 20px;
+    padding: 18px 8px;
+    align-items: baseline;
+  }
+
+  .lp-tokushoho-row dt {
+    font-size: var(--text-body);
   }
 
   .lp-footer-inner {

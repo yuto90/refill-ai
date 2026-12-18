@@ -381,6 +381,7 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
     '1分フォームで導入相談・デモを申し込む',
     '© 2026 sagaraka',
     'プライバシーポリシー',
+    '特定商取引法に基づく表記',
     'お問い合わせ',
   ];
 
@@ -413,7 +414,7 @@ test('src/lp/render.ts and src/lp/logo.ts keep all user-facing copy in src/lp/co
   }
 });
 
-test('Official Puzzle & Slot logo SVG renders in header and footer on / and /privacy with unique gradient IDs and footer tagline', async () => {
+test('Official Puzzle & Slot logo SVG renders in header and footer on /, /privacy, and /tokushoho with unique gradient IDs and footer tagline', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
@@ -421,7 +422,7 @@ test('Official Puzzle & Slot logo SVG renders in header and footer on / and /pri
     },
   });
 
-  for (const route of ['/', '/privacy']) {
+  for (const route of ['/', '/privacy', '/tokushoho']) {
     const html = await (await app.request(`https://staging.example.com${route}`)).text();
 
     // Header and footer both render the official Puzzle & Slot vector SVG with distinct <defs> IDs
@@ -684,6 +685,9 @@ test('APP_ENV controls noindex meta tag and /robots.txt Allow/Disallow', async (
     const privacyHtml = await (await app.request('https://staging.example.com/privacy')).text();
     assert.ok(privacyHtml.includes('<meta name="robots" content="noindex, nofollow">'));
 
+    const tokushohoHtml = await (await app.request('https://staging.example.com/tokushoho')).text();
+    assert.ok(tokushohoHtml.includes('<meta name="robots" content="noindex, nofollow">'));
+
     const robotsRes = await app.request('https://staging.example.com/robots.txt');
     assert.equal(robotsRes.status, 200);
     assert.equal(robotsRes.headers.get('content-type'), 'text/plain; charset=utf-8');
@@ -700,6 +704,9 @@ test('APP_ENV controls noindex meta tag and /robots.txt Allow/Disallow', async (
 
   const prodPrivacyHtml = await (await prodApp.request('https://prod.example.com/privacy')).text();
   assert.equal(prodPrivacyHtml.includes('noindex'), false);
+
+  const prodTokushohoHtml = await (await prodApp.request('https://prod.example.com/tokushoho')).text();
+  assert.equal(prodTokushohoHtml.includes('noindex'), false);
 
   const prodRobotsRes = await prodApp.request('https://prod.example.com/robots.txt');
   assert.equal(prodRobotsRes.status, 200);
@@ -752,6 +759,322 @@ test('GET /privacy renders required privacy policy sections, akiume.sagaraka.jp,
   }
 });
 
+test('GET /tokushoho returns 200 HTML with security headers, SEO metadata, all mandatory Tokushoho fields, env disclosure resolution, XSS escaping, safe email fallback, and footer links across /, /privacy, and /tokushoho', async () => {
+  const FALLBACK_TEXT = 'ご請求をいただいた場合、遅滞なく開示いたします。';
+
+  // 1. Default (env unset): HTTP 200, security headers, SEO, all required Tokushoho rows, fallback text & default email
+  const defaultApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_SITE_URL: 'https://akiume.sagaraka.jp',
+      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume',
+    },
+  });
+
+  const res = await defaultApp.request('https://staging.example.com/tokushoho');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(res.headers.get('cache-control'), 'public, max-age=300');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(res.headers.get('x-frame-options'), 'DENY');
+  assert.equal(res.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+  assert.equal(res.headers.get('content-security-policy'), buildLpContentSecurityPolicy());
+
+  const html = await res.text();
+  assert.ok(html.includes('<!DOCTYPE html>'));
+  assert.ok(html.includes('<html lang="ja">'));
+  assert.ok(html.includes('<title>特定商取引法に基づく表記｜アキウメ</title>'));
+  assert.ok(html.includes('<meta name="robots" content="noindex, nofollow">'));
+  assert.ok(html.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/tokushoho">'));
+  assert.ok(html.includes('<meta property="og:url" content="https://akiume.sagaraka.jp/tokushoho">'));
+  assert.ok(html.includes('<meta property="og:title" content="特定商取引法に基づく表記｜アキウメ">'));
+  assert.ok(html.includes('<meta property="og:image" content="https://akiume.sagaraka.jp/lp/assets/og-image.png">'));
+  assert.ok(html.includes('<link rel="icon" type="image/svg+xml" href="/lp/assets/favicon.svg">'));
+  assert.ok(html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/lp/assets/apple-touch-icon.png">'));
+  assert.equal(/<script\b/i.test(html), false, '/tokushoho must not emit script tags');
+  assert.equal(/<style\b/i.test(html), false, '/tokushoho must not emit inline style tags');
+  assert.equal(/refill-ai/i.test(html), false, '/tokushoho must not contain refill-ai');
+  assert.equal(/AkiUme/.test(html), false, '/tokushoho must not contain PascalCase AkiUme');
+  assert.ok(html.includes('href="/"'), '/tokushoho must link back to LP /');
+
+  for (const required of [
+    '特定商取引法に基づく表記',
+    '販売事業者名（屋号）',
+    'Sagaraka',
+    '運営統括責任者',
+    '所在地',
+    '電話番号',
+    'お問い合わせメールアドレス',
+    'sagaraka.office@gmail.com',
+    '販売価格',
+    '30日間無料お試し（クレジットカード登録あり）終了後、月額 2,980円（税込）または年額 29,800円（税込）',
+    '初期費用',
+    '0円',
+    '商品代金以外の必要料金',
+    'インターネット接続料金・通信料金等はお客様負担（公式LINEの配信通数は各店舗のLINE公式アカウントのプラン枠を使用）',
+    '支払方法',
+    'クレジットカード決済（Stripe）',
+    '支払時期',
+    '30日間無料お試し期間終了日の翌日に初回課金され、以降は月額プランは毎月、年額プランは毎年自動更新',
+    'サービス提供時期',
+    'お申し込み後、公式LINEにて店舗情報・メニュー表を受領し、初期設定完了次第ご利用開始（最短当日〜翌営業日目安）',
+    '解約・返金条件',
+    '解約金なし・いつでも解約可能（次回更新日前までの解約で次回以降の課金停止）。途中解約・日割りによる返金は原則不可（法令上必要な場合を除く）',
+    '動作環境',
+    'LINE公式アカウントおよびLINEアプリが動作するスマートフォン・主要Webブラウザ',
+  ]) {
+    assert.ok(html.includes(required), `/tokushoho must contain: ${required}`);
+  }
+
+  function extractRowDd(docHtml, fieldId) {
+    const match = docHtml.match(
+      new RegExp(`<div class="lp-tokushoho-row" data-tokushoho-field="${fieldId}">[\\s\\S]*?<dd>([\\s\\S]*?)<\\/dd>`),
+    );
+    assert.ok(match, `Row ${fieldId} must exist in /tokushoho HTML`);
+    return match[1];
+  }
+
+  assert.equal(extractRowDd(html, 'representative'), FALLBACK_TEXT);
+  assert.equal(extractRowDd(html, 'address'), FALLBACK_TEXT);
+  assert.equal(extractRowDd(html, 'phone'), FALLBACK_TEXT);
+  assert.match(
+    extractRowDd(html, 'contact-email'),
+    /^<a class="lp-inline-link lp-tokushoho-email" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a>$/,
+  );
+
+  // Footer link to /tokushoho exists on /, /privacy, and /tokushoho
+  for (const route of ['/', '/privacy', '/tokushoho']) {
+    const pageHtml = await (await defaultApp.request(`https://staging.example.com${route}`)).text();
+    const footerMatch = pageHtml.match(/<footer\b[\s\S]*?<\/footer>/);
+    assert.ok(footerMatch, `${route} must render footer`);
+    assert.match(
+      footerMatch[0],
+      /<nav class="lp-footer-links"[\s\S]*?<a class="lp-footer-link" href="\/tokushoho">特定商取引法に基づく表記<\/a>[\s\S]*?<\/nav>/,
+      `${route} footer lp-footer-links must include link to /tokushoho`,
+    );
+  }
+
+  // 2. LP_PUBLIC_BASE_URL fallback + APP_ENV=prod (no noindex)
+  const prodApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'prod',
+      LP_PUBLIC_BASE_URL: 'https://akiume.sagaraka.jp/',
+    },
+  });
+  const prodHtml = await (await prodApp.request('http://127.0.0.1:8080/tokushoho')).text();
+  assert.equal(prodHtml.includes('noindex'), false, 'prod /tokushoho must not emit noindex');
+  assert.ok(prodHtml.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/tokushoho">'));
+
+  // 3. LP_TOKUSHOHO_* configured with dummy values (with surrounding spaces) -> trimmed & plain text (no tel: link)
+  const configuredApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'prod',
+      LP_TOKUSHOHO_REPRESENTATIVE: '  山田 太郎  ',
+      LP_TOKUSHOHO_ADDRESS: ' 東京都渋谷区テスト1-2-3 ',
+      LP_TOKUSHOHO_PHONE: '  03-0000-0000  ',
+      LP_CONTACT_EMAIL: '  support@example.com  ',
+    },
+  });
+  const configuredHtml = await (await configuredApp.request('https://akiume.sagaraka.jp/tokushoho')).text();
+  assert.equal(extractRowDd(configuredHtml, 'representative'), '山田 太郎');
+  assert.equal(extractRowDd(configuredHtml, 'address'), '東京都渋谷区テスト1-2-3');
+  assert.equal(extractRowDd(configuredHtml, 'phone'), '03-0000-0000');
+  assert.equal(configuredHtml.includes('href="tel:'), false, 'Phone number must never be rendered as a tel: link');
+  assert.match(
+    extractRowDd(configuredHtml, 'contact-email'),
+    /^<a class="lp-inline-link lp-tokushoho-email" href="mailto:support@example\.com" data-contact-link="email">support@example\.com<\/a>$/,
+  );
+
+  // 4. Empty string & whitespace-only values fall back cleanly
+  for (const blankEnv of [
+    {
+      LP_TOKUSHOHO_REPRESENTATIVE: '',
+      LP_TOKUSHOHO_ADDRESS: '',
+      LP_TOKUSHOHO_PHONE: '',
+      LP_CONTACT_EMAIL: '',
+    },
+    {
+      LP_TOKUSHOHO_REPRESENTATIVE: '   ',
+      LP_TOKUSHOHO_ADDRESS: '\t\n  ',
+      LP_TOKUSHOHO_PHONE: '\u3000 ',
+      LP_CONTACT_EMAIL: '   ',
+    },
+  ]) {
+    const blankApp = createLpPagesApp({ env: blankEnv });
+    const blankHtml = await (await blankApp.request('https://staging.example.com/tokushoho')).text();
+    assert.equal(extractRowDd(blankHtml, 'representative'), FALLBACK_TEXT);
+    assert.equal(extractRowDd(blankHtml, 'address'), FALLBACK_TEXT);
+    assert.equal(extractRowDd(blankHtml, 'phone'), FALLBACK_TEXT);
+    assert.match(
+      extractRowDd(blankHtml, 'contact-email'),
+      /href="mailto:sagaraka\.office@gmail\.com"/,
+    );
+  }
+
+  // 5. Partial env configuration resolves each field independently
+  const partialApp = createLpPagesApp({
+    env: {
+      LP_TOKUSHOHO_REPRESENTATIVE: '山田 太郎',
+      LP_TOKUSHOHO_ADDRESS: '   ',
+    },
+  });
+  const partialHtml = await (await partialApp.request('https://staging.example.com/tokushoho')).text();
+  assert.equal(extractRowDd(partialHtml, 'representative'), '山田 太郎');
+  assert.equal(extractRowDd(partialHtml, 'address'), FALLBACK_TEXT);
+  assert.equal(extractRowDd(partialHtml, 'phone'), FALLBACK_TEXT);
+
+  // 6. XSS payloads in LP_TOKUSHOHO_* are strictly HTML-escaped; unsafe LP_CONTACT_EMAIL falls back to default
+  const xssPayload = '<script>alert(1)</script>"\'&';
+  const expectedEscaped = '&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;&amp;';
+  const phonePayload = 'tel:03-0000-0000" onclick="alert(1)';
+  const expectedPhoneEscaped = 'tel:03-0000-0000&quot; onclick=&quot;alert(1)';
+
+  for (const badEmail of [
+    'invalid-email',
+    '<script>alert(1)</script>@example.com',
+    'javascript:alert(1)',
+    'evil@example.com?subject=phish',
+    'a@example.com,b@example.com',
+    'a@example.com#frag',
+    'bad"quote@example.com',
+  ]) {
+    const xssApp = createLpPagesApp({
+      env: {
+        LP_TOKUSHOHO_REPRESENTATIVE: xssPayload,
+        LP_TOKUSHOHO_ADDRESS: xssPayload,
+        LP_TOKUSHOHO_PHONE: phonePayload,
+        LP_CONTACT_EMAIL: badEmail,
+      },
+    });
+    const xssHtml = await (await xssApp.request('https://staging.example.com/tokushoho')).text();
+    assert.equal(xssHtml.includes('<script>alert(1)</script>'), false, 'Raw XSS payload must never appear');
+    assert.equal(xssHtml.includes('onclick="alert(1)'), false, 'Unescaped event handler must never appear');
+    assert.equal(xssHtml.includes('href="tel:'), false, 'tel: link must never be emitted');
+    assert.equal(extractRowDd(xssHtml, 'representative'), expectedEscaped);
+    assert.equal(extractRowDd(xssHtml, 'address'), expectedEscaped);
+    assert.equal(extractRowDd(xssHtml, 'phone'), expectedPhoneEscaped);
+    assert.equal(xssHtml.includes(badEmail), false, `Unsafe LP_CONTACT_EMAIL (${badEmail}) must not leak`);
+    assert.match(
+      extractRowDd(xssHtml, 'contact-email'),
+      /^<a class="lp-inline-link lp-tokushoho-email" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a>$/,
+      `Unsafe LP_CONTACT_EMAIL (${badEmail}) must safely fall back to default email`,
+    );
+  }
+});
+
+test('LP_CONTACT_EMAIL enforces strict RFC 5322 dot-atom/domain validation and RFC 6068 percent-encoded mailto: hrefs across /, /privacy, and /tokushoho', async () => {
+  const consultUrl = 'https://forms.example.com/consult-fallback';
+
+  // 1. Malformed dot-atom / domain addresses must be rejected and fall back safely on /, /privacy, and /tokushoho
+  const invalidEmails = [
+    'first..last@example.com',
+    '.lead@example.com',
+    'trail.@example.com',
+    'user@-example.com',
+    'user@example-.com',
+    'user@example..com',
+    'user@example.c',
+    `${'a'.repeat(65)}@example.com`,
+    `user@${'a'.repeat(64)}.com`,
+  ];
+
+  for (const invalidEmail of invalidEmails) {
+    const app = createLpPagesApp({
+      env: {
+        APP_ENV: 'staging',
+        LP_CONSULT_FORM_URL: consultUrl,
+        LP_CONTACT_EMAIL: invalidEmail,
+      },
+    });
+
+    const lpHtml = await (await app.request('https://staging.example.com/')).text();
+    const lpFooter = lpHtml.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.equal(lpFooter.includes('lp-footer-email'), false, `/ footer must omit email for ${invalidEmail}`);
+    assert.equal(lpHtml.includes(invalidEmail), false, `/ must not emit invalid email ${invalidEmail}`);
+
+    const privacyHtml = await (await app.request('https://staging.example.com/privacy')).text();
+    const privacyMain = privacyHtml.match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+    assert.equal(privacyHtml.includes(invalidEmail), false, `/privacy must not emit invalid email ${invalidEmail}`);
+    assert.match(
+      privacyMain,
+      new RegExp(`<a class="lp-inline-link" href="${consultUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-contact-link="form"`),
+      `/privacy must fall back to consult form when LP_CONTACT_EMAIL=${invalidEmail}`,
+    );
+
+    const tokushohoHtml = await (await app.request('https://staging.example.com/tokushoho')).text();
+    const tokushohoMain = tokushohoHtml.match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+    assert.equal(tokushohoHtml.includes(invalidEmail), false, `/tokushoho must not emit invalid email ${invalidEmail}`);
+    assert.match(
+      tokushohoMain,
+      /<a class="lp-inline-link lp-tokushoho-email" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a>/,
+      `/tokushoho must fall back to default email when LP_CONTACT_EMAIL=${invalidEmail}`,
+    );
+  }
+
+  // 2. Literal % in local part (sales%41@example.com) must be percent-encoded to %25 in RFC 6068 mailto: href while preserving escaped text
+  const pctEmail = 'sales%41@example.com';
+  const pctApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONTACT_EMAIL: pctEmail,
+    },
+  });
+
+  for (const route of ['/', '/privacy', '/tokushoho']) {
+    const html = await (await pctApp.request(`https://staging.example.com${route}`)).text();
+    const footer = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.match(
+      footer,
+      /<a class="lp-footer-domain lp-footer-email" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+      `${route} footer must emit RFC 6068 mailto:sales%2541@example.com`,
+    );
+    assert.equal(html.includes('href="mailto:sales%41@example.com"'), false, `${route} must not emit unencoded % in mailto: href`);
+  }
+  const pctPrivacyMain = (await (await pctApp.request('https://staging.example.com/privacy')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    pctPrivacyMain,
+    /<a class="lp-inline-link" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+    '/privacy body must emit RFC 6068 mailto:sales%2541@example.com',
+  );
+  const pctTokushohoMain = (await (await pctApp.request('https://staging.example.com/tokushoho')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    pctTokushohoMain,
+    /<a class="lp-inline-link lp-tokushoho-email" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+    '/tokushoho table must emit RFC 6068 mailto:sales%2541@example.com',
+  );
+
+  // 3. Common valid address with + tag (user+tag@example.com) remains accepted and emits valid RFC 6068 mailto: href
+  const plusEmail = 'user+tag@example.com';
+  const plusApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONTACT_EMAIL: plusEmail,
+    },
+  });
+
+  for (const route of ['/', '/privacy', '/tokushoho']) {
+    const html = await (await plusApp.request(`https://staging.example.com${route}`)).text();
+    const footer = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.match(
+      footer,
+      /<a class="lp-footer-domain lp-footer-email" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+      `${route} footer must accept user+tag@example.com with valid RFC 6068 mailto: href`,
+    );
+  }
+  const plusPrivacyMain = (await (await plusApp.request('https://staging.example.com/privacy')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    plusPrivacyMain,
+    /<a class="lp-inline-link" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+    '/privacy body must accept user+tag@example.com',
+  );
+  const plusTokushohoMain = (await (await plusApp.request('https://staging.example.com/tokushoho')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    plusTokushohoMain,
+    /<a class="lp-inline-link lp-tokushoho-email" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+    '/tokushoho table must accept user+tag@example.com',
+  );
+});
+
 test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form (with LP_CONTACT_FORM_URL override & safe fallback), © 2026 sagaraka, while preserving LP_CONSULT_FORM_URL and /privacy body mailto:', async () => {
   const DEFAULT_CONTACT_FORM_URL =
     'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform';
@@ -767,7 +1090,7 @@ test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form
     },
   });
 
-  for (const route of ['/', '/privacy']) {
+  for (const route of ['/', '/privacy', '/tokushoho']) {
     const html = await (await standardApp.request(`https://staging.example.com${route}`)).text();
     const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
     assert.ok(footerMatch, `${route} must render footer`);
@@ -843,7 +1166,7 @@ test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form
       LP_CONTACT_FORM_URL: customContactUrl,
     },
   });
-  for (const route of ['/', '/privacy']) {
+  for (const route of ['/', '/privacy', '/tokushoho']) {
     const html = await (await customApp.request(`https://staging.example.com${route}`)).text();
     const footerHtml = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
     assert.match(
@@ -1152,7 +1475,7 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
   });
 
   // LP HTML and robots.txt must retain Cache-Control: public, max-age=300 (not overwritten by LIFF middleware)
-  for (const path of ['/', '/privacy', '/robots.txt']) {
+  for (const path of ['/', '/privacy', '/tokushoho', '/robots.txt']) {
     const res = await app.request(path);
     assert.equal(res.status, 200, `Expected 200 for GET ${path}`);
     assert.equal(

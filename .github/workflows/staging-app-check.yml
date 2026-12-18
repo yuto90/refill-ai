@@ -51,6 +51,7 @@ jobs:
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/webhook/line/demo-salon")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/privacy")" == 200 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/tokushoho")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/robots.txt")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/styles.css")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/lp.js")" == 200 ]]
