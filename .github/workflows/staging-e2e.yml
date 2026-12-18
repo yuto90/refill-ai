@@ -43,10 +43,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: staging-e2e
-  cancel-in-progress: false
-
 jobs:
   e2e:
     name: Run staging E2E
@@ -68,6 +64,7 @@ jobs:
         id: before_health
         env:
           EVENT_NAME: ${{ github.event_name }}
+          TARGET_REF: ${{ github.ref }}
           INPUT_EXPECTED_REVISION: ${{ inputs.expected_revision }}
           INPUT_BASE_URL: ${{ inputs.base_url }}
           VAR_STAGING_BASE_URL: ${{ vars.STAGING_BASE_URL }}
@@ -85,13 +82,20 @@ jobs:
             printf '%s' "$value"
           }
 
+          if [[ "${EVENT_NAME}" == 'workflow_dispatch' ]]; then
+            if [[ "${TARGET_REF:-}" != 'refs/heads/staging' ]]; then
+              echo "::error::Manual staging E2E dispatch must target refs/heads/staging (use --ref staging). Received ref: ${TARGET_REF:-<unset>}" >&2
+              exit 1
+            fi
+          fi
+
           expected_rev=$(trim "${INPUT_EXPECTED_REVISION:-}")
-          if [[ "${EVENT_NAME}" == 'workflow_call' && -z "$expected_rev" ]]; then
-            echo "ERROR: expected_revision is required for workflow_call and must not be empty." >&2
+          if [[ "${EVENT_NAME}" != 'workflow_dispatch' && -z "$expected_rev" ]]; then
+            echo "::error::expected_revision is required for non-workflow_dispatch invocations (event=${EVENT_NAME}) and must not be empty." >&2
             exit 1
           fi
           if [[ -n "$expected_rev" && ! "$expected_rev" =~ ^[a-z0-9-]+$ ]]; then
-            echo "ERROR: expected_revision has invalid format: ${expected_rev}" >&2
+            echo "::error::expected_revision has invalid format: ${expected_rev}" >&2
             exit 1
           fi
 
@@ -139,8 +143,11 @@ jobs:
           if [[ -n "$expected_rev" ]]; then
             printf 'Expected Cloud Run revision:            %s\n' "$expected_rev"
             printf 'Observed staging revision (before E2E): %s\n' "${before_rev:-<missing>}"
+            if [[ "$before_rev" != "$expected_rev" ]]; then
+              echo "::error::Pre-E2E revision mismatch: expected=${expected_rev}, observed=${before_rev:-<missing>}" >&2
+              exit 1
+            fi
             bash scripts/check-health.sh "$base_url" "$expected_rev"
-            before_rev="$expected_rev"
             target_rev="$expected_rev"
           else
             if [[ -z "$before_rev" || ! "$before_rev" =~ ^[a-z0-9-]+$ ]]; then
@@ -245,11 +252,11 @@ jobs:
           printf 'Staging serving revision (expected):   %s\n' "$EXPECTED_REV"
           printf 'Staging serving revision (before E2E): %s\n' "$BEFORE_REV"
           printf 'Staging serving revision (after E2E):  %s\n' "${after_rev:-<missing>}"
-          if [[ "$after_rev" == "$EXPECTED_REV" && "$BEFORE_REV" == "$EXPECTED_REV" ]]; then
-            echo "Revision comparison: MATCH (expected=${EXPECTED_REV}, before=${BEFORE_REV}, after=${after_rev})"
-          else
-            echo "::warning::Revision comparison: MISMATCH (expected=${EXPECTED_REV}, before=${BEFORE_REV}, after=${after_rev:-<missing>})"
+          if [[ "$after_rev" != "$EXPECTED_REV" || "$BEFORE_REV" != "$EXPECTED_REV" ]]; then
+            echo "::error::Revision comparison: MISMATCH (expected=${EXPECTED_REV}, before=${BEFORE_REV}, after=${after_rev:-<missing>})" >&2
+            exit 1
           fi
+          echo "Revision comparison: MATCH (expected=${EXPECTED_REV}, before=${BEFORE_REV}, after=${after_rev})"
           bash scripts/check-health.sh "$E2E_BASE_URL" "$EXPECTED_REV"
 
       - name: Upload E2E screenshots and reports

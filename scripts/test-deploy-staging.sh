@@ -229,7 +229,7 @@ grep -q 'bash scripts/deploy-staging-worker.sh' "$workflow_file"
 grep -q 'bash scripts/check-health.sh' "$workflow_file"
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
-  python3 - "$workflow_file" "$e2e_workflow_file" <<'PY'
+  python3 - "$workflow_file" "$e2e_workflow_file" "$fixture" <<'PY'
 import sys, yaml
 with open(sys.argv[1], 'r', encoding='utf-8') as f:
     deploy_raw = f.read()
@@ -245,6 +245,16 @@ assert release_job.get('environment') == 'staging', 'release job must use enviro
 release_outputs = release_job.get('outputs', {})
 assert release_outputs.get('revision') == '${{ steps.deploy.outputs.revision }}', 'release must output revision'
 assert release_outputs.get('url') == '${{ steps.health.outputs.url }}', 'release must output url'
+release_steps = release_job.get('steps', [])
+assert len(release_steps) >= 2, 'release job must have stale-rerun guard before checkout'
+guard_step = release_steps[0]
+assert 'GITHUB_RUN_ATTEMPT > 1' in guard_step.get('run', ''), 'release job first step must guard GITHUB_RUN_ATTEMPT > 1'
+assert 'git/ref/heads/staging' in guard_step.get('run', ''), 'release stale-rerun guard must check heads/staging tip'
+assert 'tip' in guard_step.get('run', '') and 'GITHUB_SHA' in guard_step.get('run', '') and 'exit 1' in guard_step.get('run', ''), \
+    'release stale-rerun guard must exit 1 when tip != GITHUB_SHA'
+verify_steps = doc['jobs']['verify'].get('steps', [])
+assert all('GITHUB_RUN_ATTEMPT' not in s.get('run', '') for s in verify_steps), \
+    'verify job must not include release stale-rerun guard'
 
 e2e_job = doc['jobs']['e2e']
 assert e2e_job.get('needs') == ['merge', 'release'], 'e2e job must depend on [merge, release]'
@@ -264,17 +274,20 @@ e2e_triggers = e2e_doc.get('on', e2e_doc.get(True))
 assert 'workflow_run' not in e2e_triggers, 'staging-e2e.yml must not use workflow_run'
 assert 'workflow_call' in e2e_triggers, 'staging-e2e.yml must define workflow_call'
 assert 'workflow_dispatch' in e2e_triggers, 'staging-e2e.yml must define workflow_dispatch'
+assert 'concurrency' not in e2e_doc, 'staging-e2e.yml must not define top-level concurrency (avoids deadlock with job-level concurrency)'
 call_inputs = e2e_triggers['workflow_call'].get('inputs', {})
 assert call_inputs.get('expected_revision', {}).get('required') is True, 'workflow_call expected_revision must be required'
 callee_job = e2e_doc['jobs']['e2e']
 assert callee_job.get('environment') == 'staging', 'staging-e2e job must target environment: staging'
 assert callee_job.get('concurrency') == {'group': 'staging-e2e', 'cancel-in-progress': False}, \
-    'staging-e2e job must define job-level concurrency for workflow_call'
+    'staging-e2e job must define job-level concurrency for workflow_call and workflow_dispatch'
 assert callee_job.get('permissions') == {'contents': 'read'}, 'staging-e2e job must require only contents: read'
 assert 'bash scripts/check-health.sh "$base_url" "$expected_rev"' in e2e_raw, \
     'staging-e2e.yml must assert expected_revision before E2E'
 assert 'bash scripts/check-health.sh "$E2E_BASE_URL" "$EXPECTED_REV"' in e2e_raw, \
     'staging-e2e.yml must assert expected_revision after E2E'
+assert '::warning::Revision comparison:' not in e2e_raw, \
+    'staging-e2e.yml must fail hard on revision mismatch rather than warning'
 assert 'PLAYWRIGHT_HTML_OPEN: never' in e2e_raw, 'staging-e2e.yml must set PLAYWRIGHT_HTML_OPEN: never'
 assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/lp' in e2e_raw, \
     'staging-e2e.yml must set PLAYWRIGHT_HTML_OUTPUT_DIR for LP E2E'
@@ -284,7 +297,169 @@ assert 'npm run e2e:lp -- --reporter=list,html' in e2e_raw, \
     'staging-e2e.yml must run LP E2E with --reporter=list,html'
 assert 'npm run e2e:staging -- --reporter=list,html' in e2e_raw, \
     'staging-e2e.yml must run staging E2E with --reporter=list,html'
+
+# Extract actual step scripts for runtime regression testing below.
+out_dir = sys.argv[3]
+before_step = next(s for s in callee_job['steps'] if s.get('id') == 'before_health')
+after_step = next(s for s in callee_job['steps'] if 'after E2E' in s.get('name', ''))
+with open(f'{out_dir}/before_health.sh', 'w', encoding='utf-8') as f:
+    f.write(before_step['run'])
+with open(f'{out_dir}/after_health.sh', 'w', encoding='utf-8') as f:
+    f.write(after_step['run'])
+with open(f'{out_dir}/release_guard.sh', 'w', encoding='utf-8') as f:
+    f.write(guard_step['run'])
 PY
+
+  # Runtime regression tests executing the extracted workflow scripts with mocked curl and gh.
+  wf_bin="$fixture/wf-bin"
+  mkdir -p "$wf_bin"
+  cat > "$wf_bin/curl" <<'MOCK_CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+idx_file="${MOCK_CURL_COUNTER:?}"
+idx=0
+if [[ -f "$idx_file" ]]; then
+  idx=$(cat "$idx_file")
+fi
+idx=$((idx + 1))
+printf '%s\n' "$idx" > "$idx_file"
+IFS=',' read -r -a revs <<< "${MOCK_CURL_REVS:?}"
+rev_idx=$((idx - 1))
+if (( rev_idx >= ${#revs[@]} )); then
+  rev="${revs[${#revs[@]}-1]}"
+else
+  rev="${revs[$rev_idx]}"
+fi
+out_path=''
+write_fmt=''
+while (( $# > 0 )); do
+  case "$1" in
+    --output) out_path=$2; shift 2 ;;
+    --write-out) write_fmt=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ -n "$out_path" && "$out_path" != '/dev/null' ]]; then
+  printf '{"status":"ok"}' > "$out_path"
+fi
+header_json=$(printf '{"cache-control":["no-store"],"x-content-type-options":["nosniff"],"x-cloud-run-revision":["%s"]}' "$rev")
+if [[ "$write_fmt" == '%{http_code}\n%{header_json}' ]]; then
+  printf '200\n%s' "$header_json"
+elif [[ "$write_fmt" == '%{header_json}' ]]; then
+  printf '%s' "$header_json"
+else
+  echo "Unexpected mock curl --write-out: $write_fmt" >&2
+  exit 1
+fi
+MOCK_CURL
+  cat > "$wf_bin/gh" <<'MOCK_GH'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "${MOCK_GH_CALLS:?}"
+printf '%s\n' "${MOCK_GH_TIP:?}"
+MOCK_GH
+  chmod +x "$wf_bin/curl" "$wf_bin/gh"
+
+  wf_out="$fixture/wf-github-output"
+  wf_counter="$fixture/wf-curl-counter"
+  wf_gh_calls="$fixture/wf-gh-calls"
+
+  # 1. Non-workflow_dispatch (e.g. push via workflow_call) MUST reject empty or whitespace expected_revision.
+  for bad_rev in '' '   '; do
+    rm -f "$wf_counter" "$wf_out"
+    if (
+      cd "$repo_root"
+      PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a' \
+        EVENT_NAME=push TARGET_REF=refs/heads/staging \
+        INPUT_EXPECTED_REVISION="$bad_rev" INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
+        GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
+    ); then
+      echo "FAIL: before_health accepted empty/whitespace expected_revision under EVENT_NAME=push" >&2
+      exit 1
+    fi
+  done
+
+  # 2. Manual workflow_dispatch from non-staging ref (e.g. refs/heads/main) MUST be rejected.
+  rm -f "$wf_counter" "$wf_out"
+  if (
+    cd "$repo_root"
+    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a' \
+      EVENT_NAME=workflow_dispatch TARGET_REF=refs/heads/main \
+      INPUT_EXPECTED_REVISION='' INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
+      GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
+  ); then
+    echo "FAIL: before_health accepted workflow_dispatch from refs/heads/main" >&2
+    exit 1
+  fi
+
+  # 3. Pre-E2E probe returning rev-b when rev-a is expected MUST fail even if request 2 returns rev-a.
+  rm -f "$wf_counter" "$wf_out"
+  if (
+    cd "$repo_root"
+    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
+      EVENT_NAME=push TARGET_REF=refs/heads/staging \
+      INPUT_EXPECTED_REVISION='rev-a' INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
+      GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
+  ); then
+    echo "FAIL: before_health passed despite first probe returning rev-b instead of rev-a" >&2
+    exit 1
+  fi
+
+  # 4. Post-E2E probe returning rev-b when rev-a is expected MUST fail even if request 2 returns rev-a.
+  rm -f "$wf_counter"
+  if (
+    cd "$repo_root"
+    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
+      E2E_BASE_URL='https://refill-staging-api.a.run.app' \
+      BEFORE_REV='rev-a' EXPECTED_REV='rev-a' \
+      bash "$fixture/after_health.sh" >/dev/null 2>&1
+  ); then
+    echo "FAIL: after_health passed despite first probe returning rev-b instead of rev-a" >&2
+    exit 1
+  fi
+
+  # 5. Happy path: both before_health and after_health succeed when all probes return expected rev-a.
+  rm -f "$wf_counter" "$wf_out"
+  (
+    cd "$repo_root"
+    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a,rev-a' \
+      EVENT_NAME=push TARGET_REF=refs/heads/staging \
+      INPUT_EXPECTED_REVISION='rev-a' INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
+      GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null
+  )
+  grep -qx 'expected_rev=rev-a' "$wf_out"
+  grep -qx 'before_rev=rev-a' "$wf_out"
+  rm -f "$wf_counter"
+  (
+    cd "$repo_root"
+    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a,rev-a' \
+      E2E_BASE_URL='https://refill-staging-api.a.run.app' \
+      BEFORE_REV='rev-a' EXPECTED_REV='rev-a' \
+      bash "$fixture/after_health.sh" >/dev/null
+  )
+
+  # 6. deploy-staging.yml release stale-rerun guard aborts when GITHUB_RUN_ATTEMPT > 1 and tip != GITHUB_SHA.
+  : > "$wf_gh_calls"
+  if (
+    PATH="$wf_bin:$PATH" MOCK_GH_CALLS="$wf_gh_calls" MOCK_GH_TIP='newsha999' \
+      GITHUB_RUN_ATTEMPT=2 GITHUB_REPOSITORY='yuto90/refill-ai' GITHUB_SHA='oldsha111' \
+      bash "$fixture/release_guard.sh" >/dev/null 2>&1
+  ); then
+    echo "FAIL: release_guard allowed stale rerun of superseded staging commit" >&2
+    exit 1
+  fi
+  grep -q 'repos/yuto90/refill-ai/git/ref/heads/staging' "$wf_gh_calls"
+
+  # Rerun of current staging tip succeeds, and attempt 1 succeeds without calling gh.
+  : > "$wf_gh_calls"
+  PATH="$wf_bin:$PATH" MOCK_GH_CALLS="$wf_gh_calls" MOCK_GH_TIP='cursha222' \
+    GITHUB_RUN_ATTEMPT=2 GITHUB_REPOSITORY='yuto90/refill-ai' GITHUB_SHA='cursha222' \
+    bash "$fixture/release_guard.sh" >/dev/null
+  : > "$wf_gh_calls"
+  PATH="$wf_bin:$PATH" MOCK_GH_CALLS="$wf_gh_calls" MOCK_GH_TIP='other' \
+    GITHUB_RUN_ATTEMPT=1 GITHUB_REPOSITORY='yuto90/refill-ai' GITHUB_SHA='cursha222' \
+    bash "$fixture/release_guard.sh" >/dev/null
+  [[ ! -s "$wf_gh_calls" ]]
 fi
 
 echo "ALL STAGING DEPLOY TESTS PASSED"

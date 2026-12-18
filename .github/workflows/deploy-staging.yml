@@ -89,6 +89,20 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - name: Abort stale rerun superseded by a newer staging commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if (( GITHUB_RUN_ATTEMPT > 1 )); then
+            tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/staging" --jq .object.sha)
+            if [[ "$tip" != "$GITHUB_SHA" ]]; then
+              echo "::error::Refusing to rerun release for superseded staging commit ${GITHUB_SHA} (current staging tip: ${tip})." >&2
+              exit 1
+            fi
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}

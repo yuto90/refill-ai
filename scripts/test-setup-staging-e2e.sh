@@ -710,20 +710,19 @@ assert dispatch_inputs['require_staging_flow'].get('default') is False
 assert 'base_url' in dispatch_inputs, 'workflow_dispatch must define base_url input'
 assert 'expected_revision' in dispatch_inputs, 'workflow_dispatch must define expected_revision input'
 assert doc.get('permissions') == {'contents': 'read'}, 'top-level permissions must be minimal {contents: read}'
-conc = doc.get('concurrency', {})
-assert conc.get('group') == 'staging-e2e', 'top-level concurrency group must be staging-e2e'
-assert conc.get('cancel-in-progress') is False, 'top-level concurrency cancel-in-progress must be false'
+assert 'concurrency' not in doc, 'top-level concurrency must be absent to avoid deadlock with job-level concurrency'
 jobs = doc.get('jobs', {})
 assert len(jobs) == 1, 'expected single serialized job'
 job = next(iter(jobs.values()))
 assert job.get('environment') == 'staging', 'job must target environment: staging only'
 job_conc = job.get('concurrency', {})
-assert job_conc.get('group') == 'staging-e2e', 'job-level concurrency group must be staging-e2e for workflow_call'
+assert job_conc.get('group') == 'staging-e2e', 'job-level concurrency group must be staging-e2e'
 assert job_conc.get('cancel-in-progress') is False, 'job-level concurrency cancel-in-progress must be false'
 assert job.get('permissions') == {'contents': 'read'}, 'job permissions must be minimal {contents: read}'
 assert 'prod' not in str(job.get('environment', '')).lower()
 assert 'environment: prod' not in raw, 'workflow must never reference prod environment'
 assert 'PROD_' not in raw, 'workflow must never reference PROD_* variables/secrets'
+assert '::warning::Revision comparison:' not in raw, 'revision mismatch must fail hard rather than warn'
 assert 'PLAYWRIGHT_HTML_OPEN: never' in raw, 'must set PLAYWRIGHT_HTML_OPEN: never'
 assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/lp' in raw, 'LP E2E must output HTML report to playwright-report/lp'
 assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/staging' in raw, 'staging E2E must output HTML report to playwright-report/staging'
