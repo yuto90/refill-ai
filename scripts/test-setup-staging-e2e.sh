@@ -158,6 +158,10 @@ if (args[0] === 'secrets' && args[1] === 'versions' && args[2] === 'list') {
     process.stderr.write(`NOT_FOUND: ${name}\n`);
     process.exit(1);
   }
+  if (process.env.MOCK_FAIL_VERSIONS_LIST === '1') {
+    process.stderr.write('ERROR: transient Secret Manager versions list failure\n');
+    process.exit(1);
+  }
   if (secret.versions.length > 0) {
     process.stdout.write(`projects/${getFlag('--project=')}/secrets/${name}/versions/${secret.versions.length}\n`);
   }
@@ -592,6 +596,64 @@ if (sec.versions.length !== 1 || sec.versions[0] !== secretV1) {
 echo "PASS: empty existing secret recovered with initial version without recreate"
 
 # ---------------------------------------------------------------------------
+# 5c. Transient failure on gcloud secrets versions list: MUST fail non-zero and NEVER call versions add
+# ---------------------------------------------------------------------------
+for mode in no-rotate rotate; do
+  reset_state
+  node --input-type=module -e '
+import { readFileSync, writeFileSync } from "node:fs";
+const secretV1 = process.argv[1];
+const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+state.secrets["e2e-auth-secret"] = {
+  project: "refill-staging-fixture",
+  replicationPolicy: "user-managed",
+  locations: "asia-northeast1",
+  versions: [secretV1],
+  iamBindings: [],
+};
+writeFileSync(process.env.MOCK_STATE, JSON.stringify(state, null, 2));
+' -- "$SECRET_V1"
+
+  extra=()
+  if [[ "$mode" == 'rotate' ]]; then
+    extra=(--rotate)
+  fi
+  fail_out="$fixture/versions-list-fail-${mode}.out"
+  rc=0
+  env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+    MOCK_FAIL_VERSIONS_LIST=1 \
+    STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+    STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+    bash "$setup_script" "${extra[@]}" >"$fail_out" 2>&1 || rc=$?
+  if (( rc == 0 )); then
+    echo "FAIL [versions list error ($mode)]: expected non-zero exit, got 0" >&2
+    cat "$fail_out" >&2
+    exit 1
+  fi
+  if ! grep -q '^エラー:' "$fail_out"; then
+    echo "FAIL [versions list error ($mode)]: expected explicit error message, got:" >&2
+    cat "$fail_out" >&2
+    exit 1
+  fi
+  assert_zero_mutating_calls "versions list error ($mode)"
+  node --input-type=module -e '
+import { readFileSync } from "node:fs";
+const secretV1 = process.argv[1];
+const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+const calls = readFileSync(process.env.MOCK_CALLS, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const versionAddCalls = calls.filter((c) => c.args[0] === "secrets" && c.args[1] === "versions" && c.args[2] === "add");
+if (versionAddCalls.length !== 0) {
+  throw new Error(`expected 0 secrets versions add calls when versions list fails, got ${versionAddCalls.length}`);
+}
+const sec = state.secrets["e2e-auth-secret"];
+if (sec.versions.length !== 1 || sec.versions[0] !== secretV1) {
+  throw new Error("existing secret versions must remain untouched after versions list failure");
+}
+' -- "$SECRET_V1"
+done
+echo "PASS: gcloud secrets versions list failure aborts without calling versions add (both without and with --rotate)"
+
+# ---------------------------------------------------------------------------
 # 6. Project resolution from gcloud config + custom SA overrides
 # ---------------------------------------------------------------------------
 reset_state
@@ -633,26 +695,40 @@ with open(sys.argv[1], 'r', encoding='utf-8') as f:
 doc = yaml.safe_load(raw)
 triggers = doc.get('on', doc.get(True))
 assert isinstance(triggers, dict), 'workflow triggers must be a mapping'
-wf_run = triggers.get('workflow_run', {})
-assert wf_run.get('workflows') == ['Deploy staging'], 'workflow_run must target ["Deploy staging"]'
-assert wf_run.get('types') == ['completed'], 'workflow_run types must be ["completed"]'
-assert wf_run.get('branches') == ['staging'], 'workflow_run branches must be ["staging"]'
+assert 'workflow_run' not in triggers, 'staging-e2e.yml must not use workflow_run (staging env restricts branch to staging)'
+wf_call = triggers.get('workflow_call', {})
+assert isinstance(wf_call, dict), 'workflow_call trigger must be defined'
+call_inputs = wf_call.get('inputs', {})
+assert call_inputs.get('expected_revision', {}).get('required') is True, 'workflow_call.inputs.expected_revision must be required'
+assert call_inputs.get('expected_revision', {}).get('type') == 'string'
+for opt in ('base_url', 'checkout_ref', 'require_staging_flow'):
+    assert opt in call_inputs, f'workflow_call.inputs must define {opt}'
 dispatch_inputs = triggers.get('workflow_dispatch', {}).get('inputs', {})
 assert 'require_staging_flow' in dispatch_inputs, 'workflow_dispatch must define require_staging_flow input'
 assert dispatch_inputs['require_staging_flow'].get('type') == 'boolean'
 assert dispatch_inputs['require_staging_flow'].get('default') is False
 assert 'base_url' in dispatch_inputs, 'workflow_dispatch must define base_url input'
+assert 'expected_revision' in dispatch_inputs, 'workflow_dispatch must define expected_revision input'
 assert doc.get('permissions') == {'contents': 'read'}, 'top-level permissions must be minimal {contents: read}'
 conc = doc.get('concurrency', {})
-assert conc.get('group') == 'staging-e2e', 'concurrency group must be staging-e2e'
-assert conc.get('cancel-in-progress') is False, 'concurrency cancel-in-progress must be false'
+assert conc.get('group') == 'staging-e2e', 'top-level concurrency group must be staging-e2e'
+assert conc.get('cancel-in-progress') is False, 'top-level concurrency cancel-in-progress must be false'
 jobs = doc.get('jobs', {})
 assert len(jobs) == 1, 'expected single serialized job'
 job = next(iter(jobs.values()))
 assert job.get('environment') == 'staging', 'job must target environment: staging only'
+job_conc = job.get('concurrency', {})
+assert job_conc.get('group') == 'staging-e2e', 'job-level concurrency group must be staging-e2e for workflow_call'
+assert job_conc.get('cancel-in-progress') is False, 'job-level concurrency cancel-in-progress must be false'
+assert job.get('permissions') == {'contents': 'read'}, 'job permissions must be minimal {contents: read}'
 assert 'prod' not in str(job.get('environment', '')).lower()
 assert 'environment: prod' not in raw, 'workflow must never reference prod environment'
 assert 'PROD_' not in raw, 'workflow must never reference PROD_* variables/secrets'
+assert 'PLAYWRIGHT_HTML_OPEN: never' in raw, 'must set PLAYWRIGHT_HTML_OPEN: never'
+assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/lp' in raw, 'LP E2E must output HTML report to playwright-report/lp'
+assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/staging' in raw, 'staging E2E must output HTML report to playwright-report/staging'
+assert 'npm run e2e:lp -- --reporter=list,html' in raw, 'LP E2E must pass --reporter=list,html'
+assert 'npm run e2e:staging -- --reporter=list,html' in raw, 'staging E2E must pass --reporter=list,html'
 PY
   echo "PASS: .github/workflows/staging-e2e.yml YAML & safety invariants"
 fi

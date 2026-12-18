@@ -490,22 +490,26 @@ if (( secret_exists == 0 )); then
     --quiet >/dev/null
   unset generated_secret
   secret_action='新規作成し、32 バイト乱数（64 文字 hex）バージョンを登録しました'
-elif (( ROTATE == 1 )); then
-  generated_secret=$(generate_e2e_secret)
-  printf '%s' "$generated_secret" | gcloud secrets versions add "$SECRET_NAME" \
-    --project="$GCP_PROJECT_ID" \
-    --data-file=- \
-    --quiet >/dev/null
-  unset generated_secret
-  secret_action='既存 Secret に新しい 32 バイト乱数（64 文字 hex）バージョンを追加しました（--rotate）'
 else
+  list_rc=0
   existing_version=$(gcloud secrets versions list "$SECRET_NAME" \
     --project="$GCP_PROJECT_ID" \
     --filter='state=ENABLED' \
     --limit=1 \
-    --format='value(name)' </dev/null 2>/dev/null || true)
+    --format='value(name)' </dev/null) || list_rc=$?
+  if (( list_rc != 0 )); then
+    die "Secret Manager (${SECRET_NAME}) の既存バージョン一覧の取得に失敗しました（終了コード: ${list_rc}）。シークレットの誤ローテーションを防ぐため中断します。"
+  fi
   existing_version=$(trim "$existing_version")
-  if [[ -z "$existing_version" ]]; then
+  if (( ROTATE == 1 )); then
+    generated_secret=$(generate_e2e_secret)
+    printf '%s' "$generated_secret" | gcloud secrets versions add "$SECRET_NAME" \
+      --project="$GCP_PROJECT_ID" \
+      --data-file=- \
+      --quiet >/dev/null
+    unset generated_secret
+    secret_action='既存 Secret に新しい 32 バイト乱数（64 文字 hex）バージョンを追加しました（--rotate）'
+  elif [[ -z "$existing_version" ]]; then
     generated_secret=$(generate_e2e_secret)
     printf '%s' "$generated_secret" | gcloud secrets versions add "$SECRET_NAME" \
       --project="$GCP_PROJECT_ID" \

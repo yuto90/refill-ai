@@ -5,6 +5,7 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 release="$repo_root/scripts/deploy-staging.sh"
 worker_release="$repo_root/scripts/deploy-staging-worker.sh"
 workflow_file="$repo_root/.github/workflows/deploy-staging.yml"
+e2e_workflow_file="$repo_root/.github/workflows/staging-e2e.yml"
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 export RUNNER_TEMP="$fixture/tmp" CALLS="$fixture/calls" PATH="$fixture/bin:$PATH"
@@ -228,15 +229,61 @@ grep -q 'bash scripts/deploy-staging-worker.sh' "$workflow_file"
 grep -q 'bash scripts/check-health.sh' "$workflow_file"
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
-  python3 - "$workflow_file" <<'PY'
+  python3 - "$workflow_file" "$e2e_workflow_file" <<'PY'
 import sys, yaml
 with open(sys.argv[1], 'r', encoding='utf-8') as f:
-    doc = yaml.safe_load(f)
+    deploy_raw = f.read()
+doc = yaml.safe_load(deploy_raw)
 triggers = doc.get('on', doc.get(True))
 assert isinstance(triggers, dict), 'workflow triggers must be a mapping'
 assert triggers.get('push', {}).get('branches') == ['staging'], 'push trigger must only target [staging]'
+pr_paths = triggers.get('pull_request', {}).get('paths', [])
+assert '.github/workflows/staging-e2e.yml' in pr_paths, 'pull_request.paths must include .github/workflows/staging-e2e.yml'
+
 release_job = doc['jobs']['release']
 assert release_job.get('environment') == 'staging', 'release job must use environment: staging'
+release_outputs = release_job.get('outputs', {})
+assert release_outputs.get('revision') == '${{ steps.deploy.outputs.revision }}', 'release must output revision'
+assert release_outputs.get('url') == '${{ steps.health.outputs.url }}', 'release must output url'
+
+e2e_job = doc['jobs']['e2e']
+assert e2e_job.get('needs') == ['merge', 'release'], 'e2e job must depend on [merge, release]'
+assert e2e_job.get('uses') == './.github/workflows/staging-e2e.yml', 'e2e job must call ./.github/workflows/staging-e2e.yml'
+assert e2e_job.get('permissions') == {'contents': 'read'}, 'e2e job must pass contents: read permission'
+assert e2e_job.get('secrets') == 'inherit', 'e2e job must pass secrets: inherit'
+e2e_with = e2e_job.get('with', {})
+assert e2e_with.get('expected_revision') == '${{ needs.release.outputs.revision }}', 'e2e must receive expected_revision'
+assert e2e_with.get('base_url') == '${{ needs.release.outputs.url }}', 'e2e must receive base_url'
+assert e2e_with.get('checkout_ref') == '${{ github.sha }}', 'e2e must receive checkout_ref'
+assert e2e_with.get('require_staging_flow') is False, 'deploy-staging e2e call must default require_staging_flow to false'
+
+with open(sys.argv[2], 'r', encoding='utf-8') as f:
+    e2e_raw = f.read()
+e2e_doc = yaml.safe_load(e2e_raw)
+e2e_triggers = e2e_doc.get('on', e2e_doc.get(True))
+assert 'workflow_run' not in e2e_triggers, 'staging-e2e.yml must not use workflow_run'
+assert 'workflow_call' in e2e_triggers, 'staging-e2e.yml must define workflow_call'
+assert 'workflow_dispatch' in e2e_triggers, 'staging-e2e.yml must define workflow_dispatch'
+call_inputs = e2e_triggers['workflow_call'].get('inputs', {})
+assert call_inputs.get('expected_revision', {}).get('required') is True, 'workflow_call expected_revision must be required'
+callee_job = e2e_doc['jobs']['e2e']
+assert callee_job.get('environment') == 'staging', 'staging-e2e job must target environment: staging'
+assert callee_job.get('concurrency') == {'group': 'staging-e2e', 'cancel-in-progress': False}, \
+    'staging-e2e job must define job-level concurrency for workflow_call'
+assert callee_job.get('permissions') == {'contents': 'read'}, 'staging-e2e job must require only contents: read'
+assert 'bash scripts/check-health.sh "$base_url" "$expected_rev"' in e2e_raw, \
+    'staging-e2e.yml must assert expected_revision before E2E'
+assert 'bash scripts/check-health.sh "$E2E_BASE_URL" "$EXPECTED_REV"' in e2e_raw, \
+    'staging-e2e.yml must assert expected_revision after E2E'
+assert 'PLAYWRIGHT_HTML_OPEN: never' in e2e_raw, 'staging-e2e.yml must set PLAYWRIGHT_HTML_OPEN: never'
+assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/lp' in e2e_raw, \
+    'staging-e2e.yml must set PLAYWRIGHT_HTML_OUTPUT_DIR for LP E2E'
+assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/staging' in e2e_raw, \
+    'staging-e2e.yml must set PLAYWRIGHT_HTML_OUTPUT_DIR for staging E2E'
+assert 'npm run e2e:lp -- --reporter=list,html' in e2e_raw, \
+    'staging-e2e.yml must run LP E2E with --reporter=list,html'
+assert 'npm run e2e:staging -- --reporter=list,html' in e2e_raw, \
+    'staging-e2e.yml must run staging E2E with --reporter=list,html'
 PY
 fi
 
