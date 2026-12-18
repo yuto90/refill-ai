@@ -12,7 +12,7 @@
 2. 対象マージ SHA（`headSha`）の `Deploy staging` run で、以下のジョブ結果を確認する。
    - `merge`（`Identify the merged staging PR`）：**必須成功**
    - `release`（`Apply Terraform and deploy Cloud Run`）：**必須成功** — ログから `Deployed public revision: <revision>`（例: `refill-ai-staging-...`）と `Public staging URL: <url>`（例: `https://refill-ai-staging-viacaemjva-an.a.run.app`）を取得する。
-   - `e2e`（`Run staging E2E` — `.github/workflows/staging-e2e.yml` を `workflow_call` 呼び出し）：成功かつ対象変更に必要なスイートが非スキップ PASS であれば、第 3 節の E2E 充足経路 **(A)** で充足する。`e2e:staging` スキップ・前後照合欠落・未実行等により **(A)** 単体で未充足な場合は、第 3 節の補完経路 **(B)**（開発者等による手動 `workflow_dispatch`）または **(C)**（調整済み排他枠内での `refill-qa` ローカル補完実行）での充足（**(A)** の `e2e:lp` PASS＋**(B)**/**(C)** の `e2e:staging` PASS の混在採用を含む）を確認する。
+   - `e2e`（`Run staging E2E` — `.github/workflows/staging-e2e.yml` を `workflow_call` 呼び出し）：対象スイートの非スキップ PASS かつ実行前後の `/health`（`scripts/check-health.sh`）が配備公開リビジョンと `MATCH` していれば、そのスイートを第 3 節の経路 **(A)** として採用できる。`e2e:staging` スキップ・前後照合欠落・未実行のほか、後続スイートの一時障害等でジョブ全体が `failure` になった場合も、ジョブ全体の結論自体は第 5 節テンプレートに別途記録したうえで、未充足スイートのみを第 3 節の補完経路 **(B)**（開発者等による手動 `workflow_dispatch`）または **(C)**（`refill-qa` ローカル補完実行）で補完できる。
 3. `Run staging E2E` ジョブのログで以下をすべて確認する。
    - **対象 SHA・配備リビジョンの前後一致**：`Resolve staging base URL and verify /health before E2E` と `Verify staging /health and serving revision after E2E` 双方で `scripts/check-health.sh` が成功し、`Revision comparison: MATCH (expected=..., before=..., after=...)` が記録されていること。前後照合が欠落・不一致・未実行の場合は **経路 (A) 単体では未充足** とし、第 3 節の補完経路 **(B)** または **(C)** で同一マージ SHA・同一配備リビジョンの前後一致証跡を取得できるか確認する（**(A)〜(C)** を組み合わせても必要証跡が揃わない場合、または配信リビジョン自体が別リビジョンへ切り替わり対象を特定できない場合は、機能不具合の差し戻し `status:qa-failed` にせず **判定保留 `status:needs-human`［差し戻しカウンタ非加算］** とする）。
    - **LP E2E 結果**：`Run LP E2E suite`（`npm run e2e:lp -- --reporter=list,html`）で 10/10 テストが PASS していること（DOM・レイアウト横スクロール 0px・コンソール／ネットワークエラー 0 件・画像読み込み／デコード検証＋フルページスクショ 8 枚撮影。画像ピクセル差分比較は行わないため、デザイン微調整等の見た目確認は Artifact 目視と区別する）。
@@ -189,10 +189,10 @@ GitHub Actions の `concurrency: staging-e2e` は `.github/workflows/staging-e2e
 1. **デプロイ成功（前提）**：対象 Issue の PR・マージ SHA に対する自動 `Deploy staging`（`push` run）で、`merge`（`Identify the merged staging PR`）および `release`（`Apply Terraform and deploy Cloud Run`）が対象マージ SHA（`headSha`）で成功し、`Deployed public revision` と `Public staging URL` が確定していること。
 2. **E2E 検証の充足（経路 (A)〜(C) の単独または混在採用で必要スイートを全 PASS）**：
    変更対象に必要なスイート（LP 系変更は `e2e:lp` 10/10 PASS、LIFF／LINE フロー系変更は `e2e:lp` 10/10 PASS かつ `e2e:staging` 7/7 非スキップ PASS）の **各スイートが、同一マージ SHA・同一配備公開リビジョン・前後 `/health` MATCH のもとで以下の (A)〜(C) のいずれかにより PASS していること**。
-   - **(A) 元の自動 `Deploy staging` 内 `Run staging E2E`**：対象マージ SHA の `Deploy staging` run で `e2e`（`Run staging E2E`）が実行され、対象スイートがスキップされずに PASS かつ実行前後の `/health`（`scripts/check-health.sh`）が配備公開リビジョンと `MATCH` していること。
+   - **(A) 元の自動 `Deploy staging` 内 `Run staging E2E`**：対象マージ SHA の `Deploy staging` run で `e2e`（`Run staging E2E`）が実行され、対象スイートがスキップされずに PASS かつ実行前後の `/health`（`scripts/check-health.sh`）が配備公開リビジョンと `MATCH` していること（後続スイートの一時障害等でジョブ全体が `failure` になった場合も、ジョブ全体の結論自体は第 5 節テンプレートに別途記録したうえで、PASS かつ前後 `/health` MATCH を確認できたスイートは **(A)** として採用し、未充足スイートのみ **(B)** または **(C)** で補完できる）。
    - **(B) 開発者／権限保有者による手動 `Staging E2E`（`workflow_dispatch --ref staging`）**：手動 run の `headSha` が対象マージ SHA と完全一致、`expected_revision` が配備公開リビジョンと一致、対象スイートがスキップされずに PASS かつ実行前後の `/health` が `MATCH` していること。
-   - **(C) 調整済み排他枠内での `refill-qa` VM ローカル補完実行**：対象マージ SHA をチェックアウトした環境で、排他確認（`e2e:staging` 実行直前の単一サブシェル `gh api` 未完了 run 0 件）を通過したうえで対象スイートを PASS し、実行前後それぞれの `bash scripts/check-health.sh "$E2E_BASE_URL" "$EXPECTED_REVISION"` が配備公開リビジョンと `MATCH` し、証跡を PR コメントへ保存していること。
-   - **混在採用の許可**：たとえば **(A)** で同一 SHA・同一配備リビジョンの `e2e:lp`（10/10）が前後 `/health` MATCH 付きで PASS 済みかつ `e2e:staging` のみスキップされた場合、**(B)** または **(C)** で同一 SHA・同一配備リビジョンに対して `e2e:staging`（7/7 PASS・前後 `/health` MATCH）のみを補完実行する混在採用（`(A)+(B)` または `(A)+(C)`）を正式に許可する。
+   - **(C) `refill-qa` VM ローカル補完実行**：対象マージ SHA をチェックアウトした環境で、対象スイートを PASS し、実行前後それぞれの `bash scripts/check-health.sh "$E2E_BASE_URL" "$EXPECTED_REVISION"` が配備公開リビジョンと `MATCH` し、証跡を PR コメントへ保存していること。なお、**調整済み排他枠の確保および直前単一サブシェル `gh api` 未完了 run 0 件チェックを要求するのは `e2e:staging` をローカル実行する場合のみ** とし、読み取り専用の `e2e:lp` を単独でローカル実行する場合は排他確認を不要とする。
+   - **混在採用の許可**：たとえば **(A)** で同一 SHA・同一配備リビジョンの `e2e:lp`（10/10）が前後 `/health` MATCH 付きで PASS 済みかつ `e2e:staging` のみ未充足（スキップ等）となった場合、同一 SHA・同一配備リビジョンに対する混在採用（`(A)+(B)` または `(A)+(C)`）を正式に許可する。なお、**(B)**（`.github/workflows/staging-e2e.yml` の手動 `workflow_dispatch`）は仕様上 `e2e:lp` を除外する入力がなく **`e2e:lp` → `e2e:staging` の両スイートを実行** するため、その結果から不足していた `e2e:staging`（または両スイート）の証跡を採用する。**`e2e:staging` のみを単独で補完実行できるのは (C) ローカル補完** である。
 3. **独立ビルド＆単体テスト**：`npm run build` および `node --test scripts/test-*.mjs` が PASS していること（対象変更に応じて `test-deploy-staging.sh` / `test-deploy-prod.sh` / `test-setup-staging-e2e.sh` も PASS）。
 4. **受け入れ条件**：対象 Issue の受け入れ条件がすべて満たされていること。
 
@@ -261,7 +261,7 @@ GitHub Actions の `concurrency: staging-e2e` は `.github/workflows/staging-e2e
   - **Artifact**: `<staging-e2e-artifacts-<run_id>-<run_attempt> (Artifact ID: <ID>) | Artifact なし・期限切れ | 未実施>`
 
 ### 3. `refill-qa` ローカル補完実行（実施時のみ / 未使用時は `未実施`）
-- **実行前排他確認（調整済み排他枠＋直前単一サブシェル `gh api` 未完了 run 0 件）**: `<確認済み | 補完不能（理由：排他枠確保不可・他 run 稼働中・API 異常等） | 未実施>`
+- **実行前排他確認（`e2e:staging` 実行時のみ必須：調整済み排他枠＋直前単一サブシェル `gh api` 未完了 run 0 件）**: `<確認済み | 対象外（e2e:lp のみ実行） | 補完不能（理由：排他枠確保不可・他 run 稼働中・API 異常等） | 未実施>`
 - **`scripts/check-health.sh` 前後照合**: `<MATCH (before: <rev> / after: <rev>) | MISMATCH | NOT RUN | 未実施>`
 - **`npm run e2e:lp`**: `<PASS (10/10) | FAIL (<詳細>) | NOT RUN | 未実施（Actions 結果で充足） | 補完不能 (<理由>)>`
 - **`npm run e2e:staging`**: `<PASS (7/7, e2e-test-salon 前後リセット確認) | FAIL (<詳細>) | NOT RUN | 未実施（Actions 結果で充足） | 補完不能（理由：排他枠確保不可・シークレット未配備等）>`
