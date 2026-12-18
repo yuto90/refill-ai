@@ -55,7 +55,7 @@ export interface StaffNotificationDelivery {
 }
 
 export interface StaffNotificationChannel {
-  send(delivery: StaffNotificationDelivery): Promise<void>;
+  send(delivery: StaffNotificationDelivery): Promise<boolean | void>;
 }
 
 export interface StaffNotifier {
@@ -335,7 +335,7 @@ export function createLineStaffNotificationChannel({
           tenantId,
           ...describeError(error),
         }));
-        return;
+        return false;
       }
       if (recipients.length === 0) return;
 
@@ -343,10 +343,12 @@ export function createLineStaffNotificationChannel({
         ? messages
         : [{ type: 'text', text }];
 
+      let succeededCount = 0;
       await Promise.all(recipients.map(async (staffUserId) => {
         try {
           const retryKey = dedupeKey ? staffRetryKey(tenantId, dedupeKey, staffUserId) : undefined;
           await push(tenantId, staffUserId, payload, retryKey);
+          succeededCount++;
         } catch (error) {
           if (isStaleE2eEpochError(error)) throw error;
           logError(JSON.stringify({
@@ -356,6 +358,7 @@ export function createLineStaffNotificationChannel({
           }));
         }
       }));
+      return succeededCount > 0;
     },
   };
 }
@@ -463,8 +466,12 @@ export function createStaffNotifier({
       let anyChannelFailed = false;
       await Promise.all(activeChannels.map(async (channel) => {
         try {
-          await channel.send({ tenantId, text, messages, dedupeKey });
-          anyChannelSucceeded = true;
+          const delivered = await channel.send({ tenantId, text, messages, dedupeKey });
+          if (delivered === false) {
+            anyChannelFailed = true;
+          } else {
+            anyChannelSucceeded = true;
+          }
         } catch (error) {
           anyChannelFailed = true;
           if (isStaleE2eEpochError(error)) {

@@ -2655,3 +2655,57 @@ test('Round 4 Regression #2: E1 slot-auto-close pausing right after closeSlot ca
     'Genuine E2 slot-auto-close MUST record 1 staff push (E1 must not poison E2 dedupe key)',
   );
 });
+
+test('Round 5 Regression: StaffNotifier releases dedupe key when all staff push deliveries fail so subsequent retry with same key succeeds', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+  await store.resetTenantForE2e(TEST_TENANT);
+  const currentEpoch = await store.getE2eResetEpoch(TEST_TENANT);
+
+  let pushAttempts = 0;
+  const errors = [];
+  const notifier = createStaffNotifier({
+    pushMessage: async (tenantId, userId, messages, retryKey) => {
+      pushAttempts++;
+      if (pushAttempts === 1) {
+        throw new Error('transient network error on first attempt');
+      }
+      return store.recordE2ePushLog(tenantId, {
+        toUserId: userId,
+        messages: JSON.parse(JSON.stringify(messages)),
+        ...(retryKey ? { retryKey } : {}),
+        createdAt: now(),
+        source: 'public',
+      });
+    },
+    resolveResetEpoch: async () => currentEpoch ?? null,
+    env,
+    logError: (msg) => { errors.push(msg); },
+  });
+
+  const event = {
+    type: 'slot_auto_closed',
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+    applicantCount: 0,
+  };
+  const dedupeKey = 'slot_auto_closed:slot-transient-fail';
+
+  // 1st call: single staff recipient fails with normal error -> logged, does NOT throw, releases seenKeys!
+  await notifier.notify(TEST_TENANT, event, { dedupeKey });
+  assert.equal(pushAttempts, 1);
+  assert.equal(errors.length, 1);
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT, { toUserId: STAFF_USER })).length, 0);
+
+  // 2nd call with the EXACT SAME dedupeKey -> must retry and succeed (1 push recorded)!
+  await notifier.notify(TEST_TENANT, event, { dedupeKey });
+  assert.equal(pushAttempts, 2);
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT, { toUserId: STAFF_USER })).length, 1);
+
+  // 3rd call after success -> deduped cleanly (still 2 attempts, 1 push)!
+  await notifier.notify(TEST_TENANT, event, { dedupeKey });
+  assert.equal(pushAttempts, 2);
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT, { toUserId: STAFF_USER })).length, 1);
+});
