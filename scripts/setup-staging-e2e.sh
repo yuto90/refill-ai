@@ -470,15 +470,15 @@ EOF
   exit 0
 fi
 
-# 5. Idempotent Secret Manager setup (create only on Not Found; propagate other describe errors immediately).
+# 5. Idempotent Secret Manager setup (create only on target-secret NOT_FOUND; propagate all other describe errors immediately).
 secret_exists=0
 describe_rc=0
 describe_err=$(gcloud secrets describe "$SECRET_NAME" --project="$GCP_PROJECT_ID" </dev/null 2>&1 >/dev/null) || describe_rc=$?
 if (( describe_rc == 0 )); then
   secret_exists=1
 else
-  describe_err_lower=$(printf '%s' "$describe_err" | tr '[:upper:]' '[:lower:]')
-  if [[ "$describe_err_lower" == *not_found* || "$describe_err_lower" == *'not found'* || "$describe_err_lower" == *'does not exist'* ]]; then
+  secret_not_found_regex='NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[(projects/[A-Za-z0-9-]+/secrets/)?'"${SECRET_NAME}"'\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found'
+  if [[ "$describe_err" =~ $secret_not_found_regex ]]; then
     secret_exists=0
   else
     if [[ -n "$describe_err" ]]; then

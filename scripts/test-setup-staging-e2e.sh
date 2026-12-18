@@ -126,15 +126,16 @@ if (args[0] === 'config' && args[1] === 'get-value' && args[2] === 'project') {
 
 if (args[0] === 'secrets' && args[1] === 'describe') {
   const name = args[2];
+  const project = getFlag('--project=');
   if (process.env.MOCK_DESCRIBE_ERROR_MSG) {
     process.stderr.write(process.env.MOCK_DESCRIBE_ERROR_MSG + '\n');
     process.exit(Number(process.env.MOCK_DESCRIBE_ERROR_CODE || '1'));
   }
   if (!state.secrets[name]) {
-    process.stderr.write(`NOT_FOUND: ${name}\n`);
+    process.stderr.write(`ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/${project}/secrets/${name}] not found.\n`);
     process.exit(1);
   }
-  process.stdout.write(`projects/${getFlag('--project=')}/secrets/${name}\n`);
+  process.stdout.write(`projects/${project}/secrets/${name}\n`);
   process.exit(0);
 }
 
@@ -744,12 +745,20 @@ for (const svcName of ["refill-staging-api", "refill-staging-smoke"]) {
 echo "PASS: non-ENABLED latest version aborts with 0 mutations without --rotate, and recovers with --rotate"
 
 # ---------------------------------------------------------------------------
-# 5e. Transient gcloud secrets describe failure (e.g. UNAVAILABLE, exit 17):
-#     MUST NOT call secrets create, MUST preserve original exit code and UNAVAILABLE error (normal & --rotate)
+# 5e. Non-secret-NOT_FOUND gcloud secrets describe failures (including messages containing "not found"):
+#     MUST NOT call secrets create, MUST preserve original exit code and stderr (normal & --rotate)
 # ---------------------------------------------------------------------------
-for mode in no-rotate rotate; do
-  reset_state
-  node --input-type=module -e '
+describe_error_cases=(
+  "unavail|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: transient backend outage|UNAVAILABLE"
+  "unavail-not-found|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream endpoint not found|upstream endpoint not found"
+  "cred-not-found|1|Failed to load credential file: [/tmp/missing.json]. File /tmp/missing.json was not found.|Failed to load credential file"
+)
+
+for case_spec in "${describe_error_cases[@]}"; do
+  IFS='|' read -r case_id expected_rc err_msg expected_snippet <<< "$case_spec"
+  for mode in no-rotate rotate; do
+    reset_state
+    node --input-type=module -e '
 import { readFileSync, writeFileSync } from "node:fs";
 const secretV1 = process.argv[1];
 const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
@@ -764,39 +773,40 @@ state.secrets["e2e-auth-secret"] = {
 writeFileSync(process.env.MOCK_STATE, JSON.stringify(state, null, 2));
 ' -- "$SECRET_V1"
 
-  extra=()
-  if [[ "$mode" == 'rotate' ]]; then
-    extra=(--rotate)
-  fi
-  unavail_out="$fixture/describe-unavail-${mode}.out"
-  rc=0
-  env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
-    MOCK_DESCRIBE_ERROR_MSG='ERROR: (gcloud.secrets.describe) UNAVAILABLE: transient backend outage' \
-    MOCK_DESCRIBE_ERROR_CODE=17 \
-    STAGING_GCP_PROJECT_ID=refill-staging-fixture \
-    STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
-    bash "$setup_script" "${extra[@]}" >"$unavail_out" 2>&1 || rc=$?
-  if (( rc != 17 )); then
-    echo "FAIL [describe UNAVAILABLE ($mode)]: expected original exit code 17, got $rc" >&2
-    cat "$unavail_out" >&2
-    exit 1
-  fi
-  if ! grep -q 'UNAVAILABLE' "$unavail_out"; then
-    echo "FAIL [describe UNAVAILABLE ($mode)]: original UNAVAILABLE error message was lost:" >&2
-    cat "$unavail_out" >&2
-    exit 1
-  fi
-  assert_zero_mutating_calls "describe UNAVAILABLE ($mode)"
-  node --input-type=module -e '
+    extra=()
+    if [[ "$mode" == 'rotate' ]]; then
+      extra=(--rotate)
+    fi
+    err_out="$fixture/describe-${case_id}-${mode}.out"
+    rc=0
+    env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+      MOCK_DESCRIBE_ERROR_MSG="$err_msg" \
+      MOCK_DESCRIBE_ERROR_CODE="$expected_rc" \
+      STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+      STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+      bash "$setup_script" "${extra[@]}" >"$err_out" 2>&1 || rc=$?
+    if (( rc != expected_rc )); then
+      echo "FAIL [describe ${case_id} (${mode})]: expected original exit code ${expected_rc}, got ${rc}" >&2
+      cat "$err_out" >&2
+      exit 1
+    fi
+    if ! grep -Fq "$expected_snippet" "$err_out"; then
+      echo "FAIL [describe ${case_id} (${mode})]: original error snippet '${expected_snippet}' was lost:" >&2
+      cat "$err_out" >&2
+      exit 1
+    fi
+    assert_zero_mutating_calls "describe ${case_id} (${mode})"
+    node --input-type=module -e '
 import { readFileSync } from "node:fs";
 const calls = readFileSync(process.env.MOCK_CALLS, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 const createCalls = calls.filter((c) => c.args[0] === "secrets" && c.args[1] === "create");
 if (createCalls.length !== 0) {
-  throw new Error(`expected 0 secrets create calls on describe UNAVAILABLE, got ${createCalls.length}`);
+  throw new Error(`expected 0 secrets create calls on describe error, got ${createCalls.length}`);
 }
 '
+  done
 done
-echo "PASS: gcloud secrets describe UNAVAILABLE propagates exit 17 & original error with 0 create calls"
+echo "PASS: non-secret-NOT_FOUND gcloud secrets describe errors (incl. credential/endpoint not found) preserve exit code & stderr with 0 create calls"
 
 # ---------------------------------------------------------------------------
 # 6. Project resolution from gcloud config + custom SA overrides
