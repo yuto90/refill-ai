@@ -519,6 +519,39 @@ button {
   color: var(--text-secondary);
 }
 
+.lp-sub-cta-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 6px;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.lp-hero .lp-sub-cta-row {
+  color: #334155;
+}
+
+.lp-sub-cta-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 2px;
+  color: var(--accent-emerald-text);
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-color: rgba(4, 122, 52, 0.45);
+  text-underline-offset: 3px;
+  transition: color 160ms var(--ease-out), text-decoration-color 160ms var(--ease-out);
+}
+
+.lp-sub-cta-link:hover {
+  color: var(--accent-emerald-cta-hover);
+  text-decoration-color: currentColor;
+}
+
 /* Hero Dark-Slate Phone & Pop-out Cards */
 .lp-hero-phone-stage {
   display: flex;
@@ -1602,6 +1635,130 @@ button {
   text-wrap: balance;
 }
 
+[data-pricing-heading]:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.lp-plan-trial-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  margin-top: 10px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  background-color: var(--accent-emerald-soft);
+  border: 1px solid rgba(6, 199, 85, 0.34);
+  color: var(--accent-emerald-text);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.lp-plan-yearly-price {
+  margin-top: 6px;
+  font-size: 0.9375rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+
+.lp-checkout-actions {
+  margin-top: 22px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.lp-checkout-btn {
+  width: 100%;
+  min-width: 0;
+  min-height: 54px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  font-size: 0.875rem;
+}
+
+.lp-checkout-btn-yearly {
+  background-color: var(--bg-white);
+  border: 2px solid var(--accent-emerald-cta);
+  color: var(--accent-emerald-text);
+  box-shadow: 0 4px 12px rgba(5, 136, 59, 0.08);
+}
+
+.lp-checkout-btn-yearly:hover {
+  background-color: var(--accent-emerald-soft);
+  border-color: var(--accent-emerald-cta-hover);
+  color: var(--accent-emerald-cta-hover);
+  box-shadow: 0 6px 16px rgba(4, 114, 49, 0.14);
+  transform: translateY(-1px);
+}
+
+.lp-checkout-btn-yearly:active {
+  transform: translateY(0);
+}
+
+.lp-checkout-btn-yearly:hover .lp-arrow-icon {
+  transform: translateX(3px);
+}
+
+.lp-checkout-btn:disabled,
+.lp-checkout-btn.is-loading {
+  opacity: 0.72;
+  cursor: wait;
+  transform: none;
+  box-shadow: none;
+}
+
+.lp-checkout-btn:disabled .lp-arrow-icon,
+.lp-checkout-btn.is-loading .lp-arrow-icon {
+  transform: none;
+}
+
+.lp-checkout-trial-note {
+  margin-top: 14px;
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  color: var(--text-secondary);
+  word-break: auto-phrase;
+}
+
+.lp-checkout-onboarding-note {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-gray);
+  border: 1px solid var(--border-hairline);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  color: var(--text-primary);
+  word-break: auto-phrase;
+}
+
+.lp-checkout-error {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #fca5a5;
+  background-color: #fef2f2;
+  color: #991b1b;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.65;
+  text-align: left;
+}
+
+.lp-checkout-error[hidden] {
+  display: none;
+}
+
+.lp-pricing-sub-cta {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-hairline);
+  width: 100%;
+}
+
 /* ===========================
    Section 6: FAQ Accordion
    =========================== */
@@ -1717,6 +1874,7 @@ button {
   font-size: 0.875rem;
   line-height: 1.7;
   color: var(--text-secondary);
+  word-break: auto-phrase;
 }
 
 .lp-footer {
@@ -2501,6 +2659,22 @@ button {
     margin-inline: auto;
   }
 
+  .lp-pricing-grid-checkout {
+    max-width: 720px;
+  }
+
+  .lp-checkout-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .lp-checkout-btn {
+    width: 100%;
+    min-width: 0;
+    padding: 15px 18px;
+    font-size: 0.9375rem;
+  }
+
   .lp-plan-card {
     border: 1px solid rgba(6, 199, 85, 0.32);
     border-radius: 14px;
@@ -2646,6 +2820,10 @@ button {
 
   .lp-cta-block {
     align-items: flex-start;
+  }
+
+  .lp-hero .lp-sub-cta-row {
+    justify-content: flex-start;
   }
 
   .lp-hero-cta-block {

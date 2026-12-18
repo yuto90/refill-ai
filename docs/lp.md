@@ -34,7 +34,7 @@
 | ファイル名 | Content-Type | 用途 |
 | --- | --- | --- |
 | `styles.css` | `text/css; charset=utf-8` | LP・プライバシーポリシー・特定商取引法に基づく表記 共通スタイルシート |
-| `lp.js` | `text/javascript; charset=utf-8` | ヘッダースクロール分離・FAQ 開閉 `aria-expanded` 同期・動画/GIF 拡大ダイアログ |
+| `lp.js` | `text/javascript; charset=utf-8` | ヘッダースクロール分離・FAQ 開閉 `aria-expanded` 同期・動画/GIF 拡大ダイアログ・`#pricing` スムーズスクロール・Stripe Checkout 呼び出し（二重クリック防止・エラー表示・bfcache 復元） |
 | `favicon.svg` | `image/svg+xml` | 16px/32px ブラウザタブ視認性特化の簡略化 Puzzle & Slot ファビコン（ライト／ダーク背景両対応の緑グラデ角丸バッジ） |
 | `apple-touch-icon.png` | `image/png` | 180×180 iOS ホーム画面アイコン（全面 `#00C897` → `#008E76` グラデ背景＋確定シンボル中央配置・余白約 17% 確保） |
 | `og-image.png` | `image/png` | 1200×630 OGP シェア画像（確定 Puzzle & Slot 横型ロックアップ反映済み） |
@@ -46,7 +46,7 @@
 > `APP_ENV=prod` 以外の環境（staging やローカル等）では、`/`・`/privacy`・`/tokushoho` に `<meta name="robots" content="noindex, nofollow">` を出力し、`/robots.txt` も `Disallow: /` を返します。本番（`APP_ENV=prod`）では `noindex` を出力せず `/robots.txt` も `Allow: /` になります。なお、`/signup/thanks` は環境にかかわらず常に `<meta name="robots" content="noindex, nofollow">` および `X-Robots-Tag: noindex, nofollow` を付与します。
 
 > **CSP について**
-> Google Fonts（`Noto Sans JP`）読み込みのため `style-src 'self' https://fonts.googleapis.com` と `font-src 'self' https://fonts.gstatic.com` のみを最小限許可しています。`script-src 'self'` は維持し、外部 JS や解析タグは一切読み込みません。
+> Google Fonts（`Noto Sans JP`）読み込みのため `style-src 'self' https://fonts.googleapis.com` と `font-src 'self' https://fonts.gstatic.com` のみを最小限許可しています。`script-src 'self'` は維持し、外部 JS や解析タグは一切読み込みません。`connect-src` は既定で `'none'` とし、Stripe セルフサーブ課金が有効な LP（`/`）のみ同一オリジン `POST /api/billing/checkout` 用に `connect-src 'self'` を許可します。
 
 ---
 
@@ -81,7 +81,7 @@ LP 用の環境変数は `scripts/deploy-staging.sh` や `scripts/deploy-prod.sh
 
 | 環境変数 | 用途 | バリデーション・フォールバック |
 | --- | --- | --- |
-| `LP_CONSULT_FORM_URL` | 外部相談フォーム（Google フォーム／Tally 等）の URL。ヘッダー・FV・最終 CTA の 3 か所すべてに反映 | `https://` のみ有効。未設定または不正値のときは `src/lp/content.ts` の `cta.defaultConsultFormUrl` を使用。どちらも空なら「相談フォーム準備中」の無効ボタンを表示 |
+| `LP_CONSULT_FORM_URL` | 外部相談フォーム（Google フォーム／Tally 等）の URL。Stripe セルフサーブ有効時は FV・料金・最終 CTA のサブ導線として表示し、Stripe 未設定（フォールバック）時はヘッダー・FV・最終 CTA のメイン導線に反映 | `https://` のみ有効。未設定または不正値のときは `src/lp/content.ts` の `cta.defaultConsultFormUrl` を使用。Stripe 未設定かつ両方空なら「相談フォーム準備中」の無効ボタンを表示 |
 | `LP_CONTACT_FORM_URL` | `/`・`/privacy`・`/tokushoho` 共通フッターの「お問い合わせ」リンク先 URL（新規タブ `target="_blank" rel="noopener noreferrer"`）。相談フォーム用 `LP_CONSULT_FORM_URL` とは独立 | `https://` のみ有効。未設定・空白・不正値のときは `src/lp/content.ts` の `footer.defaultContactFormUrl`（既定値：`https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform`）へフォールバック（Cloud Run 側の環境変数追加なしで動作） |
 | `LP_DEMO_MEDIA_URL` | 3 ステップセクションに表示する動画（`.mp4` / `.webm`）または画像（`.gif` / `.webp` / `.png` / `.jpg`）の URL | `/lp/assets/<許可ファイル名>` または `https://` URL のみ有効。未設定・不正値時は `src/lp/content.ts` の `hero.demoMedia` → 既定の生きた HTML/CSS スマホモック UI にフォールバック |
 | `LP_SITE_URL`（または `LP_PUBLIC_BASE_URL`） | `canonical`・`og:url`・`og:image` に使う公開オリジン URL（例：`https://akiume.sagaraka.jp`） | `https://` のみ有効。`LP_SITE_URL` を優先し、未設定時は `LP_PUBLIC_BASE_URL`、それも未設定時はリクエストのオリジンを使用 |
@@ -91,7 +91,7 @@ LP 用の環境変数は `scripts/deploy-staging.sh` や `scripts/deploy-prod.sh
 | `LP_TOKUSHOHO_PHONE` | `/tokushoho` の「電話番号」欄に表示する連絡先電話番号 | 前後空白をトリムして非空なら HTML エスケープ済みテキストで直接表示（プロトコル注入・表示崩れ防止のため `tel:` リンク化しない）。未設定・空文字・空白のみの場合は「`ご請求をいただいた場合、遅滞なく開示いたします。`」へフォールバック |
 | `LP_OFFICIAL_LINE_URL` | `/signup/thanks` に表示するアキウメ運営用公式 LINE 友だち追加ボタンの URL | `https://` のみ有効。未設定・空白・不正値のときは既定値 `https://lin.ee/vywUXpXy`（ベーシック ID `@575jzzcj`）へフォールバック |
 
-> Stripe セルフサーブ課金（`POST /api/billing/checkout`・`POST /webhook/stripe`・管理 LIFF Customer Portal）用の環境変数（`STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID_*`）およびハイブリッド開通手順は [`docs/onboarding.md`](./onboarding.md) の「Stripe 課金・ハイブリッド開通運用」を参照してください。Cloud Run へ環境変数を追加・更新する際も、下記と同じ `--update-env-vars` とカスタム区切り文字（値に含まれない `^||^` 等）を使用し、`--env-vars-file` は使用しないでください。
+> Stripe セルフサーブ課金（`POST /api/billing/checkout`・`POST /webhook/stripe`・管理 LIFF Customer Portal）用の環境変数（`STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID_*`）およびハイブリッド開通手順は [`docs/onboarding.md`](./onboarding.md) の「Stripe 課金・ハイブリッド開通運用」を参照してください。LP の 30 日間無料 Stripe Checkout メイン CTA は、`STRIPE_SECRET_KEY`・`STRIPE_PRICE_ID_MONTHLY`・`STRIPE_PRICE_ID_YEARLY`・公開オリジン（`PUBLIC_BASE_URL` / `LP_PUBLIC_BASE_URL` / `LP_SITE_URL`）のすべてが有効なときのみ自動有効化され、いずれかが未設定または不正な環境では壊れた決済ボタンを出さず既存の相談フォーム導線へ安全にフォールバックします。Cloud Run へ環境変数を追加・更新する際も、下記と同じ `--update-env-vars` とカスタム区切り文字（値に含まれない `^||^` 等）を使用し、`--env-vars-file` は使用しないでください。
 
 > **個人情報・シークレットの取り扱いルール（厳守）**
 > 実在の運営統括責任者氏名・所在地・電話番号などの個人情報は、ソースコード・テスト・ドキュメント・コメントを含め **Git リポジトリへ一切コミットしないこと**。必ず Cloud Run の環境変数（`LP_TOKUSHOHO_REPRESENTATIVE` / `LP_TOKUSHOHO_ADDRESS` / `LP_TOKUSHOHO_PHONE`）としてデプロイ環境へ直接設定してください。

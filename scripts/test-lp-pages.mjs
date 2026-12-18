@@ -12,6 +12,7 @@ import {
   createLpPagesApp,
   resolvePublicLpDir,
 } from '../dist/routes/lp-pages.js';
+import { resolveSelfServeCheckoutReadiness } from '../dist/services/stripe-billing.js';
 import {
   OG_IMAGE_HEIGHT,
   OG_IMAGE_WIDTH,
@@ -1558,5 +1559,399 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
     assert.equal(res.status, 404, `Expected 404 for ${path}`);
     assert.equal(res.headers.get('cache-control'), 'no-store');
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  }
+});
+
+test('Stripe self-serve mode renders monthly/yearly 30-day free trial Checkout CTAs, #pricing smooth scroll, consult sub-CTAs, LINE onboarding copy, connect-src self CSP, and zero forbidden terms', async () => {
+  const stripeEnv = {
+    APP_ENV: 'prod',
+    LP_SITE_URL: 'https://akiume.sagaraka.jp',
+    LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-consult',
+    STRIPE_SECRET_KEY: 'sk_test_dummy_lp_self_serve_key',
+    STRIPE_PRICE_ID_MONTHLY: 'price_test_monthly_2980',
+    STRIPE_PRICE_ID_YEARLY: 'price_test_yearly_29800',
+  };
+
+  assert.deepEqual(resolveSelfServeCheckoutReadiness(stripeEnv), {
+    enabled: true,
+    monthlyReady: true,
+    yearlyReady: true,
+    hasSecretKey: true,
+    publicOrigin: 'https://akiume.sagaraka.jp',
+  });
+
+  const app = createLpPagesApp({ env: stripeEnv });
+  const res = await app.request('https://akiume.sagaraka.jp/');
+  assert.equal(res.status, 200);
+
+  // Strict CSP with connect-src 'self' only on / when Stripe self-serve is enabled
+  const csp = res.headers.get('content-security-policy');
+  assert.equal(csp, buildLpContentSecurityPolicy(undefined, { allowSelfConnect: true }));
+  assert.ok(csp.includes("connect-src 'self'"));
+  assert.ok(csp.includes("script-src 'self'"));
+  assert.ok(csp.includes("object-src 'none'"));
+  assert.ok(csp.includes("form-action 'none'"));
+  assert.ok(csp.includes("frame-ancestors 'none'"));
+  assert.equal(csp.includes("'unsafe-inline'"), false);
+  assert.equal(csp.includes("'unsafe-eval'"), false);
+
+  const html = await res.text();
+
+  // Section count, single standard plan card, and 11 FAQ items remain intact
+  assert.equal([...html.matchAll(/<section\b/g)].length, 8, 'Stripe-enabled LP must render 8 sections');
+  assert.equal(
+    [...html.matchAll(/<article class="lp-plan-card\b/g)].length,
+    1,
+    'Stripe-enabled LP pricing must render 1 standard plan card',
+  );
+  assert.equal([...html.matchAll(/<details class="lp-faq-item">/g)].length, 11, 'Stripe-enabled LP must render 11 FAQs');
+
+  // Unique element IDs across entire HTML document
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(ids.length, new Set(ids).size, 'Stripe-enabled LP HTML must not have duplicate element IDs');
+
+  // Header, Hero, and Final main CTAs smooth-scroll to #pricing
+  for (const slot of ['header', 'hero', 'final']) {
+    assert.match(
+      html,
+      new RegExp(
+        `<a\\b[^>]*href="#pricing"[^>]*data-cta="${slot}"[^>]*data-cta-mode="checkout-scroll"[^>]*data-cta-state="active"[^>]*data-smooth-scroll="pricing"`,
+      ),
+      `CTA slot "${slot}" must point to #pricing with smooth scroll in Stripe self-serve mode`,
+    );
+  }
+  assert.ok(html.includes('30日間無料で始める'));
+  assert.ok(html.includes('料金プランを選んで30日間無料で始める'));
+
+  // Pricing section renders both monthly & yearly 30-day free trial checkout buttons + trial/LINE onboarding disclosures + alert container
+  const idxPricing = html.indexOf('<section class="lp-section lp-surface-white" id="pricing">');
+  const idxFaq = html.indexOf('<section class="lp-section lp-surface-gray" id="faq">');
+  assert.ok(idxPricing > 0 && idxFaq > idxPricing, '#pricing section must precede #faq');
+  const pricingHtml = html.slice(idxPricing, idxFaq);
+
+  assert.ok(pricingHtml.includes('data-billing-mode="self-serve"'));
+  assert.ok(pricingHtml.includes('data-billing-checkout-group'));
+  assert.match(
+    pricingHtml,
+    /<button\b[^>]*type="button"[^>]*data-billing-checkout="true"[^>]*data-billing-plan="monthly"[^>]*aria-busy="false"[^>]*>[\s\S]*?月額2,980円で30日間無料開始[\s\S]*?<\/button>/,
+    '#pricing must render monthly 30-day free trial checkout button',
+  );
+  assert.match(
+    pricingHtml,
+    /<button\b[^>]*type="button"[^>]*data-billing-checkout="true"[^>]*data-billing-plan="yearly"[^>]*aria-busy="false"[^>]*>[\s\S]*?年額29,800円で30日間無料開始[\s\S]*?<\/button>/,
+    '#pricing must render yearly 30-day free trial checkout button',
+  );
+  assert.ok(pricingHtml.includes('30日間無料お試し'));
+  assert.ok(pricingHtml.includes('クレジットカード登録が必要です'));
+  assert.ok(pricingHtml.includes('無料期間中に解約すれば料金は一切かかりません'));
+  assert.ok(pricingHtml.includes('決済完了後は公式LINEに店舗名とメニュー表を送るだけで、初期設定を運営が無料で代行します。'));
+  assert.match(
+    pricingHtml,
+    /<p\b[^>]*class="lp-checkout-error"[^>]*data-billing-error[^>]*role="alert"[^>]*aria-live="polite"[^>]*hidden><\/p>/,
+    '#pricing must render accessible alert region for checkout errors',
+  );
+
+  // Consult form remains as understated sub-CTAs in hero, pricing, and final CTA with safe rel/target
+  for (const subSlot of ['hero', 'pricing', 'final']) {
+    assert.match(
+      html,
+      new RegExp(
+        `<a\\b[^>]*class="lp-sub-cta-link"[^>]*href="https://forms\\.example\\.com/akiume-consult"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-sub-cta="${subSlot}"[^>]*>無料導入相談・デモフォーム</a>`,
+      ),
+      `Sub-CTA slot "${subSlot}" must preserve safe consult form link`,
+    );
+  }
+
+  // FAQ #5 and #11 reflect official LINE onboarding proxy and 30-day free trial
+  assert.ok(
+    html.includes('決済完了後、公式LINEに店舗名と普段お使いのメニュー表'),
+    'FAQ #5 must explain official LINE onboarding after checkout in self-serve mode',
+  );
+  assert.ok(
+    html.includes('30日間の無料お試し期間（クレジットカード登録あり）があり'),
+    'FAQ #11 must explain 30-day free trial in self-serve mode',
+  );
+
+  // Sub-pages (/privacy, /tokushoho, /signup/thanks) link header CTA to /#pricing and keep connect-src 'none'
+  for (const subRoute of ['/privacy', '/tokushoho', '/signup/thanks']) {
+    const subRes = await app.request(`https://akiume.sagaraka.jp${subRoute}`);
+    assert.equal(subRes.status, 200, `${subRoute} must return 200`);
+    assert.ok(
+      subRes.headers.get('content-security-policy')?.includes("connect-src 'none'"),
+      `${subRoute} must keep connect-src 'none'`,
+    );
+    const subHtml = await subRes.text();
+    assert.match(
+      subHtml,
+      /<a\b[^>]*class="lp-header-cta"[^>]*href="\/#pricing"[^>]*data-cta="header"[^>]*data-cta-mode="checkout-scroll"[^>]*data-cta-state="active"/,
+      `${subRoute} header CTA must link to /#pricing when Stripe self-serve is enabled`,
+    );
+  }
+
+  // Forbidden terms, brand discipline, UI discipline, and zero inline event handlers
+  assert.equal(/refill-ai/i.test(html), false, 'Stripe-enabled LP must not contain refill-ai');
+  assert.equal(/AkiUme/.test(html), false, 'Stripe-enabled LP must not contain PascalCase AkiUme');
+  assert.equal(/\bonclick\s*=/i.test(html), false, 'Stripe-enabled LP must not contain inline onclick handlers');
+  assert.equal(/\beyebrow\b|\bkicker\b|lp-eyebrow|lp-badge/i.test(html), false);
+  assert.equal(/—/.test(html), false);
+  assert.equal(/(?<![A-Za-z])AI(?![A-Za-z])/.test(html), false);
+
+  for (const forbidden of [
+    'モニター',
+    '先着3店舗',
+    '先着 3 店舗',
+    '3か月無料',
+    '2か月無料',
+    '2 か月無料',
+    '永年',
+    '1,980',
+    'Lステップ',
+    'エルメ',
+    'ホットペッパー',
+    'Hot Pepper Beauty',
+    'サロンボード',
+    'minimo',
+    'ビューティーメリット',
+    '予約魔人',
+    'Airリザーブ',
+    'STORES',
+    'AIが自動設定',
+    'AI自動設定',
+    '自動設定',
+  ]) {
+    assert.equal(
+      html.includes(forbidden),
+      false,
+      `Stripe-enabled LP HTML must not contain forbidden term: ${forbidden}`,
+    );
+  }
+
+  // With valid LP_CONSULT_FORM_URL, checkout error messages include consult form fallback guidance
+  assert.ok(
+    pricingHtml.includes('下の無料導入相談・デモフォームからお問い合わせください'),
+    'With valid LP_CONSULT_FORM_URL, checkout error guidance should reference the consult form',
+  );
+
+  // Without LP_CONSULT_FORM_URL (or with unsafe URL), Stripe mode still renders active checkout CTAs
+  // with no broken sub-CTA links and error messages that do NOT point to a non-existent consult form
+  for (const badConsultUrl of [undefined, '', 'javascript:alert(1)', 'http://insecure.example.com/form']) {
+    const noConsultApp = createLpPagesApp({
+      env: {
+        ...stripeEnv,
+        ...(badConsultUrl !== undefined ? { LP_CONSULT_FORM_URL: badConsultUrl } : { LP_CONSULT_FORM_URL: '' }),
+      },
+    });
+    const noConsultHtml = await (await noConsultApp.request('https://akiume.sagaraka.jp/')).text();
+    assert.ok(noConsultHtml.includes('data-billing-plan="monthly"'));
+    assert.ok(noConsultHtml.includes('data-billing-plan="yearly"'));
+    assert.equal(noConsultHtml.includes('data-sub-cta='), false, 'Unset/unsafe consult URL must omit sub-CTA links');
+    assert.equal(noConsultHtml.includes('data-cta-state="pending"'), false, 'Stripe mode must not render pending consult buttons');
+    assert.equal(
+      noConsultHtml.includes('下の無料導入相談・デモフォームからお問い合わせください'),
+      false,
+      'Without a rendered consult form, checkout error guidance must not reference a non-existent consult form',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-generic="決済画面の作成に失敗しました。時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, generic error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-network="通信エラーが発生しました。通信環境をご確認のうえ再度お試しください。"'),
+      'Without a rendered consult form, network error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-invalid-url="決済画面のURL確認に失敗しました。時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, invalid-url error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-unavailable="現在オンライン申込の準備中です。しばらく時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, unavailable error must use standalone retry guidance',
+    );
+    if (badConsultUrl) {
+      assert.equal(noConsultHtml.includes(badConsultUrl), false);
+    }
+  }
+
+  // Initial transfer size stays <= 200KB in Stripe-enabled mode as well
+  const htmlBytes = Buffer.byteLength(html, 'utf8');
+  const cssBuf = Buffer.from(await (await app.request('/lp/assets/styles.css')).arrayBuffer());
+  const jsBuf = Buffer.from(await (await app.request('/lp/assets/lp.js')).arrayBuffer());
+  const faviconBuf = Buffer.from(await (await app.request('/lp/assets/favicon.svg')).arrayBuffer());
+  const totalBytes = htmlBytes + cssBuf.byteLength + jsBuf.byteLength + faviconBuf.byteLength;
+  assert.ok(
+    totalBytes <= 200 * 1024,
+    `Stripe-enabled initial payload must be <= 204800 bytes, got ${totalBytes}`,
+  );
+});
+
+test('Stripe partial or missing configuration safely falls back to consult CTA without broken checkout buttons and stays aligned with POST /api/billing/checkout', async () => {
+  const consultUrl = 'https://forms.example.com/akiume-fallback';
+  const baseValid = {
+    APP_ENV: 'staging',
+    LP_CONSULT_FORM_URL: consultUrl,
+    LP_SITE_URL: 'https://akiume.sagaraka.jp',
+    STRIPE_SECRET_KEY: 'sk_test_dummy_key',
+    STRIPE_PRICE_ID_MONTHLY: 'price_monthly_123',
+    STRIPE_PRICE_ID_YEARLY: 'price_yearly_123',
+  };
+
+  const incompleteCases = [
+    { name: 'all Stripe env vars unset', env: { APP_ENV: 'staging', LP_CONSULT_FORM_URL: consultUrl, LP_SITE_URL: 'https://akiume.sagaraka.jp' } },
+    { name: 'missing STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: '' } },
+    { name: 'whitespace STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: '   ' } },
+    { name: 'malformed STRIPE_SECRET_KEY (invalid_key)', env: { ...baseValid, STRIPE_SECRET_KEY: 'invalid_key' } },
+    { name: 'publishable key passed as STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'pk_live_1234567890' } },
+    { name: 'too short STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'sk_test_12345' } },
+    { name: 'whitespace inside STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'sk_test_abc def' } },
+    { name: 'missing STRIPE_PRICE_ID_MONTHLY', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: '' } },
+    { name: 'malformed STRIPE_PRICE_ID_MONTHLY (garbage)', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: 'garbage' } },
+    { name: 'too short STRIPE_PRICE_ID_MONTHLY', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: 'price_123' } },
+    { name: 'missing STRIPE_PRICE_ID_YEARLY', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: '' } },
+    { name: 'malformed STRIPE_PRICE_ID_YEARLY (garbage)', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'garbage' } },
+    { name: 'product ID passed as STRIPE_PRICE_ID_YEARLY (prod_123456)', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'prod_123456' } },
+    { name: 'slash inside STRIPE_PRICE_ID_YEARLY', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'price_bad/slash' } },
+    { name: 'missing all public origin env vars', env: { APP_ENV: 'staging', LP_CONSULT_FORM_URL: consultUrl, STRIPE_SECRET_KEY: 'sk_test_dummy_key', STRIPE_PRICE_ID_MONTHLY: 'price_monthly_123', STRIPE_PRICE_ID_YEARLY: 'price_yearly_123' } },
+    { name: 'insecure http PUBLIC_BASE_URL overrides LP_SITE_URL', env: { ...baseValid, PUBLIC_BASE_URL: 'http://akiume.sagaraka.jp' } },
+    { name: 'non-bare-origin PUBLIC_BASE_URL with subpath', env: { ...baseValid, PUBLIC_BASE_URL: 'https://akiume.sagaraka.jp/app' } },
+    { name: 'malformed LP_SITE_URL', env: { ...baseValid, LP_SITE_URL: 'not-a-valid-origin' } },
+  ];
+
+  // Valid restricted key (rk_live_ / rk_test_) is also accepted
+  assert.equal(
+    resolveSelfServeCheckoutReadiness({ ...baseValid, STRIPE_SECRET_KEY: 'rk_live_valid_key_123456' }).enabled,
+    true,
+    'Valid rk_live_ restricted key must be accepted',
+  );
+
+  for (const tc of incompleteCases) {
+    assert.equal(
+      resolveSelfServeCheckoutReadiness(tc.env).enabled,
+      false,
+      `Expected self-serve readiness=false for: ${tc.name}`,
+    );
+
+    const app = createLpPagesApp({ env: tc.env });
+    const res = await app.request('https://staging.example.com/');
+    assert.equal(res.status, 200, `Expected 200 for fallback case: ${tc.name}`);
+    assert.ok(
+      res.headers.get('content-security-policy')?.includes("connect-src 'none'"),
+      `Fallback case (${tc.name}) must keep connect-src 'none'`,
+    );
+    const html = await res.text();
+    assert.equal(html.includes('data-billing-checkout'), false, `Fallback case (${tc.name}) must not render checkout buttons`);
+    assert.equal(html.includes('data-billing-mode="self-serve"'), false, `Fallback case (${tc.name}) must not render self-serve pricing mode`);
+    for (const slot of ['header', 'hero', 'final']) {
+      assert.match(
+        html,
+        new RegExp(`<a\\b[^>]*href="${consultUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-cta="${slot}"[^>]*data-cta-state="active"`),
+        `Fallback case (${tc.name}) must preserve consult CTA for slot "${slot}"`,
+      );
+    }
+  }
+
+  // Integration check via createPublicApp: same env drives both LP self-serve rendering and POST /api/billing/checkout
+  const createdSessions = [];
+  const mockStripeClient = {
+    async createCheckoutSession(params) {
+      createdSessions.push(params);
+      return {
+        id: `cs_test_${params.planType}_12345678`,
+        url: `https://checkout.stripe.com/c/pay/cs_test_${params.planType}_12345678`,
+      };
+    },
+    async createBillingPortalSession() {
+      return { url: 'https://billing.stripe.com/session/test' };
+    },
+    async getSubscription() {
+      throw new Error('not_used');
+    },
+    async updateSubscriptionMetadata() {
+      throw new Error('not_used');
+    },
+  };
+
+  const integratedApp = createPublicApp({
+    env: baseValid,
+    stripeClient: mockStripeClient,
+  });
+
+  const lpRes = await integratedApp.request('https://akiume.sagaraka.jp/');
+  assert.equal(lpRes.status, 200);
+  assert.ok(lpRes.headers.get('content-security-policy')?.includes("connect-src 'self'"));
+  const lpHtml = await lpRes.text();
+  assert.ok(lpHtml.includes('data-billing-plan="monthly"'));
+  assert.ok(lpHtml.includes('data-billing-plan="yearly"'));
+
+  for (const [plan, expectedPriceId] of [
+    ['monthly', 'price_monthly_123'],
+    ['yearly', 'price_yearly_123'],
+  ]) {
+    const checkoutRes = await integratedApp.request('https://akiume.sagaraka.jp/api/billing/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan }),
+    });
+    assert.equal(checkoutRes.status, 200, `Expected 200 for POST /api/billing/checkout (${plan})`);
+    const payload = await checkoutRes.json();
+    assert.equal(payload.url, `https://checkout.stripe.com/c/pay/cs_test_${plan}_12345678`);
+    assert.equal(payload.sessionId, `cs_test_${plan}_12345678`);
+
+    const lastCall = createdSessions[createdSessions.length - 1];
+    assert.equal(lastCall.priceId, expectedPriceId);
+    assert.equal(lastCall.planType, plan);
+    assert.equal(lastCall.trialPeriodDays, 30);
+    assert.equal(lastCall.cancelUrl, 'https://akiume.sagaraka.jp/#pricing');
+    assert.equal(lastCall.successUrl, 'https://akiume.sagaraka.jp/signup/thanks?session_id={CHECKOUT_SESSION_ID}');
+  }
+
+  // When public origin is missing, createPublicApp both falls back on GET / and returns 503 on POST /api/billing/checkout
+  const noOriginApp = createPublicApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONSULT_FORM_URL: consultUrl,
+      STRIPE_SECRET_KEY: 'sk_test_dummy_key',
+      STRIPE_PRICE_ID_MONTHLY: 'price_monthly_123',
+      STRIPE_PRICE_ID_YEARLY: 'price_yearly_123',
+    },
+    stripeClient: mockStripeClient,
+  });
+  const noOriginLpHtml = await (await noOriginApp.request('https://staging.example.com/')).text();
+  assert.equal(noOriginLpHtml.includes('data-billing-checkout'), false);
+  const noOriginCheckoutRes = await noOriginApp.request('https://staging.example.com/api/billing/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ plan: 'monthly' }),
+  });
+  assert.equal(noOriginCheckoutRes.status, 503);
+  assert.equal((await noOriginCheckoutRes.json()).error, 'billing_not_configured');
+
+  // Malformed STRIPE_SECRET_KEY or STRIPE_PRICE_ID_YEARLY: LP falls back (0 checkout buttons, connect-src 'none')
+  // AND POST /api/billing/checkout returns 503 billing_not_configured
+  for (const [label, badEnv, planToCheck] of [
+    ['malformed STRIPE_SECRET_KEY', { ...baseValid, STRIPE_SECRET_KEY: 'invalid_key' }, 'monthly'],
+    ['malformed STRIPE_PRICE_ID_YEARLY (garbage)', { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'garbage' }, 'yearly'],
+    ['malformed STRIPE_PRICE_ID_YEARLY (prod_123456)', { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'prod_123456' }, 'yearly'],
+  ]) {
+    const badApp = createPublicApp({
+      env: badEnv,
+      stripeClient: mockStripeClient,
+    });
+    const badLpRes = await badApp.request('https://akiume.sagaraka.jp/');
+    assert.equal(badLpRes.status, 200, `${label}: GET / must return 200`);
+    assert.ok(
+      badLpRes.headers.get('content-security-policy')?.includes("connect-src 'none'"),
+      `${label}: GET / must emit connect-src 'none'`,
+    );
+    const badLpHtml = await badLpRes.text();
+    assert.equal(badLpHtml.includes('data-billing-checkout'), false, `${label}: GET / must render 0 checkout buttons`);
+    assert.ok(badLpHtml.includes(consultUrl), `${label}: GET / must fall back to consult form CTA`);
+
+    const badCheckoutRes = await badApp.request('https://akiume.sagaraka.jp/api/billing/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan: planToCheck }),
+    });
+    assert.equal(badCheckoutRes.status, 503, `${label}: POST /api/billing/checkout (${planToCheck}) must return 503`);
+    assert.equal((await badCheckoutRes.json()).error, 'billing_not_configured');
   }
 });

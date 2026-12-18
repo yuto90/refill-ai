@@ -99,21 +99,69 @@ export function resolveOfficialLineUrl(env: NodeJS.ProcessEnv = process.env): st
   return parseSafeHttpsUrlString(env.LP_OFFICIAL_LINE_URL) ?? DEFAULT_OFFICIAL_LINE_URL;
 }
 
+const STRIPE_SECRET_KEY_PATTERN = /^(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}$/;
+const STRIPE_PRICE_ID_PATTERN = /^price_[A-Za-z0-9_]{4,}$/;
+
 function readTrimmedEnv(value: string | undefined): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export function parseValidStripeSecretKey(raw: string | undefined): string | null {
+  const trimmed = readTrimmedEnv(raw);
+  if (!trimmed || !STRIPE_SECRET_KEY_PATTERN.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function parseValidStripePriceId(raw: string | undefined): string | null {
+  const trimmed = readTrimmedEnv(raw);
+  if (!trimmed || !STRIPE_PRICE_ID_PATTERN.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
 export function resolveStripeBillingConfig(env: NodeJS.ProcessEnv = process.env): StripeBillingConfig {
   return {
-    secretKey: readTrimmedEnv(env.STRIPE_SECRET_KEY),
+    secretKey: parseValidStripeSecretKey(env.STRIPE_SECRET_KEY),
     webhookSecret: readTrimmedEnv(env.STRIPE_WEBHOOK_SECRET),
-    priceIdMonthly: readTrimmedEnv(env.STRIPE_PRICE_ID_MONTHLY),
-    priceIdYearly: readTrimmedEnv(env.STRIPE_PRICE_ID_YEARLY),
-    priceIdMonitor: readTrimmedEnv(env.STRIPE_PRICE_ID_MONITOR),
+    priceIdMonthly: parseValidStripePriceId(env.STRIPE_PRICE_ID_MONTHLY),
+    priceIdYearly: parseValidStripePriceId(env.STRIPE_PRICE_ID_YEARLY),
+    priceIdMonitor: parseValidStripePriceId(env.STRIPE_PRICE_ID_MONITOR),
     officialLineUrl: resolveOfficialLineUrl(env),
   };
+}
+
+export interface SelfServeCheckoutReadiness {
+  enabled: boolean;
+  monthlyReady: boolean;
+  yearlyReady: boolean;
+  hasSecretKey: boolean;
+  publicOrigin: string | null;
+}
+
+export function resolveSelfServeCheckoutReadiness(
+  env: NodeJS.ProcessEnv = process.env,
+): SelfServeCheckoutReadiness {
+  const config = resolveStripeBillingConfig(env);
+  const publicOrigin = resolveBillingPublicOrigin(env);
+  const hasSecretKey = Boolean(config.secretKey);
+  const monthlyReady = Boolean(hasSecretKey && config.priceIdMonthly && publicOrigin);
+  const yearlyReady = Boolean(hasSecretKey && config.priceIdYearly && publicOrigin);
+  return {
+    enabled: monthlyReady && yearlyReady,
+    monthlyReady,
+    yearlyReady,
+    hasSecretKey,
+    publicOrigin,
+  };
+}
+
+export function isSelfServeCheckoutEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return resolveSelfServeCheckoutReadiness(env).enabled;
 }
 
 export function resolvePriceIdForPlan(
