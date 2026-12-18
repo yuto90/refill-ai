@@ -21,6 +21,7 @@ const JST_TIMEZONE = 'Asia/Tokyo';
 const DAY_MS = 86_400_000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
+const RAW_ORIGIN_PATTERN = /^https?:\/\/[^/?#@\s]+(?:\/)?(?![\s\S])/i;
 
 // Same-day Slot 1 requires: 60m auto-close lead + 30m escalation delay + 45m setup buffer = 135m.
 const MIN_SAME_DAY_SLOT1_HEADROOM_MINUTES = 135;
@@ -30,6 +31,8 @@ const SAME_DAY_SLOT1_TOTAL_MINUTES = SAME_DAY_SLOT1_HOUR * 60 + SAME_DAY_SLOT1_M
 
 /** @type {WeakMap<import('@playwright/test').Page, (route: import('@playwright/test').Route) => Promise<void>>} */
 const activeLiffRouteHandlers = new WeakMap();
+/** @type {WeakMap<import('@playwright/test').Page, string[]>} */
+const blockedSdkAttemptsByPage = new WeakMap();
 
 export function isLoopbackHostname(hostname) {
   return typeof hostname === 'string' && LOOPBACK_HOSTS.has(hostname.toLowerCase());
@@ -38,6 +41,23 @@ export function isLoopbackHostname(hostname) {
 export function normalizeBaseUrl(rawValue) {
   const trimmed = typeof rawValue === 'string' ? rawValue.trim() : '';
   const candidate = trimmed.length > 0 ? trimmed : DEFAULT_BASE_URL;
+
+  // Inspect raw string BEFORE new URL(...) so URL normalization cannot silently strip
+  // forbidden syntax such as "/a/..", "https://@host", "/?", "/#", or "//".
+  if (candidate.includes('@')) {
+    throw new Error('E2E_BASE_URL must not contain credentials/userinfo ("@")');
+  }
+  if (candidate.includes('?')) {
+    throw new Error('E2E_BASE_URL must not contain query parameters ("?")');
+  }
+  if (candidate.includes('#')) {
+    throw new Error('E2E_BASE_URL must not contain hash fragments ("#")');
+  }
+  if (!RAW_ORIGIN_PATTERN.test(candidate)) {
+    throw new Error(
+      'E2E_BASE_URL must be a bare http:// or https:// origin (optional single trailing "/" only, no path/query/hash/userinfo)',
+    );
+  }
 
   let parsed;
   try {
@@ -55,7 +75,7 @@ export function normalizeBaseUrl(rawValue) {
   if (parsed.search !== '' || parsed.hash !== '') {
     throw new Error('E2E_BASE_URL must not contain query parameters or hash fragments');
   }
-  if (parsed.pathname !== '' && !/^\/+$/.test(parsed.pathname)) {
+  if (parsed.pathname !== '/') {
     throw new Error('E2E_BASE_URL must be an origin without a path');
   }
   if (parsed.hostname.toLowerCase().includes('prod')) {
@@ -908,8 +928,8 @@ export function createStagingE2eClient(
     {
       retryOnBusy = false,
       retryOnNotFound = false,
-      maxRetries = 20,
-      retryDelayMs = 750,
+      maxRetries = 80,
+      retryDelayMs = 500,
     } = {},
   ) {
     let attempt = 0;
@@ -957,13 +977,45 @@ export function createStagingE2eClient(
     page,
     { userId, displayName = 'E2E Test User', isInClient = true, loggedIn = true } = {},
   ) {
+    const expectedOrigin = new URL(await resolveEffectiveBaseUrl()).origin;
     const previous = activeLiffRouteHandlers.get(page);
     if (previous) {
       await page.unroute(LIFF_SDK_URL, previous);
       activeLiffRouteHandlers.delete(page);
     }
 
+    const blockedAttempts = [];
+    blockedSdkAttemptsByPage.set(page, blockedAttempts);
+
     const handler = async (route) => {
+      const req = route.request();
+      let frameOrigin = null;
+      try {
+        frameOrigin = new URL(req.frame().url()).origin;
+      } catch {
+        frameOrigin = null;
+      }
+      if (frameOrigin !== expectedOrigin) {
+        blockedAttempts.push(`frame_origin_mismatch:${frameOrigin ?? 'invalid'}`);
+        await route.abort('blockedbyclient');
+        return;
+      }
+
+      const referer = req.headers().referer;
+      if (typeof referer === 'string' && referer.length > 0) {
+        let refererOrigin = null;
+        try {
+          refererOrigin = new URL(referer).origin;
+        } catch {
+          refererOrigin = null;
+        }
+        if (refererOrigin !== expectedOrigin) {
+          blockedAttempts.push(`referer_origin_mismatch:${refererOrigin ?? 'invalid'}`);
+          await route.abort('blockedbyclient');
+          return;
+        }
+      }
+
       const idToken = loggedIn ? issueToken(userId) : '';
       const body = buildMockLiffSdkScript({
         idToken,
@@ -993,6 +1045,29 @@ export function createStagingE2eClient(
     };
   }
 
+  function getBlockedSdkAttempts(page) {
+    return [...(blockedSdkAttemptsByPage.get(page) ?? [])];
+  }
+
+  async function assertPageOrigin(page, label = 'LIFF navigation') {
+    const expectedOrigin = new URL(await resolveEffectiveBaseUrl()).origin;
+    let actualOrigin = null;
+    try {
+      actualOrigin = new URL(page.url()).origin;
+    } catch {
+      actualOrigin = null;
+    }
+    if (actualOrigin !== expectedOrigin) {
+      throw new Error(
+        `${label}: page navigated to unexpected origin "${actualOrigin ?? 'invalid'}" (expected "${expectedOrigin}")`,
+      );
+    }
+    const blocked = getBlockedSdkAttempts(page);
+    if (blocked.length > 0) {
+      throw new Error(`${label}: blocked cross-origin LIFF SDK request(s): ${blocked.join(', ')}`);
+    }
+  }
+
   function ensureLiffArtifactDir() {
     fs.mkdirSync(config.liffArtifactDir, { recursive: true });
     return config.liffArtifactDir;
@@ -1012,6 +1087,8 @@ export function createStagingE2eClient(
     triggerE2eAction,
     buildLiffUrl,
     installLiffMock,
+    getBlockedSdkAttempts,
+    assertPageOrigin,
     ensureLiffArtifactDir,
   };
 }

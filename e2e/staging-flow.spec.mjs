@@ -155,7 +155,15 @@ function logHasTextContaining(log, needle) {
   return texts.some((txt) => txt.includes(needle));
 }
 
-function assertValidSixtyDayExpiry(flexWaitlist, label) {
+async function gotoLiff(page, client, query, label) {
+  const targetUrl = await client.buildLiffUrl(query);
+  const response = await page.goto(targetUrl, { waitUntil: 'load' });
+  await client.assertPageOrigin(page, label);
+  await waitForLiffReady(page);
+  return response;
+}
+
+function assertValidSixtyDayExpiry(flexWaitlist, label, serverReferenceMs = null) {
   expect(flexWaitlist, `${label}: flexWaitlist must exist`).toBeTruthy();
   const updatedMs = Date.parse(flexWaitlist.updatedAt);
   const expiresMs = Date.parse(flexWaitlist.expiresAt);
@@ -163,19 +171,37 @@ function assertValidSixtyDayExpiry(flexWaitlist, label) {
   expect(Number.isFinite(expiresMs), `${label}: expiresAt must be valid ISO timestamp`).toBe(true);
   expect(expiresMs - updatedMs, `${label}: expiresAt must be updatedAt + 60 days`).toBe(FLEX_WAITLIST_TTL_MS);
 
-  const expectedExpiresAtDate = shiftJstDate(todayJst(new Date(updatedMs)), 60);
+  const expectedFromUpdatedAt = shiftJstDate(todayJst(new Date(updatedMs)), 60);
   expect(
     flexWaitlist.expiresAtDate,
     `${label}: expiresAtDate must match JST updatedAt + 60 days`,
-  ).toBe(expectedExpiresAtDate);
+  ).toBe(expectedFromUpdatedAt);
+
+  if (typeof serverReferenceMs === 'number' && Number.isFinite(serverReferenceMs)) {
+    expect(
+      Math.abs(updatedMs - serverReferenceMs),
+      `${label}: updatedAt must reflect actual server time (not frozen)`,
+    ).toBeLessThanOrEqual(15_000);
+
+    // Compute expected JST expiry directly from the server Date header at extend time.
+    // Allow +/-2s tolerance only across an exact JST midnight boundary due to 1s HTTP Date rounding.
+    const validExpectedDates = new Set([
+      shiftJstDate(todayJst(new Date(serverReferenceMs)), 60),
+      shiftJstDate(todayJst(new Date(serverReferenceMs - 2_000)), 60),
+      shiftJstDate(todayJst(new Date(serverReferenceMs + 2_000)), 60),
+    ]);
+    expect(
+      validExpectedDates.has(flexWaitlist.expiresAtDate),
+      `${label}: expiresAtDate (${flexWaitlist.expiresAtDate}) must match server Date + 60 JST days`,
+    ).toBe(true);
+  }
 }
 
 async function runFlexWaitlistLifecycle(page, client, { customer, menuId, displayName }) {
   const collectors = attachRuntimeCollectors(page);
   await syncBrowserClockIfSkewed(page, client);
   await client.installLiffMock(page, { userId: customer.userId, displayName });
-  await page.goto(await client.buildLiffUrl('?tab=register&mode=flex'), { waitUntil: 'load' });
-  await waitForLiffReady(page);
+  await gotoLiff(page, client, '?tab=register&mode=flex', `${displayName} flex register`);
 
   await page.locator('#profile-customer-name').fill(customer.name);
   await page.locator(`button[data-visit-type="${customer.visitType}"]`).click();
@@ -192,7 +218,11 @@ async function runFlexWaitlistLifecycle(page, client, { customer, menuId, displa
   const meInitial = await client.apiFetch('/me', { userId: customer.userId, expectStatus: 200 });
   const initialFlex = meInitial.json.flexWaitlist;
   expect(initialFlex?.bands, `${displayName}: initial flex must have 6 bands`).toHaveLength(6);
-  assertValidSixtyDayExpiry(initialFlex, `${displayName} initial registration`);
+  assertValidSixtyDayExpiry(initialFlex, `${displayName} initial registration`, client.serverNow().getTime());
+
+  // Ensure server time advances strictly past initialFlex.updatedAt (and past 1s HTTP Date resolution)
+  // before extending so stale updatedAt/expiresAt bugs are guaranteed to fail strict `>` assertions.
+  await sleep(1_100);
 
   // Switch to Manage tab and extend 60 days
   await page.getByRole('tab', { name: /確認・解除/ }).click();
@@ -205,29 +235,39 @@ async function runFlexWaitlistLifecycle(page, client, { customer, menuId, displa
   await flexCard.getByRole('button', { name: '延長（今日から60日）' }).click();
   const extendResponse = await extendResponsePromise;
   expect(extendResponse.status(), `${displayName}: extend API must return 200`).toBe(200);
+  const extendHeaders = extendResponse.headers();
+  const extendServerDateMs = extendHeaders.date && Number.isFinite(Date.parse(extendHeaders.date))
+    ? Date.parse(extendHeaders.date)
+    : client.serverNow().getTime();
   const extendPayload = await extendResponse.json();
   await expect(page.locator('.banner-success')).toContainText('ゆる登録の有効期限を');
   await page.waitForLoadState('networkidle');
 
-  assertValidSixtyDayExpiry(extendPayload?.flexWaitlist, `${displayName} extend API response`);
+  const extendedFlex = extendPayload?.flexWaitlist;
+  assertValidSixtyDayExpiry(extendedFlex, `${displayName} extend API response`, extendServerDateMs);
   expect(
-    extendPayload.flexWaitlist.version,
+    extendedFlex.version,
     `${displayName}: extend must increment flexWaitlist version`,
   ).toBe(initialFlex.version + 1);
   expect(
-    Date.parse(extendPayload.flexWaitlist.expiresAt),
-    `${displayName}: extended expiresAt must not move backwards`,
-  ).toBeGreaterThanOrEqual(Date.parse(initialFlex.expiresAt));
+    Date.parse(extendedFlex.updatedAt),
+    `${displayName}: extend must strictly advance updatedAt`,
+  ).toBeGreaterThan(Date.parse(initialFlex.updatedAt));
+  expect(
+    Date.parse(extendedFlex.expiresAt),
+    `${displayName}: extend must strictly advance expiresAt`,
+  ).toBeGreaterThan(Date.parse(initialFlex.expiresAt));
 
   const meExtended = await client.apiFetch('/me', { userId: customer.userId, expectStatus: 200 });
   expect(meExtended.json.flexWaitlist?.bands).toHaveLength(6);
-  expect(meExtended.json.flexWaitlist?.expiresAtDate).toBe(extendPayload.flexWaitlist.expiresAtDate);
-  expect(meExtended.json.flexWaitlist?.version).toBe(extendPayload.flexWaitlist.version);
-  assertValidSixtyDayExpiry(meExtended.json.flexWaitlist, `${displayName} /me after extend`);
+  expect(meExtended.json.flexWaitlist?.updatedAt).toBe(extendedFlex.updatedAt);
+  expect(meExtended.json.flexWaitlist?.expiresAt).toBe(extendedFlex.expiresAt);
+  expect(meExtended.json.flexWaitlist?.expiresAtDate).toBe(extendedFlex.expiresAtDate);
+  expect(meExtended.json.flexWaitlist?.version).toBe(extendedFlex.version);
+  assertValidSixtyDayExpiry(meExtended.json.flexWaitlist, `${displayName} /me after extend`, extendServerDateMs);
 
   // Cancel via ?flex=stop URL
-  await page.goto(await client.buildLiffUrl('?flex=stop'), { waitUntil: 'load' });
-  await waitForLiffReady(page);
+  await gotoLiff(page, client, '?flex=stop', `${displayName} ?flex=stop`);
   await expect(page.locator('[data-flex-stop-view="confirm"]')).toBeVisible();
   await page.getByRole('button', { name: '止める' }).click();
   await expect(page.locator('[data-flex-stop-view="stopped"]')).toBeVisible();
@@ -252,7 +292,7 @@ async function runFlexWaitlistLifecycle(page, client, { customer, menuId, displa
   const meReRegistered = await client.apiFetch('/me', { userId: customer.userId, expectStatus: 200 });
   expect(meReRegistered.json.flexWaitlist?.bands).toHaveLength(6);
   expect(meReRegistered.json.profile?.menuId).toBe(menuId);
-  assertValidSixtyDayExpiry(meReRegistered.json.flexWaitlist, `${displayName} re-registration`);
+  assertValidSixtyDayExpiry(meReRegistered.json.flexWaitlist, `${displayName} re-registration`, client.serverNow().getTime());
 }
 
 function sleep(ms) {
@@ -407,8 +447,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const collectors = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: CUSTOMER_A.userId, displayName: 'Customer A' });
-    await page.goto(await client.buildLiffUrl('?view=admin'), { waitUntil: 'load' });
-    await waitForLiffReady(page);
+    await gotoLiff(page, client, '?view=admin', 'Non-staff admin LIFF view');
     await expect(page.getByRole('heading', { name: 'スタッフ権限が未登録です' })).toBeVisible();
     assertNoRuntimeErrors(collectors, 'Non-staff admin LIFF view');
     collectors.dispose();
@@ -429,8 +468,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const custCollectors = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: CUSTOMER_A.userId, displayName: 'Customer A' });
-    await page.goto(await client.buildLiffUrl('?tab=register'), { waitUntil: 'load' });
-    await waitForLiffReady(page);
+    await gotoLiff(page, client, '?tab=register', 'Customer A 0-menu registration');
 
     await expect(page.locator('#profile-free-text')).toBeVisible();
     await page.locator('#profile-customer-name').fill(CUSTOMER_A.name);
@@ -461,8 +499,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const adminCollectors = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: client.config.staffUserId, displayName: 'Staff' });
-    await page.goto(await client.buildLiffUrl('?view=admin&section=menus'), { waitUntil: 'load' });
-    await waitForLiffReady(page);
+    await gotoLiff(page, client, '?view=admin&section=menus', 'Staff menu management');
 
     await expect(page.getByText('登録されているメニューはありません')).toBeVisible();
 
@@ -533,8 +570,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const collectorsA = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: CUSTOMER_A.userId, displayName: 'Customer A' });
-    await page.goto(await client.buildLiffUrl('?tab=register'), { waitUntil: 'load' });
-    await waitForLiffReady(page);
+    await gotoLiff(page, client, '?tab=register', 'Customer A date waitlist');
 
     await expect(page.locator('.banner-warning')).toContainText('メニュー設定が更新されました');
     await page.locator(`button.choice-card[data-menu-id="${menu1.id}"]`).click();
@@ -579,8 +615,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const adminCollectors = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: client.config.staffUserId, displayName: 'Staff' });
-    await page.goto(await client.buildLiffUrl('?view=admin'), { waitUntil: 'load' });
-    await waitForLiffReady(page);
+    await gotoLiff(page, client, '?view=admin', 'Staff register Slot 1');
 
     await page.locator('#admin-slot-date').fill(slotPlan.slot1Date);
     await page.locator('#admin-slot-time').fill(slotPlan.slot1Time);
@@ -630,20 +665,19 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
       label: 'Customer A initial refill push',
     });
 
-    // Allow batch 1 worker transaction (markRefillDispatchComplete) to commit before backdating lease in escalate.
-    await sleep(1_500);
-
     // Verify B and C have NOT been notified for Slot 1 yet
     const earlyLogsB = await client.getPushLogs({ toUserId: CUSTOMER_B.userId, since: sinceSlot1 });
     const earlyLogsC = await client.getPushLogs({ toUserId: CUSTOMER_C.userId, since: sinceSlot1 });
     expect(earlyLogsB.some((log) => logHasUriParam(log, 'slotId', slot1Id))).toBe(false);
     expect(earlyLogsC.some((log) => logHasUriParam(log, 'slotId', slot1Id))).toBe(false);
 
-    // Trigger refill-escalate -> worker pushes Slot 1 to Flex waitlist users B & C
+    // Trigger refill-escalate: the E2E harness preserves active worker leases and returns
+    // { status: 'busy' } until completeRefillDispatch commits (applied: true), so polling
+    // deterministically waits for batch 1 completion without clobbering the worker's lease.
     const sinceEscalate = client.sinceNow();
     const escalateRes = await client.triggerE2eAction(
       { action: 'refill-escalate', slotId: slot1Id },
-      { retryOnBusy: true, retryOnNotFound: true },
+      { retryOnBusy: true, retryOnNotFound: true, maxRetries: 80, retryDelayMs: 500 },
     );
     expect(escalateRes.ok).toBe(true);
     expect(escalateRes.result.status).toBe('enqueued');
@@ -709,8 +743,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
       const applyCollectors = attachRuntimeCollectors(page);
       await syncBrowserClockIfSkewed(page, client);
       await client.installLiffMock(page, { userId: customer.userId, displayName: `Customer ${idx}` });
-      await page.goto(await client.buildLiffUrl(`?view=apply&slotId=${encodedSlot1}`), { waitUntil: 'load' });
-      await waitForLiffReady(page);
+      await gotoLiff(page, client, `?view=apply&slotId=${encodedSlot1}`, `Customer apply #${idx + 1}`);
 
       await expect(page.getByRole('heading', { name: '募集中のキャンセル枠' })).toBeVisible();
       await page.getByRole('button', { name: 'この内容で応募する' }).click();
@@ -766,13 +799,12 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const rejectCollectors = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: client.config.staffUserId, displayName: 'Staff' });
-    await page.goto(
-      await client.buildLiffUrl(
-        `?view=admin-review&slotId=${encodedSlot1}&applicationId=${encodeURIComponent(appB.id)}`,
-      ),
-      { waitUntil: 'load' },
+    await gotoLiff(
+      page,
+      client,
+      `?view=admin-review&slotId=${encodedSlot1}&applicationId=${encodeURIComponent(appB.id)}`,
+      'Staff reject appB',
     );
-    await waitForLiffReady(page);
 
     await expect(page.getByText(CUSTOMER_B.name)).toBeVisible();
     await page.getByRole('button', { name: '見送り（次の候補へ）' }).click();
@@ -860,13 +892,12 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const approveCollectors = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: client.config.staffUserId, displayName: 'Staff' });
-    await page.goto(
-      await client.buildLiffUrl(
-        `?view=admin-review&slotId=${encodeURIComponent(slot1Id)}&applicationId=${encodeURIComponent(appCId)}`,
-      ),
-      { waitUntil: 'load' },
+    await gotoLiff(
+      page,
+      client,
+      `?view=admin-review&slotId=${encodeURIComponent(slot1Id)}&applicationId=${encodeURIComponent(appCId)}`,
+      'Staff approve appC',
     );
-    await waitForLiffReady(page);
 
     await expect(page.getByText(CUSTOMER_C.name)).toBeVisible();
     await page.getByRole('button', { name: 'OK（予約を確定する）' }).click();
@@ -987,36 +1018,44 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
       label: 'Slot 2 flex push to Customer A',
     });
 
-    // Wait briefly for worker batch 1 completion, then confirm via refill-escalate that no more
-    // eligible recipients exist for Slot 2 (proves worker finished and evaluated all flex waitlists).
-    await sleep(1_500);
+    // Wait deterministically for Slot 2 batch 1 worker completion (completeRefillDispatch -> applied: true)
+    // via active-lease-safe refill-escalate polling.
     const slot2Escalate = await client.triggerE2eAction(
       { action: 'refill-escalate', slotId: slot2Id },
-      { retryOnBusy: true, retryOnNotFound: true },
+      { retryOnBusy: true, retryOnNotFound: true, maxRetries: 80, retryDelayMs: 500 },
     );
     expect(slot2Escalate.ok).toBe(true);
-    expect(
-      slot2Escalate.result.status,
-      'Slot 2 must have no remaining eligible recipients after batch 1 completes',
-    ).toBe('no_more_recipients');
 
-    const slot2JstDate = todayJst(new Date(slot2PushA.createdAt));
-    if (slot2JstDate === flexNotifiedJstDateB) {
-      // Same JST date as Scenario 4 -> Customer B MUST NOT receive a duplicate flex push for Slot 2
+    const slot2InitialJstDate = todayJst(new Date(slot2PushA.createdAt));
+    const slot2EscalateJstDate = todayJst(client.serverNow());
+    const crossedJstMidnight =
+      slot2InitialJstDate !== flexNotifiedJstDateB
+      || slot2EscalateJstDate !== flexNotifiedJstDateB;
+
+    if (!crossedJstMidnight) {
+      // Same JST date from Slot 1 through Slot 2 escalation -> B must be excluded (no_more_recipients, 0 pushes)
+      expect(
+        slot2Escalate.result.status,
+        'Slot 2 must have no remaining eligible recipients on the same JST date',
+      ).toBe('no_more_recipients');
       const slot2LogsB = await client.getPushLogs({ toUserId: CUSTOMER_B.userId, since: sinceSlot2 });
       expect(
         slot2LogsB.some((log) => logHasUriParam(log, 'slotId', slot2Id)),
         'Customer B must not receive a second flex push on the same JST date',
       ).toBe(false);
     } else {
-      // JST midnight crossed between Slot 1 and Slot 2:
-      // Customer B legitimately receives their first push of the new JST day on Slot 2,
-      // so create Slot 2b on the SAME new JST day to prove Customer B is excluded on the 2nd slot.
+      // JST midnight crossed either before Slot 2 batch 1 (status: no_more_recipients with B already in batch 1)
+      // or between Slot 2 batch 1 and refill-escalate (status: enqueued for batch 2 to B on the new JST date).
+      expect(
+        ['no_more_recipients', 'enqueued'].includes(slot2Escalate.result.status),
+        `Unexpected Slot 2 escalate status after JST midnight crossing: ${slot2Escalate.result.status}`,
+      ).toBe(true);
+
       const slot2PushB = await client.waitForPushLog({
         toUserId: CUSTOMER_B.userId,
         since: sinceSlot2,
         predicate: (log) => logHasUriParam(log, 'view', 'apply') && logHasUriParam(log, 'slotId', slot2Id),
-        timeoutMs: 30_000,
+        timeoutMs: 75_000,
         description: 'Slot 2 new-JST-day first flex push to Customer B',
       });
       expect(slot2PushB.source).toBe('worker');
@@ -1025,9 +1064,19 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         checkFullPayload: true,
         label: 'Slot 2 new-JST-day flex push (Customer B)',
       });
-      expect(todayJst(new Date(slot2PushB.createdAt))).toBe(slot2JstDate);
+      const newJstDate = todayJst(new Date(slot2PushB.createdAt));
+      expect(newJstDate, 'Customer B Slot 2 push must occur on the new JST date').not.toBe(flexNotifiedJstDateB);
 
-      // Register fresh Customer D flex waitlist as positive control for Slot 2b
+      if (slot2Escalate.result.status === 'enqueued') {
+        const slot2Batch2Done = await client.triggerE2eAction(
+          { action: 'refill-escalate', slotId: slot2Id },
+          { retryOnBusy: true, retryOnNotFound: true, maxRetries: 80, retryDelayMs: 500 },
+        );
+        expect(slot2Batch2Done.ok).toBe(true);
+        expect(slot2Batch2Done.result.status).toBe('no_more_recipients');
+      }
+
+      // Register fresh Customer D flex waitlist as positive control for Slot 2b on the SAME new JST date
       await client.apiFetch('/flex-waitlist', {
         method: 'PUT',
         userId: CUSTOMER_D.userId,
@@ -1069,10 +1118,9 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         label: 'Slot 2b flex push (Customer D)',
       });
 
-      await sleep(1_500);
       const slot2bEscalate = await client.triggerE2eAction(
         { action: 'refill-escalate', slotId: slot2bId },
-        { retryOnBusy: true, retryOnNotFound: true },
+        { retryOnBusy: true, retryOnNotFound: true, maxRetries: 80, retryDelayMs: 500 },
       );
       expect(slot2bEscalate.ok).toBe(true);
       expect(slot2bEscalate.result.status).toBe('no_more_recipients');
@@ -1120,8 +1168,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
 
       const reportCollectors = attachRuntimeCollectors(reportPage);
       await client.installLiffMock(reportPage, { userId: client.config.staffUserId, displayName: 'Staff' });
-      await reportPage.goto(await client.buildLiffUrl('?view=admin&section=report'), { waitUntil: 'load' });
-      await waitForLiffReady(reportPage);
+      await gotoLiff(reportPage, client, '?view=admin&section=report', 'Admin report UI amount entry');
 
       if (slotPlan.slot1Month < serverCurrentMonth) {
         // Mid-test month rollover: navigate back via the real "前月" button
@@ -1326,12 +1373,9 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         await syncBrowserClockIfSkewed(page, client);
         await client.installLiffMock(page, { userId: view.userId, displayName: 'E2E Visual User' });
 
-        const targetUrl = await client.buildLiffUrl(view.query);
-        const response = await page.goto(targetUrl, { waitUntil: 'load' });
+        const response = await gotoLiff(page, client, view.query, label);
         expect(response, `${label}: page.goto must return a response`).not.toBeNull();
         expect(response.status(), `${label}: must return HTTP 200`).toBe(200);
-
-        await waitForLiffReady(page);
         await expect(page.getByText(view.expectedText).first(), `${label}: expected UI content visible`).toBeVisible();
 
         const metrics = await page.evaluate(() => ({

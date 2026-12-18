@@ -2709,3 +2709,161 @@ test('Round 5 Regression: StaffNotifier releases dedupe key when all staff push 
   assert.equal(pushAttempts, 2);
   assert.equal((await store.listE2ePushLogs(TEST_TENANT, { toUserId: STAFF_USER })).length, 1);
 });
+
+test('PR #182 Round 2 Regression: /_e2e/trigger refill-escalate preserves active worker lease with busy and succeeds after completeRefillDispatch commits applied=true', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const baseStore = createInMemoryFirestoreAdapter(now);
+  await baseStore.resetTenantForE2e(TEST_TENANT);
+  const currentEpoch = await baseStore.getE2eResetEpoch(TEST_TENANT);
+
+  // Set up menu, date-waitlist customer 1, flex-waitlist customer 2, and open slot.
+  await baseStore.createMenu(TEST_TENANT, 'menu-1', { name: 'カット', durationMinutes: 60, active: true });
+  await baseStore.upsertWaitlistProfile(TEST_TENANT, CUSTOMER_USER_1, {
+    customerName: 'テスト花子',
+    visitType: 'returning',
+    menuId: 'menu-1',
+  });
+  await baseStore.registerWaitlist(TEST_TENANT, {
+    waitlistId: 'wl-1',
+    targetDate: '2026-04-02',
+    userId: CUSTOMER_USER_1,
+    menuId: 'menu-1',
+  });
+  await baseStore.saveProfileAndFlexWaitlist(
+    TEST_TENANT,
+    CUSTOMER_USER_2,
+    { customerName: 'テスト太郎', visitType: 'new', menuId: 'menu-1' },
+    ['weekday_morning', 'weekday_afternoon', 'weekday_evening', 'holiday_morning', 'holiday_afternoon', 'holiday_evening'],
+    now(),
+  );
+  const slotId = '2026-04-02-0600';
+  await baseStore.createSlot(TEST_TENANT, slotId, {
+    startAt: new Date('2026-04-02T01:00:00Z'), // 10:00 JST
+    durationMinutes: 60,
+    status: 'open',
+  });
+
+  // Pause worker right before completeRefillDispatch so push log is visible while lease is still active.
+  let enteredCompleteResolve;
+  const enteredComplete = new Promise((r) => { enteredCompleteResolve = r; });
+  let releaseCompleteResolve;
+  const releaseComplete = new Promise((r) => { releaseCompleteResolve = r; });
+  const completeResults = [];
+
+  const wrappedStore = new Proxy(baseStore, {
+    get(target, prop, receiver) {
+      if (prop === 'completeRefillDispatch') {
+        return async (...args) => {
+          enteredCompleteResolve();
+          await releaseComplete;
+          const res = await target.completeRefillDispatch(...args);
+          completeResults.push(res);
+          return res;
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+
+  const enqueuedRefills = [];
+  const publicApp = createPublicApp({
+    getStore: () => wrappedStore,
+    enqueueRefill: async (task) => { enqueuedRefills.push(task); },
+    enqueueTimeout: async () => {},
+    enqueueAutoClose: async () => {},
+    now,
+    env,
+  });
+  const workerApp = createLineWorker(WORKER_QUEUE, {
+    getStore: () => wrappedStore,
+    enqueue: async (task) => { enqueuedRefills.push(task); },
+    enqueueEscalation: async () => {},
+    enqueueTimeout: async () => {},
+    now,
+    env,
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const batch1Task = {
+    tenantId: TEST_TENANT,
+    slotId,
+    batchNumber: 1,
+    resumeTriggerId: currentEpoch,
+    e2eResetEpoch: currentEpoch,
+  };
+  const workerPromise = workerApp.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': refillCloudTaskId(batch1Task),
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': encodeURIComponent(slotId),
+      'X-Refill-Batch': '1',
+      'X-Refill-Resume-Trigger': encodeURIComponent(currentEpoch),
+      [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(currentEpoch),
+    },
+  });
+
+  await enteredComplete;
+
+  // Push log for Customer 1 is already captured, while completeRefillDispatch has NOT committed yet!
+  const logsDuringLease = await baseStore.listE2ePushLogs(TEST_TENANT, { toUserId: CUSTOMER_USER_1 });
+  assert.equal(logsDuringLease.length, 1);
+  const dispatchBefore = await baseStore.getRefillDispatch(
+    TEST_TENANT,
+    refillTaskId({ tenantId: TEST_TENANT, slotId, batchNumber: 1 }),
+  );
+  assert.ok(dispatchBefore && dispatchBefore.dispatchedAt === undefined);
+  const originalLeaseUntilMs = dispatchBefore.leaseUntil.getTime();
+
+  // Calling /_e2e/trigger refill-escalate while lease is active MUST return busy and MUST NOT clobber leaseUntil!
+  const busyRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staffToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ action: 'refill-escalate', slotId }),
+  });
+  assert.equal(busyRes.status, 200);
+  const busyJson = await readJson(busyRes);
+  assert.equal(busyJson.ok, true);
+  assert.equal(busyJson.result.status, 'busy');
+  assert.equal(enqueuedRefills.length, 0, 'Must not enqueue batch 2 while batch 1 lease is active');
+
+  const dispatchAfterBusy = await baseStore.getRefillDispatch(
+    TEST_TENANT,
+    refillTaskId({ tenantId: TEST_TENANT, slotId, batchNumber: 1 }),
+  );
+  assert.equal(
+    dispatchAfterBusy.leaseUntil.getTime(),
+    originalLeaseUntilMs,
+    'Active leaseUntil must remain untouched when refill-escalate returns busy',
+  );
+
+  // Release completeRefillDispatch -> worker MUST commit applied: true and return HTTP 204!
+  releaseCompleteResolve();
+  const workerRes = await workerPromise;
+  assert.equal(workerRes.status, 204);
+  assert.equal(completeResults.length, 1);
+  assert.equal(completeResults[0].applied, true, 'Original worker completeRefillDispatch must commit applied: true');
+
+  // Now refill-escalate MUST succeed and enqueue batch 2!
+  const escalateRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staffToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ action: 'refill-escalate', slotId }),
+  });
+  assert.equal(escalateRes.status, 200);
+  const escalateJson = await readJson(escalateRes);
+  assert.equal(escalateJson.ok, true);
+  assert.equal(escalateJson.result.status, 'enqueued');
+  assert.equal(escalateJson.result.batchNumber, 2);
+  assert.equal(enqueuedRefills.length, 1);
+});

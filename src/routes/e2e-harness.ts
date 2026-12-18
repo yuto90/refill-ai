@@ -395,7 +395,19 @@ export function createE2eHarnessApi({
 
         const dispatchId = refillTaskId({ tenantId, slotId, batchNumber });
         const pastDate = new Date(now().getTime() - (delayMinutes + 5) * 60_000);
-        await store.backdateRefillDispatchEscalationForE2e(tenantId, dispatchId, pastDate);
+        const backdateResult = await store.backdateRefillDispatchEscalationForE2e(
+          tenantId,
+          dispatchId,
+          pastDate,
+        );
+        if (backdateResult === 'busy') {
+          return jsonResponse(c, {
+            ok: true,
+            action,
+            batchNumber,
+            result: { status: 'busy' },
+          });
+        }
 
         const result = await escalate({
           tenantId,
