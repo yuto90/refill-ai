@@ -279,13 +279,14 @@ call_inputs = e2e_triggers['workflow_call'].get('inputs', {})
 assert call_inputs.get('expected_revision', {}).get('required') is True, 'workflow_call expected_revision must be required'
 callee_job = e2e_doc['jobs']['e2e']
 assert callee_job.get('environment') == 'staging', 'staging-e2e job must target environment: staging'
-assert callee_job.get('concurrency') == {'group': 'staging-e2e', 'cancel-in-progress': False}, \
-    'staging-e2e job must define job-level concurrency for workflow_call and workflow_dispatch'
+assert callee_job.get('concurrency') == {'group': 'staging-e2e', 'cancel-in-progress': False, 'queue': 'max'}, \
+    'staging-e2e job must define job-level concurrency with queue: max for workflow_call and workflow_dispatch'
 assert callee_job.get('permissions') == {'contents': 'read'}, 'staging-e2e job must require only contents: read'
 assert 'bash scripts/check-health.sh "$base_url" "$expected_rev"' in e2e_raw, \
     'staging-e2e.yml must assert expected_revision before E2E'
 assert 'bash scripts/check-health.sh "$E2E_BASE_URL" "$EXPECTED_REV"' in e2e_raw, \
     'staging-e2e.yml must assert expected_revision after E2E'
+assert '--retry' not in e2e_raw, 'staging-e2e.yml must not use curl --retry'
 assert '::warning::Revision comparison:' not in e2e_raw, \
     'staging-e2e.yml must fail hard on revision mismatch rather than warning'
 assert 'PLAYWRIGHT_HTML_OPEN: never' in e2e_raw, 'staging-e2e.yml must set PLAYWRIGHT_HTML_OPEN: never'
@@ -396,7 +397,7 @@ MOCK_GH
   rm -f "$wf_counter" "$wf_out"
   if (
     cd "$repo_root"
-    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
+    PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
       EVENT_NAME=push TARGET_REF=refs/heads/staging \
       INPUT_EXPECTED_REVISION='rev-a' INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
       GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null 2>&1
@@ -409,7 +410,7 @@ MOCK_GH
   rm -f "$wf_counter"
   if (
     cd "$repo_root"
-    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
+    PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-b,rev-a' \
       E2E_BASE_URL='https://refill-staging-api.a.run.app' \
       BEFORE_REV='rev-a' EXPECTED_REV='rev-a' \
       bash "$fixture/after_health.sh" >/dev/null 2>&1
@@ -422,7 +423,7 @@ MOCK_GH
   rm -f "$wf_counter" "$wf_out"
   (
     cd "$repo_root"
-    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a,rev-a' \
+    PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a,rev-a' \
       EVENT_NAME=push TARGET_REF=refs/heads/staging \
       INPUT_EXPECTED_REVISION='rev-a' INPUT_BASE_URL='https://refill-staging-api.a.run.app' \
       GITHUB_OUTPUT="$wf_out" bash "$fixture/before_health.sh" >/dev/null
@@ -432,11 +433,159 @@ MOCK_GH
   rm -f "$wf_counter"
   (
     cd "$repo_root"
-    PATH="$wf_bin:$PATH" MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a,rev-a' \
+    PATH="$wf_bin:$PATH" CHECK_HEALTH_RETRY_DELAY=0 MOCK_CURL_COUNTER="$wf_counter" MOCK_CURL_REVS='rev-a,rev-a' \
       E2E_BASE_URL='https://refill-staging-api.a.run.app' \
       BEFORE_REV='rev-a' EXPECTED_REV='rev-a' \
       bash "$fixture/after_health.sh" >/dev/null
   )
+
+  # 5b. Real local HTTP server + real curl regression tests for scripts/check-health.sh and after_health.sh.
+  if grep -q -- '--retry' "$repo_root/scripts/check-health.sh"; then
+    echo "FAIL: scripts/check-health.sh must not use curl --retry" >&2
+    exit 1
+  fi
+  node --input-type=module -e '
+import http from "node:http";
+import { execFile } from "node:child_process";
+
+const [repoRoot, afterScript] = process.argv.slice(1);
+const checkHealth = `${repoRoot}/scripts/check-health.sh`;
+
+function runBash(script, args, extraEnv = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      "bash",
+      [script, ...args],
+      {
+        cwd: repoRoot,
+        env: { ...process.env, CHECK_HEALTH_RETRY_DELAY: "0", ...extraEnv },
+      },
+      (err, stdout, stderr) => {
+        resolve({ code: err ? (err.code ?? 1) : 0, stdout, stderr });
+      },
+    );
+  });
+}
+
+async function withServer(responses, fn) {
+  let reqCount = 0;
+  const server = http.createServer((req, res) => {
+    const spec = responses[Math.min(reqCount, responses.length - 1)];
+    reqCount += 1;
+    res.writeHead(spec.status, spec.headers);
+    res.end(spec.body ?? JSON.stringify({ status: "ok" }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    return await fn(baseUrl, () => reqCount);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+}
+
+const okBaseHeaders = [
+  ["Content-Type", "application/json"],
+  ["Cache-Control", "no-store"],
+  ["X-Content-Type-Options", "nosniff"],
+];
+
+// Case A: 503 with rev-b followed by 200 with rev-a MUST fail immediately on attempt 1 (no retry).
+await withServer(
+  [
+    { status: 503, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-b"]], body: "unavailable" },
+    { status: 200, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-a"]] },
+  ],
+  async (url, count) => {
+    const r = await runBash(checkHealth, [url, "rev-a"]);
+    if (r.code === 0) throw new Error("FAIL: 503/rev-b -> 200/rev-a must fail in check-health.sh");
+    if (count() !== 1) throw new Error(`FAIL: expected 1 request (no retry on mismatched rev), got ${count()}`);
+  },
+);
+
+// Same 503/rev-b -> 200/rev-a against extracted after_health.sh MUST fail.
+await withServer(
+  [
+    { status: 503, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-b"]], body: "unavailable" },
+    { status: 200, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-a"]] },
+  ],
+  async (url, count) => {
+    const r = await runBash(afterScript, [], { E2E_BASE_URL: url, BEFORE_REV: "rev-a", EXPECTED_REV: "rev-a" });
+    if (r.code === 0) throw new Error("FAIL: 503/rev-b -> 200/rev-a must fail in after_health.sh");
+    if (count() !== 1) throw new Error(`FAIL: expected 1 request in after_health.sh, got ${count()}`);
+  },
+);
+
+// Case B: 200 with duplicate X-Cloud-Run-Revision headers (rev-a AND rev-b) MUST fail (with or without expected rev).
+await withServer(
+  [
+    {
+      status: 200,
+      headers: [
+        ...okBaseHeaders,
+        ["X-Cloud-Run-Revision", "rev-a"],
+        ["X-Cloud-Run-Revision", "rev-b"],
+      ],
+    },
+  ],
+  async (url) => {
+    const r1 = await runBash(checkHealth, [url, "rev-a"]);
+    if (r1.code === 0) throw new Error("FAIL: duplicate X-Cloud-Run-Revision headers must fail (expected rev)");
+    const r2 = await runBash(checkHealth, [url]);
+    if (r2.code === 0) throw new Error("FAIL: duplicate X-Cloud-Run-Revision headers must fail (no expected rev)");
+    const r3 = await runBash(afterScript, [], { E2E_BASE_URL: url, BEFORE_REV: "rev-a", EXPECTED_REV: "rev-a" });
+    if (r3.code === 0) throw new Error("FAIL: duplicate X-Cloud-Run-Revision headers must fail in after_health.sh");
+  },
+);
+
+// Case C: Transient 503 without revision header -> 200 with rev-a MUST succeed on retry.
+await withServer(
+  [
+    { status: 503, headers: [["Content-Type", "text/plain"]], body: "unavailable" },
+    { status: 200, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-a"]] },
+  ],
+  async (url, count) => {
+    const r = await runBash(checkHealth, [url, "rev-a"]);
+    if (r.code !== 0) throw new Error(`FAIL: transient 503 (no rev header) -> 200/rev-a should succeed: ${r.stderr}`);
+    if (count() !== 2) throw new Error(`FAIL: expected 2 requests, got ${count()}`);
+  },
+);
+
+// Case D: Transient 503 with matching rev-a -> 200 with rev-a MUST succeed on retry.
+await withServer(
+  [
+    { status: 503, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-a"]], body: "unavailable" },
+    { status: 200, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-a"]] },
+  ],
+  async (url, count) => {
+    const r = await runBash(checkHealth, [url, "rev-a"]);
+    if (r.code !== 0) throw new Error(`FAIL: transient 503 (rev-a) -> 200/rev-a should succeed: ${r.stderr}`);
+    if (count() !== 2) throw new Error(`FAIL: expected 2 requests, got ${count()}`);
+  },
+);
+
+// Case E: 503 with rev-b -> 200 with rev-a without expected rev MUST fail (mid-retry revision flip).
+await withServer(
+  [
+    { status: 503, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-b"]], body: "unavailable" },
+    { status: 200, headers: [...okBaseHeaders, ["X-Cloud-Run-Revision", "rev-a"]] },
+  ],
+  async (url) => {
+    const r = await runBash(checkHealth, [url]);
+    if (r.code === 0) throw new Error("FAIL: mid-retry revision flip (503/rev-b -> 200/rev-a) must fail even without expected rev");
+  },
+);
+
+// Case F: Prod-compatible 200 without X-Cloud-Run-Revision header (1-arg call) MUST succeed.
+await withServer(
+  [{ status: 200, headers: okBaseHeaders }],
+  async (url) => {
+    const r = await runBash(checkHealth, [url]);
+    if (r.code !== 0) throw new Error(`FAIL: prod-style /health without revision header should succeed: ${r.stderr}`);
+  },
+);
+' -- "$repo_root" "$fixture/after_health.sh"
 
   # 6. deploy-staging.yml release stale-rerun guard aborts when GITHUB_RUN_ATTEMPT > 1 and tip != GITHUB_SHA.
   : > "$wf_gh_calls"

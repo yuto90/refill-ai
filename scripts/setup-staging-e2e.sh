@@ -492,15 +492,30 @@ if (( secret_exists == 0 )); then
   secret_action='新規作成し、32 バイト乱数（64 文字 hex）バージョンを登録しました'
 else
   list_rc=0
-  existing_version=$(gcloud secrets versions list "$SECRET_NAME" \
+  versions_output=$(gcloud secrets versions list "$SECRET_NAME" \
     --project="$GCP_PROJECT_ID" \
-    --filter='state=ENABLED' \
-    --limit=1 \
-    --format='value(name)' </dev/null) || list_rc=$?
+    --format='value(name,state)' </dev/null) || list_rc=$?
   if (( list_rc != 0 )); then
     die "Secret Manager (${SECRET_NAME}) の既存バージョン一覧の取得に失敗しました（終了コード: ${list_rc}）。シークレットの誤ローテーションを防ぐため中断します。"
   fi
-  existing_version=$(trim "$existing_version")
+
+  latest_ver_num=0
+  latest_ver_state=''
+  while IFS= read -r line; do
+    line=$(trim "$line")
+    [[ -n "$line" ]] || continue
+    read -r ver_name ver_state _ <<< "$line"
+    ver_num="${ver_name##*/}"
+    ver_state=$(printf '%s' "$ver_state" | tr '[:lower:]' '[:upper:]')
+    if [[ ! "$ver_num" =~ ^[1-9][0-9]*$ || -z "$ver_state" ]]; then
+      die "Secret Manager (${SECRET_NAME}) のバージョン一覧の形式を解釈できませんでした: ${line}"
+    fi
+    if (( ver_num > latest_ver_num )); then
+      latest_ver_num=$ver_num
+      latest_ver_state=$ver_state
+    fi
+  done <<< "$versions_output"
+
   if (( ROTATE == 1 )); then
     generated_secret=$(generate_e2e_secret)
     printf '%s' "$generated_secret" | gcloud secrets versions add "$SECRET_NAME" \
@@ -509,16 +524,18 @@ else
       --quiet >/dev/null
     unset generated_secret
     secret_action='既存 Secret に新しい 32 バイト乱数（64 文字 hex）バージョンを追加しました（--rotate）'
-  elif [[ -z "$existing_version" ]]; then
+  elif (( latest_ver_num == 0 )); then
     generated_secret=$(generate_e2e_secret)
     printf '%s' "$generated_secret" | gcloud secrets versions add "$SECRET_NAME" \
       --project="$GCP_PROJECT_ID" \
       --data-file=- \
       --quiet >/dev/null
     unset generated_secret
-    secret_action='既存 Secret に有効バージョンが無かったため、32 バイト乱数（64 文字 hex）バージョンを登録しました'
+    secret_action='既存 Secret にバージョンが無かったため、32 バイト乱数（64 文字 hex）バージョンを登録しました'
+  elif [[ "$latest_ver_state" != 'ENABLED' ]]; then
+    die "Secret Manager (${SECRET_NAME}) の最新バージョン (v${latest_ver_num}) が ${latest_ver_state} です（ENABLED ではありません）。Cloud Run の :latest 参照で起動失敗するのを防ぐため変更を行わず中断しました。最新バージョンを再有効化するか、--rotate を付けて再実行してください。"
   else
-    secret_action='既存 Secret を維持しました（冪等スキップ。更新時は --rotate を指定）'
+    secret_action="既存 Secret を維持しました（最新バージョン v${latest_ver_num} は ENABLED。更新時は --rotate を指定）"
   fi
 fi
 

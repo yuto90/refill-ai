@@ -162,8 +162,22 @@ if (args[0] === 'secrets' && args[1] === 'versions' && args[2] === 'list') {
     process.stderr.write('ERROR: transient Secret Manager versions list failure\n');
     process.exit(1);
   }
-  if (secret.versions.length > 0) {
-    process.stdout.write(`projects/${getFlag('--project=')}/secrets/${name}/versions/${secret.versions.length}\n`);
+  const project = getFlag('--project=');
+  const fmt = getFlag('--format=') ?? '';
+  const states = secret.versionStates ?? secret.versions.map(() => 'ENABLED');
+  const lines = [];
+  for (let i = secret.versions.length - 1; i >= 0; i -= 1) {
+    const verNum = i + 1;
+    const st = states[i] ?? 'ENABLED';
+    const fullName = `projects/${project}/secrets/${name}/versions/${verNum}`;
+    if (fmt === 'value(name,state)') {
+      lines.push(`${fullName}\t${st}`);
+    } else {
+      lines.push(fullName);
+    }
+  }
+  if (lines.length > 0) {
+    process.stdout.write(lines.join('\n') + '\n');
   }
   process.exit(0);
 }
@@ -185,6 +199,9 @@ if (args[0] === 'secrets' && args[1] === 'versions' && args[2] === 'add') {
     process.exit(1);
   }
   secret.versions.push(payload);
+  if (Array.isArray(secret.versionStates)) {
+    secret.versionStates.push('ENABLED');
+  }
   save();
   process.stdout.write(`projects/${getFlag('--project=')}/secrets/${name}/versions/${secret.versions.length}\n`);
   process.exit(0);
@@ -654,6 +671,75 @@ done
 echo "PASS: gcloud secrets versions list failure aborts without calling versions add (both without and with --rotate)"
 
 # ---------------------------------------------------------------------------
+# 5d. Latest version DISABLED while earlier version ENABLED:
+#     without --rotate -> MUST abort non-zero with 0 mutating calls (no versions add / IAM / Cloud Run)
+#     with --rotate    -> MUST add new ENABLED version and update IAM + Cloud Run
+# ---------------------------------------------------------------------------
+reset_state
+node --input-type=module -e '
+import { readFileSync, writeFileSync } from "node:fs";
+const [secretV1, secretV2] = process.argv.slice(1);
+const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+state.secrets["e2e-auth-secret"] = {
+  project: "refill-staging-fixture",
+  replicationPolicy: "user-managed",
+  locations: "asia-northeast1",
+  versions: [secretV1, secretV2],
+  versionStates: ["ENABLED", "DISABLED"],
+  iamBindings: [],
+};
+writeFileSync(process.env.MOCK_STATE, JSON.stringify(state, null, 2));
+' -- "$SECRET_V1" "$SECRET_V2"
+
+disabled_out="$fixture/latest-disabled.out"
+rc=0
+env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+  STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+  STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+  bash "$setup_script" >"$disabled_out" 2>&1 || rc=$?
+if (( rc == 0 )); then
+  echo "FAIL [latest version DISABLED without --rotate]: expected non-zero exit, got 0" >&2
+  cat "$disabled_out" >&2
+  exit 1
+fi
+grep -q '^エラー:' "$disabled_out"
+grep -q 'DISABLED' "$disabled_out"
+grep -q -- '--rotate' "$disabled_out"
+assert_zero_mutating_calls "latest version DISABLED without --rotate"
+node --input-type=module -e '
+import { readFileSync } from "node:fs";
+const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+const sec = state.secrets["e2e-auth-secret"];
+if (sec.versions.length !== 2) throw new Error("versions must not change when latest is DISABLED without --rotate");
+if (sec.iamBindings.length !== 0) throw new Error("IAM bindings must not be modified before latest version state check");
+for (const svcName of ["refill-staging-api", "refill-staging-smoke"]) {
+  if ("E2E_AUTH_SECRET" in state.services[svcName].secrets) {
+    throw new Error(`${svcName}: Cloud Run must not be updated when latest secret version is DISABLED`);
+  }
+}
+'
+
+: > "$MOCK_CALLS"
+env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+  STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+  STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+  bash "$setup_script" --rotate >/dev/null
+node --input-type=module -e '
+import { readFileSync } from "node:fs";
+const state = JSON.parse(readFileSync(process.env.MOCK_STATE, "utf8"));
+const sec = state.secrets["e2e-auth-secret"];
+if (sec.versions.length !== 3 || sec.versionStates[2] !== "ENABLED") {
+  throw new Error("expected --rotate to add ENABLED version 3 when v2 was DISABLED");
+}
+for (const svcName of ["refill-staging-api", "refill-staging-smoke"]) {
+  if (state.services[svcName].secrets.E2E_AUTH_SECRET !== "e2e-auth-secret:latest") {
+    throw new Error(`${svcName}: missing E2E_AUTH_SECRET after --rotate`);
+  }
+}
+'
+echo "PASS: non-ENABLED latest version aborts with 0 mutations without --rotate, and recovers with --rotate"
+
+# ---------------------------------------------------------------------------
 # 6. Project resolution from gcloud config + custom SA overrides
 # ---------------------------------------------------------------------------
 reset_state
@@ -718,11 +804,13 @@ assert job.get('environment') == 'staging', 'job must target environment: stagin
 job_conc = job.get('concurrency', {})
 assert job_conc.get('group') == 'staging-e2e', 'job-level concurrency group must be staging-e2e'
 assert job_conc.get('cancel-in-progress') is False, 'job-level concurrency cancel-in-progress must be false'
+assert job_conc.get('queue') == 'max', 'job-level concurrency must set queue: max so manual dispatch does not cancel queued auto E2E'
 assert job.get('permissions') == {'contents': 'read'}, 'job permissions must be minimal {contents: read}'
 assert 'prod' not in str(job.get('environment', '')).lower()
 assert 'environment: prod' not in raw, 'workflow must never reference prod environment'
 assert 'PROD_' not in raw, 'workflow must never reference PROD_* variables/secrets'
 assert '::warning::Revision comparison:' not in raw, 'revision mismatch must fail hard rather than warn'
+assert '--retry' not in raw, 'staging-e2e.yml must not use curl --retry'
 assert 'PLAYWRIGHT_HTML_OPEN: never' in raw, 'must set PLAYWRIGHT_HTML_OPEN: never'
 assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/lp' in raw, 'LP E2E must output HTML report to playwright-report/lp'
 assert 'PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report/staging' in raw, 'staging E2E must output HTML report to playwright-report/staging'
