@@ -608,7 +608,16 @@ export async function previewSlotRefillRecipients(
   const menuCache = new Map<string, Menu | undefined>(menus.map((menu) => [menu.id, menu]));
   const profileCache = new Map<string, WaitlistProfile | undefined>();
   const dailyNotifiedCache = new Map<string, boolean>();
+  const hasAnyActiveFlexCache = new Map<number, boolean>();
   const emptyExcluded = new Set<string>();
+
+  const hasActiveFlexAt = async (atMs: number): Promise<boolean> => {
+    const cached = hasAnyActiveFlexCache.get(atMs);
+    if (cached !== undefined) return cached;
+    const active = await store.hasAnyActiveFlexWaitlist(tenantId, new Date(atMs));
+    hasAnyActiveFlexCache.set(atMs, active);
+    return active;
+  };
 
   const simulateForFilter = async (
     filterIgnoreDuration: boolean,
@@ -628,21 +637,31 @@ export async function previewSlotRefillRecipients(
     let dateWaitlistCount = 0;
     let flexWaitlistCount = 0;
     let batchTimeMs = nowMs;
+    let batchIndex = 0;
 
     // Date-waitlist batches: consume up to resolvedLimit recipients per batch until cutoff.
+    // Batch 2+ (batchIndex >= 1) requires at least one active flex waitlist in the store at
+    // batchTime, matching createRefillEscalationProcessor's `no_active_flex_waitlist` guard.
     let dateOffset = 0;
     while (dateOffset < eligibleDateRecipients.length && batchTimeMs < cutoffAtMs) {
+      if (batchIndex >= 1 && !(await hasActiveFlexAt(batchTimeMs))) {
+        return { dateWaitlistCount, flexWaitlistCount };
+      }
       const batchEnd = Math.min(eligibleDateRecipients.length, dateOffset + resolvedLimit);
       for (let i = dateOffset; i < batchEnd; i++) {
         seen.add(eligibleDateRecipients[i]!.userId);
       }
       dateWaitlistCount += batchEnd - dateOffset;
       dateOffset = batchEnd;
+      batchIndex += 1;
       batchTimeMs += escalationDelayMs;
     }
 
     // Flex-waitlist batches: evaluate expiresAt and JST daily cap at each batch's actual batchTime.
     while (batchTimeMs < cutoffAtMs) {
+      if (batchIndex >= 1 && !(await hasActiveFlexAt(batchTimeMs))) {
+        break;
+      }
       const { recipients: flexBatch } = await collectEligibleFlexRecipients(store, {
         tenantId,
         ...(slotId !== undefined && { slotId }),
@@ -666,6 +685,7 @@ export async function previewSlotRefillRecipients(
         seen.add(recipient.userId);
       }
       flexWaitlistCount += flexBatch.length;
+      batchIndex += 1;
       batchTimeMs += escalationDelayMs;
     }
 

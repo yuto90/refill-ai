@@ -4,7 +4,6 @@ import {
   fitsSlotDuration,
   hasRefillLeadTime,
   isBookableMenu,
-  isDuration,
   isScheduleDate,
   isScheduleDocumentId,
   isTenantId,
@@ -265,10 +264,9 @@ export async function findOpenSlotsForWaitlists({
           continue;
         }
         if (
-          !menu ||
+          !isBookableMenu(menu) ||
           typeof menu.name !== 'string' ||
-          menu.name.trim().length === 0 ||
-          !isDuration(menu.durationMinutes)
+          menu.name.trim().length === 0
         ) {
           eligibilities.push({ eligible: false });
           continue;
@@ -439,10 +437,9 @@ export async function findOpenSlotsForFlexWaitlist({
         return [];
       }
       if (
-        !menu ||
+        !isBookableMenu(menu) ||
         typeof menu.name !== 'string' ||
-        menu.name.trim().length === 0 ||
-        !isDuration(menu.durationMinutes)
+        menu.name.trim().length === 0
       ) {
         return [];
       }
