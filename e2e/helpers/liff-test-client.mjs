@@ -670,9 +670,10 @@ const IMF_FIXDATE_RE =
   /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
 
 /**
- * Strictly parses an RFC 9110 §5.6.7 IMF-fixdate HTTP Date header value.
- * Rejects ISO 8601, leading/trailing whitespace, out-of-range times,
- * nonexistent calendar dates, and mismatched weekdays by returning null.
+ * Strictly parses an RFC 9110 §5.6.7 / RFC 5322 §3.3 IMF-fixdate HTTP Date header value.
+ * Rejects years < 1900, ISO 8601, leading/trailing whitespace, out-of-range times,
+ * non-23:59 leap seconds, nonexistent calendar dates, and mismatched weekdays by returning null.
+ * Allows positive leap second 23:59:60 GMT (mapped to 23:59:59 UTC epoch ms for JS Date).
  *
  * @param {unknown} raw
  * @returns {number | null}
@@ -693,18 +694,21 @@ export function parseHttpDateHeader(raw) {
   const minute = Number(minuteStr);
   const second = Number(secondStr);
 
+  const isValidLeapSecond = second === 60 && hour === 23 && minute === 59;
   if (
-    monthIndex < 0
+    year < 1900
+    || monthIndex < 0
     || day < 1
     || day > 31
     || hour > 23
     || minute > 59
-    || second > 59
+    || (second > 59 && !isValidLeapSecond)
   ) {
     return null;
   }
 
-  const utcMs = Date.UTC(year, monthIndex, day, hour, minute, second);
+  const effectiveSecond = second === 60 ? 59 : second;
+  const utcMs = Date.UTC(year, monthIndex, day, hour, minute, effectiveSecond);
   if (!Number.isFinite(utcMs)) {
     return null;
   }
@@ -715,7 +719,7 @@ export function parseHttpDateHeader(raw) {
     || dt.getUTCDate() !== day
     || dt.getUTCHours() !== hour
     || dt.getUTCMinutes() !== minute
-    || dt.getUTCSeconds() !== second
+    || dt.getUTCSeconds() !== effectiveSecond
   ) {
     return null;
   }
@@ -737,7 +741,9 @@ export function createStagingE2eClient(
   function updateServerClockOffset(headers) {
     const serverDateHeader = headers?.get?.('date');
     const serverMs = parseHttpDateHeader(serverDateHeader);
-    if (serverMs !== null) {
+    // Only sync client clock offset for positive Unix timestamps (>= 1970-01-01T00:00:01Z)
+    // so historical 1900-1969 IMF-fixdates can never produce non-positive E2E token iat values.
+    if (serverMs !== null && serverMs >= 1000) {
       serverClockOffsetMs = serverMs - Date.now();
     }
   }
