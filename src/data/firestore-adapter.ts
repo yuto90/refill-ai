@@ -279,6 +279,13 @@ function hasSameSecondFieldDiff(
   return false;
 }
 
+function minPositiveTimestamp(a: number | undefined, b: number | undefined): number {
+  const va = typeof a === 'number' && Number.isFinite(a) && a > 0 ? Math.trunc(a) : 0;
+  const vb = typeof b === 'number' && Number.isFinite(b) && b > 0 ? Math.trunc(b) : 0;
+  if (va > 0 && vb > 0) return Math.min(va, vb);
+  return va || vb;
+}
+
 function readBillingSignup(value: unknown): BillingSignup | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const raw = value as Record<string, unknown>;
@@ -299,6 +306,7 @@ function readBillingSignup(value: unknown): BillingSignup | undefined {
     stripeCustomerId: raw.stripeCustomerId,
     stripeSubscriptionId: normalizeOptionalString(raw.stripeSubscriptionId),
     planType: raw.planType,
+    ...(raw.planTypeResolved === false && { planTypeResolved: false }),
     status: raw.status,
     trialEnd: asNullableDate(raw.trialEnd),
     currentPeriodEnd: asNullableDate(raw.currentPeriodEnd),
@@ -334,6 +342,7 @@ function readTenantBilling(value: unknown, fallbackTenantId?: string): TenantBil
     stripeCustomerId: normalizeOptionalString(raw.stripeCustomerId),
     stripeSubscriptionId: normalizeOptionalString(raw.stripeSubscriptionId),
     planType: raw.planType,
+    ...(raw.planTypeResolved === false && { planTypeResolved: false }),
     status: raw.status,
     trialEnd: asNullableDate(raw.trialEnd),
     currentPeriodEnd: asNullableDate(raw.currentPeriodEnd),
@@ -4420,7 +4429,15 @@ class TenantAdapter implements AdminRepository {
         && incomingSubId
         && existingTenantBilling.stripeSubscriptionId !== incomingSubId,
       );
-      const skipTenantForDifferentSub = !isCheckoutSwitch && tenantHasDifferentSub;
+      // Cross-subscription updates can replace tenant billing ONLY when:
+      //  - explicit checkout switch (checkout.session.completed), OR
+      //  - existing tenant subscription is already terminal canceled (e.g. new Sub B payment_failed arrives before B checkout).
+      // In ALL cases, subscriptionCreatedAt MUST NOT regress to an older subscription.
+      const canPromoteDifferentSub = Boolean(
+        tenantHasDifferentSub
+        && (isCheckoutSwitch || existingTenantBilling?.status === 'canceled'),
+      );
+      const skipTenantForDifferentSub = tenantHasDifferentSub && !canPromoteDifferentSub;
 
       // 5. Same-second collision detection for non-terminal events on the same subscription (all stored fields).
       if (
@@ -4434,7 +4451,7 @@ class TenantAdapter implements AdminRepository {
           ...(input.cancelAtPeriodEnd !== undefined && { cancelAtPeriodEnd: input.cancelAtPeriodEnd }),
           ...(input.currentPeriodEnd !== undefined && { currentPeriodEnd: input.currentPeriodEnd }),
           ...(input.trialEnd !== undefined && { trialEnd: input.trialEnd }),
-          ...(input.planType !== undefined && { planType: input.planType }),
+          ...(input.planType !== undefined && input.planTypeResolved !== false && { planType: input.planType }),
           ...(input.stripeCustomerId !== undefined && { stripeCustomerId: input.stripeCustomerId }),
         };
         const signupSameSecondConflict = Boolean(
@@ -4446,7 +4463,7 @@ class TenantAdapter implements AdminRepository {
         );
         const tenantSameSecondConflict = Boolean(
           existingTenantBilling
-          && !skipTenantForDifferentSub
+          && !tenantHasDifferentSub
           && existingTenantBilling.stripeSubscriptionId === incomingSubId
           && existingTenantBilling.status !== 'canceled'
           && existingTenantBilling.lastStripeEventCreated === incomingCreated
@@ -4467,19 +4484,47 @@ class TenantAdapter implements AdminRepository {
       let nextSignup: BillingSignup | undefined = existingSignup;
       let nextBilling: TenantBilling | undefined = existingTenantBilling;
       let skippedTenantReason: 'different_subscription' | 'older_event' | 'terminal_canceled' | undefined;
-      const incomingSubCreatedAt = normalizeStripeEventCreated(input.subscriptionCreatedAt) || incomingCreated;
+      const incomingSubCreatedAt =
+        normalizeStripeEventCreated(input.subscriptionCreatedAt)
+        || (existingSignup?.stripeSubscriptionId === incomingSubId
+          ? normalizeStripeEventCreated(existingSignup.subscriptionCreatedAt)
+          : 0)
+        || incomingCreated;
+      const incomingHasExplicitPlan = input.planType !== undefined && input.planTypeResolved !== false;
 
       // Determine if tenant billing ALREADY has a newer or terminal canceled state for the SAME subscription
-      // (prevents split-brain when payment_failed arrives before checkout.session.completed).
+      // (prevents split-brain and backfills missing/provisional metadata when payment_failed arrives before checkout.session.completed).
       const sameSubTenantIsAhead = Boolean(
         existingTenantBilling
         && incomingSubId
         && existingTenantBilling.stripeSubscriptionId === incomingSubId
         && (
-          existingTenantBilling.lastStripeEventCreated > incomingCreated
+          (incomingCreated > 0 && existingTenantBilling.lastStripeEventCreated > incomingCreated)
           || (existingTenantBilling.status === 'canceled' && input.status !== 'canceled')
         ),
       );
+
+      // Compute converged metadata when sameSubTenantIsAhead so BOTH signup and tenant keep newer lifecycle state
+      // while backfilling missing/provisional metadata (planType, trialEnd, currentPeriodEnd, subscriptionCreatedAt, checkoutSessionId).
+      const convergedAheadPlanType: BillingPlanType | undefined = sameSubTenantIsAhead
+        ? (
+            existingTenantBilling!.planTypeResolved === false && incomingHasExplicitPlan
+              ? input.planType!
+              : existingTenantBilling!.planType
+          )
+        : undefined;
+      const convergedAheadPlanResolved: boolean = sameSubTenantIsAhead
+        ? (existingTenantBilling!.planTypeResolved !== false || incomingHasExplicitPlan)
+        : true;
+      const convergedAheadTrialEnd: Date | null = sameSubTenantIsAhead
+        ? (existingTenantBilling!.trialEnd ?? (input.trialEnd !== undefined ? asNullableDate(input.trialEnd) : null))
+        : null;
+      const convergedAheadPeriodEnd: Date | null = sameSubTenantIsAhead
+        ? (existingTenantBilling!.currentPeriodEnd ?? (input.currentPeriodEnd !== undefined ? asNullableDate(input.currentPeriodEnd) : null))
+        : null;
+      const convergedAheadSubCreatedAt: number = sameSubTenantIsAhead
+        ? minPositiveTimestamp(existingTenantBilling!.subscriptionCreatedAt, incomingSubCreatedAt)
+        : 0;
 
       // 6. Write billingSignup inside the same transaction.
       if (targetSignupSessionId) {
@@ -4500,29 +4545,40 @@ class TenantAdapter implements AdminRepository {
             ?? (sameSubTenantIsAhead ? existingTenantBilling?.stripeCustomerId : null)
             ?? null;
           if (resolvedCustomerId) {
-            const resolvedSignupSubCreatedAt =
-              existingSignup?.subscriptionCreatedAt
-              ?? (sameSubTenantIsAhead ? existingTenantBilling?.subscriptionCreatedAt : undefined)
-              ?? incomingSubCreatedAt;
+            const resolvedSignupSubCreatedAt = sameSubTenantIsAhead
+              ? minPositiveTimestamp(existingSignup?.subscriptionCreatedAt, convergedAheadSubCreatedAt)
+              : minPositiveTimestamp(existingSignup?.subscriptionCreatedAt, incomingSubCreatedAt);
+            const resolvedSignupPlanType: BillingPlanType = sameSubTenantIsAhead
+              ? convergedAheadPlanType!
+              : (
+                  incomingHasExplicitPlan
+                    ? input.planType!
+                    : (existingSignup?.planType ?? input.planType ?? 'monthly')
+                );
+            const resolvedSignupPlanResolved: boolean = sameSubTenantIsAhead
+              ? convergedAheadPlanResolved
+              : (
+                  incomingHasExplicitPlan
+                  || (existingSignup !== undefined && existingSignup.planTypeResolved !== false)
+                );
             const updatedSignup: BillingSignup = {
               checkoutSessionId: targetSignupSessionId,
               stripeCustomerId: resolvedCustomerId,
               stripeSubscriptionId: input.stripeSubscriptionId !== undefined
                 ? incomingSubId
                 : (existingSignup?.stripeSubscriptionId ?? null),
-              planType: sameSubTenantIsAhead
-                ? existingTenantBilling!.planType
-                : (input.planType ?? existingSignup?.planType ?? 'monthly'),
+              planType: resolvedSignupPlanType,
+              ...(!resolvedSignupPlanResolved && { planTypeResolved: false }),
               status: sameSubTenantIsAhead
                 ? existingTenantBilling!.status
                 : input.status,
               trialEnd: sameSubTenantIsAhead
-                ? existingTenantBilling!.trialEnd
+                ? convergedAheadTrialEnd
                 : (input.trialEnd !== undefined
                   ? asNullableDate(input.trialEnd)
                   : (existingSignup?.trialEnd ?? null)),
               currentPeriodEnd: sameSubTenantIsAhead
-                ? existingTenantBilling!.currentPeriodEnd
+                ? convergedAheadPeriodEnd
                 : (input.currentPeriodEnd !== undefined
                   ? asNullableDate(input.currentPeriodEnd)
                   : (existingSignup?.currentPeriodEnd ?? null)),
@@ -4565,19 +4621,10 @@ class TenantAdapter implements AdminRepository {
             && !tenantHasDifferentSub
             && incomingCreated > 0
             && incomingCreated < tenantCreated;
-          // Switching from a terminal canceled Sub A to a new non-terminal Sub B via Checkout ALWAYS succeeds,
-          // regardless of Sub A's lastStripeEventCreated. Between two non-terminal subscriptions, compare subscription creation time.
-          const isSwitchFromCanceledToNewActive =
+          // Unified cross-subscription rule: NEVER regress to an older subscription (even if current subscription is canceled).
+          const differentSubOlderThanCurrent =
             Boolean(existingTenantBilling)
             && tenantHasDifferentSub
-            && isCheckoutSwitch
-            && existingTenantBilling!.status === 'canceled'
-            && input.status !== 'canceled';
-          const tenantCheckoutOlderThanCurrent =
-            Boolean(existingTenantBilling)
-            && tenantHasDifferentSub
-            && isCheckoutSwitch
-            && !isSwitchFromCanceledToNewActive
             && incomingSubCreatedAt > 0
             && existingSubCreatedAt > 0
             && incomingSubCreatedAt < existingSubCreatedAt;
@@ -4587,30 +4634,64 @@ class TenantAdapter implements AdminRepository {
             && existingTenantBilling!.status === 'canceled'
             && input.status !== 'canceled';
 
-          if (tenantOlder || tenantCheckoutOlderThanCurrent) {
-            skippedTenantReason = 'older_event';
-            // If checkout.session.completed arrived after a newer event on the same sub, backfill checkoutSessionId only.
-            if (
-              tenantOlder
-              && isCheckoutSwitch
-              && targetSignupSessionId
-              && existingTenantBilling
-              && existingTenantBilling.checkoutSessionId === null
-            ) {
-              const backfilled: TenantBilling = {
-                ...existingTenantBilling,
-                checkoutSessionId: targetSignupSessionId,
-                updatedAt: now,
-              };
-              transaction.set(tenantBillingPath(effectiveTenantId), backfilled);
-              nextBilling = backfilled;
+          if (tenantOlder || differentSubOlderThanCurrent || tenantTerminalCanceled) {
+            skippedTenantReason = tenantTerminalCanceled && !tenantOlder && !differentSubOlderThanCurrent
+              ? 'terminal_canceled'
+              : 'older_event';
+            // If an older or non-terminal event on the SAME subscription (e.g. delayed checkout.session.completed) arrives after
+            // a newer or terminal event (e.g. payment_failed / subscription.deleted), preserve newer lifecycle state while backfilling missing/provisional metadata.
+            if (sameSubTenantIsAhead && !differentSubOlderThanCurrent && existingTenantBilling) {
+              const nextCheckoutId = existingTenantBilling.checkoutSessionId ?? targetSignupSessionId ?? null;
+              const nextCustomerId = existingTenantBilling.stripeCustomerId ?? incomingCustomerId ?? null;
+              const metadataChanged =
+                nextCheckoutId !== existingTenantBilling.checkoutSessionId
+                || nextCustomerId !== existingTenantBilling.stripeCustomerId
+                || convergedAheadPlanType !== existingTenantBilling.planType
+                || (!convergedAheadPlanResolved) !== (existingTenantBilling.planTypeResolved === false)
+                || dateMsOrNull(convergedAheadTrialEnd) !== dateMsOrNull(existingTenantBilling.trialEnd)
+                || dateMsOrNull(convergedAheadPeriodEnd) !== dateMsOrNull(existingTenantBilling.currentPeriodEnd)
+                || (convergedAheadSubCreatedAt > 0 && convergedAheadSubCreatedAt !== (existingTenantBilling.subscriptionCreatedAt ?? 0));
+
+              if (metadataChanged) {
+                const backfilled: TenantBilling = {
+                  ...existingTenantBilling,
+                  stripeCustomerId: nextCustomerId,
+                  planType: convergedAheadPlanType!,
+                  ...(convergedAheadPlanResolved
+                    ? {}
+                    : { planTypeResolved: false }),
+                  trialEnd: convergedAheadTrialEnd,
+                  currentPeriodEnd: convergedAheadPeriodEnd,
+                  checkoutSessionId: nextCheckoutId,
+                  ...(convergedAheadSubCreatedAt > 0 && { subscriptionCreatedAt: convergedAheadSubCreatedAt }),
+                  updatedAt: now,
+                };
+                if (convergedAheadPlanResolved) {
+                  delete backfilled.planTypeResolved;
+                }
+                transaction.set(tenantBillingPath(effectiveTenantId), backfilled);
+                nextBilling = backfilled;
+                applied = true;
+              }
             }
-          } else if (tenantTerminalCanceled) {
-            skippedTenantReason = 'terminal_canceled';
           } else {
             const resolvedTenantSubCreatedAt = tenantHasDifferentSub
               ? incomingSubCreatedAt
-              : (existingTenantBilling?.subscriptionCreatedAt ?? incomingSubCreatedAt);
+              : minPositiveTimestamp(existingTenantBilling?.subscriptionCreatedAt, incomingSubCreatedAt);
+            const fallbackSameSubPlan = tenantHasDifferentSub ? undefined : existingTenantBilling?.planType;
+            const fallbackSameSubPlanResolved = tenantHasDifferentSub
+              ? false
+              : (existingTenantBilling !== undefined && existingTenantBilling.planTypeResolved !== false);
+            const fallbackSignupPlanResolved =
+              existingSignup !== undefined && existingSignup.planTypeResolved !== false;
+            const resolvedTenantPlanType: BillingPlanType = incomingHasExplicitPlan
+              ? input.planType!
+              : (fallbackSameSubPlanResolved ? fallbackSameSubPlan! : (
+                  fallbackSignupPlanResolved ? existingSignup!.planType : (input.planType ?? fallbackSameSubPlan ?? existingSignup?.planType ?? 'monthly')
+                ));
+            const resolvedTenantPlanResolved: boolean =
+              incomingHasExplicitPlan || fallbackSameSubPlanResolved || fallbackSignupPlanResolved;
+
             const updatedBilling: TenantBilling = {
               tenantId: effectiveTenantId,
               stripeCustomerId: incomingCustomerId
@@ -4618,7 +4699,8 @@ class TenantAdapter implements AdminRepository {
               stripeSubscriptionId: input.stripeSubscriptionId !== undefined
                 ? incomingSubId
                 : (existingTenantBilling?.stripeSubscriptionId ?? existingSignup?.stripeSubscriptionId ?? null),
-              planType: input.planType ?? (tenantHasDifferentSub ? undefined : existingTenantBilling?.planType) ?? existingSignup?.planType ?? 'monthly',
+              planType: resolvedTenantPlanType,
+              ...(!resolvedTenantPlanResolved && { planTypeResolved: false }),
               status: input.status,
               trialEnd: input.trialEnd !== undefined
                 ? asNullableDate(input.trialEnd)
@@ -4740,10 +4822,23 @@ class TenantAdapter implements AdminRepository {
         ),
       );
 
-      const resolvedPlanType = preferExisting ? existingBilling!.planType : signup.planType;
+      const resolvedPlanType = preferExisting
+        ? (
+            existingBilling!.planTypeResolved === false && signup.planTypeResolved !== false
+              ? signup.planType
+              : existingBilling!.planType
+          )
+        : signup.planType;
+      const resolvedPlanResolved = preferExisting
+        ? (existingBilling!.planTypeResolved !== false || signup.planTypeResolved !== false)
+        : (signup.planTypeResolved !== false);
       const resolvedStatus = preferExisting ? existingBilling!.status : signup.status;
-      const resolvedTrialEnd = preferExisting ? existingBilling!.trialEnd : signup.trialEnd;
-      const resolvedPeriodEnd = preferExisting ? existingBilling!.currentPeriodEnd : signup.currentPeriodEnd;
+      const resolvedTrialEnd = preferExisting
+        ? (existingBilling!.trialEnd ?? signup.trialEnd)
+        : signup.trialEnd;
+      const resolvedPeriodEnd = preferExisting
+        ? (existingBilling!.currentPeriodEnd ?? signup.currentPeriodEnd)
+        : signup.currentPeriodEnd;
       const resolvedCancelAtPeriodEnd = preferExisting
         ? existingBilling!.cancelAtPeriodEnd
         : signup.cancelAtPeriodEnd;
@@ -4751,12 +4846,16 @@ class TenantAdapter implements AdminRepository {
         ? Math.max(signup.lastStripeEventCreated, existingBilling!.lastStripeEventCreated)
         : signup.lastStripeEventCreated;
       const resolvedSubCreatedAt = isSameSubscription
-        ? (existingBilling!.subscriptionCreatedAt ?? signup.subscriptionCreatedAt ?? signup.lastStripeEventCreated)
+        ? minPositiveTimestamp(
+            existingBilling!.subscriptionCreatedAt,
+            signup.subscriptionCreatedAt ?? signup.lastStripeEventCreated,
+          )
         : (signup.subscriptionCreatedAt ?? signup.lastStripeEventCreated);
 
       const nextSignup: BillingSignup = {
         ...signup,
         planType: resolvedPlanType,
+        ...(!resolvedPlanResolved && { planTypeResolved: false }),
         status: resolvedStatus,
         trialEnd: resolvedTrialEnd,
         currentPeriodEnd: resolvedPeriodEnd,
@@ -4766,12 +4865,16 @@ class TenantAdapter implements AdminRepository {
         lastStripeEventCreated: resolvedLastCreated,
         updatedAt: now,
       };
+      if (resolvedPlanResolved) {
+        delete nextSignup.planTypeResolved;
+      }
 
       const nextBilling: TenantBilling = {
         tenantId,
         stripeCustomerId: signup.stripeCustomerId,
         stripeSubscriptionId: signup.stripeSubscriptionId,
         planType: resolvedPlanType,
+        ...(!resolvedPlanResolved && { planTypeResolved: false }),
         status: resolvedStatus,
         trialEnd: resolvedTrialEnd,
         currentPeriodEnd: resolvedPeriodEnd,

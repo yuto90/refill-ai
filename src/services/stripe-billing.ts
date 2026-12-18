@@ -130,21 +130,35 @@ export function resolvePriceIdForPlan(
   }
 }
 
+export function resolvePlanTypeWithConfidence(
+  config: StripeBillingConfig,
+  priceId: string | null | undefined,
+  fallback?: BillingPlanType | null,
+): { planType: BillingPlanType; resolved: boolean } {
+  if (typeof priceId === 'string' && priceId.trim().length > 0) {
+    const trimmed = priceId.trim();
+    if (config.priceIdMonthly && trimmed === config.priceIdMonthly) {
+      return { planType: 'monthly', resolved: true };
+    }
+    if (config.priceIdYearly && trimmed === config.priceIdYearly) {
+      return { planType: 'yearly', resolved: true };
+    }
+    if (config.priceIdMonitor && trimmed === config.priceIdMonitor) {
+      return { planType: 'monitor', resolved: true };
+    }
+  }
+  if (fallback && isBillingPlanType(fallback)) {
+    return { planType: fallback, resolved: true };
+  }
+  return { planType: 'monthly', resolved: false };
+}
+
 export function resolvePlanTypeFromPriceId(
   config: StripeBillingConfig,
   priceId: string | null | undefined,
   fallback?: BillingPlanType | null,
 ): BillingPlanType {
-  if (typeof priceId === 'string' && priceId.trim().length > 0) {
-    const trimmed = priceId.trim();
-    if (config.priceIdMonthly && trimmed === config.priceIdMonthly) return 'monthly';
-    if (config.priceIdYearly && trimmed === config.priceIdYearly) return 'yearly';
-    if (config.priceIdMonitor && trimmed === config.priceIdMonitor) return 'monitor';
-  }
-  if (fallback && isBillingPlanType(fallback)) {
-    return fallback;
-  }
-  return 'monthly';
+  return resolvePlanTypeWithConfidence(config, priceId, fallback).planType;
 }
 
 export function mapStripeSubscriptionStatus(rawStatus: unknown): BillingStatus {
@@ -713,6 +727,46 @@ function extractTenantIdFromInvoice(obj: Record<string, unknown>): string | null
   return null;
 }
 
+function extractPriceIdFromInvoice(obj: Record<string, unknown>): string | null {
+  const lines = obj.lines as { data?: unknown[] } | undefined;
+  if (lines && Array.isArray(lines.data)) {
+    for (const line of lines.data) {
+      if (!line || typeof line !== 'object') continue;
+      const rec = line as Record<string, unknown>;
+      const directPrice = readStringId(rec.price);
+      if (directPrice) return directPrice;
+      const pricing = rec.pricing as Record<string, unknown> | undefined;
+      if (pricing && typeof pricing === 'object') {
+        const priceDetails = pricing.price_details as Record<string, unknown> | undefined;
+        const fromDetails = readStringId(priceDetails?.price);
+        if (fromDetails) return fromDetails;
+      }
+      const plan = readStringId(rec.plan);
+      if (plan) return plan;
+    }
+  }
+  return null;
+}
+
+function extractPlanTypeFromInvoice(obj: Record<string, unknown>): BillingPlanType | null {
+  const candidates = [
+    readMetadataField(obj.subscription_details, 'planType'),
+    readMetadataField((obj.parent as Record<string, unknown> | undefined)?.subscription_details, 'planType'),
+    readMetadataField(obj, 'planType'),
+  ];
+  for (const candidate of candidates) {
+    if (isBillingPlanType(candidate)) return candidate;
+  }
+  return null;
+}
+
+function readPositiveUnixSeconds(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.trunc(value);
+  }
+  return null;
+}
+
 function extractPeriodEndFromInvoice(obj: Record<string, unknown>): Date | null {
   const lines = obj.lines as { data?: unknown[] } | undefined;
   if (lines && Array.isArray(lines.data) && lines.data.length > 0) {
@@ -797,21 +851,24 @@ export async function processStripeWebhookEvent({
       return first;
     }
     const authoritative = await stripeClient.getSubscription(first.subscriptionId);
-    const resolvedPlan = resolvePlanTypeFromPriceId(
+    const resolvedPlan = resolvePlanTypeWithConfidence(
       config,
       authoritative.priceId,
-      authoritative.metadataPlanType ?? syncInput.planType ?? null,
+      authoritative.metadataPlanType ?? (syncInput.planTypeResolved !== false ? (syncInput.planType ?? null) : null),
     );
     const resolvedStatus = mapStripeSubscriptionStatus(authoritative.status);
     return store.syncStripeBillingAtomically({
       ...syncInput,
       ...(authoritative.customerId && { stripeCustomerId: authoritative.customerId }),
       stripeSubscriptionId: authoritative.id,
-      planType: resolvedPlan,
+      planType: resolvedPlan.planType,
+      planTypeResolved: resolvedPlan.resolved,
       status: resolvedStatus,
       trialEnd: authoritative.trialEnd,
       currentPeriodEnd: authoritative.currentPeriodEnd,
       cancelAtPeriodEnd: resolvedStatus === 'canceled' ? false : authoritative.cancelAtPeriodEnd,
+      ...(typeof authoritative.createdAtSeconds === 'number' && authoritative.createdAtSeconds > 0
+        && { subscriptionCreatedAt: authoritative.createdAtSeconds }),
       authoritativeSnapshot: true,
     });
   };
@@ -841,11 +898,12 @@ export async function processStripeWebhookEvent({
         }
 
         const resolvedTenantId = metadataTenantId ?? subSnapshot?.metadataTenantId ?? null;
-        const planType = resolvePlanTypeFromPriceId(
+        const resolvedPlan = resolvePlanTypeWithConfidence(
           config,
           subSnapshot?.priceId,
           subSnapshot?.metadataPlanType ?? fallbackPlan,
         );
+        const planType = resolvedPlan.planType;
         const status: BillingStatus = subSnapshot
           ? mapStripeSubscriptionStatus(subSnapshot.status)
           : (obj.payment_status === 'paid' || obj.payment_status === 'no_payment_required' ? 'active' : 'trialing');
@@ -853,7 +911,9 @@ export async function processStripeWebhookEvent({
         const currentPeriodEnd = subSnapshot?.currentPeriodEnd ?? null;
         const cancelAtPeriodEnd = subSnapshot?.cancelAtPeriodEnd ?? false;
 
-        const subCreatedAt = subSnapshot?.createdAtSeconds ?? eventCreated;
+        const subCreatedAt = subSnapshot?.createdAtSeconds
+          ?? readPositiveUnixSeconds(obj.created)
+          ?? eventCreated;
 
         const syncRes = await syncWithSameSecondResolution({
           mode: 'checkout_completed',
@@ -862,6 +922,7 @@ export async function processStripeWebhookEvent({
           stripeSubscriptionId: subscriptionId,
           metadataTenantId: resolvedTenantId,
           planType,
+          planTypeResolved: resolvedPlan.resolved,
           status,
           trialEnd,
           currentPeriodEnd,
@@ -910,11 +971,15 @@ export async function processStripeWebhookEvent({
       const fallbackBilling = snapshot.metadataTenantId
         ? undefined
         : await store.findTenantBillingBySubscriptionId(snapshot.id);
-      const planType = resolvePlanTypeFromPriceId(
+      const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
+        ? fallbackBilling.planType
+        : null;
+      const resolvedPlan = resolvePlanTypeWithConfidence(
         config,
         snapshot.priceId,
-        snapshot.metadataPlanType ?? fallbackBilling?.planType ?? null,
+        snapshot.metadataPlanType ?? resolvedFallbackPlan,
       );
+      const planType = resolvedPlan.planType;
 
       const syncRes = await syncWithSameSecondResolution({
         mode: 'subscription_sync',
@@ -923,6 +988,7 @@ export async function processStripeWebhookEvent({
         metadataTenantId: snapshot.metadataTenantId,
         fallbackTenantId: fallbackBilling?.tenantId ?? null,
         planType,
+        planTypeResolved: resolvedPlan.resolved,
         status,
         trialEnd: snapshot.trialEnd,
         currentPeriodEnd: snapshot.currentPeriodEnd,
@@ -962,17 +1028,49 @@ export async function processStripeWebhookEvent({
       const customerId = readStringId(obj.customer);
       if (subscriptionId) {
         const invoiceTenantId = extractTenantIdFromInvoice(obj);
-        const fallbackBilling = invoiceTenantId
-          ? undefined
-          : await store.findTenantBillingBySubscriptionId(subscriptionId);
+        const existingForSub = await store.findTenantBillingBySubscriptionId(subscriptionId);
+        const fallbackBilling = invoiceTenantId ? undefined : existingForSub;
+        const invoicePriceId = extractPriceIdFromInvoice(obj);
+        const invoicePlanType = extractPlanTypeFromInvoice(obj);
+        const invoicePeriodEnd = extractPeriodEndFromInvoice(obj);
+
+        const needsSubscriptionLookup = !existingForSub || existingForSub.planTypeResolved === false;
+        let subSnapshot: StripeSubscriptionSnapshot | null = null;
+        if (stripeClient && needsSubscriptionLookup) {
+          try {
+            subSnapshot = await stripeClient.getSubscription(subscriptionId);
+          } catch {
+            // Best-effort enrichment: never block immediate past_due suspension when Stripe lookup fails.
+            subSnapshot = null;
+          }
+        }
+
+        const resolvedMetaTenant = invoiceTenantId ?? subSnapshot?.metadataTenantId ?? null;
+        const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
+          ? fallbackBilling.planType
+          : null;
+        const resolvedPlan = resolvePlanTypeWithConfidence(
+          config,
+          subSnapshot?.priceId ?? invoicePriceId,
+          subSnapshot?.metadataPlanType ?? invoicePlanType ?? resolvedFallbackPlan,
+        );
+        const resolvedPeriodEnd = subSnapshot?.currentPeriodEnd ?? invoicePeriodEnd;
+        const resolvedTrialEnd = subSnapshot?.trialEnd;
+        const resolvedSubCreatedAt = subSnapshot?.createdAtSeconds ?? eventCreated;
 
         const syncRes = await syncWithSameSecondResolution({
           mode: 'subscription_sync',
           ...(customerId && { stripeCustomerId: customerId }),
           stripeSubscriptionId: subscriptionId,
-          metadataTenantId: invoiceTenantId,
+          metadataTenantId: resolvedMetaTenant,
           fallbackTenantId: fallbackBilling?.tenantId ?? null,
+          planType: resolvedPlan.planType,
+          planTypeResolved: resolvedPlan.resolved,
           status: 'past_due',
+          ...(resolvedTrialEnd !== undefined && { trialEnd: resolvedTrialEnd }),
+          ...(resolvedPeriodEnd !== null && { currentPeriodEnd: resolvedPeriodEnd }),
+          ...(subSnapshot && { cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd }),
+          ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
           stripeEventCreated: eventCreated,
           preserveCanceled: true,
           webhookClaim,
@@ -1007,6 +1105,8 @@ export async function processStripeWebhookEvent({
         const fallbackBilling = invoiceTenantId
           ? undefined
           : await store.findTenantBillingBySubscriptionId(subscriptionId);
+        const invoicePriceId = extractPriceIdFromInvoice(obj);
+        const invoicePlanType = extractPlanTypeFromInvoice(obj);
 
         let subSnapshot: StripeSubscriptionSnapshot | null = null;
         if (stripeClient) {
@@ -1018,13 +1118,15 @@ export async function processStripeWebhookEvent({
         const nextStatus: BillingStatus = subSnapshot
           ? mapStripeSubscriptionStatus(subSnapshot.status)
           : (obj.amount_paid === 0 && fallbackBilling?.status === 'trialing' ? 'trialing' : 'active');
-        const planType = subSnapshot
-          ? resolvePlanTypeFromPriceId(
-              config,
-              subSnapshot.priceId,
-              subSnapshot.metadataPlanType ?? fallbackBilling?.planType ?? null,
-            )
-          : fallbackBilling?.planType;
+        const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
+          ? fallbackBilling.planType
+          : null;
+        const resolvedPlan = resolvePlanTypeWithConfidence(
+          config,
+          subSnapshot?.priceId ?? invoicePriceId,
+          subSnapshot?.metadataPlanType ?? invoicePlanType ?? resolvedFallbackPlan,
+        );
+        const resolvedSubCreatedAt = subSnapshot?.createdAtSeconds ?? eventCreated;
 
         const syncRes = await syncWithSameSecondResolution({
           mode: 'subscription_sync',
@@ -1032,13 +1134,15 @@ export async function processStripeWebhookEvent({
           stripeSubscriptionId: subscriptionId,
           metadataTenantId: resolvedMetaTenant,
           fallbackTenantId: fallbackBilling?.tenantId ?? null,
-          ...(planType !== undefined && { planType }),
+          planType: resolvedPlan.planType,
+          planTypeResolved: resolvedPlan.resolved,
           status: nextStatus,
           ...(subSnapshot && {
             trialEnd: subSnapshot.trialEnd,
             cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd,
           }),
           ...(periodEnd !== null && { currentPeriodEnd: periodEnd }),
+          ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
           stripeEventCreated: eventCreated,
           preserveCanceled: true,
           webhookClaim,
@@ -1060,7 +1164,7 @@ export async function processStripeWebhookEvent({
             event: 'stripe_webhook_invoice_paid',
             stripeEventId: eventId,
             ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
-            ...(planType !== undefined && { planType }),
+            ...(resolvedPlan.resolved && { planType: resolvedPlan.planType }),
             billingStatus: nextStatus,
             applied,
           }));

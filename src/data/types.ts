@@ -628,6 +628,7 @@ export interface BillingSignup {
   stripeCustomerId: string;
   stripeSubscriptionId: string | null;
   planType: BillingPlanType;
+  planTypeResolved?: boolean;
   status: BillingStatus;
   trialEnd: Date | null;
   currentPeriodEnd: Date | null;
@@ -645,6 +646,7 @@ export interface UpsertBillingSignupInput {
   stripeCustomerId?: string | null;
   stripeSubscriptionId?: string | null;
   planType?: BillingPlanType;
+  planTypeResolved?: boolean;
   status: BillingStatus;
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
@@ -663,6 +665,7 @@ export interface TenantBilling {
   stripeCustomerId: string | null;
   stripeSubscriptionId: string | null;
   planType: BillingPlanType;
+  planTypeResolved?: boolean;
   status: BillingStatus;
   trialEnd: Date | null;
   currentPeriodEnd: Date | null;
@@ -677,6 +680,7 @@ export interface UpsertTenantBillingInput {
   stripeCustomerId?: string | null;
   stripeSubscriptionId?: string | null;
   planType?: BillingPlanType;
+  planTypeResolved?: boolean;
   status: BillingStatus;
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
@@ -714,6 +718,7 @@ export interface SyncStripeBillingInput {
   metadataTenantId?: string | null;
   fallbackTenantId?: string | null;
   planType?: BillingPlanType;
+  planTypeResolved?: boolean;
   status: BillingStatus;
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
