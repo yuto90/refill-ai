@@ -3,11 +3,13 @@
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 release="$repo_root/scripts/deploy-staging.sh"
+worker_release="$repo_root/scripts/deploy-staging-worker.sh"
 workflow_file="$repo_root/.github/workflows/deploy-staging.yml"
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 export RUNNER_TEMP="$fixture/tmp" CALLS="$fixture/calls" PATH="$fixture/bin:$PATH"
 export MOCK_STATE_ENV="$fixture/state.env" MOCK_STATE_SECRETS="$fixture/state.secrets"
+export MOCK_WORKER_STATE_ENV="$fixture/worker.env" MOCK_WORKER_STATE_SECRETS="$fixture/worker.secrets"
 export GCP_PROJECT_ID=fixture-project GCP_REGION=asia-northeast1 STAGING_CLOUD_RUN_SERVICE=fixture-service
 export LINE_TASK_QUEUE=fixture-events LINE_WORKER_URL=https://fixture.run.app LINE_TASK_SERVICE_ACCOUNT=dispatcher@fixture.invalid
 mkdir -p "$fixture/bin" "$fixture/repo" "$RUNNER_TEMP"
@@ -17,10 +19,28 @@ APP_ENV=staging
 LINE_TENANT_LIFF_ID_SALON_A=2000000000-SalonALiff
 LINE_TENANT_LOGIN_CHANNEL_ID_SALON_A=2000000000
 LINE_TENANT_STAFF_USER_IDS_SALON_A=U_STAFF_A1,U_STAFF_A2
+E2E_ALLOWED_TENANTS=e2e-test-salon
+LINE_TENANT_LIFF_ID_E2E_TEST_SALON=2000000000-E2eTestSalon
+LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON=Ue2e_staff_1,Ue2e_staff_2
 STATE
 cat > "$MOCK_STATE_SECRETS" <<'STATE'
 LINE_TENANT_ACCESS_TOKEN_SALON_A=line-tenant-access-token-salon-a:3
 LINE_TENANT_ACCESS_TOKEN_SHOP_01=line-tenant-access-token-shop-01:5
+E2E_AUTH_SECRET=e2e-auth-secret:latest
+STATE
+cat > "$MOCK_WORKER_STATE_ENV" <<'STATE'
+REFILL_SERVICE_ROLE=line-receipt-worker
+APP_ENV=staging
+LINE_TENANT_LIFF_ID_SALON_A=2000000000-SalonALiff
+LINE_TENANT_STAFF_USER_IDS_SALON_A=U_STAFF_A1,U_STAFF_A2
+E2E_ALLOWED_TENANTS=e2e-test-salon
+LINE_TENANT_LIFF_ID_E2E_TEST_SALON=2000000000-E2eTestSalon
+LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON=Ue2e_staff_1,Ue2e_staff_2
+STATE
+cat > "$MOCK_WORKER_STATE_SECRETS" <<'STATE'
+LINE_TENANT_ACCESS_TOKEN_SALON_A=line-tenant-access-token-salon-a:3
+LINE_TENANT_ACCESS_TOKEN_SHOP_01=line-tenant-access-token-shop-01:5
+E2E_AUTH_SECRET=e2e-auth-secret:latest
 STATE
 
 cat > "$fixture/bin/terraform" <<'MOCK'
@@ -38,6 +58,50 @@ MOCK
 cat > "$fixture/bin/gcloud" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
+if [[ "$1 $2 $3" == 'run services describe' && "$4" == 'fixture-service' ]]; then
+  echo describe-service >> "$CALLS"
+  [[ "$*" == *"--project=fixture-project"* && "$*" == *"--region=asia-northeast1"* ]]
+  [[ "$*" == *"--format=value(status.latestReadyRevisionName)"* ]]
+  echo fixture-service-00001-abc
+  exit 0
+fi
+if [[ "$1 $2 $3" == 'run revisions describe' && "$4" == 'fixture-service-00001-abc' ]]; then
+  echo describe-revision >> "$CALLS"
+  [[ "$*" == *"--project=fixture-project"* && "$*" == *"--region=asia-northeast1"* ]]
+  [[ "$*" == *"--format=value(status.imageDigest)"* ]]
+  echo 'asia-northeast1-docker.pkg.dev/fixture-project/app/img@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+  exit 0
+fi
+if [[ "$1 $2 $3" == 'run deploy refill-staging-smoke' ]]; then
+  echo deploy-worker >> "$CALLS"
+  update_env=''
+  for arg in "$@"; do
+    case "$arg" in
+      --update-env-vars=*) update_env=${arg#--update-env-vars=} ;;
+      --set-env-vars*|--clear-env-vars*|--remove-env-vars*|--set-secrets*|--update-secrets*|--clear-secrets*|--remove-secrets*)
+        echo "Forbidden flag on worker deploy: $arg" >&2
+        exit 1
+        ;;
+      *allow-unauthenticated*|*LINE_CHANNEL_SECRET*)
+        echo "Forbidden arg on worker deploy: $arg" >&2
+        exit 1
+        ;;
+    esac
+  done
+  [[ "$*" == *"--project=fixture-project"* && "$*" == *"--region=asia-northeast1"* ]]
+  [[ "$*" == *"--service-account=refill-smoke-worker@fixture-project.iam.gserviceaccount.com"* ]]
+  [[ "$*" == *"--ingress=internal"* && "$*" == *"--invoker-iam-check"* ]]
+  expected_worker_env='REFILL_SERVICE_ROLE=line-receipt-worker,APP_ENV=staging,LINE_TASK_QUEUE=fixture-events,GOOGLE_CLOUD_PROJECT=fixture-project,TASKS_REGION=asia-northeast1,LINE_WORKER_URL=https://fixture.run.app,LINE_TASK_SERVICE_ACCOUNT=dispatcher@fixture.invalid'
+  [[ "$update_env" == "$expected_worker_env" ]]
+  IFS=',' read -r -a pairs <<< "$update_env"
+  for pair in "${pairs[@]}"; do
+    key=${pair%%=*}
+    grep -v "^${key}=" "$MOCK_WORKER_STATE_ENV" > "$MOCK_WORKER_STATE_ENV.tmp" || true
+    printf '%s\n' "$pair" >> "$MOCK_WORKER_STATE_ENV.tmp"
+    mv "$MOCK_WORKER_STATE_ENV.tmp" "$MOCK_WORKER_STATE_ENV"
+  done
+  exit 0
+fi
 [[ "$1 $2 $3" == 'run deploy fixture-service' ]]
 echo deploy >> "$CALLS"
 src=''
@@ -116,15 +180,34 @@ for legacy_ver in latest 3; do
   [[ "$(paste -sd ' ' "$CALLS")" == 'init apply deploy' ]]
 done
 
-# Verify per-tenant secrets, LIFF IDs, and staff IDs survived all redeployments untouched.
+# Verify per-tenant secrets, LIFF IDs, staff IDs, and E2E staging settings survived all public redeployments untouched.
 grep -qx 'LINE_TENANT_LIFF_ID_SALON_A=2000000000-SalonALiff' "$MOCK_STATE_ENV"
 grep -qx 'LINE_TENANT_LOGIN_CHANNEL_ID_SALON_A=2000000000' "$MOCK_STATE_ENV"
 grep -qx 'LINE_TENANT_STAFF_USER_IDS_SALON_A=U_STAFF_A1,U_STAFF_A2' "$MOCK_STATE_ENV"
 grep -qx 'LINE_TENANT_ACCESS_TOKEN_SALON_A=line-tenant-access-token-salon-a:3' "$MOCK_STATE_SECRETS"
 grep -qx 'LINE_TENANT_ACCESS_TOKEN_SHOP_01=line-tenant-access-token-shop-01:5' "$MOCK_STATE_SECRETS"
+grep -qx 'E2E_ALLOWED_TENANTS=e2e-test-salon' "$MOCK_STATE_ENV"
+grep -qx 'LINE_TENANT_LIFF_ID_E2E_TEST_SALON=2000000000-E2eTestSalon' "$MOCK_STATE_ENV"
+grep -qx 'LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON=Ue2e_staff_1,Ue2e_staff_2' "$MOCK_STATE_ENV"
+grep -qx 'E2E_AUTH_SECRET=e2e-auth-secret:latest' "$MOCK_STATE_SECRETS"
 
-# Verify deploy-staging.sh and deploy-staging.yml contain no LINE_CHANNEL_SECRET or destructive flags.
-for target in "$release" "$workflow_file"; do
+# Exercise deploy-staging-worker.sh and verify per-tenant and E2E staging settings survive worker redeployment untouched.
+: > "$CALLS"
+bash "$worker_release"
+[[ "$(paste -sd ' ' "$CALLS")" == 'describe-service describe-revision deploy-worker' ]]
+grep -qx 'REFILL_SERVICE_ROLE=line-receipt-worker' "$MOCK_WORKER_STATE_ENV"
+grep -qx 'APP_ENV=staging' "$MOCK_WORKER_STATE_ENV"
+grep -qx 'LINE_TENANT_LIFF_ID_SALON_A=2000000000-SalonALiff' "$MOCK_WORKER_STATE_ENV"
+grep -qx 'LINE_TENANT_STAFF_USER_IDS_SALON_A=U_STAFF_A1,U_STAFF_A2' "$MOCK_WORKER_STATE_ENV"
+grep -qx 'LINE_TENANT_ACCESS_TOKEN_SALON_A=line-tenant-access-token-salon-a:3' "$MOCK_WORKER_STATE_SECRETS"
+grep -qx 'LINE_TENANT_ACCESS_TOKEN_SHOP_01=line-tenant-access-token-shop-01:5' "$MOCK_WORKER_STATE_SECRETS"
+grep -qx 'E2E_ALLOWED_TENANTS=e2e-test-salon' "$MOCK_WORKER_STATE_ENV"
+grep -qx 'LINE_TENANT_LIFF_ID_E2E_TEST_SALON=2000000000-E2eTestSalon' "$MOCK_WORKER_STATE_ENV"
+grep -qx 'LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON=Ue2e_staff_1,Ue2e_staff_2' "$MOCK_WORKER_STATE_ENV"
+grep -qx 'E2E_AUTH_SECRET=e2e-auth-secret:latest' "$MOCK_WORKER_STATE_SECRETS"
+
+# Verify deploy-staging.sh, deploy-staging-worker.sh, and deploy-staging.yml contain no LINE_CHANNEL_SECRET or destructive flags.
+for target in "$release" "$worker_release" "$workflow_file"; do
   if grep -Eq 'STAGING_LINE_SECRET_VERSION|PROD_LINE_SECRET_VERSION|LINE_CHANNEL_SECRET' "$target"; then
     echo "Unexpected legacy channel secret reference in $target" >&2
     exit 1
@@ -139,6 +222,7 @@ for target in "$release" "$workflow_file"; do
   fi
 done
 grep -q -- '--update-env-vars=' "$release"
+grep -q -- '--update-env-vars=' "$worker_release"
 grep -q 'bash scripts/deploy-staging.sh' "$workflow_file"
 grep -q 'bash scripts/deploy-staging-worker.sh' "$workflow_file"
 grep -q 'bash scripts/check-health.sh' "$workflow_file"

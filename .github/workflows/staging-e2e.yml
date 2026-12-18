@@ -1,0 +1,214 @@
+name: Staging E2E
+
+on:
+  workflow_run:
+    workflows: ["Deploy staging"]
+    types: [completed]
+    branches: [staging]
+  workflow_dispatch:
+    inputs:
+      require_staging_flow:
+        description: "Fail if e2e:staging script or E2E_AUTH_SECRET is missing (default: false = skip with notice)"
+        type: boolean
+        required: false
+        default: false
+      base_url:
+        description: "Optional staging base URL override (defaults to staging environment URL)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-e2e
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    name: Run staging E2E
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve staging base URL and verify /health before E2E
+        id: before_health
+        env:
+          INPUT_BASE_URL: ${{ inputs.base_url }}
+          VAR_STAGING_BASE_URL: ${{ vars.STAGING_BASE_URL }}
+          VAR_PUBLIC_SERVICE_URL: ${{ vars.PUBLIC_SERVICE_URL }}
+          STAGING_CLOUD_RUN_SERVICE: ${{ vars.STAGING_CLOUD_RUN_SERVICE }}
+          STAGING_WORKER_SERVICE: ${{ vars.STAGING_WORKER_SERVICE }}
+          LINE_WORKER_URL: ${{ vars.LINE_WORKER_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          trim() {
+            local value=$1
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+            printf '%s' "$value"
+          }
+
+          base_url=$(trim "${INPUT_BASE_URL:-}")
+          if [[ -z "$base_url" ]]; then
+            base_url=$(trim "${VAR_STAGING_BASE_URL:-}")
+          fi
+          if [[ -z "$base_url" ]]; then
+            base_url=$(trim "${VAR_PUBLIC_SERVICE_URL:-}")
+          fi
+          if [[ -z "$base_url" ]]; then
+            worker_svc=$(trim "${STAGING_WORKER_SERVICE:-refill-staging-smoke}")
+            public_svc=$(trim "${STAGING_CLOUD_RUN_SERVICE:-}")
+            worker_url=$(trim "${LINE_WORKER_URL:-}")
+            worker_url="${worker_url%/}"
+            if [[ -n "$public_svc" && "$worker_url" == "https://${worker_svc}-"*.a.run.app ]]; then
+              suffix="${worker_url#https://${worker_svc}}"
+              base_url="https://${public_svc}${suffix}"
+            fi
+          fi
+          while [[ "$base_url" == */ ]]; do
+            base_url="${base_url%/}"
+          done
+
+          if [[ -z "$base_url" ]]; then
+            echo "ERROR: Staging base URL could not be resolved. Set STAGING_BASE_URL in the staging environment or pass base_url." >&2
+            exit 1
+          fi
+          if [[ ! "$base_url" =~ ^https://[^/[:space:]]+$ ]]; then
+            echo "ERROR: Staging base URL must be an https:// origin without a path: ${base_url}" >&2
+            exit 1
+          fi
+          lower_url=$(printf '%s' "$base_url" | tr '[:upper:]' '[:lower:]')
+          if [[ "$lower_url" == *prod* ]]; then
+            echo "ERROR: Refusing to run staging E2E against a prod-like URL: ${base_url}" >&2
+            exit 1
+          fi
+          printf 'Resolved staging base URL: %s\n' "$base_url"
+
+          bash scripts/check-health.sh "$base_url"
+          header_json=$(curl -q --silent --show-error --retry 5 --retry-delay 2 --retry-connrefused \
+            --connect-timeout 5 --max-time 10 --retry-max-time 30 \
+            --output /dev/null --write-out '%{header_json}' "${base_url}/health")
+          before_rev=$(jq -r '.["x-cloud-run-revision"][0] // empty' <<< "$header_json")
+          if [[ -z "$before_rev" || ! "$before_rev" =~ ^[a-z0-9-]+$ ]]; then
+            echo "ERROR: Staging /health did not return a valid X-Cloud-Run-Revision header." >&2
+            exit 1
+          fi
+          bash scripts/check-health.sh "$base_url" "$before_rev"
+          printf 'Staging serving revision (before E2E): %s\n' "$before_rev"
+          printf 'base_url=%s\n' "$base_url" >> "$GITHUB_OUTPUT"
+          printf 'before_rev=%s\n' "$before_rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run LP E2E suite
+        env:
+          E2E_BASE_URL: ${{ steps.before_health.outputs.base_url }}
+          E2E_ARTIFACT_DIR: e2e-artifacts/lp
+        run: npm run e2e:lp
+
+      - name: Run staging multi-user E2E suite (conditional)
+        env:
+          E2E_BASE_URL: ${{ steps.before_health.outputs.base_url }}
+          E2E_ARTIFACT_DIR: e2e-artifacts
+          E2E_AUTH_SECRET: ${{ secrets.E2E_AUTH_SECRET }}
+          REQUIRE_STAGING_FLOW: ${{ inputs.require_staging_flow || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+
+          has_script=$(node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            const defined =
+              pkg.scripts &&
+              typeof pkg.scripts["e2e:staging"] === "string" &&
+              pkg.scripts["e2e:staging"].trim().length > 0;
+            process.stdout.write(defined ? "true" : "false");
+          ')
+
+          trimmed_secret="${E2E_AUTH_SECRET:-}"
+          trimmed_secret="${trimmed_secret#"${trimmed_secret%%[![:space:]]*}"}"
+          trimmed_secret="${trimmed_secret%"${trimmed_secret##*[![:space:]]}"}"
+          has_secret='false'
+          if [[ -n "$trimmed_secret" ]]; then
+            has_secret='true'
+          fi
+          unset trimmed_secret
+
+          if [[ "$has_script" == 'true' && "$has_secret" == 'true' ]]; then
+            printf 'Running npm run e2e:staging against %s (artifacts: %s)\n' "$E2E_BASE_URL" "$E2E_ARTIFACT_DIR"
+            npm run e2e:staging
+            exit 0
+          fi
+
+          missing_reasons=()
+          if [[ "$has_script" != 'true' ]]; then
+            missing_reasons+=('package.json does not define scripts["e2e:staging"] yet')
+          fi
+          if [[ "$has_secret" != 'true' ]]; then
+            missing_reasons+=('GitHub staging environment secret E2E_AUTH_SECRET is not configured yet (run scripts/setup-staging-e2e.sh and register E2E_AUTH_SECRET in environment: staging)')
+          fi
+          reason_text=$(IFS='; '; printf '%s' "${missing_reasons[*]}")
+
+          if [[ "${REQUIRE_STAGING_FLOW}" == 'true' ]]; then
+            echo "::error::Staging multi-user E2E flow is required (require_staging_flow=true), but prerequisites are missing: ${reason_text}"
+            exit 1
+          fi
+
+          echo "::notice::Skipping npm run e2e:staging (require_staging_flow=false): ${reason_text}"
+
+      - name: Verify staging /health and serving revision after E2E
+        if: always() && steps.before_health.outputs.before_rev != ''
+        env:
+          E2E_BASE_URL: ${{ steps.before_health.outputs.base_url }}
+          BEFORE_REV: ${{ steps.before_health.outputs.before_rev }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          header_json=$(curl -q --silent --show-error --retry 5 --retry-delay 2 --retry-connrefused \
+            --connect-timeout 5 --max-time 10 --retry-max-time 30 \
+            --output /dev/null --write-out '%{header_json}' "${E2E_BASE_URL%/}/health")
+          after_rev=$(jq -r '.["x-cloud-run-revision"][0] // empty' <<< "$header_json")
+          printf 'Staging serving revision (before E2E): %s\n' "$BEFORE_REV"
+          printf 'Staging serving revision (after E2E):  %s\n' "${after_rev:-<missing>}"
+          if [[ "$after_rev" == "$BEFORE_REV" ]]; then
+            echo "Revision comparison: MATCH (${BEFORE_REV})"
+          else
+            echo "::warning::Revision comparison: CHANGED (${BEFORE_REV} -> ${after_rev:-<missing>})"
+          fi
+          bash scripts/check-health.sh "$E2E_BASE_URL" "$BEFORE_REV"
+
+      - name: Upload E2E screenshots and reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: staging-e2e-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            e2e-artifacts/
+            playwright-report/
+            test-results/
+          retention-days: 14
+          if-no-files-found: warn
