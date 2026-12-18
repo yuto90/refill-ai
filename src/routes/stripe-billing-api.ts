@@ -255,6 +255,9 @@ export function createStripeBillingApi({
       if (result.status === 'in_progress' || result.status === 'stale_claim') {
         return jsonResponse(c, { error: 'event_in_progress' }, 503);
       }
+      if (result.status === 'retry_later') {
+        return jsonResponse(c, { error: 'billing_upstream_unavailable' }, 503);
+      }
       return jsonResponse(c, { received: true }, 200);
     } catch {
       return jsonResponse(c, { error: 'webhook_processing_failed' }, 500);

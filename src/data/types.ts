@@ -742,12 +742,22 @@ export type SyncStripeBillingResult =
       tenantId: string | null;
       signup?: BillingSignup;
       billing?: TenantBilling;
-      skippedTenantReason?: 'different_subscription' | 'older_event' | 'terminal_canceled';
+      skippedTenantReason?:
+        | 'different_subscription'
+        | 'older_event'
+        | 'terminal_canceled'
+        | 'unknown_subscription_created_at';
     }
   | {
       status: 'same_second_conflict';
       applied: false;
       tenantId: string | null;
+      subscriptionId: string;
+    }
+  | {
+      status: 'needs_subscription_created_at';
+      applied: false;
+      tenantId: string;
       subscriptionId: string;
     }
   | {

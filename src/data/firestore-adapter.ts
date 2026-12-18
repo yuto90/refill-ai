@@ -4301,6 +4301,10 @@ class TenantAdapter implements AdminRepository {
         throw new TypeError('stripeCustomerId is required for billingSignup');
       }
 
+      const resolvedSubCreatedAt = minPositiveTimestamp(
+        existing?.subscriptionCreatedAt,
+        normalizeStripeEventCreated(input.subscriptionCreatedAt),
+      );
       const next: BillingSignup = {
         checkoutSessionId,
         stripeCustomerId: resolvedCustomerId,
@@ -4308,6 +4312,7 @@ class TenantAdapter implements AdminRepository {
           ? normalizeOptionalString(input.stripeSubscriptionId)
           : (existing?.stripeSubscriptionId ?? null),
         planType: input.planType ?? existing?.planType ?? 'monthly',
+        ...(input.planTypeResolved === false && { planTypeResolved: false }),
         status: input.status,
         trialEnd: input.trialEnd !== undefined
           ? asNullableDate(input.trialEnd)
@@ -4325,6 +4330,7 @@ class TenantAdapter implements AdminRepository {
           ? normalizeOptionalString(input.customerEmail)
           : (existing?.customerEmail ?? null),
         linkedTenantId: existing?.linkedTenantId ?? input.linkedTenantId ?? null,
+        ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
         lastStripeEventCreated: Math.max(existingCreated, incomingCreated),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
@@ -4483,14 +4489,51 @@ class TenantAdapter implements AdminRepository {
       let applied = false;
       let nextSignup: BillingSignup | undefined = existingSignup;
       let nextBilling: TenantBilling | undefined = existingTenantBilling;
-      let skippedTenantReason: 'different_subscription' | 'older_event' | 'terminal_canceled' | undefined;
-      const incomingSubCreatedAt =
-        normalizeStripeEventCreated(input.subscriptionCreatedAt)
-        || (existingSignup?.stripeSubscriptionId === incomingSubId
+      let skippedTenantReason:
+        | 'different_subscription'
+        | 'older_event'
+        | 'terminal_canceled'
+        | 'unknown_subscription_created_at'
+        | undefined;
+      const signupTerminalCanceled = Boolean(
+        existingSignup
+        && existingSignup.status === 'canceled'
+        && input.status !== 'canceled',
+      );
+      // Never fabricate event.created as subscriptionCreatedAt for non-checkout events;
+      // always preserve known subscriptionCreatedAt from Stripe / billingSignups / same-sub tenant.
+      const inputSubCreatedAt = normalizeStripeEventCreated(input.subscriptionCreatedAt);
+      const signupSubCreatedAt =
+        existingSignup?.stripeSubscriptionId === incomingSubId
           ? normalizeStripeEventCreated(existingSignup.subscriptionCreatedAt)
-          : 0)
-        || incomingCreated;
+          : 0;
+      const sameTenantSubCreatedAt =
+        !tenantHasDifferentSub && existingTenantBilling?.stripeSubscriptionId === incomingSubId
+          ? normalizeStripeEventCreated(existingTenantBilling.subscriptionCreatedAt)
+          : 0;
+      const knownIncomingSubCreatedAt = minPositiveTimestamp(
+        minPositiveTimestamp(inputSubCreatedAt, signupSubCreatedAt),
+        sameTenantSubCreatedAt,
+      );
+      const incomingSubCreatedAt = knownIncomingSubCreatedAt || (isCheckoutSwitch ? incomingCreated : 0);
       const incomingHasExplicitPlan = input.planType !== undefined && input.planTypeResolved !== false;
+
+      // Never promote an unknown different subscription over an existing tenant subscription
+      // without a verified subscriptionCreatedAt (prevents event.created fabrication during Stripe outages).
+      if (
+        effectiveTenantId
+        && canPromoteDifferentSub
+        && !signupTerminalCanceled
+        && incomingSubId
+        && incomingSubCreatedAt === 0
+      ) {
+        return {
+          status: 'needs_subscription_created_at',
+          applied: false,
+          tenantId: effectiveTenantId,
+          subscriptionId: incomingSubId,
+        };
+      }
 
       // Determine if tenant billing ALREADY has a newer or terminal canceled state for the SAME subscription
       // (prevents split-brain and backfills missing/provisional metadata when payment_failed arrives before checkout.session.completed).
@@ -4533,10 +4576,6 @@ class TenantAdapter implements AdminRepository {
           Boolean(existingSignup)
           && incomingCreated > 0
           && incomingCreated < signupCreated;
-        const signupTerminalCanceled =
-          Boolean(existingSignup)
-          && existingSignup!.status === 'canceled'
-          && input.status !== 'canceled';
 
         if (!signupOlder && !signupTerminalCanceled) {
           const resolvedCustomerId =
@@ -4610,7 +4649,11 @@ class TenantAdapter implements AdminRepository {
 
       // 7. Write tenants/{effectiveTenantId}/billing/current inside the same transaction.
       if (effectiveTenantId) {
-        if (skipTenantForDifferentSub) {
+        if (signupTerminalCanceled) {
+          // A subscription already known to be terminal canceled in billingSignups MUST NEVER
+          // be revived or promoted onto tenants/{tenantId}/billing/current by a non-terminal event.
+          skippedTenantReason = 'terminal_canceled';
+        } else if (skipTenantForDifferentSub) {
           skippedTenantReason = 'different_subscription';
         } else {
           const tenantCreated = existingTenantBilling?.lastStripeEventCreated ?? 0;
