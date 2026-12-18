@@ -635,6 +635,31 @@ export function createMonthlyReportService({
       };
     }
 
+    if (isE2eTenantAllowed(tenantId, env)) {
+      const latestSettings = await store.getReportSettings(tenantId);
+      if (!latestSettings.monthlyPushEnabled) {
+        logInfo(JSON.stringify({
+          event: 'monthly_report_tenant_skipped',
+          tenantId,
+          month,
+          dryRun,
+          reason: 'push_disabled',
+        }));
+        return {
+          tenantId,
+          month,
+          status: 'skipped',
+          reason: 'push_disabled',
+          recipientCount: recipients.length,
+          pendingRecipientCount: 0,
+          sentCount: 0,
+          alreadySentCount,
+          failedCount: 0,
+          report,
+        };
+      }
+    }
+
     let sentCount = 0;
     let failedCount = 0;
 

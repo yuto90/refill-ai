@@ -100,6 +100,35 @@ export function createE2eAwareEnqueueRefill({
     return fallbackEnqueue({
       ...task,
       resumeTriggerId: scopedResume,
+      e2eResetEpoch: epoch,
+    });
+  };
+}
+
+/**
+ * Stamps `e2eResetEpoch` onto delayed/worker tasks (escalation, timeout, auto-close)
+ * ONLY for staging E2E-allowed tenants so workers can drop stale pre-reset deliveries.
+ */
+export function createE2eAwareTaskEnqueuer<T extends { tenantId: string; e2eResetEpoch?: string }>({
+  getStore,
+  fallbackEnqueue,
+  env = process.env,
+}: {
+  getStore: () => Pick<FirestoreAdapter, 'getE2eResetEpoch'>;
+  fallbackEnqueue: (task: T) => Promise<void>;
+  env?: NodeJS.ProcessEnv;
+}): (task: T) => Promise<void> {
+  return async function enqueueTaskWithE2eEpoch(task: T): Promise<void> {
+    if (!isE2eTenantAllowed(task.tenantId, env)) {
+      return fallbackEnqueue(task);
+    }
+    const epoch = await getStore().getE2eResetEpoch(task.tenantId);
+    if (!epoch) {
+      return fallbackEnqueue(task);
+    }
+    return fallbackEnqueue({
+      ...task,
+      e2eResetEpoch: task.e2eResetEpoch ?? epoch,
     });
   };
 }

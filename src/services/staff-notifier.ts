@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  assertTenantId,
   DEFAULT_SLOT_DURATION_MINUTES,
   isDuration,
   type CustomerVisitType,
@@ -58,6 +59,7 @@ export interface StaffNotifier {
     event: StaffNotificationEvent,
     options?: { dedupeKey?: string },
   ): Promise<void>;
+  clearDedupeForTenant?(tenantId: string): void;
 }
 
 export interface LineStaffNotificationChannelOptions {
@@ -377,6 +379,16 @@ export function createStaffNotifier({
   }
 
   return {
+    clearDedupeForTenant(tenantId: string) {
+      assertTenantId(tenantId);
+      const prefix = `${tenantId}\0`;
+      for (const key of [...seenKeys]) {
+        if (key.startsWith(prefix)) {
+          seenKeys.delete(key);
+        }
+      }
+    },
+
     async notify(tenantId, event, { dedupeKey } = {}) {
       if (!claimDedupeKey(tenantId, dedupeKey)) return;
 

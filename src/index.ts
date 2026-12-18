@@ -24,6 +24,7 @@ import {
 import {
   createE2eAwareEnqueueRefill,
   createE2eAwarePushMessage,
+  createE2eAwareTaskEnqueuer,
 } from './services/e2e-push-capture.js';
 import {
   createLiffIdTokenVerifier,
@@ -112,6 +113,18 @@ export function createPublicApp({
     env,
   });
 
+  const effectiveEnqueueTimeout = createE2eAwareTaskEnqueuer({
+    getStore,
+    fallbackEnqueue: enqueueTimeout,
+    env,
+  });
+
+  const effectiveEnqueueAutoClose = createE2eAwareTaskEnqueuer({
+    getStore,
+    fallbackEnqueue: enqueueAutoClose,
+    env,
+  });
+
   const notifier = staffNotifier ?? createStaffNotifier({
     pushMessage: effectivePushMessage,
     env,
@@ -137,7 +150,7 @@ export function createPublicApp({
     pushMessage: effectivePushMessage,
     staffNotifier: notifier,
     scheduleApplicationTimeout: async ({ tenantId, slotId, applicationId, reviewDeadlineAt }) => {
-      await enqueueTimeout({
+      await effectiveEnqueueTimeout({
         tenantId,
         slotId,
         applicationId,
@@ -205,7 +218,7 @@ export function createPublicApp({
     applicationFlow: flow,
     pushMessage: effectivePushMessage,
     staffNotifier: notifier,
-    enqueueTimeout,
+    enqueueTimeout: effectiveEnqueueTimeout,
     ...(effectiveReviewTimeoutMinutes !== undefined && {
       reviewTimeoutMinutes: effectiveReviewTimeoutMinutes,
     }),
@@ -220,8 +233,8 @@ export function createPublicApp({
     getStore,
     pushMessage: effectivePushMessage,
     enqueueRefill: effectiveEnqueueRefill,
-    enqueueTimeout,
-    enqueueAutoClose,
+    enqueueTimeout: effectiveEnqueueTimeout,
+    enqueueAutoClose: effectiveEnqueueAutoClose,
     staffNotifier: notifier,
     applicationFlow: flow,
     now,
@@ -239,6 +252,7 @@ export function createPublicApp({
       applicationFlow: flow,
       pushMessage: effectivePushMessage,
       enqueueRefill: effectiveEnqueueRefill,
+      staffNotifier: notifier,
       ...(monthlyReportDispatchStore !== undefined && { monthlyReportDispatchStore }),
       ...(leadMinutes !== undefined && { leadMinutes }),
       authOptions: mergedAuthOptions,

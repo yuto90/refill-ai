@@ -8,11 +8,14 @@ import {
   REFILL_LEAD_MINUTES,
 } from './data/types.js';
 
+export const E2E_RESET_EPOCH_HEADER = 'X-E2E-Reset-Epoch';
+
 export interface RefillTask {
   tenantId: string;
   slotId: string;
   batchNumber?: number;
   resumeTriggerId?: string;
+  e2eResetEpoch?: string;
 }
 
 export interface RefillEscalationTask {
@@ -20,6 +23,7 @@ export interface RefillEscalationTask {
   slotId: string;
   batchNumber: number;
   scheduleAtMs?: number;
+  e2eResetEpoch?: string;
 }
 
 export interface EnqueueRefillEscalationInput extends RefillEscalationTask {
@@ -32,6 +36,7 @@ export interface ApplicationTimeoutTask {
   tenantId: string;
   slotId: string;
   applicationId: string;
+  e2eResetEpoch?: string;
 }
 
 export interface EnqueueApplicationTimeoutInput extends ApplicationTimeoutTask {
@@ -43,6 +48,7 @@ export interface EnqueueApplicationTimeoutInput extends ApplicationTimeoutTask {
 export interface SlotAutoCloseTask {
   tenantId: string;
   slotId: string;
+  e2eResetEpoch?: string;
 }
 
 export interface EnqueueSlotAutoCloseInput extends SlotAutoCloseTask {
@@ -208,6 +214,9 @@ export async function enqueueRefillNotify(input: RefillTask): Promise<void> {
     ...(input.resumeTriggerId !== undefined && {
       'X-Refill-Resume-Trigger': encodeURIComponent(input.resumeTriggerId),
     }),
+    ...(input.e2eResetEpoch !== undefined && {
+      [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(input.e2eResetEpoch),
+    }),
   };
   await enqueueWorkerTask({
     taskId: refillCloudTaskId(input),
@@ -247,6 +256,9 @@ export async function enqueueRefillEscalation(input: EnqueueRefillEscalationInpu
       ...(input.scheduleAtMs !== undefined && {
         'X-Refill-Escalation-At': String(input.scheduleAtMs),
       }),
+      ...(input.e2eResetEpoch !== undefined && {
+        [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(input.e2eResetEpoch),
+      }),
     },
     scheduleTime: scheduleAt,
   });
@@ -274,6 +286,9 @@ export async function enqueueApplicationTimeout(input: EnqueueApplicationTimeout
       'X-Refill-Tenant': input.tenantId,
       'X-Refill-Slot-Id': encodeURIComponent(input.slotId),
       'X-Refill-Application-Id': encodeURIComponent(input.applicationId),
+      ...(input.e2eResetEpoch !== undefined && {
+        [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(input.e2eResetEpoch),
+      }),
     },
     scheduleTime: scheduleAt,
   });
@@ -287,6 +302,9 @@ export async function enqueueSlotAutoClose(input: EnqueueSlotAutoCloseInput): Pr
     headers: {
       'X-Refill-Tenant': input.tenantId,
       'X-Refill-Slot-Id': encodeURIComponent(input.slotId),
+      ...(input.e2eResetEpoch !== undefined && {
+        [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(input.e2eResetEpoch),
+      }),
     },
     scheduleTime: scheduleAt,
   });

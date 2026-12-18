@@ -27,6 +27,7 @@ import {
   type MonthlyReportDispatchStore,
   type MonthlyReportStore,
 } from '../services/monthly-report.js';
+import type { StaffNotifier } from '../services/staff-notifier.js';
 import { createRefillEscalationProcessor } from '../services/waitlist-refill.js';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
@@ -44,6 +45,7 @@ export interface E2eHarnessApiOptions {
   applicationFlow: ApplicationFlow;
   pushMessage: PushMessageFn;
   enqueueRefill: (input: RefillTask) => Promise<void>;
+  staffNotifier?: StaffNotifier;
   monthlyReportDispatchStore?: MonthlyReportDispatchStore;
   leadMinutes?: number;
   escalationDelayMinutes?: number;
@@ -162,6 +164,7 @@ export function createE2eHarnessApi({
   applicationFlow,
   pushMessage,
   enqueueRefill,
+  staffNotifier,
   monthlyReportDispatchStore,
   leadMinutes,
   escalationDelayMinutes,
@@ -239,6 +242,7 @@ export function createE2eHarnessApi({
     try {
       const store = getStore();
       const summary = await store.resetTenantForE2e(tenantId);
+      staffNotifier?.clearDedupeForTenant?.(tenantId);
       if (typeof monthlyReportDispatchStore?.clearTenant === 'function') {
         const clearedDispatches = await monthlyReportDispatchStore.clearTenant(tenantId);
         if (clearedDispatches > 0 && summary.deletedCollections.reportDispatches === 0) {

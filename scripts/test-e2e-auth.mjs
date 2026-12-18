@@ -10,7 +10,7 @@ import {
 } from '../dist/data/firestore-adapter.js';
 import { E2E_TENANT_SUBCOLLECTIONS } from '../dist/data/types.js';
 import { createPublicApp } from '../dist/index.js';
-import { refillCloudTaskId, refillTaskId } from '../dist/refill-task.js';
+import { E2E_RESET_EPOCH_HEADER, refillCloudTaskId, refillTaskId } from '../dist/refill-task.js';
 import { createLineWorker } from '../dist/routes/line-worker.js';
 import {
   E2eConfigError,
@@ -23,7 +23,11 @@ import {
 import { createE2eAwarePushMessage } from '../dist/services/e2e-push-capture.js';
 import { getLiffAuth, requireLiffAuth } from '../dist/services/liff-auth.js';
 import { LineMessagingError } from '../dist/services/line-messaging.js';
-import { createInMemoryMonthlyReportDispatchStore } from '../dist/services/monthly-report.js';
+import {
+  createInMemoryMonthlyReportDispatchStore,
+  createMonthlyReportService,
+} from '../dist/services/monthly-report.js';
+import { createStaffNotifier } from '../dist/services/staff-notifier.js';
 
 const TEST_SECRET = '0123456789abcdef0123456789abcdef'; // exactly 32 chars
 const TEST_SECRET_ALT = 'fedcba9876543210fedcba9876543210abcdef';
@@ -832,7 +836,8 @@ test('POST /_e2e/reset deletes all 14 subcollections, initializes settings/repor
   assert.equal(json.tenantId, TEST_TENANT);
   assert.equal(json.reportSettings.monthlyPushEnabled, false);
   assert.equal(json.deletedCollections.e2ePushLogs, 421);
-  assert.equal(json.deletedCollections.settings, 2);
+  // settings/doc-1 is deleted, while settings/report and settings/e2e are updated in place (never deleted).
+  assert.equal(json.deletedCollections.settings, 1);
   for (const sub of E2E_TENANT_SUBCOLLECTIONS) {
     assert.ok(json.deletedCollections[sub] >= 1, `Expected subcollection ${sub} to be deleted`);
   }
@@ -1216,6 +1221,9 @@ test('Regression #1: Repeated /_e2e/reset + same slotId avoids Cloud Tasks code 
         ...(task.resumeTriggerId !== undefined && {
           'X-Refill-Resume-Trigger': encodeURIComponent(task.resumeTriggerId),
         }),
+        ...(task.e2eResetEpoch !== undefined && {
+          [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(task.e2eResetEpoch),
+        }),
       },
     });
     assert.equal(res.status, 204, `Worker must accept Cloud Task ${taskId}`);
@@ -1301,6 +1309,7 @@ test('Regression #1: Repeated /_e2e/reset + same slotId avoids Cloud Tasks code 
       slotId: SAME_SLOT_ID,
       batchNumber: 1,
       resumeTriggerId: resetJson.resetEpoch,
+      e2eResetEpoch: resetJson.resetEpoch,
     });
 
     // 4. Trigger refill-escalate for the SAME slotId -> Batch 2 must NOT hit ALREADY_EXISTS and MUST deliver to CUSTOMER_USER_2!
@@ -1448,4 +1457,459 @@ test('Regression #4: POST /_e2e/trigger slot-auto-close succeeds with leadMinute
     assert.equal(json.result.closedApplicationCount, 1);
     assert.equal((await store.getSlot(TEST_TENANT, 'slot-lead-test'))?.status, 'closed');
   }
+});
+
+test('Round 2 Regression #1: /_e2e/reset clears staff-notifier in-memory dedupe only for the reset E2E tenant so repeated slot-auto-close sends staff push every run', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+  const demoStaffPushes = [];
+
+  // Shared staffNotifier in the same process (simulates long-lived Cloud Run instance)
+  const sharedNotifier = createStaffNotifier({
+    pushMessage: async (tenantId, userId, messages, retryKey) => {
+      if (tenantId === DEMO_TENANT) {
+        demoStaffPushes.push({ tenantId, userId, messages, retryKey });
+        return 'sent';
+      }
+      return store.recordE2ePushLog(tenantId, {
+        toUserId: userId,
+        messages: JSON.parse(JSON.stringify(messages)),
+        ...(retryKey ? { retryKey } : {}),
+        createdAt: now(),
+        source: 'public',
+      });
+    },
+    env,
+    logError: () => {},
+  });
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    staffNotifier: sharedNotifier,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const SAME_SLOT_ID = 'slot-repeat-autoclose';
+
+  // Seed demo-salon dedupe entry with the same dedupeKey to prove reset does NOT clear other tenants.
+  await sharedNotifier.notify(DEMO_TENANT, {
+    type: 'slot_auto_closed',
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+    applicantCount: 0,
+  }, { dedupeKey: `slot_auto_closed:${SAME_SLOT_ID}` });
+  assert.equal(demoStaffPushes.length, 1);
+
+  for (let run = 1; run <= 2; run++) {
+    const resetRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${staffToken}` },
+    });
+    assert.equal(resetRes.status, 200);
+
+    await store.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+      startAt: new Date('2026-04-01T05:00:00Z'),
+      durationMinutes: 60,
+    });
+
+    const closeRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${staffToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: 'slot-auto-close', slotId: SAME_SLOT_ID }),
+    });
+    assert.equal(closeRes.status, 200);
+    assert.equal((await closeRes.json()).result.status, 'closed');
+
+    const staffLogsRes = await publicApp.request(
+      `/api/liff/${TEST_TENANT}/_e2e/push-logs?toUserId=${encodeURIComponent(STAFF_USER)}`,
+      { headers: { Authorization: `Bearer ${staffToken}` } },
+    );
+    assert.equal(staffLogsRes.status, 200);
+    const staffLogsJson = await staffLogsRes.json();
+    assert.equal(
+      staffLogsJson.logs.length,
+      1,
+      `Run ${run}: staff auto-close push must be recorded (not suppressed by stale in-memory dedupe)`,
+    );
+  }
+
+  // demo-salon dedupe entry must still be intact after e2e-test-salon resets!
+  await sharedNotifier.notify(DEMO_TENANT, {
+    type: 'slot_auto_closed',
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+    applicantCount: 0,
+  }, { dedupeKey: `slot_auto_closed:${SAME_SLOT_ID}` });
+  assert.equal(demoStaffPushes.length, 1, 'demo-salon dedupe cache must remain untouched by E2E reset');
+});
+
+test('Round 2 Regression #2: Late-delivered pre-reset refill-notify task (stale resetEpoch E1 or missing epoch) is discarded with 204 after /_e2e/reset (E2) without creating pushes', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+  const realLineCalls = [];
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    pushMessage: async (tenantId, userId, messages, retryKey) => {
+      realLineCalls.push({ tenantId, userId, messages, retryKey });
+      return 'sent';
+    },
+    enqueueRefill: async () => {},
+    enqueueTimeout: async () => {},
+    enqueueAutoClose: async () => {},
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const worker = createLineWorker(WORKER_QUEUE, {
+    getStore: () => store,
+    push: async (tenantId, userId, messages, retryKey) => {
+      realLineCalls.push({ tenantId, userId, messages, retryKey });
+      return 'sent';
+    },
+    enqueue: async () => {},
+    enqueueEscalation: async () => {},
+    enqueueTimeout: async () => {},
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const SAME_SLOT_ID = 'slot-stale-epoch';
+
+  // Reset #1 -> E1
+  const reset1 = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  })).json();
+  const epoch1 = reset1.resetEpoch;
+
+  // Reset #2 -> E2 (simulates test moving on to run 2 while E1 task is still in-flight!)
+  const reset2 = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  })).json();
+  const epoch2 = reset2.resetEpoch;
+  assert.notEqual(epoch1, epoch2);
+
+  // Seed Run 2's slot + waitlist using the SAME slotId
+  await store.createMenu(TEST_TENANT, 'menu-cut', { name: 'カット', durationMinutes: 60, active: true });
+  await store.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+  });
+  await store.registerWaitlist(TEST_TENANT, {
+    waitlistId: 'wl-run2',
+    targetDate: '2026-04-01',
+    userId: CUSTOMER_USER_1,
+    menuId: 'menu-cut',
+  });
+
+  const deliverTask = (task) => worker.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': refillCloudTaskId(task),
+      'X-Refill-Tenant': task.tenantId,
+      'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
+      'X-Refill-Batch': String(task.batchNumber ?? 1),
+      ...(task.resumeTriggerId !== undefined && {
+        'X-Refill-Resume-Trigger': encodeURIComponent(task.resumeTriggerId),
+      }),
+      ...(task.e2eResetEpoch !== undefined && {
+        [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(task.e2eResetEpoch),
+      }),
+    },
+  });
+
+  // 1. Late-delivered E1 task (stale epoch) -> HTTP 204, ZERO pushes created!
+  const staleRes1 = await deliverTask({
+    tenantId: TEST_TENANT,
+    slotId: SAME_SLOT_ID,
+    batchNumber: 1,
+    resumeTriggerId: epoch1,
+    e2eResetEpoch: epoch1,
+  });
+  assert.equal(staleRes1.status, 204);
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 0);
+
+  // 2. Late-delivered pre-reset task (missing epoch header & resumeTriggerId) -> HTTP 204, ZERO pushes created!
+  const staleResNoEpoch = await deliverTask({
+    tenantId: TEST_TENANT,
+    slotId: SAME_SLOT_ID,
+    batchNumber: 1,
+  });
+  assert.equal(staleResNoEpoch.status, 204);
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 0);
+
+  // 3. Legitimate E2 task -> HTTP 204, 1 push captured for CUSTOMER_USER_1!
+  const validRes = await deliverTask({
+    tenantId: TEST_TENANT,
+    slotId: SAME_SLOT_ID,
+    batchNumber: 1,
+    resumeTriggerId: epoch2,
+    e2eResetEpoch: epoch2,
+  });
+  assert.equal(validRes.status, 204);
+  const logs = await store.listE2ePushLogs(TEST_TENANT);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].toUserId, CUSTOMER_USER_1);
+  assert.equal(logs[0].source, 'worker');
+  assert.equal(realLineCalls.length, 0);
+});
+
+test('Round 2 Regression #3: /_e2e/reset never leaves settings/report absent and prevents concurrent monthly cron from sending or leaving push logs', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+
+  const rawDocs = new Map();
+  let observedMissingReportDuringReset = false;
+  let observedPushEnabledTrueDuringReset = false;
+  let cronCallsDuringReset = 0;
+
+  let store;
+  const dispatchStore = createInMemoryMonthlyReportDispatchStore();
+  let monthlyReportService;
+  let insideReset = false;
+
+  const checkInvariantDuringReset = async () => {
+    if (!insideReset) return;
+    if (!rawDocs.has(`tenants/${TEST_TENANT}/settings/report`)) {
+      observedMissingReportDuringReset = true;
+    }
+    const settings = await store.getReportSettings(TEST_TENANT);
+    if (settings.monthlyPushEnabled !== false) {
+      observedPushEnabledTrueDuringReset = true;
+    }
+    // Simulate concurrent monthly cron firing in the middle of /_e2e/reset!
+    cronCallsDuringReset++;
+    const summary = await monthlyReportService.run({ month: '2026-03' });
+    const tenantRes = summary.results.find((r) => r.tenantId === TEST_TENANT);
+    assert.equal(tenantRes?.status, 'skipped');
+    assert.equal(tenantRes?.reason, 'push_disabled');
+  };
+
+  const fakeFirestore = {
+    doc(path) {
+      return {
+        path,
+        async get() {
+          const val = rawDocs.get(path);
+          return { exists: val !== undefined, data: () => (val !== undefined ? structuredClone(val) : undefined) };
+        },
+        async create(data) {
+          if (rawDocs.has(path)) throw new Error('ALREADY_EXISTS');
+          rawDocs.set(path, structuredClone(data));
+        },
+        async set(data) {
+          rawDocs.set(path, structuredClone(data));
+        },
+      };
+    },
+    collection(path) {
+      const getDocs = () => {
+        const prefix = `${path}/`;
+        return [...rawDocs.entries()]
+          .filter(([k]) => k.startsWith(prefix) && !k.slice(prefix.length).includes('/'))
+          .map(([k, v]) => ({
+            id: k.slice(prefix.length),
+            ref: { path: k },
+            data: () => structuredClone(v),
+          }));
+      };
+      return {
+        async get() {
+          const docs = getDocs();
+          return { empty: docs.length === 0, docs };
+        },
+        where(field, op, value) {
+          return {
+            async get() {
+              const docs = getDocs().filter((d) => {
+                const fv = d.data()[field];
+                return op === 'array-contains' ? Array.isArray(fv) && fv.includes(value) : fv === value;
+              });
+              return { empty: docs.length === 0, docs };
+            },
+          };
+        },
+        select() {
+          return {
+            limit(n) {
+              return {
+                async get() {
+                  const docs = getDocs().slice(0, n);
+                  return { empty: docs.length === 0, docs };
+                },
+              };
+            },
+          };
+        },
+        async listDocuments() {
+          const ids = new Set();
+          const prefix = `${path}/`;
+          for (const k of rawDocs.keys()) {
+            if (!k.startsWith(prefix)) continue;
+            const rest = k.slice(prefix.length);
+            const slash = rest.indexOf('/');
+            ids.add(slash === -1 ? rest : rest.slice(0, slash));
+          }
+          return [...ids].map((id) => ({ id }));
+        },
+      };
+    },
+    batch() {
+      const ops = [];
+      return {
+        delete(ref) {
+          ops.push(ref.path);
+        },
+        async commit() {
+          for (const p of ops) rawDocs.delete(p);
+          await checkInvariantDuringReset();
+        },
+      };
+    },
+    async runTransaction(fn) {
+      const pending = new Map();
+      const DEL = Symbol('del');
+      const tx = {
+        async get(refOrQuery) {
+          if (typeof refOrQuery.get === 'function' && !('path' in refOrQuery)) {
+            return refOrQuery.get();
+          }
+          const p = refOrQuery.path;
+          const val = pending.has(p) ? pending.get(p) : rawDocs.get(p);
+          const exists = val !== undefined && val !== DEL;
+          return { exists, data: () => (exists ? structuredClone(val) : undefined) };
+        },
+        set(ref, data) {
+          pending.set(ref.path, structuredClone(data));
+        },
+        create(ref, data) {
+          const cur = pending.has(ref.path) ? pending.get(ref.path) : rawDocs.get(ref.path);
+          if (cur !== undefined && cur !== DEL) throw new Error('ALREADY_EXISTS');
+          pending.set(ref.path, structuredClone(data));
+        },
+        update(ref, patch) {
+          const cur = pending.has(ref.path) ? pending.get(ref.path) : rawDocs.get(ref.path);
+          if (!cur || cur === DEL) throw new Error('NOT_FOUND');
+          pending.set(ref.path, { ...structuredClone(cur), ...structuredClone(patch) });
+        },
+        delete(ref) {
+          pending.set(ref.path, DEL);
+        },
+      };
+      const result = await fn(tx);
+      for (const [p, v] of pending) {
+        if (v === DEL) rawDocs.delete(p);
+        else rawDocs.set(p, v);
+      }
+      return result;
+    },
+  };
+
+  store = createFirestoreAdapter(fakeFirestore, now);
+  monthlyReportService = createMonthlyReportService({
+    getStore: () => store,
+    dispatchStore,
+    pushMessage: async (tenantId, userId, messages, retryKey) => store.recordE2ePushLog(tenantId, {
+      toUserId: userId,
+      messages: JSON.parse(JSON.stringify(messages)),
+      ...(retryKey ? { retryKey } : {}),
+      createdAt: now(),
+      source: 'worker',
+    }),
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  // Seed settings/report=true, stray settings doc, slots, and existing push logs
+  rawDocs.set(`tenants/${TEST_TENANT}/settings/report`, { monthlyPushEnabled: true, updatedAt: now() });
+  rawDocs.set(`tenants/${TEST_TENANT}/settings/stray`, { extra: true });
+  rawDocs.set(`tenants/${TEST_TENANT}/slots/s1`, { status: 'open' });
+  rawDocs.set(`tenants/${TEST_TENANT}/e2ePushLogs/old-1`, {
+    toUserId: STAFF_USER,
+    messages: [{ type: 'text', text: 'old' }],
+    createdAt: now(),
+    source: 'worker',
+  });
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    monthlyReportDispatchStore: dispatchStore,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+
+  insideReset = true;
+  const resetRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  });
+  insideReset = false;
+
+  assert.equal(resetRes.status, 200);
+  assert.ok(cronCallsDuringReset >= 3, 'Invariant & concurrent monthly cron must have fired during reset batches');
+  assert.equal(observedMissingReportDuringReset, false, 'settings/report must NEVER be absent during /_e2e/reset');
+  assert.equal(observedPushEnabledTrueDuringReset, false, 'monthlyPushEnabled must ALWAYS be false during /_e2e/reset');
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 0, 'No monthly report push may remain after reset');
+  assert.equal(rawDocs.has(`tenants/${TEST_TENANT}/settings/stray`), false, 'Stray settings doc must be deleted');
+  assert.equal((await store.getReportSettings(TEST_TENANT)).monthlyPushEnabled, false);
+
+  // Also test in-flight monthly cron started BEFORE reset (when monthlyPushEnabled was true):
+  // re-check before push must abort cleanly without leaving a push log!
+  rawDocs.set(`tenants/${TEST_TENANT}/settings/report`, { monthlyPushEnabled: true, updatedAt: now() });
+  let resetTriggeredMidFlight = false;
+  const raceStore = {
+    listTenantIds: async () => [TEST_TENANT],
+    getReportSettings: (tId) => store.getReportSettings(tId),
+    getMonthlyReport: async (tId, month) => {
+      if (!resetTriggeredMidFlight) {
+        resetTriggeredMidFlight = true;
+        await store.resetTenantForE2e(TEST_TENANT);
+      }
+      return store.getMonthlyReport(tId, month);
+    },
+  };
+  const raceReportService = createMonthlyReportService({
+    getStore: () => raceStore,
+    dispatchStore,
+    pushMessage: async (tenantId, userId, messages, retryKey) => store.recordE2ePushLog(tenantId, {
+      toUserId: userId,
+      messages: JSON.parse(JSON.stringify(messages)),
+      ...(retryKey ? { retryKey } : {}),
+      createdAt: now(),
+      source: 'worker',
+    }),
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+  const raceSummary = await raceReportService.run({ month: '2026-03' });
+  assert.equal(raceSummary.results[0].status, 'skipped');
+  assert.equal(raceSummary.results[0].reason, 'push_disabled');
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 0);
 });

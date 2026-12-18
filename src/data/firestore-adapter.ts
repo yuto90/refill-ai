@@ -126,7 +126,7 @@ interface Store extends Reader {
   create(path: string, data: RecordData): Promise<void>;
   runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T>;
   listTenantIds(): Promise<string[]>;
-  deleteCollection(path: string): Promise<number>;
+  deleteCollection(path: string, options?: { excludeIds?: ReadonlySet<string> }): Promise<number>;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -3724,22 +3724,53 @@ class TenantAdapter implements AdminRepository {
 
   async resetTenantForE2e(tenantId: string): Promise<E2eTenantResetSummary> {
     assertTenantId(tenantId);
+    const now = this.now();
+    const reportSettings: ReportSettings = {
+      monthlyPushEnabled: false,
+      updatedAt: now,
+    };
+    const resetEpoch = `e2e-${randomUUID()}`;
+    const reportSettingsPath = documentPath(tenantId, 'settings', 'report');
+    const e2eSettingsPath = documentPath(tenantId, 'settings', 'e2e');
+
+    // Step 1: Atomically disable monthly report push and rotate resetEpoch FIRST so
+    // `settings/report` is NEVER absent (which would default monthlyPushEnabled to true)
+    // and stale worker tasks from the previous epoch are immediately fenced.
+    await this.store.runTransaction(async (transaction) => {
+      transaction.set(reportSettingsPath, reportSettings);
+      transaction.set(e2eSettingsPath, {
+        resetEpoch,
+        updatedAt: now,
+      });
+    });
+
     const deletedCollections = {} as Record<E2eTenantSubcollection, number>;
     let totalDeleted = 0;
+
+    // Step 2: Delete all non-settings, non-push-log subcollections.
     for (const subcollection of E2E_TENANT_SUBCOLLECTIONS) {
+      if (subcollection === 'settings' || subcollection === 'e2ePushLogs') continue;
       const deleted = await this.store.deleteCollection(collectionPath(tenantId, subcollection));
       deletedCollections[subcollection] = deleted;
       totalDeleted += deleted;
     }
-    const reportSettings = await this.setReportSettings(tenantId, { monthlyPushEnabled: false });
-    const resetEpoch = `e2e-${randomUUID()}`;
-    const e2eSettingsPath = documentPath(tenantId, 'settings', 'e2e');
-    await this.store.runTransaction(async (transaction) => {
-      transaction.set(e2eSettingsPath, {
-        resetEpoch,
-        updatedAt: this.now(),
-      });
-    });
+
+    // Step 3: Delete stray settings/* docs while preserving settings/report and settings/e2e.
+    const protectedSettingsIds = new Set(['report', 'e2e']);
+    const deletedSettings = await this.store.deleteCollection(
+      collectionPath(tenantId, 'settings'),
+      { excludeIds: protectedSettingsIds },
+    );
+    deletedCollections.settings = deletedSettings;
+    totalDeleted += deletedSettings;
+
+    // Step 4: Delete e2ePushLogs LAST after monthlyPushEnabled=false and epoch rotation are settled.
+    const deletedPushLogs = await this.store.deleteCollection(
+      collectionPath(tenantId, 'e2ePushLogs'),
+    );
+    deletedCollections.e2ePushLogs = deletedPushLogs;
+    totalDeleted += deletedPushLogs;
+
     return {
       deletedCollections,
       totalDeleted,
@@ -3868,8 +3899,10 @@ export function createFirestoreAdapter(
         .filter((id) => isTenantId(id))
         .sort((a, b) => a.localeCompare(b));
     },
-    async deleteCollection(path: string) {
+    async deleteCollection(path: string, options?: { excludeIds?: ReadonlySet<string> }) {
       const DELETE_BATCH_SIZE = 400;
+      const excludeIds = options?.excludeIds;
+      const excludeCount = excludeIds?.size ?? 0;
       const colRef = firestore.collection(path) as ReturnType<Firestore['collection']> & {
         select?: () => { limit?: (n: number) => { get: () => Promise<{ empty: boolean; docs: Array<{ id: string; ref: FirebaseFirestore.DocumentReference }> }> } };
       };
@@ -3881,22 +3914,29 @@ export function createFirestoreAdapter(
         for (;;) {
           const query = colRef.select();
           if (typeof query?.limit !== 'function') break;
-          const snapshot = await query.limit(DELETE_BATCH_SIZE).get();
+          const snapshot = await query.limit(DELETE_BATCH_SIZE + excludeCount).get();
           if (snapshot.empty || snapshot.docs.length === 0) break;
+          const deletable = (excludeIds && excludeIds.size > 0
+            ? snapshot.docs.filter((doc) => !excludeIds.has(doc.id))
+            : snapshot.docs).slice(0, DELETE_BATCH_SIZE);
+          if (deletable.length === 0) break;
           const batch = firestore.batch();
-          for (const doc of snapshot.docs) {
+          for (const doc of deletable) {
             batch.delete(doc.ref);
           }
           await batch.commit();
-          deleted += snapshot.docs.length;
+          deleted += deletable.length;
         }
         return deleted;
       }
 
       const snapshot = await firestore.collection(path).get();
+      const deletable = excludeIds && excludeIds.size > 0
+        ? snapshot.docs.filter((doc) => !excludeIds.has(doc.id))
+        : snapshot.docs;
       let deleted = 0;
-      for (let i = 0; i < snapshot.docs.length; i += DELETE_BATCH_SIZE) {
-        const chunk = snapshot.docs.slice(i, i + DELETE_BATCH_SIZE);
+      for (let i = 0; i < deletable.length; i += DELETE_BATCH_SIZE) {
+        const chunk = deletable.slice(i, i + DELETE_BATCH_SIZE);
         await firestore.runTransaction(async (transaction) => {
           for (const doc of chunk) {
             transaction.delete(firestore.doc(`${path}/${doc.id}`));
@@ -4061,15 +4101,17 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
     listCollection,
     query,
     listTenantIds,
-    async deleteCollection(path: string) {
+    async deleteCollection(path: string, options?: { excludeIds?: ReadonlySet<string> }) {
+      const excludeIds = options?.excludeIds;
       return runTransaction(async (transaction) => {
         const prefix = path + '/';
         let deleted = 0;
         for (const key of records.keys()) {
-          if (key.startsWith(prefix)) {
-            transaction.delete(key);
-            deleted++;
-          }
+          if (!key.startsWith(prefix)) continue;
+          const docId = key.slice(prefix.length);
+          if (excludeIds?.has(docId)) continue;
+          transaction.delete(key);
+          deleted++;
         }
         return deleted;
       });
