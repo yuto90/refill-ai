@@ -16,6 +16,7 @@ import {
   tryResolveLiffConfig,
 } from './liff-config.js';
 import { LineMessagingError, pushMessage as defaultPushMessage, type LineMessage } from './line-messaging.js';
+import { isE2eTenantAllowed } from './e2e-auth.js';
 import { getStaffUserIds } from './staff-auth.js';
 import { MAX_STAFF_RECIPIENTS } from './staff-notifier.js';
 
@@ -54,6 +55,7 @@ export interface MonthlyReportDispatchStore {
       now: Date;
     },
   ): Promise<MonthlyReportDispatchRecord>;
+  clearTenant?(tenantId: string): Promise<number>;
 }
 
 export type MonthlyReportSkipReason =
@@ -302,6 +304,21 @@ export function createInMemoryMonthlyReportDispatchStore(): MonthlyReportDispatc
         return structuredClone(next);
       });
     },
+
+    clearTenant(tenantId) {
+      assertTenantId(tenantId);
+      const prefix = `tenants/${tenantId}/reportDispatches/`;
+      return serialize(async () => {
+        let deleted = 0;
+        for (const key of [...records.keys()]) {
+          if (key.startsWith(prefix)) {
+            records.delete(key);
+            deleted++;
+          }
+        }
+        return deleted;
+      });
+    },
   };
 }
 
@@ -516,7 +533,7 @@ export function createMonthlyReportService({
       };
     }
 
-    if (!hasLineAccessToken(tenantId, env)) {
+    if (!hasLineAccessToken(tenantId, env) && !isE2eTenantAllowed(tenantId, env)) {
       logInfo(JSON.stringify({
         event: 'monthly_report_tenant_skipped',
         tenantId,

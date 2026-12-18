@@ -7,6 +7,8 @@ import {
   resolveApplicationTimeoutMinutes,
 } from '../refill-task.js';
 import { createApplicationFlow } from '../services/application-flow.js';
+import { assertE2eSafetyForStartup } from '../services/e2e-auth.js';
+import { createE2eAwarePushMessage } from '../services/e2e-push-capture.js';
 import { pushMessage } from '../services/line-messaging.js';
 import {
   createMonthlyReportService,
@@ -59,7 +61,17 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   logInfo = console.log,
   logError = console.error,
 }: LineWorkerOptions = {}) {
-  const notifier = staffNotifier ?? createStaffNotifier({ pushMessage: push, env, logError });
+  assertE2eSafetyForStartup(env);
+
+  const effectivePush = createE2eAwarePushMessage({
+    getStore,
+    fallbackPush: push,
+    source: 'worker',
+    env,
+    now,
+  });
+
+  const notifier = staffNotifier ?? createStaffNotifier({ pushMessage: effectivePush, env, logError });
   const triggerNextBatch = createNextRefillBatchTrigger({ getStore, enqueue, now });
   const reviewTimeoutMinutes = env.APPLICATION_REVIEW_TIMEOUT_MINUTES?.trim()
     ? undefined
@@ -68,7 +80,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
       : undefined;
   const applicationFlow = createApplicationFlow({
     getStore,
-    pushMessage: push,
+    pushMessage: effectivePush,
     staffNotifier: notifier,
     scheduleApplicationTimeout: async ({ tenantId, slotId, applicationId, reviewDeadlineAt }) => {
       await enqueueTimeout({
@@ -95,7 +107,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   const limit = refillNotifyLimit ?? (rawLimit ? Number(rawLimit) : 3);
   const notify = createWaitlistRefill({
     getStore,
-    push,
+    push: effectivePush,
     enqueueEscalation,
     ...(escalationDelayMinutes !== undefined && { escalationDelayMinutes }),
     now,
@@ -114,7 +126,7 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   const monthlyReport = createMonthlyReportService({
     getStore,
     ...(monthlyReportDispatchStore !== undefined && { dispatchStore: monthlyReportDispatchStore }),
-    pushMessage: push,
+    pushMessage: effectivePush,
     now,
     env,
     logInfo,

@@ -1,0 +1,1152 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { inspect } from 'node:util';
+import test from 'node:test';
+import { Hono } from 'hono';
+
+import {
+  createFirestoreAdapter,
+  createInMemoryFirestoreAdapter,
+} from '../dist/data/firestore-adapter.js';
+import { E2E_TENANT_SUBCOLLECTIONS } from '../dist/data/types.js';
+import { createPublicApp } from '../dist/index.js';
+import { refillTaskId } from '../dist/refill-task.js';
+import { createLineWorker } from '../dist/routes/line-worker.js';
+import {
+  E2eConfigError,
+  assertE2eSafetyForStartup,
+  isE2eTenantAllowed,
+  issueE2eToken,
+  resolveE2eAuthConfig,
+  verifyE2eToken,
+} from '../dist/services/e2e-auth.js';
+import { createE2eAwarePushMessage } from '../dist/services/e2e-push-capture.js';
+import { getLiffAuth, requireLiffAuth } from '../dist/services/liff-auth.js';
+import { LineMessagingError } from '../dist/services/line-messaging.js';
+import { createInMemoryMonthlyReportDispatchStore } from '../dist/services/monthly-report.js';
+
+const TEST_SECRET = '0123456789abcdef0123456789abcdef'; // exactly 32 chars
+const TEST_SECRET_ALT = 'fedcba9876543210fedcba9876543210abcdef';
+const TEST_TENANT = 'e2e-test-salon';
+const OTHER_E2E_TENANT = 'e2e-other-salon';
+const DEMO_TENANT = 'demo-salon';
+const STAFF_USER = 'Ue2e_staff_1';
+const CUSTOMER_USER_1 = 'Ue2e_customer_1';
+const CUSTOMER_USER_2 = 'Ue2e_customer_2';
+const WORKER_QUEUE = 'fixture-e2e-worker';
+
+function baseStagingE2eEnv(overrides = {}) {
+  return {
+    APP_ENV: 'staging',
+    E2E_AUTH_SECRET: TEST_SECRET,
+    E2E_ALLOWED_TENANTS: TEST_TENANT,
+    LINE_TENANT_LIFF_ID_E2E_TEST_SALON: '2000000100-E2eTestLiff',
+    LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON: STAFF_USER,
+    LINE_TENANT_LIFF_ID_E2E_OTHER_SALON: '2000000200-E2eOtherLiff',
+    LINE_TENANT_STAFF_USER_IDS_E2E_OTHER_SALON: 'Ue2e_other_staff',
+    LINE_TENANT_LIFF_ID_DEMO_SALON: '2000000300-DemoSalonLiff',
+    LINE_TENANT_STAFF_USER_IDS_DEMO_SALON: 'Udemo_staff_1',
+    LINE_TENANT_ACCESS_TOKEN_DEMO_SALON: 'demo-access-token',
+    // Intentionally NO LINE_TENANT_ACCESS_TOKEN_E2E_TEST_SALON!
+    ...overrides,
+  };
+}
+
+function buildCustomToken(secret, payloadObj) {
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const signingInput = `e2e.${payloadB64}`;
+  const sigB64 = createHmac('sha256', secret).update(signingInput, 'utf8').digest('base64url');
+  return `${signingInput}.${sigB64}`;
+}
+
+async function readJson(res) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+test('APP_ENV=prod fails fast on startup in both createPublicApp and createLineWorker when any E2E env var is set', () => {
+  const forbiddenProdEnvs = [
+    { APP_ENV: 'prod', E2E_AUTH_SECRET: 'x' },
+    { APP_ENV: 'prod', E2E_AUTH_SECRET: '   ' },
+    { APP_ENV: 'prod', E2E_AUTH_SECRET: TEST_SECRET },
+    { APP_ENV: 'prod', E2E_ALLOWED_TENANTS: TEST_TENANT },
+    { APP_ENV: 'prod', E2E_ALLOWED_TENANTS: ' ' },
+    { APP_ENV: '  PROD  ', E2E_AUTH_SECRET: TEST_SECRET },
+    { APP_ENV: 'Prod', E2E_ALLOWED_TENANTS: TEST_TENANT },
+  ];
+
+  for (const env of forbiddenProdEnvs) {
+    assert.throws(
+      () => assertE2eSafetyForStartup(env),
+      (err) => {
+        assert.ok(err instanceof E2eConfigError);
+        assert.equal(err.kind, 'prod_e2e_forbidden');
+        const rendered = inspect(err, { showHidden: true });
+        assert.equal(rendered.includes(TEST_SECRET), false, 'Error must never leak secret');
+        return true;
+      },
+    );
+    assert.throws(() => createPublicApp({ env }), E2eConfigError);
+    assert.throws(() => createLineWorker(WORKER_QUEUE, { env }), E2eConfigError);
+  }
+
+  // Clean prod env (unset or empty string) boots safely with E2E disabled.
+  for (const cleanProd of [
+    { APP_ENV: 'prod' },
+    { APP_ENV: 'prod', E2E_AUTH_SECRET: '', E2E_ALLOWED_TENANTS: '' },
+  ]) {
+    assert.doesNotThrow(() => assertE2eSafetyForStartup(cleanProd));
+    assert.doesNotThrow(() => createPublicApp({ env: cleanProd }));
+    assert.doesNotThrow(() => createLineWorker(WORKER_QUEUE, { env: cleanProd }));
+    assert.equal(resolveE2eAuthConfig(cleanProd).enabled, false);
+  }
+});
+
+test('Protected tenants (default and demo-salon) are always rejected at startup and in runtime config', () => {
+  const badAllowlists = [
+    'default',
+    'demo-salon',
+    'DEFAULT',
+    ' Demo-Salon ',
+    `default,${TEST_TENANT}`,
+    `${TEST_TENANT},demo-salon`,
+    `  ${TEST_TENANT} , DEMO-SALON `,
+  ];
+
+  for (const E2E_ALLOWED_TENANTS of badAllowlists) {
+    const env = baseStagingE2eEnv({ E2E_ALLOWED_TENANTS });
+    assert.throws(
+      () => assertE2eSafetyForStartup(env),
+      (err) => err instanceof E2eConfigError && err.kind === 'protected_tenant_forbidden',
+    );
+    assert.throws(() => createPublicApp({ env }), E2eConfigError);
+    assert.throws(() => createLineWorker(WORKER_QUEUE, { env }), E2eConfigError);
+    assert.equal(resolveE2eAuthConfig(env).enabled, false);
+    assert.equal(isE2eTenantAllowed('default', env), false);
+    assert.equal(isE2eTenantAllowed('demo-salon', env), false);
+  }
+
+  // issueE2eToken also refuses default and demo-salon.
+  assert.throws(
+    () => issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: 'default' }),
+    TypeError,
+  );
+  assert.throws(
+    () => issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: 'demo-salon' }),
+    TypeError,
+  );
+});
+
+test('E2E is completely disabled in APP_ENV=prod, unset APP_ENV, development, short secret, or empty allowlist', async () => {
+  const now = () => new Date('2026-04-01T00:00:00Z');
+  const validToken = issueE2eToken({
+    secret: TEST_SECRET,
+    sub: STAFF_USER,
+    tenantId: TEST_TENANT,
+    now,
+  });
+
+  const disabledEnvs = [
+    {
+      label: 'APP_ENV=prod (no E2E vars)',
+      env: {
+        APP_ENV: 'prod',
+        LINE_TENANT_LIFF_ID_E2E_TEST_SALON: '2000000100-E2eTestLiff',
+        LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON: STAFF_USER,
+      },
+    },
+    {
+      label: 'APP_ENV unset even with E2E vars',
+      env: {
+        E2E_AUTH_SECRET: TEST_SECRET,
+        E2E_ALLOWED_TENANTS: TEST_TENANT,
+        LINE_TENANT_LIFF_ID_E2E_TEST_SALON: '2000000100-E2eTestLiff',
+        LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON: STAFF_USER,
+      },
+    },
+    {
+      label: 'APP_ENV=development even with E2E vars',
+      env: {
+        APP_ENV: 'development',
+        E2E_AUTH_SECRET: TEST_SECRET,
+        E2E_ALLOWED_TENANTS: TEST_TENANT,
+        LINE_TENANT_LIFF_ID_E2E_TEST_SALON: '2000000100-E2eTestLiff',
+        LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON: STAFF_USER,
+      },
+    },
+    {
+      label: 'APP_ENV=staging with 31-char secret',
+      env: baseStagingE2eEnv({ E2E_AUTH_SECRET: 'a'.repeat(31) }),
+    },
+    {
+      label: 'APP_ENV=staging with whitespace-padded 31-char secret',
+      env: baseStagingE2eEnv({ E2E_AUTH_SECRET: `  ${'a'.repeat(31)}  ` }),
+    },
+    {
+      label: 'APP_ENV=staging with whitespace-only secret',
+      env: baseStagingE2eEnv({ E2E_AUTH_SECRET: ' '.repeat(40) }),
+    },
+    {
+      label: 'APP_ENV=staging with empty E2E_ALLOWED_TENANTS',
+      env: baseStagingE2eEnv({ E2E_ALLOWED_TENANTS: ' , ' }),
+    },
+  ];
+
+  for (const { label, env } of disabledEnvs) {
+    let lineVerifyCalls = 0;
+    const fallbackPushCalls = [];
+    const store = createInMemoryFirestoreAdapter(now);
+
+    const app = createPublicApp({
+      getStore: () => store,
+      pushMessage: async (tenantId, userId, messages, retryKey) => {
+        fallbackPushCalls.push({ tenantId, userId, messages, retryKey });
+        return 'sent';
+      },
+      fetch: async () => {
+        lineVerifyCalls++;
+        return new Response(JSON.stringify({ sub: STAFF_USER }), { status: 200 });
+      },
+      now,
+      env,
+    });
+
+    // e2e.* token MUST return 401 and MUST NEVER hit LINE Verify API.
+    const meRes = await app.request(`/api/liff/${TEST_TENANT}/me`, {
+      headers: { Authorization: `Bearer ${validToken}` },
+    });
+    assert.equal(meRes.status, 401, `${label}: e2e token must be 401`);
+    assert.equal(lineVerifyCalls, 0, `${label}: LINE Verify API must never be called for e2e.* token`);
+
+    // /_e2e/* routes must not be mounted (404).
+    const resetRes = await app.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${validToken}` },
+    });
+    assert.equal(resetRes.status, 404, `${label}: /_e2e/reset must be 404`);
+
+    const logsRes = await app.request(`/api/liff/${TEST_TENANT}/_e2e/push-logs`, {
+      headers: { Authorization: `Bearer ${validToken}` },
+    });
+    assert.equal(logsRes.status, 404, `${label}: /_e2e/push-logs must be 404`);
+
+    const triggerRes = await app.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${validToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: 'monthly-report', targetMonth: '2026-03' }),
+    });
+    assert.equal(triggerRes.status, 404, `${label}: /_e2e/trigger must be 404`);
+
+    // Push capture must be inactive (always delegates to fallbackPush).
+    const wrappedPush = createE2eAwarePushMessage({
+      getStore: () => store,
+      fallbackPush: async (tenantId, userId, messages, retryKey) => {
+        fallbackPushCalls.push({ tenantId, userId, messages, retryKey });
+        return 'sent';
+      },
+      source: 'public',
+      env,
+      now,
+    });
+    await wrappedPush(TEST_TENANT, CUSTOMER_USER_1, [{ type: 'text', text: 'hi' }]);
+    assert.equal(fallbackPushCalls.length, 1, `${label}: push must pass through to fallback`);
+    assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 0, `${label}: no push log captured`);
+  }
+});
+
+test('HMAC-SHA256 E2E token verification enforces signature, expiry, TTL <= 900s, iat skew, sub pattern, tenant binding, and authSource separation', async () => {
+  let clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const nowSec = Math.floor(clock.getTime() / 1000);
+  const env = baseStagingE2eEnv({
+    E2E_ALLOWED_TENANTS: `${TEST_TENANT},${OTHER_E2E_TENANT}`,
+  });
+
+  let lineVerifyCalls = 0;
+  const mockLiffVerify = async ({ idToken }) => {
+    lineVerifyCalls++;
+    if (idToken === 'valid-normal-liff-token') {
+      return { ok: true, userId: STAFF_USER };
+    }
+    return { ok: false, reason: 'invalid_token' };
+  };
+
+  // Standalone requireLiffAuth also verifies authSource & never leaks e2e.* to LINE Verify API.
+  const authInspectApp = new Hono();
+  authInspectApp.use('/api/liff/:tenantId/*', requireLiffAuth({
+    env,
+    verifyToken: mockLiffVerify,
+    now,
+  }));
+  authInspectApp.get('/api/liff/:tenantId/inspect', (c) => {
+    const auth = getLiffAuth(c);
+    return c.json({
+      tenantId: auth?.tenantId,
+      userId: auth?.userId,
+      isStaff: auth?.isStaff,
+      isE2eAuth: auth?.isE2eAuth,
+      authSource: auth?.authSource,
+    });
+  });
+
+  // 1. Valid E2E token (TTL = 900s exact max)
+  const validToken = issueE2eToken({
+    secret: TEST_SECRET,
+    sub: CUSTOMER_USER_1,
+    tenantId: TEST_TENANT,
+    ttlSeconds: 900,
+    now,
+  });
+  const okRes = await authInspectApp.request(`/api/liff/${TEST_TENANT}/inspect`, {
+    headers: { Authorization: `Bearer ${validToken}` },
+  });
+  assert.equal(okRes.status, 200);
+  assert.deepEqual(await okRes.json(), {
+    tenantId: TEST_TENANT,
+    userId: CUSTOMER_USER_1,
+    isStaff: false,
+    isE2eAuth: true,
+    authSource: 'e2e',
+  });
+  assert.equal(lineVerifyCalls, 0);
+
+  // 2. Normal LIFF token gets isE2eAuth: false, authSource: 'liff'
+  const normalRes = await authInspectApp.request(`/api/liff/${TEST_TENANT}/inspect`, {
+    headers: { Authorization: 'Bearer valid-normal-liff-token' },
+  });
+  assert.equal(normalRes.status, 200);
+  assert.deepEqual(await normalRes.json(), {
+    tenantId: TEST_TENANT,
+    userId: STAFF_USER,
+    isStaff: true,
+    isE2eAuth: false,
+    authSource: 'liff',
+  });
+  assert.equal(lineVerifyCalls, 1);
+
+  // 3. Invalid E2E tokens must ALL fail with 401 and NEVER invoke mockLiffVerify.
+  const parts = validToken.split('.');
+  const tamperedPayload = `${parts[0]}.${parts[1].slice(0, -1)}${parts[1].endsWith('A') ? 'B' : 'A'}.${parts[2]}`;
+  const tamperedSig = `${parts[0]}.${parts[1]}.${parts[2].slice(0, -1)}${parts[2].endsWith('A') ? 'B' : 'A'}`;
+  const wrongSecretToken = issueE2eToken({
+    secret: TEST_SECRET_ALT,
+    sub: CUSTOMER_USER_1,
+    tenantId: TEST_TENANT,
+    now,
+  });
+  const otherTenantToken = issueE2eToken({
+    secret: TEST_SECRET,
+    sub: CUSTOMER_USER_1,
+    tenantId: OTHER_E2E_TENANT,
+    now,
+  });
+  const ttl901Token = buildCustomToken(TEST_SECRET, {
+    sub: CUSTOMER_USER_1,
+    tenantId: TEST_TENANT,
+    iat: nowSec,
+    exp: nowSec + 901,
+  });
+  const expiredExactToken = buildCustomToken(TEST_SECRET, {
+    sub: CUSTOMER_USER_1,
+    tenantId: TEST_TENANT,
+    iat: nowSec - 60,
+    exp: nowSec,
+  });
+  const expiredPastToken = buildCustomToken(TEST_SECRET, {
+    sub: CUSTOMER_USER_1,
+    tenantId: TEST_TENANT,
+    iat: nowSec - 120,
+    exp: nowSec - 1,
+  });
+  const futureIatToken = buildCustomToken(TEST_SECRET, {
+    sub: CUSTOMER_USER_1,
+    tenantId: TEST_TENANT,
+    iat: nowSec + 61,
+    exp: nowSec + 300,
+  });
+  const nonE2eSubToken = buildCustomToken(TEST_SECRET, {
+    sub: 'U_real_line_user_123',
+    tenantId: TEST_TENANT,
+    iat: nowSec,
+    exp: nowSec + 300,
+  });
+  const emptySubSuffixToken = buildCustomToken(TEST_SECRET, {
+    sub: 'Ue2e_',
+    tenantId: TEST_TENANT,
+    iat: nowSec,
+    exp: nowSec + 300,
+  });
+  const tooLongSubToken = buildCustomToken(TEST_SECRET, {
+    sub: `Ue2e_${'a'.repeat(65)}`,
+    tenantId: TEST_TENANT,
+    iat: nowSec,
+    exp: nowSec + 300,
+  });
+  const invalidCharSubToken = buildCustomToken(TEST_SECRET, {
+    sub: 'Ue2e_bad$char',
+    tenantId: TEST_TENANT,
+    iat: nowSec,
+    exp: nowSec + 300,
+  });
+  const extraSegmentToken = `${validToken}.extra`;
+
+  const invalidCases = [
+    ['tamperedPayload', tamperedPayload],
+    ['tamperedSig', tamperedSig],
+    ['wrongSecretToken', wrongSecretToken],
+    ['otherTenantToken', otherTenantToken],
+    ['ttl901Token', ttl901Token],
+    ['expiredExactToken', expiredExactToken],
+    ['expiredPastToken', expiredPastToken],
+    ['futureIatToken', futureIatToken],
+    ['nonE2eSubToken', nonE2eSubToken],
+    ['emptySubSuffixToken', emptySubSuffixToken],
+    ['tooLongSubToken', tooLongSubToken],
+    ['invalidCharSubToken', invalidCharSubToken],
+    ['extraSegmentToken', extraSegmentToken],
+    ['malformed', 'e2e.not-valid'],
+  ];
+
+  for (const [name, badToken] of invalidCases) {
+    const res = await authInspectApp.request(`/api/liff/${TEST_TENANT}/inspect`, {
+      headers: { Authorization: `Bearer ${badToken}` },
+    });
+    assert.equal(res.status, 401, `${name} must return 401`);
+  }
+  assert.equal(lineVerifyCalls, 1, 'None of the invalid e2e.* tokens may fall back to LINE Verify API');
+
+  // 4. Token for allowed tenant cannot authenticate demo-salon (401, no fallback).
+  const demoRes = await authInspectApp.request(`/api/liff/${DEMO_TENANT}/inspect`, {
+    headers: { Authorization: `Bearer ${validToken}` },
+  });
+  assert.equal(demoRes.status, 401);
+  assert.equal(lineVerifyCalls, 1);
+
+  // 5. Clock advances past expiry -> previously valid token now fails with 401.
+  clock = new Date(clock.getTime() + 900 * 1000);
+  const afterExpiryRes = await authInspectApp.request(`/api/liff/${TEST_TENANT}/inspect`, {
+    headers: { Authorization: `Bearer ${validToken}` },
+  });
+  assert.equal(afterExpiryRes.status, 401);
+  assert.equal(
+    verifyE2eToken({ token: validToken, expectedTenantId: TEST_TENANT, env, now }).reason,
+    'expired',
+  );
+});
+
+test('Push capture intercepts e2e-test-salon on both public and worker without LINE access token, preserves retryKey idempotency, and leaves demo-salon untouched', async () => {
+  let clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+
+  // Unit check: retryKey idempotency & validation on createE2eAwarePushMessage
+  const fallbackCalls = [];
+  const fallbackPush = async (tenantId, userId, messages, retryKey) => {
+    fallbackCalls.push({ tenantId, userId, messages, retryKey });
+    return 'sent';
+  };
+  const publicPush = createE2eAwarePushMessage({
+    getStore: () => store,
+    fallbackPush,
+    source: 'public',
+    env,
+    now,
+  });
+
+  const first = await publicPush(TEST_TENANT, CUSTOMER_USER_1, [{ type: 'text', text: 'first' }], 'retry-key-1');
+  assert.equal(first, 'sent');
+  const dup = await publicPush(TEST_TENANT, CUSTOMER_USER_1, [{ type: 'text', text: 'duplicate' }], 'retry-key-1');
+  assert.equal(dup, 'already_accepted');
+  const noKey1 = await publicPush(TEST_TENANT, CUSTOMER_USER_1, [{ type: 'text', text: 'no-key-1' }]);
+  const noKey2 = await publicPush(TEST_TENANT, CUSTOMER_USER_1, [{ type: 'text', text: 'no-key-2' }]);
+  assert.equal(noKey1, 'sent');
+  assert.equal(noKey2, 'sent');
+  assert.equal(fallbackCalls.length, 0);
+
+  const directLogs = await store.listE2ePushLogs(TEST_TENANT);
+  assert.equal(directLogs.length, 3);
+  assert.equal(directLogs.filter((l) => l.retryKey === 'retry-key-1').length, 1);
+  assert.equal(directLogs.find((l) => l.retryKey === 'retry-key-1')?.messages[0]?.text, 'first');
+
+  // Message count validation matches line-messaging.
+  await assert.rejects(
+    publicPush(TEST_TENANT, CUSTOMER_USER_1, []),
+    (err) => err instanceof LineMessagingError && err.kind === 'invalid_message_count',
+  );
+
+  // Non-allowed tenant (demo-salon) goes through fallback LINE API.
+  const demoResult = await publicPush(DEMO_TENANT, 'Udemo_customer', [{ type: 'text', text: 'real' }], 'demo-key');
+  assert.equal(demoResult, 'sent');
+  assert.equal(fallbackCalls.length, 1);
+  assert.equal(fallbackCalls[0].tenantId, DEMO_TENANT);
+
+  // Integration check across BOTH createPublicApp (public) AND createLineWorker (worker)
+  const store2 = createInMemoryFirestoreAdapter(now);
+  const realLineCalls = [];
+  const spyLinePush = async (tenantId, userId, messages, retryKey) => {
+    realLineCalls.push({ tenantId, userId, messages, retryKey });
+    return 'sent';
+  };
+  const refillQueue = [];
+  const timeoutQueue = [];
+  const escalationQueue = [];
+
+  const publicApp = createPublicApp({
+    getStore: () => store2,
+    pushMessage: spyLinePush,
+    enqueueRefill: async (task) => { refillQueue.push(task); },
+    enqueueTimeout: async (task) => { timeoutQueue.push(task); },
+    enqueueAutoClose: async () => {},
+    now,
+    env,
+  });
+
+  const worker = createLineWorker(WORKER_QUEUE, {
+    getStore: () => store2,
+    push: spyLinePush,
+    enqueue: async (task) => { refillQueue.push(task); },
+    enqueueEscalation: async (task) => { escalationQueue.push(task); },
+    enqueueTimeout: async (task) => { timeoutQueue.push(task); },
+    now,
+    env,
+  });
+
+  // Seed menu + slot + waitlist on e2e-test-salon AND demo-salon
+  for (const tenantId of [TEST_TENANT, DEMO_TENANT]) {
+    await store2.createMenu(tenantId, 'menu-cut', { name: 'カット', durationMinutes: 60, priceYen: 6000, active: true });
+    await store2.createSlot(tenantId, 'slot-1', { startAt: new Date('2026-04-01T05:00:00Z'), durationMinutes: 60 });
+    await store2.registerWaitlist(tenantId, {
+      waitlistId: 'wl-1',
+      targetDate: '2026-04-01',
+      userId: tenantId === TEST_TENANT ? CUSTOMER_USER_1 : 'Udemo_customer_1',
+      menuId: 'menu-cut',
+    });
+  }
+
+  // 1) Worker delivers refill-notify for e2e-test-salon -> captured with source='worker', 0 real LINE calls!
+  const workerE2eRes = await worker.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': refillTaskId({ tenantId: TEST_TENANT, slotId: 'slot-1', batchNumber: 1 }),
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': 'slot-1',
+      'X-Refill-Batch': '1',
+    },
+  });
+  assert.equal(workerE2eRes.status, 204);
+  assert.equal(realLineCalls.length, 0);
+
+  const afterWorkerLogs = await store2.listE2ePushLogs(TEST_TENANT);
+  assert.equal(afterWorkerLogs.length, 1);
+  assert.equal(afterWorkerLogs[0].toUserId, CUSTOMER_USER_1);
+  assert.equal(afterWorkerLogs[0].source, 'worker');
+  assert.equal(afterWorkerLogs[0].messages[0]?.type, 'flex');
+
+  // 2) Public app receives customer application on e2e-test-salon -> staff notification captured with source='public', 0 real LINE calls!
+  const customerToken = issueE2eToken({ secret: TEST_SECRET, sub: CUSTOMER_USER_1, tenantId: TEST_TENANT, now });
+  clock = new Date('2026-04-01T00:01:00Z');
+  const applyRes = await publicApp.request(`/api/liff/${TEST_TENANT}/slots/slot-1/apply`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${customerToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      profile: {
+        customerName: 'テスト花子',
+        visitType: 'new',
+        menuId: 'menu-cut',
+      },
+    }),
+  });
+  assert.equal(applyRes.status, 201);
+  assert.equal(realLineCalls.length, 0);
+
+  const afterPublicLogs = await store2.listE2ePushLogs(TEST_TENANT);
+  assert.equal(afterPublicLogs.length, 2);
+  assert.equal(afterPublicLogs[1].toUserId, STAFF_USER);
+  assert.equal(afterPublicLogs[1].source, 'public');
+
+  // 3) Worker delivers refill-notify for demo-salon -> MUST call real LINE API (spyLinePush), NOT captured!
+  const workerDemoRes = await worker.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': refillTaskId({ tenantId: DEMO_TENANT, slotId: 'slot-1', batchNumber: 1 }),
+      'X-Refill-Tenant': DEMO_TENANT,
+      'X-Refill-Slot-Id': 'slot-1',
+      'X-Refill-Batch': '1',
+    },
+  });
+  assert.equal(workerDemoRes.status, 204);
+  assert.equal(realLineCalls.length, 1);
+  assert.equal(realLineCalls[0].tenantId, DEMO_TENANT);
+  assert.equal(realLineCalls[0].userId, 'Udemo_customer_1');
+  assert.equal((await store2.listE2ePushLogs(DEMO_TENANT)).length, 0);
+});
+
+test('/_e2e/* endpoints enforce tenant allowlist (404), auth (401), E2E token source (403), and staff role (403)', async () => {
+  const now = () => new Date('2026-04-01T00:00:00Z');
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    verifyToken: async ({ idToken }) => {
+      if (idToken === 'normal-staff-liff-token') {
+        return { ok: true, userId: STAFF_USER };
+      }
+      if (idToken === 'normal-demo-staff-token') {
+        return { ok: true, userId: 'Udemo_staff_1' };
+      }
+      return { ok: false, reason: 'invalid_token' };
+    },
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffE2eToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const customerE2eToken = issueE2eToken({ secret: TEST_SECRET, sub: CUSTOMER_USER_1, tenantId: TEST_TENANT, now });
+
+  const endpoints = [
+    { method: 'POST', path: '/_e2e/reset' },
+    { method: 'GET', path: '/_e2e/push-logs' },
+    { method: 'POST', path: '/_e2e/trigger', body: { action: 'monthly-report', targetMonth: '2026-03' } },
+  ];
+
+  for (const ep of endpoints) {
+    const req = (tenantId, token) => publicApp.request(`/api/liff/${tenantId}${ep.path}`, {
+      method: ep.method,
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(ep.body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(ep.body ? { body: JSON.stringify(ep.body) } : {}),
+    });
+
+    // Non-allowed tenant -> 404 (even without token or with normal/e2e token)
+    assert.equal((await req(DEMO_TENANT, undefined)).status, 404);
+    assert.equal((await req(DEMO_TENANT, 'normal-demo-staff-token')).status, 404);
+    assert.equal((await req(DEMO_TENANT, staffE2eToken)).status, 404);
+
+    // Unauthenticated -> 401
+    assert.equal((await req(TEST_TENANT, undefined)).status, 401);
+
+    // Invalid e2e token -> 401
+    assert.equal((await req(TEST_TENANT, 'e2e.invalid.sig')).status, 401);
+
+    // Normal LIFF token (even for staff user!) -> 403
+    assert.equal((await req(TEST_TENANT, 'normal-staff-liff-token')).status, 403);
+
+    // Valid E2E token for non-staff user -> 403
+    assert.equal((await req(TEST_TENANT, customerE2eToken)).status, 403);
+
+    // Valid E2E token for staff user -> 200
+    assert.equal((await req(TEST_TENANT, staffE2eToken)).status, 200);
+  }
+});
+
+test('POST /_e2e/reset deletes all 14 subcollections, initializes settings/report monthlyPushEnabled=false, and isolates other tenants', async () => {
+  const now = () => new Date('2026-04-01T00:00:00Z');
+  const env = baseStagingE2eEnv();
+
+  // Backed by a fake Firestore object implementing collection/doc/runTransaction/batch
+  // to verify pagination/deletion of all 14 subcollections including reportDispatches & waitlistGuards!
+  const rawDocs = new Map();
+  const fakeFirestore = {
+    doc(path) {
+      return {
+        path,
+        async get() {
+          const val = rawDocs.get(path);
+          return { exists: val !== undefined, data: () => (val !== undefined ? structuredClone(val) : undefined) };
+        },
+        async create(data) {
+          if (rawDocs.has(path)) throw new Error('ALREADY_EXISTS');
+          rawDocs.set(path, structuredClone(data));
+        },
+        async set(data) {
+          rawDocs.set(path, structuredClone(data));
+        },
+      };
+    },
+    collection(path) {
+      const getDocs = () => {
+        const prefix = `${path}/`;
+        return [...rawDocs.entries()]
+          .filter(([k]) => k.startsWith(prefix) && !k.slice(prefix.length).includes('/'))
+          .map(([k, v]) => ({
+            id: k.slice(prefix.length),
+            ref: { path: k },
+            data: () => structuredClone(v),
+          }));
+      };
+      return {
+        async get() {
+          const docs = getDocs();
+          return { empty: docs.length === 0, docs };
+        },
+        where(field, op, value) {
+          return {
+            async get() {
+              const docs = getDocs().filter((d) => {
+                const fv = d.data()[field];
+                return op === 'array-contains' ? Array.isArray(fv) && fv.includes(value) : fv === value;
+              });
+              return { empty: docs.length === 0, docs };
+            },
+          };
+        },
+        select() {
+          return {
+            limit(n) {
+              return {
+                async get() {
+                  const docs = getDocs().slice(0, n);
+                  return { empty: docs.length === 0, docs };
+                },
+              };
+            },
+          };
+        },
+        async listDocuments() {
+          const ids = new Set();
+          const prefix = `${path}/`;
+          for (const k of rawDocs.keys()) {
+            if (!k.startsWith(prefix)) continue;
+            const rest = k.slice(prefix.length);
+            const slash = rest.indexOf('/');
+            ids.add(slash === -1 ? rest : rest.slice(0, slash));
+          }
+          return [...ids].map((id) => ({ id }));
+        },
+      };
+    },
+    batch() {
+      const ops = [];
+      return {
+        delete(ref) {
+          ops.push(ref.path);
+        },
+        async commit() {
+          for (const p of ops) rawDocs.delete(p);
+        },
+      };
+    },
+    async runTransaction(fn) {
+      const pending = new Map();
+      const DEL = Symbol('del');
+      const tx = {
+        async get(refOrQuery) {
+          if (typeof refOrQuery.get === 'function' && !('path' in refOrQuery)) {
+            return refOrQuery.get();
+          }
+          const p = refOrQuery.path;
+          const val = pending.has(p) ? pending.get(p) : rawDocs.get(p);
+          const exists = val !== undefined && val !== DEL;
+          return { exists, data: () => (exists ? structuredClone(val) : undefined) };
+        },
+        set(ref, data) {
+          pending.set(ref.path, structuredClone(data));
+        },
+        create(ref, data) {
+          const cur = pending.has(ref.path) ? pending.get(ref.path) : rawDocs.get(ref.path);
+          if (cur !== undefined && cur !== DEL) throw new Error('ALREADY_EXISTS');
+          pending.set(ref.path, structuredClone(data));
+        },
+        update(ref, patch) {
+          const cur = pending.has(ref.path) ? pending.get(ref.path) : rawDocs.get(ref.path);
+          if (!cur || cur === DEL) throw new Error('NOT_FOUND');
+          pending.set(ref.path, { ...structuredClone(cur), ...structuredClone(patch) });
+        },
+        delete(ref) {
+          pending.set(ref.path, DEL);
+        },
+      };
+      const result = await fn(tx);
+      for (const [p, v] of pending) {
+        if (v === DEL) rawDocs.delete(p);
+        else rawDocs.set(p, v);
+      }
+      return result;
+    },
+  };
+
+  const store = createFirestoreAdapter(fakeFirestore, now);
+  const dispatchStore = createInMemoryMonthlyReportDispatchStore();
+  await dispatchStore.recordStaffDelivery(TEST_TENANT, '2026-03', {
+    recipientCount: 1,
+    userId: STAFF_USER,
+    succeeded: true,
+    now: now(),
+  });
+
+  // Seed at least 1 doc in EVERY SINGLE ONE of the 14 subcollections for e2e-test-salon,
+  // plus >400 docs in e2ePushLogs to exercise multi-batch pagination!
+  assert.equal(E2E_TENANT_SUBCOLLECTIONS.length, 14);
+  for (const sub of E2E_TENANT_SUBCOLLECTIONS) {
+    rawDocs.set(`tenants/${TEST_TENANT}/${sub}/doc-1`, {
+      marker: sub,
+      ...(sub === 'settings' ? { monthlyPushEnabled: true } : {}),
+    });
+  }
+  rawDocs.set(`tenants/${TEST_TENANT}/settings/report`, { monthlyPushEnabled: true, updatedAt: now() });
+  for (let i = 0; i < 420; i++) {
+    rawDocs.set(`tenants/${TEST_TENANT}/e2ePushLogs/extra-${i}`, {
+      toUserId: CUSTOMER_USER_1,
+      messages: [{ type: 'text', text: `msg-${i}` }],
+      createdAt: now(),
+      source: 'public',
+    });
+  }
+
+  // Seed untouched demo-salon doc
+  rawDocs.set(`tenants/${DEMO_TENANT}/slots/slot-keep`, { status: 'open' });
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    monthlyReportDispatchStore: dispatchStore,
+    now,
+    env,
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const res = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  });
+  assert.equal(res.status, 200);
+  const json = await readJson(res);
+  assert.equal(json.ok, true);
+  assert.equal(json.tenantId, TEST_TENANT);
+  assert.equal(json.reportSettings.monthlyPushEnabled, false);
+  assert.equal(json.deletedCollections.e2ePushLogs, 421);
+  assert.equal(json.deletedCollections.settings, 2);
+  for (const sub of E2E_TENANT_SUBCOLLECTIONS) {
+    assert.ok(json.deletedCollections[sub] >= 1, `Expected subcollection ${sub} to be deleted`);
+  }
+
+  // Verify ONLY tenants/e2e-test-salon/settings/report remains for TEST_TENANT, with monthlyPushEnabled=false.
+  const remainingTestKeys = [...rawDocs.keys()].filter((k) => k.startsWith(`tenants/${TEST_TENANT}/`));
+  assert.deepEqual(remainingTestKeys, [`tenants/${TEST_TENANT}/settings/report`]);
+  const reportSettings = await store.getReportSettings(TEST_TENANT);
+  assert.equal(reportSettings.monthlyPushEnabled, false);
+  assert.equal(await dispatchStore.getDispatch(TEST_TENANT, '2026-03'), undefined);
+
+  // Verify demo-salon is completely untouched.
+  assert.equal(rawDocs.has(`tenants/${DEMO_TENANT}/slots/slot-keep`), true);
+});
+
+test('GET /_e2e/push-logs returns logs in ascending createdAt order and supports toUserId & since filters', async () => {
+  const now = () => new Date('2026-04-01T00:10:00Z');
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+
+  // Insert out of chronological order to verify ascending sort.
+  await store.recordE2ePushLog(TEST_TENANT, {
+    toUserId: CUSTOMER_USER_2,
+    messages: [{ type: 'text', text: 'third' }],
+    createdAt: new Date('2026-04-01T00:05:00Z'),
+    source: 'worker',
+  });
+  await store.recordE2ePushLog(TEST_TENANT, {
+    toUserId: CUSTOMER_USER_1,
+    messages: [{ type: 'text', text: 'first' }],
+    createdAt: new Date('2026-04-01T00:01:00Z'),
+    source: 'public',
+  });
+  await store.recordE2ePushLog(TEST_TENANT, {
+    toUserId: CUSTOMER_USER_1,
+    messages: [{ type: 'text', text: 'second' }],
+    retryKey: 'rk-2',
+    createdAt: new Date('2026-04-01T00:03:00Z'),
+    source: 'worker',
+  });
+
+  const publicApp = createPublicApp({ getStore: () => store, now, env });
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const authHeader = { Authorization: `Bearer ${staffToken}` };
+
+  // All logs ascending
+  const allRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/push-logs`, { headers: authHeader });
+  assert.equal(allRes.status, 200);
+  const allJson = await allRes.json();
+  assert.deepEqual(
+    allJson.logs.map((l) => l.messages[0].text),
+    ['first', 'second', 'third'],
+  );
+
+  // Filter by toUserId
+  const userRes = await publicApp.request(
+    `/api/liff/${TEST_TENANT}/_e2e/push-logs?toUserId=${encodeURIComponent(CUSTOMER_USER_1)}`,
+    { headers: authHeader },
+  );
+  assert.equal(userRes.status, 200);
+  const userJson = await userRes.json();
+  assert.deepEqual(userJson.logs.map((l) => l.messages[0].text), ['first', 'second']);
+
+  // Filter by since (ISO8601)
+  const sinceIsoRes = await publicApp.request(
+    `/api/liff/${TEST_TENANT}/_e2e/push-logs?since=${encodeURIComponent('2026-04-01T00:03:00Z')}`,
+    { headers: authHeader },
+  );
+  assert.equal(sinceIsoRes.status, 200);
+  assert.deepEqual((await sinceIsoRes.json()).logs.map((l) => l.messages[0].text), ['second', 'third']);
+
+  // Filter by since (epoch ms)
+  const sinceMs = new Date('2026-04-01T00:04:00Z').getTime();
+  const sinceMsRes = await publicApp.request(
+    `/api/liff/${TEST_TENANT}/_e2e/push-logs?since=${sinceMs}`,
+    { headers: authHeader },
+  );
+  assert.equal(sinceMsRes.status, 200);
+  assert.deepEqual((await sinceMsRes.json()).logs.map((l) => l.messages[0].text), ['third']);
+
+  // Invalid query params -> 400
+  assert.equal(
+    (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/push-logs?since=not-a-date`, { headers: authHeader })).status,
+    400,
+  );
+  assert.equal(
+    (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/push-logs?since=2026-02-31`, { headers: authHeader })).status,
+    400,
+  );
+  assert.equal(
+    (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/push-logs?toUserId=`, { headers: authHeader })).status,
+    400,
+  );
+});
+
+test('POST /_e2e/trigger executes all 4 real actions deterministically without waiting and validates inputs', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z'); // 09:00 JST
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+  const dispatchStore = createInMemoryMonthlyReportDispatchStore();
+  const refillQueue = [];
+  const timeoutQueue = [];
+  const realLineCalls = [];
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    pushMessage: async (tenantId, userId, messages, retryKey) => {
+      realLineCalls.push({ tenantId, userId, messages, retryKey });
+      return 'sent';
+    },
+    enqueueRefill: async (task) => { refillQueue.push(task); },
+    enqueueTimeout: async (task) => { timeoutQueue.push(task); },
+    enqueueAutoClose: async () => {},
+    monthlyReportDispatchStore: dispatchStore,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const worker = createLineWorker(WORKER_QUEUE, {
+    getStore: () => store,
+    push: async (tenantId, userId, messages, retryKey) => {
+      realLineCalls.push({ tenantId, userId, messages, retryKey });
+      return 'sent';
+    },
+    enqueue: async (task) => { refillQueue.push(task); },
+    enqueueEscalation: async () => {},
+    enqueueTimeout: async (task) => { timeoutQueue.push(task); },
+    now,
+    env,
+    refillNotifyLimit: 1,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const trigger = (body) => publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staffToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+
+  // Validation checks -> 400
+  assert.equal((await trigger({ action: 'unknown-action' })).status, 400);
+  assert.equal((await trigger({ action: 'application-timeout', slotId: 'slot-1' })).status, 400);
+  assert.equal((await trigger({ action: 'refill-escalate' })).status, 400);
+  assert.equal((await trigger({ action: 'refill-escalate', slotId: 'slot-1', batchNumber: 0 })).status, 400);
+  assert.equal((await trigger({ action: 'slot-auto-close' })).status, 400);
+  assert.equal((await trigger({ action: 'monthly-report', targetMonth: '2026-13' })).status, 400);
+
+  // Common menu
+  await store.createMenu(TEST_TENANT, 'menu-cut', {
+    name: 'カット',
+    durationMinutes: 60,
+    priceYen: 6500,
+    active: true,
+  });
+
+  // --- Action 1: application-timeout ---
+  await store.createSlot(TEST_TENANT, 'slot-timeout', {
+    startAt: new Date('2026-04-01T05:00:00Z'), // 14:00 JST (5h future)
+    durationMinutes: 60,
+  });
+  await store.submitApplication(TEST_TENANT, {
+    applicationId: 'app-1',
+    slotId: 'slot-timeout',
+    userId: CUSTOMER_USER_1,
+    customerName: '山田太郎',
+    visitType: 'new',
+    menuId: 'menu-cut',
+  });
+  await store.submitApplication(TEST_TENANT, {
+    applicationId: 'app-2',
+    slotId: 'slot-timeout',
+    userId: CUSTOMER_USER_2,
+    customerName: '鈴木花子',
+    visitType: 'returning',
+    menuId: 'menu-cut',
+  });
+  // Before trigger, reviewDeadlineAt is 30 min in the future; trigger must backdate & promote app-2.
+  const timeoutRes = await trigger({
+    action: 'application-timeout',
+    slotId: 'slot-timeout',
+    applicationId: 'app-1',
+  });
+  assert.equal(timeoutRes.status, 200);
+  const timeoutJson = await timeoutRes.json();
+  assert.equal(timeoutJson.ok, true);
+  assert.equal(timeoutJson.result.status, 'promoted');
+  assert.equal(timeoutJson.result.applicationId, 'app-1');
+  assert.equal(timeoutJson.result.nextApplicationId, 'app-2');
+  assert.equal((await store.getApplication(TEST_TENANT, 'app-1'))?.status, 'timed_out');
+  assert.equal((await store.getApplication(TEST_TENANT, 'app-2'))?.status, 'reviewing');
+
+  // Exhausting the last reviewing application triggers next refill batch enqueue.
+  const timeoutExhaustRes = await trigger({
+    action: 'application-timeout',
+    slotId: 'slot-timeout',
+    applicationId: 'app-2',
+  });
+  assert.equal(timeoutExhaustRes.status, 200);
+  const timeoutExhaustJson = await timeoutExhaustRes.json();
+  assert.equal(timeoutExhaustJson.ok, true);
+  assert.equal(timeoutExhaustJson.result.status, 'exhausted');
+  assert.equal(timeoutExhaustJson.result.applicationId, 'app-2');
+  assert.equal((await store.getApplication(TEST_TENANT, 'app-2'))?.status, 'timed_out');
+
+  // --- Action 2: refill-escalate ---
+  // Seed slot + date waitlist (batch 1 notified) + flex waitlist (for batch 2 escalation).
+  // 2026-04-01 is Wednesday; 14:00 JST is weekday_afternoon.
+  await store.createSlot(TEST_TENANT, 'slot-escalate', {
+    startAt: new Date('2026-04-01T05:00:00Z'), // 14:00 JST
+    durationMinutes: 60,
+  });
+  await store.registerWaitlist(TEST_TENANT, {
+    waitlistId: 'wl-date-1',
+    targetDate: '2026-04-01',
+    userId: CUSTOMER_USER_1,
+    menuId: 'menu-cut',
+  });
+  await store.upsertWaitlistProfile(TEST_TENANT, CUSTOMER_USER_2, {
+    customerName: '柔軟待ち',
+    visitType: 'returning',
+    menuId: 'menu-cut',
+  });
+  await store.saveFlexWaitlist(TEST_TENANT, CUSTOMER_USER_2, ['weekday_afternoon']);
+
+  // Deliver batch 1 via worker so dispatch exists with future escalationScheduleAt.
+  const notifyRes = await worker.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': refillTaskId({ tenantId: TEST_TENANT, slotId: 'slot-escalate', batchNumber: 1 }),
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': 'slot-escalate',
+      'X-Refill-Batch': '1',
+    },
+  });
+  assert.equal(notifyRes.status, 204);
+
+  const escalateRes = await trigger({
+    action: 'refill-escalate',
+    slotId: 'slot-escalate',
+  });
+  assert.equal(escalateRes.status, 200);
+  const escalateJson = await escalateRes.json();
+  assert.equal(escalateJson.ok, true);
+  assert.equal(escalateJson.batchNumber, 1);
+  assert.equal(escalateJson.result.status, 'enqueued');
+  assert.equal(escalateJson.result.batchNumber, 2);
+  assert.equal(
+    refillQueue.some((t) => t.tenantId === TEST_TENANT && t.slotId === 'slot-escalate' && t.batchNumber === 2),
+    true,
+  );
+
+  // --- Action 3: slot-auto-close ---
+  await store.createSlot(TEST_TENANT, 'slot-autoclose', {
+    startAt: new Date('2026-04-01T06:00:00Z'), // 6h future (outside auto-close window)
+    durationMinutes: 60,
+  });
+  await store.submitApplication(TEST_TENANT, {
+    applicationId: 'app-close-1',
+    slotId: 'slot-autoclose',
+    userId: CUSTOMER_USER_1,
+    customerName: '締切テスト',
+    visitType: 'new',
+    menuId: 'menu-cut',
+  });
+
+  const logsBeforeClose = (await store.listE2ePushLogs(TEST_TENANT)).length;
+  const autoCloseRes = await trigger({
+    action: 'slot-auto-close',
+    slotId: 'slot-autoclose',
+  });
+  assert.equal(autoCloseRes.status, 200);
+  const autoCloseJson = await autoCloseRes.json();
+  assert.equal(autoCloseJson.ok, true);
+  assert.equal(autoCloseJson.result.status, 'closed');
+  assert.equal(autoCloseJson.result.closedReason, 'auto_closed');
+  assert.equal(autoCloseJson.result.closedApplicationCount, 1);
+  assert.equal((await store.getSlot(TEST_TENANT, 'slot-autoclose'))?.status, 'closed');
+  // Applicant + staff auto-close pushes were captured.
+  const logsAfterClose = await store.listE2ePushLogs(TEST_TENANT);
+  assert.ok(logsAfterClose.length >= logsBeforeClose + 2);
+
+  // --- Action 4: monthly-report (single tenant only, no cross-tenant leak, works without LINE access token) ---
+  await store.setReportSettings(TEST_TENANT, { monthlyPushEnabled: true });
+  await store.setReportSettings(DEMO_TENANT, { monthlyPushEnabled: true });
+  await store.createMenu(DEMO_TENANT, 'menu-demo', { name: 'デモ', durationMinutes: 60, priceYen: 5000, active: true });
+
+  const reportRes = await trigger({
+    action: 'monthly-report',
+    targetMonth: '2026-03',
+  });
+  assert.equal(reportRes.status, 200);
+  const reportJson = await reportRes.json();
+  assert.equal(reportJson.ok, true);
+  assert.equal(reportJson.result.month, '2026-03');
+  assert.equal(reportJson.result.tenantCount, 1);
+  assert.equal(reportJson.result.sentTenants, 1);
+  assert.equal(reportJson.result.results.length, 1);
+  assert.equal(reportJson.result.results[0].tenantId, TEST_TENANT);
+  assert.equal(reportJson.result.results[0].status, 'sent');
+
+  // Verify report Flex push was captured for TEST_TENANT staff and demo-salon was NEVER touched!
+  const staffLogs = await store.listE2ePushLogs(TEST_TENANT, { toUserId: STAFF_USER });
+  assert.equal(
+    staffLogs.some((l) => l.messages[0]?.type === 'flex' && String(l.messages[0]?.altText).includes('3月レポート')),
+    true,
+  );
+  assert.equal(realLineCalls.length, 0, 'Real LINE API must never be called for e2e-test-salon or unaffected demo-salon');
+});

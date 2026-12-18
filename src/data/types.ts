@@ -511,3 +511,47 @@ export type CloseSlotResult =
   | { status: 'already_closed'; closedReason?: SlotCloseReason }
   | { status: 'already_reserved'; approvedApplicationId?: string }
   | { status: 'not_found' };
+
+export const E2E_TENANT_SUBCOLLECTIONS = [
+  'slots',
+  'waitlists',
+  'flexWaitlists',
+  'flexDailyNotifications',
+  'menus',
+  'refillDispatches',
+  'waitlistGuards',
+  'waitlistProfiles',
+  'applications',
+  'recoveries',
+  'monthlyStats',
+  'settings',
+  'reportDispatches',
+  'e2ePushLogs',
+] as const;
+
+export type E2eTenantSubcollection = (typeof E2E_TENANT_SUBCOLLECTIONS)[number];
+
+export type E2ePushSource = 'public' | 'worker';
+
+export interface E2ePushLog {
+  toUserId: string;
+  messages: Record<string, unknown>[];
+  retryKey?: string;
+  createdAt: Date;
+  source: E2ePushSource;
+}
+
+export interface StoredE2ePushLog extends E2ePushLog {
+  id: string;
+}
+
+export interface E2ePushLogFilter {
+  toUserId?: string;
+  since?: Date;
+}
+
+export interface E2eTenantResetSummary {
+  deletedCollections: Record<E2eTenantSubcollection, number>;
+  totalDeleted: number;
+  reportSettings: ReportSettings;
+}

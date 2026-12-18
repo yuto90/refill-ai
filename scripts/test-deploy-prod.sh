@@ -419,6 +419,9 @@ for (const [label, content] of [["deploy-prod.yml", yml], ["deploy-prod.sh", dep
   if (/\/webhook/.test(content)) {
     throw new Error(`${label} must not reference legacy /webhook endpoint`);
   }
+  if (/E2E_AUTH_SECRET|E2E_ALLOWED_TENANTS|\bE2E_[A-Z0-9_]+\b/.test(content)) {
+    throw new Error(`${label} must not reference staging-only E2E_* configuration`);
+  }
 }
 if (!/--update-env-vars=/.test(deployPublic)) {
   throw new Error("deploy-prod.sh must use --update-env-vars");
@@ -451,5 +454,49 @@ if (/check-health\.sh\s+"\$url"\s+"\$\{?EXPECTED_REVISION/.test(yml)) {
   throw new Error("deploy-prod.yml must not require staging-only X-Cloud-Run-Revision header on prod /health");
 }
 ' "$workflow_file" "$deploy_public"
+
+# 9. Verify prod deploy worker, prod workflow, prod Terraform, and deployed prod service state contain NO E2E_* configuration.
+node --input-type=module -e '
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+const repoRoot = process.argv[1];
+const state = JSON.parse(readFileSync(process.env.MOCK_GCLOUD_STATE, "utf8"));
+const e2ePattern = /E2E_AUTH_SECRET|E2E_ALLOWED_TENANTS|\bE2E_[A-Z0-9_]+\b/;
+
+for (const svcName of ["refill-prod-api", "refill-prod-worker"]) {
+  const svc = state.services[svcName];
+  for (const key of [...Object.keys(svc.env), ...Object.keys(svc.secrets)]) {
+    if (key.startsWith("E2E_")) {
+      throw new Error(`prod service ${svcName} must not have E2E env/secret: ${key}`);
+    }
+  }
+}
+
+const filesToScan = [
+  join(repoRoot, "scripts", "deploy-prod.sh"),
+  join(repoRoot, "scripts", "deploy-prod-worker.sh"),
+  join(repoRoot, ".github", "workflows", "deploy-prod.yml"),
+];
+
+const prodInfraDir = join(repoRoot, "infra", "envs", "prod");
+function collectFiles(dir) {
+  for (const entry of readdirSync(dir)) {
+    if (entry === ".terraform") continue;
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) collectFiles(full);
+    else if (st.isFile()) filesToScan.push(full);
+  }
+}
+collectFiles(prodInfraDir);
+
+for (const filePath of filesToScan) {
+  const content = readFileSync(filePath, "utf8");
+  if (e2ePattern.test(content)) {
+    throw new Error(`Prod file must not contain E2E_* configuration: ${filePath}`);
+  }
+}
+' "$repo_root"
 
 echo "ALL PROD DEPLOY TESTS PASSED"

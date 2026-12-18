@@ -7,6 +7,13 @@ export type LineMessage = { type: 'text'; text: string; [key: string]: unknown }
 
 export type PushMessageResult = 'sent' | 'already_accepted';
 
+export type PushMessageFn = (
+  tenantId: string,
+  toUserId: string,
+  messages: readonly LineMessage[],
+  retryKey?: string,
+) => Promise<PushMessageResult | void>;
+
 export interface LineMessagingOptions {
   fetch?: typeof fetch;
   baseUrl?: string;
@@ -31,6 +38,28 @@ export class LineMessagingError extends Error {
   ) {
     super(errorMessages[kind]);
     this.name = 'LineMessagingError';
+  }
+}
+
+export function validatePushMessageInput(
+  tenantId: string,
+  toUserId: string,
+  messages: readonly LineMessage[],
+): string {
+  try {
+    assertTenantId(tenantId);
+  } catch {
+    throw new LineMessagingError('invalid_tenant');
+  }
+
+  if (!Array.isArray(messages) || messages.length < 1 || messages.length > 5) {
+    throw new LineMessagingError('invalid_message_count');
+  }
+
+  try {
+    return JSON.stringify({ to: toUserId, messages });
+  } catch {
+    throw new LineMessagingError('invalid_payload');
   }
 }
 
@@ -68,12 +97,7 @@ export function createLineMessagingClient({
       throw new LineMessagingError('missing_token');
     }
 
-    let body: string;
-    try {
-      body = JSON.stringify({ to: toUserId, messages });
-    } catch {
-      throw new LineMessagingError('invalid_payload');
-    }
+    const body = validatePushMessageInput(tenantId, toUserId, messages);
 
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;

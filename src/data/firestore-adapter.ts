@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import { refillEscalationTaskId } from '../refill-task.js';
 import {
+  E2E_TENANT_SUBCOLLECTIONS,
   APPLICATION_TTL_DAYS,
   assertTenantId,
   calculateFlexWaitlistExpiresAt,
@@ -39,6 +40,10 @@ import {
   type CloseSlotResult,
   type CompleteRefillDispatchResult,
   type DailyScheduleSummary,
+  type E2ePushLog,
+  type E2ePushLogFilter,
+  type E2eTenantResetSummary,
+  type E2eTenantSubcollection,
   type FlexDailyNotification,
   type FlexWaitlist,
   type FlexWaitlistBand,
@@ -61,6 +66,7 @@ import {
   type Slot,
   type SlotCloseReason,
   type StoredApplication,
+  type StoredE2ePushLog,
   type StoredMenu,
   type StoredRefillDispatch,
   type StoredWaitlist,
@@ -87,6 +93,8 @@ interface Collections {
   recoveries: Recovery;
   monthlyStats: MonthlyStats;
   settings: ReportSettings;
+  reportDispatches: { month?: string };
+  e2ePushLogs: E2ePushLog;
 }
 
 type RecordData = Collections[keyof Collections];
@@ -117,6 +125,7 @@ interface Store extends Reader {
   create(path: string, data: RecordData): Promise<void>;
   runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T>;
   listTenantIds(): Promise<string[]>;
+  deleteCollection(path: string): Promise<number>;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -3627,12 +3636,187 @@ class TenantAdapter implements AdminRepository {
   async listTenantIds(): Promise<string[]> {
     return this.store.listTenantIds();
   }
+
+  async recordE2ePushLog(
+    tenantId: string,
+    entry: E2ePushLog,
+  ): Promise<'sent' | 'already_accepted'> {
+    assertTenantId(tenantId);
+    if (typeof entry.toUserId !== 'string' || entry.toUserId.length === 0) {
+      throw new TypeError('Invalid toUserId');
+    }
+    if (!Array.isArray(entry.messages) || entry.messages.length < 1 || entry.messages.length > 5) {
+      throw new TypeError('Invalid push log messages');
+    }
+    if (!(entry.createdAt instanceof Date) || !Number.isFinite(entry.createdAt.getTime())) {
+      throw new TypeError('Invalid createdAt');
+    }
+    if (entry.source !== 'public' && entry.source !== 'worker') {
+      throw new TypeError('Invalid source');
+    }
+
+    const retryKey = typeof entry.retryKey === 'string' && entry.retryKey.length > 0
+      ? entry.retryKey
+      : undefined;
+    const docId = retryKey !== undefined
+      ? `retry-${createHash('sha256').update(retryKey).digest('hex')}`
+      : `push-${randomUUID()}`;
+    const path = documentPath(tenantId, 'e2ePushLogs', docId);
+    const record: E2ePushLog = {
+      toUserId: entry.toUserId,
+      messages: structuredClone(entry.messages),
+      ...(retryKey !== undefined && { retryKey }),
+      createdAt: new Date(entry.createdAt.getTime()),
+      source: entry.source,
+    };
+
+    return this.store.runTransaction(async (transaction) => {
+      if (retryKey !== undefined) {
+        const existing = await transaction.get(path);
+        if (existing !== undefined) {
+          return 'already_accepted';
+        }
+      }
+      transaction.create(path, record);
+      return 'sent';
+    });
+  }
+
+  async listE2ePushLogs(
+    tenantId: string,
+    filter: E2ePushLogFilter = {},
+  ): Promise<StoredE2ePushLog[]> {
+    assertTenantId(tenantId);
+    const rows = await this.store.listCollection<'e2ePushLogs'>(
+      collectionPath(tenantId, 'e2ePushLogs'),
+    );
+    const logs: StoredE2ePushLog[] = [];
+    for (const { id, data } of rows) {
+      if (!data || typeof data !== 'object') continue;
+      const raw = data as Partial<Omit<E2ePushLog, 'createdAt'>> & { createdAt?: Date | Timestamp };
+      if (typeof raw.toUserId !== 'string' || !Array.isArray(raw.messages) || !raw.createdAt) continue;
+      const createdAt = asDate(raw.createdAt);
+      if (!(createdAt instanceof Date) || !Number.isFinite(createdAt.getTime())) continue;
+      if (filter.toUserId !== undefined && raw.toUserId !== filter.toUserId) continue;
+      if (filter.since !== undefined && createdAt.getTime() < filter.since.getTime()) continue;
+      const source = raw.source === 'worker' ? 'worker' : 'public';
+      logs.push({
+        id,
+        toUserId: raw.toUserId,
+        messages: structuredClone(raw.messages as Record<string, unknown>[]),
+        ...(typeof raw.retryKey === 'string' && raw.retryKey.length > 0 ? { retryKey: raw.retryKey } : {}),
+        createdAt,
+        source,
+      });
+    }
+    logs.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+    return logs;
+  }
+
+  async resetTenantForE2e(tenantId: string): Promise<E2eTenantResetSummary> {
+    assertTenantId(tenantId);
+    const deletedCollections = {} as Record<E2eTenantSubcollection, number>;
+    let totalDeleted = 0;
+    for (const subcollection of E2E_TENANT_SUBCOLLECTIONS) {
+      const deleted = await this.store.deleteCollection(collectionPath(tenantId, subcollection));
+      deletedCollections[subcollection] = deleted;
+      totalDeleted += deleted;
+    }
+    const reportSettings = await this.setReportSettings(tenantId, { monthlyPushEnabled: false });
+    return {
+      deletedCollections,
+      totalDeleted,
+      reportSettings,
+    };
+  }
+
+  async backdateApplicationReviewDeadlineForE2e(
+    tenantId: string,
+    slotId: string,
+    applicationId: string,
+    reviewDeadlineAt: Date,
+  ): Promise<boolean> {
+    const appPath = documentPath(tenantId, 'applications', applicationId);
+    documentPath(tenantId, 'slots', slotId);
+    if (!(reviewDeadlineAt instanceof Date) || !Number.isFinite(reviewDeadlineAt.getTime())) {
+      throw new TypeError('Invalid reviewDeadlineAt');
+    }
+    return this.store.runTransaction(async (transaction) => {
+      const app = readApplication(await transaction.get(appPath));
+      if (!app || app.slotId !== slotId) return false;
+      if (app.status !== 'reviewing') return false;
+      if (app.reviewDeadlineAt && app.reviewDeadlineAt.getTime() <= reviewDeadlineAt.getTime()) {
+        return true;
+      }
+      transaction.update(appPath, { reviewDeadlineAt: new Date(reviewDeadlineAt.getTime()) });
+      return true;
+    });
+  }
+
+  async backdateRefillDispatchEscalationForE2e(
+    tenantId: string,
+    dispatchId: string,
+    pastDate: Date,
+  ): Promise<boolean> {
+    const dispatchPath = documentPath(tenantId, 'refillDispatches', dispatchId);
+    if (!(pastDate instanceof Date) || !Number.isFinite(pastDate.getTime())) {
+      throw new TypeError('Invalid pastDate');
+    }
+    const pastMs = pastDate.getTime();
+    return this.store.runTransaction(async (transaction) => {
+      const dispatch = this.readRefillDispatch(await transaction.get(dispatchPath));
+      if (!dispatch) return false;
+      const updatedRecipients = dispatch.recipients.map((recipient) => (
+        typeof recipient.pushAttemptedAtMs === 'number' && Number.isFinite(recipient.pushAttemptedAtMs)
+          ? { ...recipient, pushAttemptedAtMs: Math.min(recipient.pushAttemptedAtMs, pastMs) }
+          : recipient
+      ));
+      const patch: Partial<RefillDispatch> = {
+        leaseUntil: new Date(pastMs),
+        escalationScheduleAt: new Date(pastMs),
+        escalationScheduleAtMs: pastMs,
+        recipients: updatedRecipients,
+        ...(dispatch.firstNotifiedAt !== undefined && { firstNotifiedAt: new Date(pastMs) }),
+        ...(dispatch.dispatchedAt !== undefined && { dispatchedAt: new Date(pastMs) }),
+      };
+      transaction.update(dispatchPath, patch);
+      return true;
+    });
+  }
+
+  async moveSlotStartAtIntoAutoCloseWindowForE2e(
+    tenantId: string,
+    slotId: string,
+    adjustedStartAt: Date,
+    leadMinutes = REFILL_LEAD_MINUTES,
+  ): Promise<boolean> {
+    const slotPath = documentPath(tenantId, 'slots', slotId);
+    if (!(adjustedStartAt instanceof Date) || !Number.isFinite(adjustedStartAt.getTime())) {
+      throw new TypeError('Invalid adjustedStartAt');
+    }
+    if (!isDuration(leadMinutes)) {
+      throw new TypeError('Invalid leadMinutes');
+    }
+    return this.store.runTransaction(async (transaction) => {
+      const slot = readSlot(await transaction.get(slotPath));
+      if (!slot) return false;
+      if (slot.status !== 'open' && slot.status !== 'blocked') return false;
+      if (slot.startAt !== undefined) {
+        const closeAtMs = slot.startAt.getTime() - leadMinutes * 60_000;
+        if (this.now().getTime() >= closeAtMs) {
+          return true;
+        }
+      }
+      transaction.update(slotPath, { startAt: new Date(adjustedStartAt.getTime()) });
+      return true;
+    });
+  }
 }
 
 export type FirestoreAdapter = Pick<TenantAdapter, keyof TenantAdapter>;
 
 export function createFirestoreAdapter(
-  firestore: Pick<Firestore, 'collection' | 'doc' | 'runTransaction'>,
+  firestore: Pick<Firestore, 'collection' | 'doc' | 'runTransaction'> & Partial<Pick<Firestore, 'batch'>>,
   now = () => new Date(),
 ): FirestoreAdapter {
   return new TenantAdapter({
@@ -3665,6 +3849,44 @@ export function createFirestoreAdapter(
         .map((ref) => ref.id)
         .filter((id) => isTenantId(id))
         .sort((a, b) => a.localeCompare(b));
+    },
+    async deleteCollection(path: string) {
+      const DELETE_BATCH_SIZE = 400;
+      const colRef = firestore.collection(path) as ReturnType<Firestore['collection']> & {
+        select?: () => { limit?: (n: number) => { get: () => Promise<{ empty: boolean; docs: Array<{ id: string; ref: FirebaseFirestore.DocumentReference }> }> } };
+      };
+      if (
+        typeof colRef.select === 'function' &&
+        typeof firestore.batch === 'function'
+      ) {
+        let deleted = 0;
+        for (;;) {
+          const query = colRef.select();
+          if (typeof query?.limit !== 'function') break;
+          const snapshot = await query.limit(DELETE_BATCH_SIZE).get();
+          if (snapshot.empty || snapshot.docs.length === 0) break;
+          const batch = firestore.batch();
+          for (const doc of snapshot.docs) {
+            batch.delete(doc.ref);
+          }
+          await batch.commit();
+          deleted += snapshot.docs.length;
+        }
+        return deleted;
+      }
+
+      const snapshot = await firestore.collection(path).get();
+      let deleted = 0;
+      for (let i = 0; i < snapshot.docs.length; i += DELETE_BATCH_SIZE) {
+        const chunk = snapshot.docs.slice(i, i + DELETE_BATCH_SIZE);
+        await firestore.runTransaction(async (transaction) => {
+          for (const doc of chunk) {
+            transaction.delete(firestore.doc(`${path}/${doc.id}`));
+          }
+        });
+        deleted += chunk.length;
+      }
+      return deleted;
     },
     runTransaction(operation) {
       return firestore.runTransaction((transaction) => operation({
@@ -3821,6 +4043,19 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
     listCollection,
     query,
     listTenantIds,
+    async deleteCollection(path: string) {
+      return runTransaction(async (transaction) => {
+        const prefix = path + '/';
+        let deleted = 0;
+        for (const key of records.keys()) {
+          if (key.startsWith(prefix)) {
+            transaction.delete(key);
+            deleted++;
+          }
+        }
+        return deleted;
+      });
+    },
     async get(path) {
       return structuredClone(records.get(path));
     },

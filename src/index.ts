@@ -9,14 +9,25 @@ import {
   type EnqueueSlotAutoCloseInput,
   type RefillTask,
 } from './refill-task.js';
+import { createE2eHarnessApi } from './routes/e2e-harness.js';
 import { createLiffAdminApi } from './routes/liff-admin-api.js';
 import { createLiffCustomerApi } from './routes/liff-customer-api.js';
 import { createLiffPagesApp } from './routes/liff-pages.js';
 import { createLpPagesApp } from './routes/lp-pages.js';
 import type { LpContent } from './lp/content.js';
 import { createApplicationFlow, type ApplicationFlow } from './services/application-flow.js';
-import type { LiffAuthMiddlewareOptions } from './services/liff-auth.js';
+import {
+  assertE2eSafetyForStartup,
+  createE2eAwareTokenVerifier,
+  resolveE2eAuthConfig,
+} from './services/e2e-auth.js';
+import { createE2eAwarePushMessage } from './services/e2e-push-capture.js';
+import {
+  createLiffIdTokenVerifier,
+  type LiffAuthMiddlewareOptions,
+} from './services/liff-auth.js';
 import { LineMessagingError, pushMessage as defaultPushMessage } from './services/line-messaging.js';
+import type { MonthlyReportDispatchStore } from './services/monthly-report.js';
 import { createStaffNotifier, type StaffNotifier } from './services/staff-notifier.js';
 import { createNextRefillBatchTrigger } from './services/waitlist-refill.js';
 
@@ -40,6 +51,8 @@ export interface PublicAppOptions {
   timeoutMs?: LiffAuthMiddlewareOptions['timeoutMs'];
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
+  monthlyReportDispatchStore?: MonthlyReportDispatchStore;
+  logInfo?: (message: string) => void;
   logError?: (message: string) => void;
 }
 
@@ -76,10 +89,22 @@ export function createPublicApp({
   timeoutMs,
   now = () => new Date(),
   env = process.env,
+  monthlyReportDispatchStore,
+  logInfo = console.log,
   logError = console.error,
 }: PublicAppOptions = {}) {
+  assertE2eSafetyForStartup(env);
+
+  const effectivePushMessage = createE2eAwarePushMessage({
+    getStore,
+    fallbackPush: pushMessage,
+    source: 'public',
+    env,
+    now,
+  });
+
   const notifier = staffNotifier ?? createStaffNotifier({
-    pushMessage,
+    pushMessage: effectivePushMessage,
     env,
     logError,
   });
@@ -100,7 +125,7 @@ export function createPublicApp({
 
   const flow = applicationFlow ?? createApplicationFlow({
     getStore,
-    pushMessage,
+    pushMessage: effectivePushMessage,
     staffNotifier: notifier,
     scheduleApplicationTimeout: async ({ tenantId, slotId, applicationId, reviewDeadlineAt }) => {
       await enqueueTimeout({
@@ -127,9 +152,24 @@ export function createPublicApp({
     logError,
   });
 
+  const baseVerifyToken = verifyToken
+    ?? authOptions?.verifyToken
+    ?? createLiffIdTokenVerifier({
+      fetch: fetchRequest ?? authOptions?.fetch,
+      verifyUrl: verifyUrl ?? authOptions?.verifyUrl,
+      timeoutMs: timeoutMs ?? authOptions?.timeoutMs,
+    });
+
+  const e2eAwareVerifyToken = createE2eAwareTokenVerifier({
+    baseVerify: baseVerifyToken,
+    env,
+    now,
+  });
+
   const mergedAuthOptions: LiffAuthMiddlewareOptions = {
     ...authOptions,
-    ...(verifyToken !== undefined && { verifyToken }),
+    verifyToken: e2eAwareVerifyToken,
+    now,
     ...(fetchRequest !== undefined && { fetch: fetchRequest }),
     ...(verifyUrl !== undefined && { verifyUrl }),
     ...(timeoutMs !== undefined && { timeoutMs }),
@@ -154,7 +194,7 @@ export function createPublicApp({
   app.route('/', createLiffCustomerApi({
     getStore,
     applicationFlow: flow,
-    pushMessage,
+    pushMessage: effectivePushMessage,
     staffNotifier: notifier,
     enqueueTimeout,
     ...(effectiveReviewTimeoutMinutes !== undefined && {
@@ -169,7 +209,7 @@ export function createPublicApp({
 
   app.route('/', createLiffAdminApi({
     getStore,
-    pushMessage,
+    pushMessage: effectivePushMessage,
     enqueueRefill,
     enqueueTimeout,
     enqueueAutoClose,
@@ -178,11 +218,27 @@ export function createPublicApp({
     now,
     env,
     logError,
-    ...(mergedAuthOptions.verifyToken !== undefined && { verifyToken: mergedAuthOptions.verifyToken }),
+    verifyToken: mergedAuthOptions.verifyToken,
     ...(mergedAuthOptions.fetch !== undefined && { fetch: mergedAuthOptions.fetch }),
     ...(mergedAuthOptions.verifyUrl !== undefined && { verifyUrl: mergedAuthOptions.verifyUrl }),
     ...(mergedAuthOptions.timeoutMs !== undefined && { timeoutMs: mergedAuthOptions.timeoutMs }),
   }));
+
+  if (resolveE2eAuthConfig(env).enabled) {
+    app.route('/', createE2eHarnessApi({
+      getStore,
+      applicationFlow: flow,
+      pushMessage: effectivePushMessage,
+      enqueueRefill,
+      ...(monthlyReportDispatchStore !== undefined && { monthlyReportDispatchStore }),
+      ...(leadMinutes !== undefined && { leadMinutes }),
+      authOptions: mergedAuthOptions,
+      now,
+      env,
+      logInfo,
+      logError,
+    }));
+  }
 
   app.route('/', createLpPagesApp({
     env,
