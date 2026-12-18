@@ -107,21 +107,28 @@ GCP 権限を持つ管理者が staging プロジェクトに対して `scripts/
    - シークレットをローテーションする場合は `--rotate` を付けて再実行し、後続の GitHub Secret および `refill-qa` 側の値も同時に更新する。
    - **誤爆防止ガードの実態（`scripts/setup-staging-e2e.sh`）**：主ガードとして ① `APP_ENV=prod`（`production` / `prod` を含む値）の拒否（実行時は `APP_ENV=staging` を明示）、② `prod` を含むプロジェクト ID・サービス名・SA・シークレット名の拒否、③ 保護テナント（`default`, `demo-salon`）の拒否を `--dry-run` 含め即座に行う。加えて `--project` と `STAGING_GCP_PROJECT_ID` が両方未指定の分岐では `PROD_GCP_PROJECT_ID` の存在も拒否する。
 3. **GitHub Actions `staging` Environment Secret への同期**：
-   - 上記と同じ `$STAGING_PROJECT_ID`・`$SECRET_NAME`・`$REPO` を使い、シークレット取得の成功と形式妥当性（非空・32 文字以上・改行／空白／制御文字／シェル評価文字を含まない安全なトークン文字種）を平文表示なしで検証してから、対象リポジトリ `-R "$REPO"` の `staging` Environment へ標準入力経由で登録する。
+   - 上記と同じ `$STAGING_PROJECT_ID`・`$SECRET_NAME`・`$REPO` を使い、`umask 077` 下の一時ファイルへ直接出力（`gcloud` が非ゼロ終了すれば即中断）したうえで、Node.js で生バイトを検証（NUL バイト `0x00`・改行・空白を含まず、32 文字以上の許容 ASCII 文字のみ）し、検証通過後のみ `-R "$REPO"` の `staging` Environment へ標準入力経由で登録する。
    ```sh
    (
      set -euo pipefail
      set +x
-     raw_secret=$(gcloud secrets versions access latest \
+     umask 077
+     tmp_file=$(mktemp)
+     trap 'rm -f "${tmp_file:-}"' EXIT
+
+     gcloud secrets versions access latest \
        --secret="$SECRET_NAME" \
-       --project="$STAGING_PROJECT_ID"; printf 'x')
-     secret_val="${raw_secret%x}"
-     unset raw_secret
-     if [[ ${#secret_val} -lt 32 || ! "$secret_val" =~ ^[A-Za-z0-9._~+/:=-]+$ ]]; then
-       echo "Fetched E2E_AUTH_SECRET is empty or invalid" >&2
-       exit 1
-     fi
-     printf '%s' "$secret_val" | gh secret set E2E_AUTH_SECRET --env staging -R "$REPO"
+       --project="$STAGING_PROJECT_ID" > "$tmp_file"
+
+     node --input-type=module -e '
+       import { readFileSync } from "node:fs";
+       const buf = readFileSync(process.argv[1]);
+       if (buf.includes(0)) process.exit(1);
+       const val = buf.toString("utf8");
+       if (!/^[A-Za-z0-9._~+\/:=-]{32,}$/.test(val)) process.exit(1);
+     ' "$tmp_file"
+
+     gh secret set E2E_AUTH_SECRET --env staging -R "$REPO" < "$tmp_file"
    )
    ```
    これにより、`Deploy staging` 内の `Run staging E2E`（`.github/workflows/staging-e2e.yml`）で `npm run e2e:staging` が自動実行されるようになる。
@@ -129,7 +136,7 @@ GCP 権限を持つ管理者が staging プロジェクトに対して `scripts/
 ### 2. `refill-qa` への `E2E_AUTH_SECRET` 受け渡しルール
 
 - `refill-qa` ローカル補完実行で `npm run e2e:staging` を動かす場合、管理者は **リポジトリ外の専用パス**（例: `/etc/refill-qa/e2e-auth-secret`）へ、**生のシークレット文字列のみ** を格納するファイルを作成する（`E2E_AUTH_SECRET=...` のようなシェル代入文を書いたり `source` で評価したりしない）。
-- 既存のシークレットファイルを壊さないよう、**Secret Manager からの取得と形式検証に成功した後にのみ**、`umask 077` 下で同ディレクトリ内の一時ファイル（権限 `600`・`refill-qa` 所有）へ書き込み、`mv` でアトミック置換する。
+- 既存のシークレットファイルを壊さないよう、`umask 077` 下で同ディレクトリ内の一時ファイルへ `gcloud` 出力を直接書き込み、**取得成功と Node.js 生バイト検証（NUL バイト・改行・空白・形式違反の拒否）に通過した後にのみ**、`chown` / `chmod 600` して `mv -f` でアトミック置換する（失敗時は一時ファイルを削除するだけで既存ファイルは一切変更しない）。
   ```sh
   (
     set -euo pipefail
@@ -141,43 +148,75 @@ GCP 権限を持つ管理者が staging プロジェクトに対して `scripts/
     tmp_file=""
     trap 'rm -f "${tmp_file:-}"' EXIT
 
-    raw_secret=$(gcloud secrets versions access latest \
-      --secret="$SECRET_NAME" \
-      --project="$STAGING_PROJECT_ID"; printf 'x')
-    secret_val="${raw_secret%x}"
-    unset raw_secret
-    if [[ ${#secret_val} -lt 32 || ! "$secret_val" =~ ^[A-Za-z0-9._~+/:=-]+$ ]]; then
-      echo "Fetched E2E_AUTH_SECRET is empty or invalid" >&2
-      exit 1
-    fi
-
     umask 077
     install -d -m 700 -o "$QA_USER" -g "$QA_GROUP" "$QA_SECRET_DIR"
     tmp_file=$(mktemp "${QA_SECRET_DIR}/.e2e-auth-secret.XXXXXX")
+
+    gcloud secrets versions access latest \
+      --secret="$SECRET_NAME" \
+      --project="$STAGING_PROJECT_ID" > "$tmp_file"
+
+    node --input-type=module -e '
+      import { readFileSync } from "node:fs";
+      const buf = readFileSync(process.argv[1]);
+      if (buf.includes(0)) process.exit(1);
+      const val = buf.toString("utf8");
+      if (!/^[A-Za-z0-9._~+\/:=-]{32,}$/.test(val)) process.exit(1);
+    ' "$tmp_file"
+
     chown "${QA_USER}:${QA_GROUP}" "$tmp_file"
     chmod 600 "$tmp_file"
-    printf '%s' "$secret_val" > "$tmp_file"
     mv -f "$tmp_file" "$QA_SECRET_FILE"
     tmp_file=""
   )
   ```
-- `refill-qa` 側で読み込んで補完実行するときは、`source` せず生データとして変数に読み込み、形式検証を通過した場合のみ `npm run e2e:staging` を起動する。**実行は必ず調整済み排他枠内で行い、`e2e:staging` 実行直前に全未完了 Actions run が 0 件であることを `gh api` で確認する**（排他確認コマンドは `bots/runbooks/qa.md` 第 2 節を参照）：
+- `refill-qa` 側で読み込んで補完実行するときは、**調整済み排他枠内** で **直前排他確認（`gh api`）→ `node` 生バイト検証 → `cat` 読み込み → `npm run e2e:staging`** を単一サブシェル（先頭 `set -euo pipefail`）で実行する（API エラー・1,000 件上限到達・未完了 run 検出・NUL バイト／形式違反・`cat` 失敗のいずれでも即非ゼロ終了し、Playwright を起動しない）：
   ```sh
   (
     set -euo pipefail
     set +x
+
+    active_total=0
+    for st in queued in_progress waiting pending requested; do
+      api_pages=$(gh api --paginate --slurp "repos/yuto90/refill-ai/actions/runs?per_page=100&status=${st}")
+      over_limit=$(printf '%s' "$api_pages" | jq '[.[].total_count // 0 | select(. >= 1000)] | length')
+      if [[ ! "$over_limit" =~ ^[0-9]+$ || "$over_limit" -gt 0 ]]; then
+        echo "Aborting local e2e:staging: status=${st} reached GitHub API 1000-run cap." >&2
+        exit 1
+      fi
+      count=$(printf '%s' "$api_pages" | jq '[.[].workflow_runs[]
+          | select(
+              .path == ".github/workflows/deploy-staging.yml"
+              or .path == ".github/workflows/staging-e2e.yml"
+              or .name == "Deploy staging"
+              or .name == "Staging E2E"
+            )
+        ] | length')
+      if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+        echo "Failed to inspect active staging runs for status=${st}" >&2
+        exit 1
+      fi
+      active_total=$((active_total + count))
+    done
+    if (( active_total > 0 )); then
+      echo "Aborting local e2e:staging: ${active_total} active Deploy staging / Staging E2E run(s) found." >&2
+      exit 1
+    fi
+
     SECRET_FILE="/etc/refill-qa/e2e-auth-secret"
     if [[ ! -f "$SECRET_FILE" || ! -r "$SECRET_FILE" ]]; then
       echo "Secret file is missing or unreadable: ${SECRET_FILE}" >&2
       exit 1
     fi
-    raw_secret=$(cat "$SECRET_FILE"; printf 'x')
-    E2E_AUTH_SECRET="${raw_secret%x}"
-    unset raw_secret
-    if [[ ${#E2E_AUTH_SECRET} -lt 32 || ! "$E2E_AUTH_SECRET" =~ ^[A-Za-z0-9._~+/:=-]+$ ]]; then
-      echo "Invalid E2E_AUTH_SECRET in ${SECRET_FILE}" >&2
-      exit 1
-    fi
+    node --input-type=module -e '
+      import { readFileSync } from "node:fs";
+      const buf = readFileSync(process.argv[1]);
+      if (buf.includes(0)) process.exit(1);
+      const val = buf.toString("utf8");
+      if (!/^[A-Za-z0-9._~+\/:=-]{32,}$/.test(val)) process.exit(1);
+    ' "$SECRET_FILE"
+
+    E2E_AUTH_SECRET=$(cat "$SECRET_FILE")
     export E2E_AUTH_SECRET
     E2E_BASE_URL="https://refill-ai-staging-viacaemjva-an.a.run.app" \
       E2E_TENANT_ID="e2e-test-salon" \
@@ -186,7 +225,7 @@ GCP 権限を持つ管理者が staging プロジェクトに対して `scripts/
   ```
 - **厳守事項**：
   - リポジトリ配下への配置・平文コミット・一時ファイル残置は厳禁。
-  - シークレットファイルの `source` 実行を禁止する（生文字列ファイルとして読み取り検証のみ行う）。
+  - シークレットファイルの `source` 実行を禁止する（生文字列ファイルとして生バイト検証後に `cat` 読み込みのみ行う）。
   - チャット・PR コメント・Issue・ログ・標準出力・シェル履歴に `E2E_AUTH_SECRET` や署名済み `e2e.*` トークンを一切出力しない（`set -x` 禁止）。
   - 設計・実装ロールのワーカー環境へは共有しない。
 

@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | **LP・プライバシーポリシー回帰** | 自動 E2E（`npm run e2e:lp`） | `staging` マージ毎に **常時自動実行**（`Deploy staging` → `Run staging E2E`）＋必要時ローカル | `/`・`/privacy` 4 ブレークポイントの DOM／レイアウト（横スクロール 0px）・主要アセット＆画像読み込み／主要アイコン `img.decode()`・ヘッダ／FAQ／デモ拡大モーダル＋スクショ 8 枚撮影 |
 | **LIFF 全画面＆LINE フロー回帰** | 自動 E2E（`npm run e2e:staging`） | `staging` マージ毎に **条件付き自動実行**（`E2E_AUTH_SECRET` 設定済み時に実行・非スキップ確認必須）＋必要時ローカル（排他枠）／手動 `workflow_dispatch` | 認証認可境界・メニュー 0 件自由入力＆管理・日付指定＆ゆる登録・実 Cloud Tasks Push・段階案内・応募／見送り／タイムアウト／OK 確定・自動解除・JST 1 日 1 回制限・レポート金額後入力・自動締切・LIFF 7 画面視覚チェック＆スクショ 14 枚撮影 |
-| **初回開通・実機 LINE 固有の確認** | **手動スモーク（本書 第 2 部）** | 新規店舗オンボーディング時（実店舗は非破壊確認のみ、`OK 確定` はテスト専用店舗限定）・Flex／LIFF OAuth／実配信に関わる変更時 | `check-tenant.mjs` 疎通・実 LINE 友だち追加・実 LIFF OAuth ログイン遷移・スタッフ ID 登録・実 LINE トーク上の Flex 表示＆ボタン遷移・実端末 Push 到達・Cloud Run 実ログ PII 確認 |
+| **初回開通・実機 LINE 固有の確認** | **手動スモーク（本書 第 2 部）** | 新規店舗オンボーディング時（実店舗は `monthlyStats` 非加算の読み取り中心確認のみ、書き込みを伴う 1 周スモークはテスト専用店舗限定）・Flex／LIFF OAuth／実配信に関わる変更時 | `check-tenant.mjs` 疎通・実 LINE 友だち追加・実 LIFF OAuth ログイン遷移・スタッフ ID 登録・（テスト専用店舗限定）実 LINE トーク上の Flex 表示＆ボタン遷移・実端末 Push 到達・Cloud Run 実ログ PII 確認 |
 
 ---
 
@@ -25,28 +25,37 @@
 
 > **並行リセット競合の防止（必須）**：GitHub Actions の `concurrency: staging-e2e` は `.github/workflows/staging-e2e.yml` ジョブ間のみの排他であり、ローカルの `npm run e2e:staging` は参加しません。Actions の `Run staging E2E` や他のローカル実行と並行実行すると、双方の `beforeAll` / `afterAll` の `POST /api/liff/e2e-test-salon/_e2e/reset` が互いの枠・Push ログを消去します。
 > - ローカルでの `npm run e2e:staging` は、**開始から終了まで `staging` マージ・手動 `workflow_dispatch`・他のローカル実行を止められる調整済み排他枠内でのみ実施** してください。
-> - 未完了 run の確認は `e2e:lp` の前ではなく **`e2e:staging` 実行直前** に行い、`gh api` で全未完了ステータス（`queued`, `in_progress`, `waiting`, `pending`, `requested`）が 0 件であることを確認してください（API 取得失敗または 1 件以上あれば即中止）。
+> - 未完了 run の確認は `e2e:lp` の前ではなく **`e2e:staging` 実行直前** に行い、排他確認・生シークレット検証・`npm run e2e:staging` 実行を **単一のサブシェル（先頭 `set -euo pipefail`）** 内で直結実行してください（API 取得失敗・GitHub API 1 ステータス 1,000 件上限到達・未完了 run 1 件以上・NUL バイト／形式違反・`cat` 失敗のいずれでも即非ゼロ終了し、`npm run e2e:staging` へ絶対に進みません）。
 
+1. **LP E2E（認証不要・排他不要）**：
 ```sh
 E2E_BASE_URL="https://refill-ai-staging-viacaemjva-an.a.run.app"
-
-# 1. LP E2E（認証不要・排他不要）
 E2E_BASE_URL="$E2E_BASE_URL" npm run e2e:lp
+```
 
-# 2. e2e:staging 実行直前の排他確認（調整済み排他枠内で実行）
+2. **staging マルチユーザー E2E（調整済み排他枠内・単一サブシェルで排他確認＋生バイト検証＋実行）**：
+```sh
 (
   set -euo pipefail
+  set +x
+
+  # 1. e2e:staging 実行直前の排他確認（API 失敗 / 1,000 件上限到達 / 未完了 run >= 1 で即中止）
   active_total=0
   for st in queued in_progress waiting pending requested; do
-    count=$(gh api --paginate --slurp "repos/yuto90/refill-ai/actions/runs?per_page=100&status=${st}" \
-      | jq '[.[].workflow_runs[]
-          | select(
-              .path == ".github/workflows/deploy-staging.yml"
-              or .path == ".github/workflows/staging-e2e.yml"
-              or .name == "Deploy staging"
-              or .name == "Staging E2E"
-            )
-        ] | length')
+    api_pages=$(gh api --paginate --slurp "repos/yuto90/refill-ai/actions/runs?per_page=100&status=${st}")
+    over_limit=$(printf '%s' "$api_pages" | jq '[.[].total_count // 0 | select(. >= 1000)] | length')
+    if [[ ! "$over_limit" =~ ^[0-9]+$ || "$over_limit" -gt 0 ]]; then
+      echo "Aborting local e2e:staging: status=${st} reached GitHub API 1000-run cap." >&2
+      exit 1
+    fi
+    count=$(printf '%s' "$api_pages" | jq '[.[].workflow_runs[]
+        | select(
+            .path == ".github/workflows/deploy-staging.yml"
+            or .path == ".github/workflows/staging-e2e.yml"
+            or .name == "Deploy staging"
+            or .name == "Staging E2E"
+          )
+      ] | length')
     if [[ ! "$count" =~ ^[0-9]+$ ]]; then
       echo "Failed to inspect active staging runs for status=${st}" >&2
       exit 1
@@ -57,26 +66,27 @@ E2E_BASE_URL="$E2E_BASE_URL" npm run e2e:lp
     echo "Aborting local e2e:staging: ${active_total} active Deploy staging / Staging E2E run(s) found." >&2
     exit 1
   fi
-)
 
-# 3. 生シークレット専用ファイル（権限 600・リポジトリ外、source 禁止）から読み込んで e2e:staging 実行
-(
-  set -euo pipefail
-  set +x
+  # 2. 生シークレット専用ファイル（権限 600・リポジトリ外、source 禁止）の生バイト検証
   SECRET_FILE="/etc/refill-qa/e2e-auth-secret"
   if [[ ! -f "$SECRET_FILE" || ! -r "$SECRET_FILE" ]]; then
     echo "Secret file is missing or unreadable: ${SECRET_FILE}" >&2
     exit 1
   fi
-  raw_secret=$(cat "$SECRET_FILE"; printf 'x')
-  E2E_AUTH_SECRET="${raw_secret%x}"
-  unset raw_secret
-  if [[ ${#E2E_AUTH_SECRET} -lt 32 || ! "$E2E_AUTH_SECRET" =~ ^[A-Za-z0-9._~+/:=-]+$ ]]; then
-    echo "Invalid E2E_AUTH_SECRET in ${SECRET_FILE}" >&2
-    exit 1
-  fi
+  node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    const buf = readFileSync(process.argv[1]);
+    if (buf.includes(0)) process.exit(1);
+    const val = buf.toString("utf8");
+    if (!/^[A-Za-z0-9._~+\/:=-]{32,}$/.test(val)) process.exit(1);
+  ' "$SECRET_FILE"
+
+  # 3. 検証通過後のみ cat の終了コードを直接評価して読み込み、e2e:staging を実行
+  E2E_AUTH_SECRET=$(cat "$SECRET_FILE")
   export E2E_AUTH_SECRET
-  E2E_BASE_URL="$E2E_BASE_URL" E2E_TENANT_ID="e2e-test-salon" npm run e2e:staging
+  E2E_BASE_URL="https://refill-ai-staging-viacaemjva-an.a.run.app" \
+    E2E_TENANT_ID="e2e-test-salon" \
+    npm run e2e:staging
 )
 ```
 
@@ -124,11 +134,14 @@ E2E_BASE_URL="$E2E_BASE_URL" npm run e2e:lp
 
 [新店舗の導入手順](./onboarding.md) に沿って staging または prod へ開通した店舗で、自動 E2E のモック外となる **実 LINE チャネル・実 LIFF OAuth・実端末 Flex／Push 到達** を最小手順で確認します。
 
-### 実施前の前提と副作用隔離ルール（月次レポート保護・必須）
+### 実施前の前提と副作用隔離ルール（`monthlyStats`・`recoveries` 保護・必須）
 
-- **`OK 確定` による月次レポート（`recoveries`）永久記録の注意**：スタッフの **「OK（予約を確定する）」** 操作は、枠を `reserved` にし Firestore の `recoveries` に永久記録され、既存の募集取り消し API でも取り消せないため **月次レポートの確定件数・回復金額に試験データが永久残留する**。
-  - **実店舗（本番開通直後・稼働店舗）**：`OK 確定` は **絶対に実行しない**。確認は手順 2-1・2-2 の非破壊確認（`check-tenant.mjs`・非公開境界・実 LIFF OAuth・スタッフ ID 登録・管理画面表示）を中心に実施し、開通直後で実顧客 0 件の店舗において試験枠の Push／Flex 表示まで確認する場合も **手順 2-3 の `OK 確定` 手前まで** とし、必ず **「募集取り消し」・試験キャンセル待ち解除・ダミーメニュー削除／休止** で完全後処理すること（すでに実顧客がキャンセル待ち登録済みの稼働店舗には試験枠自体を登録しない）。
-  - **`OK 確定` まで含むフル 1 周スモーク（手順 2-3 の最終項目）**：後続の実運用レポートに混ざらない **テスト専用店舗（staging テスト店舗や本番実運用データから分離された検証専用店舗）のみに限定** して実施する。
+- **`monthlyStats` および `recoveries` への永久加算の注意**：
+  - キャンセル待ち登録（`waitlistAdded`）・枠作成（`slotsPosted`）・応募（`applications`）は実行時点で Firestore の `monthlyStats` に加算され、**待ち解除や募集取り消しを行っても減算されない**（本番実店舗の月次レポートの募集数・応募数・埋まり率に試験データが残る）。
+  - さらにスタッフの **「OK（予約を確定する）」** 操作は枠を `reserved` にし `recoveries` へ永久記録され取り消せないため、月次レポートの確定件数・回復金額にも試験データが永久残留する。
+- **店舗種別ごとの実施範囲（厳守）**：
+  - **実店舗（本番開通直後・稼働店舗）**：`monthlyStats`・`recoveries` を一切加算しない **読み取り中心の非破壊確認のみ** とし、**手順 2-1（`check-tenant.mjs`・非公開境界・セキュリティヘッダ）、手順 2-2（実 LINE 友だち追加・実 LIFF OAuth・スタッフ ID 登録・管理画面／メニュー・プロフィール画面の表示確認）、および手順 2-4（Cloud Run 実ログ確認）** のみを実施する。**手順 2-3（待ち登録・枠作成・応募・`OK 確定`）は実店舗では一切実行しないこと。**
+  - **テスト専用店舗（staging テスト店舗や本番実運用データから分離された検証専用店舗）**：月次集計が実運用データと混ざらないため、**手順 2-1〜2-4 のすべて（手順 2-3 の 1 周スモーク含む）** を実施可。
 - **実機 LINE アカウント（最小 2 台・役割厳密分離）**：
   - **スタッフ役**（公式 LINE 友だち追加済み。手順 2-2 で管理 LIFF から自分のスタッフ ID をコピーし登録するアカウント）
   - **お客さま役**（公式 LINE 友だち追加済み・**スタッフ未登録を維持するアカウント**。スタッフ ID 登録時に誤って含めないこと）
@@ -189,13 +202,13 @@ PUBLIC_URL=$(gcloud run services describe "$PUBLIC_SERVICE" \
   - `GET "${PUBLIC_URL%/}/api/liff/${TENANT_ID}/me"`（無認証）が `HTTP 401`、未登録店舗 `GET "${PUBLIC_URL%/}/liff/nonexistent-tenant"` が `HTTP 404` を返すこと。
   - `curl -sSI "${PUBLIC_URL%/}/liff/${TENANT_ID}"` の応答ヘッダに `Content-Security-Policy`・`X-Content-Type-Options: nosniff`・`Cache-Control: no-store`・`Referrer-Policy: no-referrer` が含まれること。
 
-### 2-2. 実 LINE 友だち追加・実 LIFF OAuth 遷移・スタッフ ID 登録（実店舗・テスト店舗共通・非破壊）
+### 2-2. 実 LINE 友だち追加・実 LIFF OAuth 遷移・スタッフ ID 登録（実店舗・テスト店舗共通・`monthlyStats` 非加算）
 
 - [ ] **実 LINE からの LIFF 初回 OAuth 遷移＆未登録スタッフ遮断（お客さま役／登録前スタッフ役）**：
-  1. 公式 LINE を友だち追加した端末から `https://liff.line.me/<LIFF_ID>?view=admin` を開く（任意導入リッチメニュー利用時はリッチメニュー「キャンセル待ち」→ `?tab=register` の遷移も確認）。
+  1. 公式 LINE を友だち追加した端末から `https://liff.line.me/<LIFF_ID>?view=admin` を開く（任意導入リッチメニュー利用時はリッチメニュー「キャンセル待ち」→ `?tab=register` の表示遷移も確認。**実店舗では登録ボタンを押さず画面表示のみ確認する**）。
   2. LINE の初回権限同意（OAuth）後に LIFF が正常に開き、未登録アカウントでは **「スタッフ権限が未登録です」** と **「自分のスタッフ ID」**・**「スタッフ ID をコピー」** ボタンが表示され、店舗管理操作ができないこと。
   3. スタッフとして登録するアカウントの ID だけをコピーする（お客さま役として使うアカウントの ID は登録せず、未登録状態を維持する）。
-- [ ] **スタッフ ID 登録と管理画面アクセス確認（スタッフ役）**：
+- [ ] **スタッフ ID 登録と管理画面・設定表示の確認（スタッフ役）**：
   - **重要（全置換の注意）**：`scripts/onboard-tenant.sh --staff-ids-only` は追記ではなく、公開サービス・非公開ワーカー双方の `LINE_TENANT_STAFF_USER_IDS_<ID>` を **全置換** する。既存スタッフがいる店舗で追加・変更する場合は、**残す既存スタッフ全員分＋追加分の ID をカンマ区切り（最大 5 名）ですべて指定** すること（詳細手順：[docs/onboarding.md#4-スタッフ-id-の取得と登録最大-5-名](./onboarding.md#4-スタッフ-id-の取得と登録最大-5-名)）。
   ```sh
   # 有効にしたいスタッフ全員分の ID をカンマ区切りで指定（1〜5 名、お客さま役 ID は含めない）
@@ -212,14 +225,12 @@ PUBLIC_URL=$(gcloud run services describe "$PUBLIC_SERVICE" \
     --staff-ids "$STAFF_USER_IDS"
   ```
   1. 登録後に手順 2-1 の `node scripts/check-tenant.mjs` を再実行し、**項目 7（`LINE_TENANT_STAFF_USER_IDS_*`）が `PASS`** になることを確認する。
-  2. 登録済みスタッフ役の LINE から `https://liff.line.me/<LIFF_ID>?view=admin` を開き、**「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理` / `レポート` の 4 タブ）が表示されること。
-  3. 同じスタッフ役でお客さま画面（`?tab=register` / `?tab=manage`）を開いても、ヘッダに「スタッフ管理」等の管理画面遷移導線が露出しないこと。
+  2. 登録済みスタッフ役の LINE から `https://liff.line.me/<LIFF_ID>?view=admin` を開き、**「スタッフ管理メニュー」**（`枠登録` / `日別状況` / `メニュー管理` / `レポート` の 4 タブ）および登録済みメニュー一覧が正常に表示されること（実店舗ではここで試験枠を作成しない）。
+  3. 同じスタッフ役でお客さま画面（`?tab=register` / `?tab=manage`）を開いても、ヘッダに「スタッフ管理」等の管理画面遷移導線が露出せず、設定済みメニュー選択肢（または 0 件時の自由入力欄）が正常に表示されること。
 
-### 2-3. 実 LINE トーク画面の Flex Message 表示・ボタン遷移・実端末 Push 到達
+### 2-3. 【テスト専用店舗限定・実店舗禁止】実 LINE トーク画面の Flex Message 表示・ボタン遷移・実端末 Push 到達（1 周スモーク）
 
-> **対象店舗ごとの実施上限**：
-> - **実店舗（開通直後・実顧客 0 件の店舗のみ）**：下記 **1〜3 のみ** 実施し、**4（`OK 確定`）は実行せず** に 5 の後処理（募集取り消し・待ち解除・ダミーメニュー削除／休止）で完了すること。
-> - **テスト専用店舗（staging テスト店舗や本番レポートから分離された検証専用店舗）**：**1〜5 すべて** 実施可。
+> **重要**：本節の全手順（1. 待ち登録、2. 枠登録、3. 応募、4. `OK 確定`）は `monthlyStats` および `recoveries` に永久加算されるため、**本番実店舗では一切実行せず、月次集計が実運用データと混ざらないテスト専用店舗（staging テスト店舗や本番から分離された検証専用店舗）のみで実施してください。**
 
 1. [ ] **お客さまキャンセル待ち登録（お客さま役）**：
    - お客さま役の LINE から `https://liff.line.me/<LIFF_ID>?tab=register` を開き、テスト用お名前・ご来店区分・メニュー（**店舗メニュー登録ありの場合は後続の 60 分枠に収まる所要時間 60 分以下のメニューを選択**。メニュー未登録時は自由記述）・ご希望日 `<日付1>`（現在から 2 時間以上先の枠を作る日）を登録する。
@@ -230,23 +241,22 @@ PUBLIC_URL=$(gcloud run services describe "$PUBLIC_SERVICE" \
    - お客さま役が Flex カードの **「この枠に応募する」** をタップして LIFF（`?view=apply&slotId=<SLOT_ID>`）へ遷移し、**「この内容で応募する」** をタップする。
    - 登録スタッフ全員（最大 5 名）の **実 LINE トーク画面** に応募確認 Flex カード **「キャンセル枠への応募が届きました」**（ボタン **「応募を確認する（OK / 見送り）」**）が届くこと。
    - スマートフォンの通知プレビュー（altText）にお客さま氏名や自由記述が含まれていないこと（`キャンセル枠への応募が届きました（<日時範囲>）`）。
-4. [ ] **【テスト専用店舗限定・実店舗禁止】スタッフ OK 確定→確定 Flex 表示＆「またゆるく待つ」遷移（スタッフ役→お客さま役）**：
-   - **実店舗では実行しないこと**（`recoveries` に永久記録され月次レポートに残留するため）。
-   - テスト専用店舗でのみ、スタッフ役が Flex カードの **「応募を確認する（OK / 見送り）」** から LIFF（`?view=admin-review&...`）を開き、**「OK（予約を確定する）」** → **「OK で確定する」** をタップする。
+4. [ ] **スタッフ OK 確定→確定 Flex 表示＆「またゆるく待つ」遷移（スタッフ役→お客さま役）**：
+   - スタッフ役が Flex カードの **「応募を確認する（OK / 見送り）」** から LIFF（`?view=admin-review&...`）を開き、**「OK（予約を確定する）」** → **「OK で確定する」** をタップする。
    - お客さま役の **実 LINE トーク画面** に予約確定 Flex カードが届き、下部の **「またゆるく待つ」** ボタンからゆる登録画面（`?tab=register&mode=flex`）へ遷移できること。
-5. [ ] **スモーク後の完全後処理**：
-   - 実店舗で手順 3 まで実施した場合、およびテスト専用店舗で未確定枠が残っている場合は、管理画面 **「日別状況」** から試験枠を **「募集取り消し」** で閉じる。
+5. [ ] **スモーク後の後処理**：
+   - 途中で未確定のまま残した試験枠があれば管理画面 **「日別状況」** から **「募集取り消し」** で閉じる。
    - お客さま役の `?tab=manage` で試験キャンセル待ち・ゆる登録をすべて解除し、試験用に一時追加したダミーメニューがあれば削除または休止にする。
 
-### 2-4. Cloud Run 実ログの個人情報・機密値非出力確認
+### 2-4. Cloud Run 実ログの個人情報・機密値非出力確認（実店舗・テスト店舗共通・非破壊）
 
 - [ ] [付録: ログ確認コマンド早見表](#付録-ログ確認コマンド早見表) の `gcloud logging read` で公開サービス・非公開ワーカー双方の直近ログを確認し、お客さま氏名・自由記述の施術内容・LINE `userId`・ID トークン（`Authorization: Bearer ...`）・チャネルアクセストークンが一切出力されていないこと。
 
 ---
 
-## 第 3 部：必要時のみ手動確認する補足シナリオ
+## 第 3 部：必要時のみ手動確認する補足シナリオ（テスト専用店舗限定）
 
-以下は単体テスト／API テストまたは自動 E2E（非スキップ時）でロジックを担保していますが、実機 LINE の Flex 表示や実 Cloud Tasks の実時間スケジュールを追加確認したい場合のみ実施します（本番実店舗では試験枠を登録しないこと）。
+以下は単体テスト／API テストまたは自動 E2E（非スキップ時）でロジックを担保していますが、実機 LINE の Flex 表示や実 Cloud Tasks の実時間スケジュールを追加確認したい場合のみ、**テスト専用店舗（本番実店舗では禁止）** で実施します。
 
 - **ゆる登録の Flex 表示と停止導線**（ロジック＆UI は `e2e/staging-flow.spec.mjs` シナリオ 3〜5 で検証、実トーク描画のみ補足確認）：テスト専用店舗でお客さま役が `?tab=register&mode=flex` で 6 マスから登録し、日付指定 0 人の該当時間帯枠をスタッフが登録した際、実 LINE トークに **「ゆる登録（<時間帯>）からのご案内です」** と **「この案内を止める」** ボタン（`?flex=stop`）が崩れず表示され、タップで停止できること。
 - **枠の一時停止／再開・募集取り消し**（API／サービス挙動は `scripts/test-liff-admin-api.mjs`・`scripts/test-application-flow.mjs` で単体検証、ブラウザ実機導線は必要時確認）：`?view=admin` → **「日別状況」** で別テスト枠の **「一時停止」** → **「募集再開」** および応募者あり状態での **「募集取り消し」**（応募者への募集終了 Push 到達）を確認。
