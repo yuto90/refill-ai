@@ -108,6 +108,19 @@ export interface PrivacySection {
   includeContactAction?: boolean;
 }
 
+export type TokushohoDynamicSource =
+  | 'representative'
+  | 'address'
+  | 'phone'
+  | 'contactEmail';
+
+export interface TokushohoRowConfig {
+  id: string;
+  label: string;
+  value?: string;
+  dynamicSource?: TokushohoDynamicSource;
+}
+
 export interface LpContent {
   brand: {
     name: string;
@@ -122,6 +135,8 @@ export interface LpContent {
     lpDescription: string;
     privacyTitle: string;
     privacyDescription: string;
+    tokushohoTitle: string;
+    tokushohoDescription: string;
     siteName: string;
     ogImagePath: string;
     ogImageAlt: string;
@@ -151,6 +166,7 @@ export interface LpContent {
     faqListAriaLabel: string;
     backToTopLabel: string;
     privacyLinkLabel: string;
+    tokushohoLinkLabel: string;
     contactLinkLabel: string;
     contactPendingLabel: string;
     faqQPrefix: string;
@@ -251,6 +267,13 @@ export interface LpContent {
     contactActionLabel: string;
     contactMailPrefix: string;
   };
+  tokushoho: {
+    heading: string;
+    lead: string;
+    disclosureOnRequestText: string;
+    defaultContactEmail: string;
+    rows: readonly TokushohoRowConfig[];
+  };
 }
 
 export const DEFAULT_LP_CONTENT: LpContent = {
@@ -269,6 +292,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     privacyTitle: 'プライバシーポリシー｜アキウメ',
     privacyDescription:
       'アキウメにおける個人情報の取り扱い方針（プライバシーポリシー）をご案内します。',
+    tokushohoTitle: '特定商取引法に基づく表記｜アキウメ',
+    tokushohoDescription:
+      'アキウメ（Sagaraka）の特定商取引法に基づく表記（販売事業者情報・販売価格・支払方法・サービス提供時期・解約条件等）をご案内します。',
     siteName: 'アキウメ',
     ogImagePath: '/lp/assets/og-image.png',
     ogImageAlt: 'アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。',
@@ -299,6 +325,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     faqListAriaLabel: 'よくある質問一覧',
     backToTopLabel: 'アキウメ紹介ページへ戻る',
     privacyLinkLabel: 'プライバシーポリシー',
+    tokushohoLinkLabel: '特定商取引法に基づく表記',
     contactLinkLabel: 'お問い合わせ',
     contactPendingLabel: 'お問い合わせ（準備中）',
     faqQPrefix: 'Q.',
@@ -651,5 +678,78 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     ],
     contactActionLabel: 'お問い合わせ窓口へ進む',
     contactMailPrefix: 'メールでのお問い合わせ：',
+  },
+  tokushoho: {
+    heading: '特定商取引法に基づく表記',
+    lead: 'アキウメ（akiume.sagaraka.jp）に関する特定商取引法に基づく表記は以下のとおりです。',
+    disclosureOnRequestText: 'ご請求をいただいた場合、遅滞なく開示いたします。',
+    defaultContactEmail: 'sagaraka.office@gmail.com',
+    rows: [
+      {
+        id: 'seller-name',
+        label: '販売事業者名（屋号）',
+        value: 'Sagaraka',
+      },
+      {
+        id: 'representative',
+        label: '運営統括責任者',
+        dynamicSource: 'representative',
+      },
+      {
+        id: 'address',
+        label: '所在地',
+        dynamicSource: 'address',
+      },
+      {
+        id: 'phone',
+        label: '電話番号',
+        dynamicSource: 'phone',
+      },
+      {
+        id: 'contact-email',
+        label: 'お問い合わせメールアドレス',
+        dynamicSource: 'contactEmail',
+      },
+      {
+        id: 'price',
+        label: '販売価格',
+        value: '30日間無料お試し（クレジットカード登録あり）終了後、月額 2,980円（税込）または年額 29,800円（税込）',
+      },
+      {
+        id: 'initial-fee',
+        label: '初期費用',
+        value: '0円',
+      },
+      {
+        id: 'additional-fees',
+        label: '商品代金以外の必要料金',
+        value: 'インターネット接続料金・通信料金等はお客様負担（公式LINEの配信通数は各店舗のLINE公式アカウントのプラン枠を使用）',
+      },
+      {
+        id: 'payment-method',
+        label: '支払方法',
+        value: 'クレジットカード決済（Stripe）',
+      },
+      {
+        id: 'payment-timing',
+        label: '支払時期',
+        value: '30日間無料お試し期間終了日の翌日に初回課金され、以降は月額プランは毎月、年額プランは毎年自動更新',
+      },
+      {
+        id: 'delivery-timing',
+        label: 'サービス提供時期',
+        value: 'お申し込み後、公式LINEにて店舗情報・メニュー表を受領し、初期設定完了次第ご利用開始（最短当日〜翌営業日目安）',
+      },
+      {
+        id: 'cancellation-refund',
+        label: '解約・返金条件',
+        value: '解約金なし・いつでも解約可能（次回更新日前までの解約で次回以降の課金停止）。途中解約・日割りによる返金は原則不可（法令上必要な場合を除く）',
+      },
+      {
+        id: 'operating-environment',
+        label: '動作環境',
+        value: 'LINE公式アカウントおよびLINEアプリが動作するスマートフォン・主要Webブラウザ',
+      },
+    ],
   },
 };

@@ -51,7 +51,7 @@ export interface RenderPageContext {
 }
 
 const VALID_HOST_PATTERN = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
-const VALID_EMAIL_PATTERN = /^[^\s@<>'"\\]+@[^\s@<>'"\\]+\.[^\s@<>'"\\]+$/;
+const VALID_EMAIL_PATTERN = /^[^\u0000-\u001f\u007f\s@<>'"\\?#,;]+@[^\u0000-\u001f\u007f\s@<>'"\\?#,;]+\.[^\u0000-\u001f\u007f\s@<>'"\\?#,;]+$/;
 const VIDEO_EXT_PATTERN = /\.(mp4|webm)$/i;
 const IMAGE_EXT_PATTERN = /\.(gif|webp|png|jpe?g)$/i;
 
@@ -381,12 +381,37 @@ export function resolveContactFormUrl(
   return null;
 }
 
-export function resolveContactEmail(env: NodeJS.ProcessEnv): string | null {
-  const rawEmail = env.LP_CONTACT_EMAIL?.trim();
-  if (rawEmail && rawEmail.length <= 254 && VALID_EMAIL_PATTERN.test(rawEmail)) {
-    return rawEmail;
+export function parseSafeEmail(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed && trimmed.length <= 254 && VALID_EMAIL_PATTERN.test(trimmed)) {
+    return trimmed;
   }
   return null;
+}
+
+export function resolveContactEmail(env: NodeJS.ProcessEnv): string | null {
+  return parseSafeEmail(env.LP_CONTACT_EMAIL);
+}
+
+export function resolveTokushohoContactEmail(
+  env: NodeJS.ProcessEnv,
+  content: LpContent,
+): string | null {
+  return resolveContactEmail(env) ?? parseSafeEmail(content.tokushoho.defaultContactEmail);
+}
+
+export function resolveTokushohoDisclosureValue(
+  raw: string | undefined,
+  fallback: string,
+): string {
+  if (typeof raw !== 'string') {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : fallback;
 }
 
 function parseSafeDemoMediaSrc(raw: string | undefined): {
@@ -1061,6 +1086,7 @@ function renderFooter(
     `      <nav class="lp-footer-links" aria-label="${escapeHtml(content.ui.footerNavAriaLabel)}">`,
     topLinkHtml ? `        ${topLinkHtml}` : '',
     `        <a class="lp-footer-link" href="/privacy">${escapeHtml(content.ui.privacyLinkLabel)}</a>`,
+    `        <a class="lp-footer-link" href="/tokushoho">${escapeHtml(content.ui.tokushohoLinkLabel)}</a>`,
     `        ${contactHtml}`,
     '      </nav>',
     '      <div class="lp-footer-sub">',
@@ -1413,6 +1439,91 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
     '    </div>',
     '  </main>',
     renderFooter(content, contactFormUrl, contactEmail, true),
+    '</body>',
+    '</html>',
+  ].join('\n');
+
+  return { html, csp };
+}
+
+export function renderTokushohoHtml(ctx: RenderPageContext): {
+  html: string;
+  csp: string;
+} {
+  const { content, env, requestUrl, headers } = ctx;
+  const isProd = isProdEnv(env);
+  const siteBase = resolveSiteBaseUrl(env, requestUrl, headers);
+  const canonicalUrl = `${siteBase}/tokushoho`;
+  const ogImageUrl = `${siteBase}${content.seo.ogImagePath}`;
+  const consultFormUrl = resolveConsultFormUrl(env, content);
+  const contactFormUrl = resolveContactFormUrl(env, content);
+  const footerContactEmail = resolveContactEmail(env);
+  const tokushohoContactEmail = resolveTokushohoContactEmail(env, content);
+  const csp = buildLpContentSecurityPolicy();
+  const fallbackText = content.tokushoho.disclosureOnRequestText;
+
+  const rowsHtml = content.tokushoho.rows
+    .map((row) => {
+      let valueHtml: string;
+      if (row.dynamicSource === 'representative') {
+        const value = resolveTokushohoDisclosureValue(env.LP_TOKUSHOHO_REPRESENTATIVE, fallbackText);
+        valueHtml = escapeHtml(value);
+      } else if (row.dynamicSource === 'address') {
+        const value = resolveTokushohoDisclosureValue(env.LP_TOKUSHOHO_ADDRESS, fallbackText);
+        valueHtml = escapeHtml(value);
+      } else if (row.dynamicSource === 'phone') {
+        const value = resolveTokushohoDisclosureValue(env.LP_TOKUSHOHO_PHONE, fallbackText);
+        valueHtml = escapeHtml(value);
+      } else if (row.dynamicSource === 'contactEmail') {
+        if (tokushohoContactEmail) {
+          const escapedEmail = escapeHtml(tokushohoContactEmail);
+          valueHtml = `<a class="lp-inline-link lp-tokushoho-email" href="mailto:${escapedEmail}" data-contact-link="email">${escapedEmail}</a>`;
+        } else {
+          valueHtml = escapeHtml(fallbackText);
+        }
+      } else {
+        valueHtml = escapeHtml(row.value ?? '');
+      }
+
+      return [
+        `          <div class="lp-tokushoho-row" data-tokushoho-field="${escapeHtml(row.id)}">`,
+        `            <dt>${escapeHtml(row.label)}</dt>`,
+        `            <dd>${valueHtml}</dd>`,
+        '          </div>',
+      ].join('\n');
+    })
+    .join('\n');
+
+  const html = [
+    '<!DOCTYPE html>',
+    '<html lang="ja">',
+    renderHead({
+      title: content.seo.tokushohoTitle,
+      description: content.seo.tokushohoDescription,
+      canonicalUrl,
+      ogImageUrl,
+      isProd,
+      content,
+      includeScript: false,
+    }),
+    '<body>',
+    `  <a class="lp-skip-link" href="#main-content">${escapeHtml(content.ui.skipToMain)}</a>`,
+    renderHeader(content, consultFormUrl),
+    '  <main id="main-content" class="lp-privacy-main">',
+    '    <div class="lp-container">',
+    '      <article class="lp-privacy-article lp-tokushoho-article">',
+    `        <h1 class="lp-privacy-title">${escapeHtml(content.tokushoho.heading)}</h1>`,
+    `        <p class="lp-privacy-lead">${escapeHtml(content.tokushoho.lead)}</p>`,
+    '        <dl class="lp-tokushoho-dl">',
+    rowsHtml,
+    '        </dl>',
+    '        <div class="lp-privacy-back">',
+    `          <a class="lp-btn lp-btn-outline" href="/">${escapeHtml(content.ui.backToTopLabel)}</a>`,
+    '        </div>',
+    '      </article>',
+    '    </div>',
+    '  </main>',
+    renderFooter(content, contactFormUrl, footerContactEmail, true),
     '</body>',
     '</html>',
   ].join('\n');

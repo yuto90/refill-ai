@@ -10,6 +10,7 @@ import {
   renderLpHtml,
   renderPrivacyHtml,
   renderRobotsTxt,
+  renderTokushohoHtml,
 } from '../lp/render.js';
 
 export { ALLOWED_LP_ASSETS, buildLpContentSecurityPolicy } from '../lp/render.js';
@@ -72,6 +73,21 @@ export function createLpPagesApp(options: LpPagesOptions = {}) {
 
   app.get('/privacy', (c) => {
     const rendered = renderPrivacyHtml({
+      content,
+      env,
+      requestUrl: c.req.url,
+      headers: {
+        host: c.req.header('host'),
+        forwardedHost: c.req.header('x-forwarded-host'),
+        forwardedProto: c.req.header('x-forwarded-proto'),
+      },
+    });
+    applyHtmlSecurityHeaders(c, rendered.csp);
+    return c.body(rendered.html, 200);
+  });
+
+  app.get('/tokushoho', (c) => {
+    const rendered = renderTokushohoHtml({
       content,
       env,
       requestUrl: c.req.url,
