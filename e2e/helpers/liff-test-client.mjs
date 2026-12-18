@@ -664,6 +664,67 @@ function validateSameHostHttpsUpgrade(configuredUrl, locationHeader) {
   return target.origin;
 }
 
+const HTTP_DATE_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const HTTP_DATE_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const IMF_FIXDATE_RE =
+  /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+
+/**
+ * Strictly parses an RFC 9110 §5.6.7 IMF-fixdate HTTP Date header value.
+ * Rejects ISO 8601, leading/trailing whitespace, out-of-range times,
+ * nonexistent calendar dates, and mismatched weekdays by returning null.
+ *
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+export function parseHttpDateHeader(raw) {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const match = IMF_FIXDATE_RE.exec(raw);
+  if (!match) {
+    return null;
+  }
+  const [, weekdayStr, dayStr, monthStr, yearStr, hourStr, minuteStr, secondStr] = match;
+  const day = Number(dayStr);
+  const monthIndex = HTTP_DATE_MONTHS.indexOf(monthStr);
+  const year = Number(yearStr);
+  const hour = Number(hourStr);
+  const minute = Number(minuteStr);
+  const second = Number(secondStr);
+
+  if (
+    monthIndex < 0
+    || day < 1
+    || day > 31
+    || hour > 23
+    || minute > 59
+    || second > 59
+  ) {
+    return null;
+  }
+
+  const utcMs = Date.UTC(year, monthIndex, day, hour, minute, second);
+  if (!Number.isFinite(utcMs)) {
+    return null;
+  }
+  const dt = new Date(utcMs);
+  if (
+    dt.getUTCFullYear() !== year
+    || dt.getUTCMonth() !== monthIndex
+    || dt.getUTCDate() !== day
+    || dt.getUTCHours() !== hour
+    || dt.getUTCMinutes() !== minute
+    || dt.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  if (HTTP_DATE_WEEKDAYS[dt.getUTCDay()] !== weekdayStr) {
+    return null;
+  }
+  return utcMs;
+}
+
 export function createStagingE2eClient(
   configInput = loadE2eConfig(),
   { fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS } = {},
@@ -675,9 +736,8 @@ export function createStagingE2eClient(
 
   function updateServerClockOffset(headers) {
     const serverDateHeader = headers?.get?.('date');
-    if (!serverDateHeader) return;
-    const serverMs = Date.parse(serverDateHeader);
-    if (Number.isFinite(serverMs)) {
+    const serverMs = parseHttpDateHeader(serverDateHeader);
+    if (serverMs !== null) {
       serverClockOffsetMs = serverMs - Date.now();
     }
   }
@@ -813,11 +873,10 @@ export function createStagingE2eClient(
     }
 
     const rawDateHeader = response.headers.get('date');
-    const responseDateHeader = typeof rawDateHeader === 'string' && rawDateHeader.trim().length > 0
-      ? rawDateHeader.trim()
+    const responseDateHeader = typeof rawDateHeader === 'string' && rawDateHeader.length > 0
+      ? rawDateHeader
       : null;
-    const parsedResponseDateMs = responseDateHeader !== null ? Date.parse(responseDateHeader) : Number.NaN;
-    const responseDateMs = Number.isFinite(parsedResponseDateMs) ? parsedResponseDateMs : null;
+    const responseDateMs = parseHttpDateHeader(rawDateHeader);
 
     const text = await response.text();
     let json = null;
