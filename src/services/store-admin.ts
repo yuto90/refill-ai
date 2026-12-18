@@ -77,6 +77,7 @@ export interface RegisterSlotInput {
   date: string;
   time: string;
   durationMinutes?: number;
+  ignoreDurationFilter?: boolean;
   requireLeadTime?: boolean;
 }
 
@@ -85,6 +86,7 @@ export interface RegisterSlotResult {
   slotId: string;
   startAt: Date;
   durationMinutes: number;
+  ignoreDurationFilter: boolean;
   autoCloseAt: Date;
 }
 
@@ -212,6 +214,36 @@ function validateDuration(durationMinutes: number, message: string): void {
   }
 }
 
+export function parseSlotRegistrationSpec(
+  {
+    date,
+    time,
+    durationMinutes = DEFAULT_SLOT_DURATION_MINUTES,
+  }: {
+    date: string;
+    time: string;
+    durationMinutes?: number;
+  },
+  options: { now?: Date; requireLeadTime?: boolean } = {},
+): { slotId: string; startAt: Date; durationMinutes: number; autoCloseAt: Date } {
+  parseDate(date);
+  validateDuration(durationMinutes, '枠長は 15〜480 分の整数で指定してください。');
+  const startMinutes = parseTime(time);
+  const startAt = jstDate(date, startMinutes);
+  if (
+    options.requireLeadTime !== false &&
+    !hasRefillLeadTime(startAt, options.now ?? new Date(), AUTO_CLOSE_BEFORE_START_MINUTES)
+  ) {
+    throw new StoreAdminError(
+      'slot_too_close',
+      '開始時刻の1時間前を過ぎているため登録できません。現在時刻から1時間以上先の日時を指定してください。',
+    );
+  }
+  const id = slotId(date, startMinutes);
+  const autoCloseAt = computeSlotAutoCloseAt(startAt);
+  return { slotId: id, startAt, durationMinutes, autoCloseAt };
+}
+
 export function createStoreAdmin({
   getAdmin,
   now = () => new Date(),
@@ -220,26 +252,44 @@ export function createStoreAdmin({
 }: StoreAdminOptions) {
   async function registerSlot(
     tenantId: string,
-    { date, time, durationMinutes = DEFAULT_SLOT_DURATION_MINUTES, requireLeadTime = true }: RegisterSlotInput,
+    {
+      date,
+      time,
+      durationMinutes = DEFAULT_SLOT_DURATION_MINUTES,
+      ignoreDurationFilter = false,
+      requireLeadTime = true,
+    }: RegisterSlotInput,
   ): Promise<RegisterSlotResult> {
     assertTenantId(tenantId);
-    parseDate(date);
-    validateDuration(durationMinutes, '枠長は 15〜480 分の整数で指定してください。');
-    const startMinutes = parseTime(time);
-    const startAt = jstDate(date, startMinutes);
-    if (requireLeadTime && !hasRefillLeadTime(startAt, now(), AUTO_CLOSE_BEFORE_START_MINUTES)) {
-      throw new StoreAdminError(
-        'slot_too_close',
-        '開始時刻の1時間前を過ぎているため登録できません。現在時刻から1時間以上先の日時を指定してください。',
-      );
+    if (typeof ignoreDurationFilter !== 'boolean') {
+      throw new TypeError('ignoreDurationFilter must be a boolean');
     }
-    const id = slotId(date, startMinutes);
-    const autoCloseAt = computeSlotAutoCloseAt(startAt);
-    const result = await getAdmin().createSlotIfAbsent(tenantId, id, { startAt, durationMinutes });
+    const spec = parseSlotRegistrationSpec(
+      { date, time, durationMinutes },
+      { now: now(), requireLeadTime },
+    );
+    const result = await getAdmin().createSlotIfAbsent(tenantId, spec.slotId, {
+      startAt: spec.startAt,
+      durationMinutes: spec.durationMinutes,
+      ...(ignoreDurationFilter && { ignoreDurationFilter: true }),
+    });
     if (result.status === 'created' && onSlotCreated) {
-      await onSlotCreated({ tenantId, slotId: id, startAt, durationMinutes, autoCloseAt });
+      await onSlotCreated({
+        tenantId,
+        slotId: spec.slotId,
+        startAt: spec.startAt,
+        durationMinutes: spec.durationMinutes,
+        autoCloseAt: spec.autoCloseAt,
+      });
     }
-    return { status: result.status, slotId: id, startAt, durationMinutes, autoCloseAt };
+    return {
+      status: result.status,
+      slotId: spec.slotId,
+      startAt: spec.startAt,
+      durationMinutes: spec.durationMinutes,
+      ignoreDurationFilter,
+      autoCloseAt: spec.autoCloseAt,
+    };
   }
 
   async function registerSlots(tenantId: string, { date, time, durationMinutes = DEFAULT_SLOT_DURATION_MINUTES }: SlotInput) {

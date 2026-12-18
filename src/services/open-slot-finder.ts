@@ -1,6 +1,7 @@
 import { type FirestoreAdapter } from '../data/firestore-adapter.js';
 import {
   effectiveSlotDuration,
+  fitsSlotDuration,
   hasRefillLeadTime,
   isBookableMenu,
   isDuration,
@@ -156,7 +157,7 @@ function filterSlotsForTarget(
     if (!hasRefillLeadTime(slot.startAt, currentTime, leadMinutes)) continue;
     if (
       eligibility.requiredDurationMinutes !== undefined &&
-      eligibility.requiredDurationMinutes > durationMinutes
+      !fitsSlotDuration(eligibility.requiredDurationMinutes, durationMinutes, slot.ignoreDurationFilter === true)
     ) {
       continue;
     }
@@ -472,7 +473,7 @@ export async function findOpenSlotsForFlexWaitlist({
       if (!isBeforeFlexLeadTimeCutoff(slot.startAt, now, leadMinutes)) return;
       if (
         requiredDurationMinutes !== undefined &&
-        requiredDurationMinutes > durationMinutes
+        !fitsSlotDuration(requiredDurationMinutes, durationMinutes, slot.ignoreDurationFilter === true)
       ) {
         return;
       }

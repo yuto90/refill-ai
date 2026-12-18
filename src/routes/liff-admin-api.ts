@@ -43,9 +43,13 @@ import {
 import {
   createStoreAdmin,
   formatSlotTimeRange,
+  parseSlotRegistrationSpec,
   StoreAdminError,
 } from '../services/store-admin.js';
-import { createNextRefillBatchTrigger } from '../services/waitlist-refill.js';
+import {
+  createNextRefillBatchTrigger,
+  previewSlotRefillRecipients,
+} from '../services/waitlist-refill.js';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 
@@ -125,6 +129,7 @@ function serializeSlot(slotId: string, slot: Slot) {
       timeRange: formatSlotTimeRange(slot.startAt, durationMinutes),
     }),
     durationMinutes,
+    ...(slot.ignoreDurationFilter === true && { ignoreDurationFilter: true }),
     ...(slot.label !== undefined && { label: slot.label }),
     ...(slot.reviewingApplicationId !== undefined && {
       reviewingApplicationId: slot.reviewingApplicationId,
@@ -385,6 +390,83 @@ export function createLiffAdminApi({
     });
   });
 
+  // 2a. Preview refill recipient counts before registering a slot (PII-free)
+  app.get('/api/liff/:tenantId/admin/slots/preview', async (c) => {
+    const auth = c.get('liffAuth');
+    const date = c.req.query('date');
+    const time = c.req.query('time');
+    const rawDuration = c.req.query('durationMinutes');
+    const rawIgnoreDurationFilter = c.req.query('ignoreDurationFilter');
+
+    if (typeof date !== 'string') {
+      return jsonResponse(
+        c,
+        { error: 'invalid_date', message: '日付は実在する YYYY-MM-DD 形式で指定してください。' },
+        400,
+      );
+    }
+    if (typeof time !== 'string') {
+      return jsonResponse(
+        c,
+        { error: 'invalid_time', message: '時刻は HH:MM 形式で指定してください。' },
+        400,
+      );
+    }
+    if (typeof rawDuration !== 'string' || !/^\d+$/.test(rawDuration)) {
+      return jsonResponse(
+        c,
+        { error: 'invalid_duration', message: '枠長は 15〜480 分の整数で指定してください。' },
+        400,
+      );
+    }
+    let ignoreDurationFilter = false;
+    if (rawIgnoreDurationFilter !== undefined) {
+      if (rawIgnoreDurationFilter === 'true') {
+        ignoreDurationFilter = true;
+      } else if (rawIgnoreDurationFilter === 'false') {
+        ignoreDurationFilter = false;
+      } else {
+        return jsonResponse(
+          c,
+          { error: 'invalid_request', message: 'ignoreDurationFilter は true または false で指定してください。' },
+          400,
+        );
+      }
+    }
+
+    const durationMinutes = Number(rawDuration);
+    const currentNow = now();
+    let spec: ReturnType<typeof parseSlotRegistrationSpec>;
+    try {
+      spec = parseSlotRegistrationSpec(
+        { date, time, durationMinutes },
+        { now: currentNow, requireLeadTime: true },
+      );
+    } catch (error) {
+      if (error instanceof StoreAdminError) {
+        return jsonResponse(c, { error: error.code, message: error.message }, 400);
+      }
+      throw error;
+    }
+
+    const preview = await previewSlotRefillRecipients(getStore(), {
+      tenantId: auth.tenantId,
+      startAt: spec.startAt,
+      slotDurationMinutes: spec.durationMinutes,
+      ignoreDurationFilter,
+      slotId: spec.slotId,
+      now: currentNow,
+    });
+
+    return jsonResponse(c, {
+      dateWaitlistCount: preview.dateWaitlistCount,
+      flexWaitlistCount: preview.flexWaitlistCount,
+      totalEligibleCount: preview.totalEligibleCount,
+      totalAllWaitlistCount: preview.totalAllWaitlistCount,
+      ignoreDurationFilter: preview.ignoreDurationFilter,
+    });
+  });
+
   // 2. Register a cancellation slot -> triggers refill notify + auto-close tasks
   app.post('/api/liff/:tenantId/admin/slots', jsonBodyLimit, async (c) => {
     const auth = c.get('liffAuth');
@@ -393,7 +475,7 @@ export function createLiffAdminApi({
       return jsonResponse(c, { error: 'invalid_json', message: 'JSON 形式で指定してください。' }, 400);
     }
 
-    const { date, time, durationMinutes } = parsed.body;
+    const { date, time, durationMinutes, ignoreDurationFilter } = parsed.body;
     if (typeof date !== 'string') {
       return jsonResponse(
         c,
@@ -415,12 +497,20 @@ export function createLiffAdminApi({
         400,
       );
     }
+    if (ignoreDurationFilter !== undefined && typeof ignoreDurationFilter !== 'boolean') {
+      return jsonResponse(
+        c,
+        { error: 'invalid_request', message: 'ignoreDurationFilter は真偽値で指定してください。' },
+        400,
+      );
+    }
 
     try {
       const result = await storeAdmin.registerSlot(auth.tenantId, {
         date,
         time,
         ...(durationMinutes !== undefined && { durationMinutes }),
+        ...(ignoreDurationFilter !== undefined && { ignoreDurationFilter }),
         requireLeadTime: true,
       });
 
@@ -431,6 +521,7 @@ export function createLiffAdminApi({
         date: refillTargetDate(result.startAt),
         timeRange: formatSlotTimeRange(result.startAt, result.durationMinutes),
         durationMinutes: result.durationMinutes,
+        ignoreDurationFilter: result.ignoreDurationFilter,
         autoCloseAt: result.autoCloseAt.toISOString(),
       };
 
@@ -457,6 +548,7 @@ export function createLiffAdminApi({
           slotId: result.slotId,
           startAt: result.startAt.toISOString(),
           durationMinutes: result.durationMinutes,
+          ignoreDurationFilter: result.ignoreDurationFilter,
           autoCloseAt: result.autoCloseAt.toISOString(),
           slot: slotPayload,
         },
