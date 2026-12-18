@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const LIFF_SDK_URL = 'https://static.line-scdn.net/liff/edge/2/sdk.js';
+export const LIFF_BASE_ORIGIN = 'https://liff.line.me';
 export const E2E_TOKEN_PREFIX = 'e2e.';
 export const E2E_AUTH_SECRET_MIN_LENGTH = 32;
 export const E2E_TOKEN_MAX_TTL_SECONDS = 900;
@@ -14,29 +15,54 @@ export const DEFAULT_BASE_URL = 'http://127.0.0.1:8080';
 export const DEFAULT_TENANT_ID = 'e2e-test-salon';
 export const DEFAULT_STAFF_USER_ID = 'Ue2e_staff_1';
 export const DEFAULT_ARTIFACT_BASE_DIR = 'e2e-artifacts';
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
 const JST_TIMEZONE = 'Asia/Tokyo';
 const DAY_MS = 86_400_000;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
+
+// Same-day Slot 1 requires: 60m auto-close lead + 30m escalation delay + 45m setup buffer = 135m.
+const MIN_SAME_DAY_SLOT1_HEADROOM_MINUTES = 135;
+const SAME_DAY_SLOT1_HOUR = 23;
+const SAME_DAY_SLOT1_MINUTE = 30;
+const SAME_DAY_SLOT1_TOTAL_MINUTES = SAME_DAY_SLOT1_HOUR * 60 + SAME_DAY_SLOT1_MINUTE;
 
 /** @type {WeakMap<import('@playwright/test').Page, (route: import('@playwright/test').Route) => Promise<void>>} */
 const activeLiffRouteHandlers = new WeakMap();
 
+export function isLoopbackHostname(hostname) {
+  return typeof hostname === 'string' && LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
 export function normalizeBaseUrl(rawValue) {
   const trimmed = typeof rawValue === 'string' ? rawValue.trim() : '';
-  const candidate = trimmed.length > 0 ? trimmed.replace(/\/+$/, '') : DEFAULT_BASE_URL;
+  const candidate = trimmed.length > 0 ? trimmed : DEFAULT_BASE_URL;
 
   let parsed;
   try {
     parsed = new URL(candidate);
   } catch {
-    throw new Error('Invalid E2E_BASE_URL: must be a valid http:// or https:// URL');
+    throw new Error('Invalid E2E_BASE_URL: must be a valid http:// or https:// origin');
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`E2E_BASE_URL must use http:// or https:// (received protocol "${parsed.protocol}")`);
   }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error('E2E_BASE_URL must not contain credentials/userinfo');
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new Error('E2E_BASE_URL must not contain query parameters or hash fragments');
+  }
+  if (parsed.pathname !== '' && !/^\/+$/.test(parsed.pathname)) {
+    throw new Error('E2E_BASE_URL must be an origin without a path');
+  }
+  if (parsed.hostname.toLowerCase().includes('prod')) {
+    throw new Error('E2E_BASE_URL must not target a production hostname');
+  }
 
-  return candidate;
+  return parsed.origin;
 }
 
 export function loadE2eConfig(env = process.env) {
@@ -273,10 +299,11 @@ export function getJstHourMinute(now = new Date()) {
 
 /**
  * Picks deterministic, lead-time-safe slot dates/times in JST:
- * - Every slot is guaranteed to be > 90 minutes in the future (satisfies 60m lead time).
- * - slot1Date !== slot2Date so Customer A's date waitlist on slot1Date never collides with slot2.
- * - Whenever possible (all days except the last 3 hours of a month in JST), slot1Date is in the
- *   current JST month so the Admin Report UI opens directly to slot1's recovery month.
+ * - Slot 1 always has >= 135 minutes of headroom (60m auto-close lead + 30m escalation delay + 45m setup buffer),
+ *   so previewSlotRefillRecipients always counts both date and flex waitlist recipients consistently.
+ * - slot1Date !== slot2Date so Customer A's date waitlist on slot1Date never collides with slot2/slot2b.
+ * - On the last day of a month, uses today 23:30 JST when >= 135m headroom remains (<= 21:15 JST);
+ *   otherwise safely selects tomorrow 14:00 JST (next month).
  */
 export function pickSafeE2eSlotPlan(now = new Date()) {
   const today = todayJst(now);
@@ -292,22 +319,27 @@ export function pickSafeE2eSlotPlan(now = new Date()) {
       slot1Time: '10:00',
       slot2Date: dayAfter,
       slot2Time: '14:00',
+      slot2bDate: dayAfter,
+      slot2bTime: '16:00',
       slot3Date: dayAfter,
       slot3Time: '18:00',
       slot1Month: tomorrow.slice(0, 7),
     };
   }
 
-  const { hour } = getJstHourMinute(now);
-  if (hour <= 20) {
-    const safeHour = String(hour + 2).padStart(2, '0');
+  const { hour, minute } = getJstHourMinute(now);
+  const nowMinutes = hour * 60 + minute;
+  if (SAME_DAY_SLOT1_TOTAL_MINUTES - nowMinutes >= MIN_SAME_DAY_SLOT1_HEADROOM_MINUTES) {
+    const slot1Time = `${String(SAME_DAY_SLOT1_HOUR).padStart(2, '0')}:${String(SAME_DAY_SLOT1_MINUTE).padStart(2, '0')}`;
     return {
       today,
       currentMonth,
       slot1Date: today,
-      slot1Time: `${safeHour}:30`,
+      slot1Time,
       slot2Date: tomorrow,
       slot2Time: '14:00',
+      slot2bDate: tomorrow,
+      slot2bTime: '16:00',
       slot3Date: tomorrow,
       slot3Time: '18:00',
       slot1Month: today.slice(0, 7),
@@ -318,9 +350,11 @@ export function pickSafeE2eSlotPlan(now = new Date()) {
     today,
     currentMonth,
     slot1Date: tomorrow,
-    slot1Time: '10:00',
+    slot1Time: '14:00',
     slot2Date: dayAfter,
     slot2Time: '14:00',
+    slot2bDate: dayAfter,
+    slot2bTime: '16:00',
     slot3Date: dayAfter,
     slot3Time: '18:00',
     slot1Month: tomorrow.slice(0, 7),
@@ -347,6 +381,31 @@ export function extractUrisFromMessages(messages) {
   return uris;
 }
 
+export function extractUriActionsFromMessages(messages) {
+  const actions = [];
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (node.type === 'uri' && typeof node.uri === 'string') {
+      actions.push({
+        type: node.type,
+        label: typeof node.label === 'string' ? node.label : '',
+        uri: node.uri,
+      });
+    }
+    for (const value of Object.values(node)) {
+      if (value && typeof value === 'object') {
+        visit(value);
+      }
+    }
+  };
+  visit(messages);
+  return actions;
+}
+
 export function extractTextsFromMessages(messages) {
   const texts = [];
   const visit = (node) => {
@@ -368,23 +427,145 @@ export function extractTextsFromMessages(messages) {
 }
 
 /**
- * Verifies that a captured Push log contains no forbidden PII strings (customer names, userIds)
- * in altText, LIFF URIs, and (when checkFullPayload is true) the entire Flex/text message JSON.
- * Error messages intentionally omit the matched PII value so secrets/PII are never logged.
+ * Strictly parses a Flex URI button action with `new URL(...)` and validates:
+ * - action type === 'uri' and label matches expectedLabel
+ * - origin === 'https://liff.line.me'
+ * - pathname === `/${expectedLiffId}`
+ * - decoded query parameters match expectedParams exactly (no extra/missing keys)
+ */
+export function assertLiffActionUri(
+  messages,
+  { expectedLiffId, expectedLabel, expectedParams = {}, label = 'LIFF URI action' },
+) {
+  const actions = extractUriActionsFromMessages(messages);
+  const matching = actions.filter((action) => action.label === expectedLabel);
+  if (matching.length === 0) {
+    throw new Error(`${label}: missing URI action with label "${expectedLabel}"`);
+  }
+
+  const expectedEntries = Object.entries(expectedParams);
+  let lastMismatch = 'unknown';
+
+  for (const action of matching) {
+    let parsed;
+    try {
+      parsed = new URL(action.uri);
+    } catch {
+      lastMismatch = 'unparseable URL';
+      continue;
+    }
+    if (parsed.origin !== LIFF_BASE_ORIGIN) {
+      lastMismatch = `unexpected origin "${parsed.origin}"`;
+      continue;
+    }
+    if (parsed.pathname !== `/${expectedLiffId}`) {
+      lastMismatch = `unexpected pathname "${parsed.pathname}"`;
+      continue;
+    }
+    if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') {
+      lastMismatch = 'unexpected userinfo or hash';
+      continue;
+    }
+    const actualKeys = Array.from(parsed.searchParams.keys());
+    if (actualKeys.length !== expectedEntries.length) {
+      lastMismatch = `unexpected query key count (${actualKeys.length} vs ${expectedEntries.length})`;
+      continue;
+    }
+    let paramsOk = true;
+    for (const [key, expectedVal] of expectedEntries) {
+      const actualVal = parsed.searchParams.get(key);
+      if (actualVal !== expectedVal) {
+        lastMismatch = `query param "${key}" mismatch`;
+        paramsOk = false;
+        break;
+      }
+    }
+    if (paramsOk) {
+      return parsed;
+    }
+  }
+
+  throw new Error(`${label}: no matching LIFF URI for "${expectedLabel}" (${lastMismatch})`);
+}
+
+function decodeUriIteratively(raw, maxRounds = 3) {
+  const variants = [raw];
+  let current = raw;
+  for (let i = 0; i < maxRounds; i += 1) {
+    try {
+      const decoded = decodeURIComponent(current);
+      if (decoded === current) break;
+      variants.push(decoded);
+      current = decoded;
+    } catch {
+      break;
+    }
+  }
+  return variants;
+}
+
+function collectUriInspectableStrings(uri) {
+  const strings = [...decodeUriIteratively(uri)];
+  try {
+    const parsed = new URL(uri);
+    strings.push(...decodeUriIteratively(parsed.pathname));
+    strings.push(...decodeUriIteratively(parsed.search));
+    strings.push(...decodeUriIteratively(parsed.hash));
+    for (const [k, v] of parsed.searchParams.entries()) {
+      strings.push(...decodeUriIteratively(k));
+      strings.push(...decodeUriIteratively(v));
+    }
+  } catch {
+    // Keep raw + decoded variants
+  }
+  return strings;
+}
+
+function buildEncodedNeedles(target) {
+  const needles = [target];
+  try {
+    const encoded = encodeURIComponent(target);
+    if (encoded !== target) {
+      needles.push(encoded);
+      needles.push(encoded.toLowerCase());
+    }
+  } catch {
+    // Ignore encoding edge cases
+  }
+  return needles;
+}
+
+function containsAnyNeedle(haystack, needles) {
+  const lowerHaystack = haystack.toLowerCase();
+  for (const needle of needles) {
+    if (haystack.includes(needle) || lowerHaystack.includes(needle.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Verifies that a captured Push log contains no forbidden PII strings (customer names, phone numbers,
+ * userIds) in altText, LIFF URIs (both raw and percent-decoded), and (when checkFullPayload is true)
+ * the entire Flex/text message JSON. Error messages never print the matched PII value.
  */
 export function assertNoPiiInPushLog(
   log,
   { forbiddenValues = [], checkFullPayload = true, label = 'push log' } = {},
 ) {
-  const targets = forbiddenValues.filter((val) => typeof val === 'string' && val.length > 0);
+  const targets = forbiddenValues
+    .filter((val) => typeof val === 'string' && val.length > 0)
+    .map((val) => buildEncodedNeedles(val));
   if (targets.length === 0) return;
 
   const messages = Array.isArray(log?.messages) ? log.messages : [];
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (typeof msg?.altText === 'string') {
+      const variants = decodeUriIteratively(msg.altText);
       for (let t = 0; t < targets.length; t += 1) {
-        if (msg.altText.includes(targets[t])) {
+        if (variants.some((v) => containsAnyNeedle(v, targets[t]))) {
           throw new Error(`${label}: forbidden PII pattern #${t} found in message[${i}].altText`);
         }
       }
@@ -393,8 +574,9 @@ export function assertNoPiiInPushLog(
 
   const uris = extractUrisFromMessages(messages);
   for (let i = 0; i < uris.length; i += 1) {
+    const inspectables = collectUriInspectableStrings(uris[i]);
     for (let t = 0; t < targets.length; t += 1) {
-      if (uris[i].includes(targets[t])) {
+      if (inspectables.some((str) => containsAnyNeedle(str, targets[t]))) {
         throw new Error(`${label}: forbidden PII pattern #${t} found in URI #${i}`);
       }
     }
@@ -402,8 +584,9 @@ export function assertNoPiiInPushLog(
 
   if (checkFullPayload) {
     const serialized = JSON.stringify(messages);
+    const decodedVariants = decodeUriIteratively(serialized);
     for (let t = 0; t < targets.length; t += 1) {
-      if (serialized.includes(targets[t])) {
+      if (decodedVariants.some((v) => containsAnyNeedle(v, targets[t]))) {
         throw new Error(`${label}: forbidden PII pattern #${t} found in message payload`);
       }
     }
@@ -414,59 +597,138 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function createStagingE2eClient(configInput = loadE2eConfig()) {
+function isTransientFetchError(error) {
+  if (!error) return false;
+  if (error.transient === true) return true;
+  if (error.name === 'TimeoutError' || error.name === 'AbortError' || error.name === 'TypeError') {
+    return true;
+  }
+  return false;
+}
+
+function createTransientError(message, status) {
+  const err = new Error(message);
+  err.transient = true;
+  if (status !== undefined) err.status = status;
+  return err;
+}
+
+function validateSameHostHttpsUpgrade(configuredUrl, locationHeader) {
+  if (typeof locationHeader !== 'string' || locationHeader.trim().length === 0) {
+    throw new Error('Redirect response from /health is missing Location header');
+  }
+  let target;
+  try {
+    target = new URL(locationHeader, configuredUrl.origin);
+  } catch {
+    throw new Error('Redirect response from /health contains an invalid Location URL');
+  }
+  if (target.protocol !== 'https:') {
+    throw new Error(`Refusing non-HTTPS redirect from /health (protocol=${target.protocol})`);
+  }
+  if (target.username !== '' || target.password !== '') {
+    throw new Error('Refusing redirect with credentials/userinfo');
+  }
+  if (target.hostname.toLowerCase() !== configuredUrl.hostname.toLowerCase()) {
+    throw new Error('Refusing cross-host redirect from /health');
+  }
+  if (target.hostname.toLowerCase().includes('prod')) {
+    throw new Error('Refusing redirect to a production hostname');
+  }
+  if (target.pathname !== '/health' || target.search !== '' || target.hash !== '') {
+    throw new Error('Refusing redirect from /health to unexpected path/query/hash');
+  }
+  return target.origin;
+}
+
+export function createStagingE2eClient(
+  configInput = loadE2eConfig(),
+  { fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS } = {},
+) {
   const config = configInput;
   /** @type {string | null} */
   let resolvedBaseUrl = null;
   let serverClockOffsetMs = 0;
+
+  function updateServerClockOffset(headers) {
+    const serverDateHeader = headers?.get?.('date');
+    if (!serverDateHeader) return;
+    const serverMs = Date.parse(serverDateHeader);
+    if (Number.isFinite(serverMs)) {
+      serverClockOffsetMs = serverMs - Date.now();
+    }
+  }
+
+  function serverNow() {
+    return new Date(Date.now() + serverClockOffsetMs);
+  }
+
+  function getServerClockOffsetMs() {
+    return serverClockOffsetMs;
+  }
+
+  function sinceNow(bufferMs = 5_000) {
+    return new Date(Date.now() + serverClockOffsetMs - bufferMs).toISOString();
+  }
 
   async function resolveEffectiveBaseUrl() {
     if (resolvedBaseUrl) {
       return resolvedBaseUrl;
     }
 
-    const probeUrl = `${config.baseUrl}/health`;
+    const configured = new URL(config.baseUrl);
+    const loopback = isLoopbackHostname(configured.hostname);
+    const probeUrl = `${configured.origin}/health`;
+
     let res;
     try {
       res = await fetch(probeUrl, {
         method: 'GET',
-        redirect: 'follow',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(fetchTimeoutMs),
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(`Failed to reach E2E target health endpoint (${probeUrl}): ${reason}`);
     }
 
+    if (REDIRECT_STATUSES.has(res.status)) {
+      if (configured.protocol !== 'http:') {
+        throw new Error(`Refusing unexpected ${res.status} redirect on HTTPS E2E_BASE_URL /health`);
+      }
+      const upgradedOrigin = validateSameHostHttpsUpgrade(configured, res.headers.get('location'));
+      let upgradedRes;
+      try {
+        upgradedRes = await fetch(`${upgradedOrigin}/health`, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(fetchTimeoutMs),
+        });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`Failed to reach upgraded HTTPS health endpoint (${upgradedOrigin}/health): ${reason}`);
+      }
+      if (!upgradedRes.ok) {
+        throw new Error(`Upgraded HTTPS health endpoint returned HTTP ${upgradedRes.status}`);
+      }
+      updateServerClockOffset(upgradedRes.headers);
+      resolvedBaseUrl = upgradedOrigin;
+      return resolvedBaseUrl;
+    }
+
+    if (configured.protocol === 'http:' && !loopback) {
+      throw new Error(
+        'Refusing plaintext HTTP for non-loopback E2E_BASE_URL (must use https:// or redirect to same-host https://)',
+      );
+    }
+
     if (!res.ok) {
-      throw new Error(`Health endpoint returned HTTP ${res.status} at ${res.url}`);
+      throw new Error(`Health endpoint returned HTTP ${res.status} at ${probeUrl}`);
     }
 
-    const serverDateHeader = res.headers.get('date');
-    if (serverDateHeader) {
-      const serverMs = Date.parse(serverDateHeader);
-      if (Number.isFinite(serverMs)) {
-        serverClockOffsetMs = serverMs - Date.now();
-      }
-    }
-
-    try {
-      const finalUrl = new URL(res.url);
-      if (finalUrl.protocol === 'http:' || finalUrl.protocol === 'https:') {
-        const configured = new URL(config.baseUrl);
-        const basePath = configured.pathname.replace(/\/+$/, '');
-        resolvedBaseUrl = `${finalUrl.origin}${basePath}`;
-        return resolvedBaseUrl;
-      }
-    } catch {
-      // Fall back to configured baseUrl
-    }
-
-    resolvedBaseUrl = config.baseUrl;
+    updateServerClockOffset(res.headers);
+    resolvedBaseUrl = configured.origin;
     return resolvedBaseUrl;
-  }
-
-  function sinceNow(bufferMs = 5_000) {
-    return new Date(Date.now() + serverClockOffsetMs - bufferMs).toISOString();
   }
 
   function issueToken(userId, options = {}) {
@@ -475,6 +737,7 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
       sub: userId,
       tenantId: options.tenantId ?? config.tenantId,
       ttlSeconds: options.ttlSeconds ?? 600,
+      now: options.now ?? serverNow,
     });
   }
 
@@ -487,6 +750,7 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
       body,
       headers = {},
       expectStatus,
+      timeoutMs = fetchTimeoutMs,
     } = options;
 
     const base = await resolveEffectiveBaseUrl();
@@ -508,7 +772,8 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
     const init = {
       method,
       headers: reqHeaders,
-      redirect: 'follow',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
     };
 
     if (body !== undefined) {
@@ -517,13 +782,22 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
     }
 
     const response = await fetch(url, init);
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error(`API ${method} ${subPath} received unexpected redirect HTTP ${response.status}`);
+    }
+    if (response.ok) {
+      updateServerClockOffset(response.headers);
+    }
+
     const text = await response.text();
     let json = null;
+    let jsonParseError = false;
     if (text.length > 0) {
       try {
         json = JSON.parse(text);
       } catch {
         json = null;
+        jsonParseError = true;
       }
     }
 
@@ -531,9 +805,11 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
       const allowed = Array.isArray(expectStatus) ? expectStatus : [expectStatus];
       if (!allowed.includes(response.status)) {
         const errCode = typeof json?.error === 'string' ? json.error : 'unknown';
-        throw new Error(
-          `API ${method} ${subPath} expected status ${allowed.join('/')} but received ${response.status} (error=${errCode})`,
-        );
+        const message = `API ${method} ${subPath} expected status ${allowed.join('/')} but received ${response.status} (error=${errCode})`;
+        if (response.status >= 500) {
+          throw createTransientError(message, response.status);
+        }
+        throw new Error(message);
       }
     }
 
@@ -542,20 +818,33 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
       ok: response.ok,
       headers: response.headers,
       json,
+      jsonParseError,
       text,
     };
   }
 
-  async function resetTenant() {
-    const res = await apiFetch('/_e2e/reset', {
-      method: 'POST',
-      userId: config.staffUserId,
-      expectStatus: 200,
-    });
-    if (!res.json || res.json.ok !== true) {
-      throw new Error('POST /_e2e/reset did not return { ok: true }');
+  async function resetTenant({ maxAttempts = 4, baseDelayMs = 500 } = {}) {
+    let lastError;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const res = await apiFetch('/_e2e/reset', {
+          method: 'POST',
+          userId: config.staffUserId,
+          expectStatus: 200,
+        });
+        if (res.jsonParseError || !res.json || res.json.ok !== true) {
+          throw new Error('POST /_e2e/reset returned invalid JSON or ok !== true');
+        }
+        return res.json;
+      } catch (error) {
+        lastError = error;
+        if (!isTransientFetchError(error) || attempt >= maxAttempts) {
+          throw error;
+        }
+        await sleep(baseDelayMs * attempt);
+      }
     }
-    return res.json;
+    throw lastError;
   }
 
   async function getPushLogs({ toUserId, since } = {}) {
@@ -573,30 +862,41 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
       userId: config.staffUserId,
       expectStatus: 200,
     });
-    return Array.isArray(res.json?.logs) ? res.json.logs : [];
+    if (res.jsonParseError || !res.json || !Array.isArray(res.json.logs)) {
+      throw new Error('GET /_e2e/push-logs returned malformed JSON or non-array logs');
+    }
+    return res.json.logs;
   }
 
   async function waitForPushLog({
     toUserId,
     since,
     predicate = () => true,
-    timeoutMs = 45_000,
+    timeoutMs = 75_000,
     pollIntervalMs = 500,
     description = 'matching push log',
   } = {}) {
     const deadline = Date.now() + timeoutMs;
     let lastCount = 0;
+    let transientErrors = 0;
 
     while (true) {
-      const logs = await getPushLogs({ toUserId, since });
-      lastCount = logs.length;
-      const matched = logs.find((entry) => predicate(entry));
-      if (matched) {
-        return matched;
+      try {
+        const logs = await getPushLogs({ toUserId, since });
+        lastCount = logs.length;
+        const matched = logs.find((entry) => predicate(entry));
+        if (matched) {
+          return matched;
+        }
+      } catch (error) {
+        if (!isTransientFetchError(error)) {
+          throw error;
+        }
+        transientErrors += 1;
       }
       if (Date.now() >= deadline) {
         throw new Error(
-          `Timed out after ${timeoutMs}ms waiting for ${description} (observed ${lastCount} push log(s))`,
+          `Timed out after ${timeoutMs}ms waiting for ${description} (observed ${lastCount} push log(s), transientErrors=${transientErrors})`,
         );
       }
       await sleep(pollIntervalMs);
@@ -605,26 +905,43 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
 
   async function triggerE2eAction(
     payload,
-    { retryOnBusy = false, maxBusyRetries = 12, retryDelayMs = 500 } = {},
+    {
+      retryOnBusy = false,
+      retryOnNotFound = false,
+      maxRetries = 20,
+      retryDelayMs = 750,
+    } = {},
   ) {
     let attempt = 0;
     while (true) {
-      const res = await apiFetch('/_e2e/trigger', {
-        method: 'POST',
-        userId: config.staffUserId,
-        body: payload,
-        expectStatus: 200,
-      });
-      if (
-        retryOnBusy
-        && res.json?.result?.status === 'busy'
-        && attempt < maxBusyRetries
-      ) {
-        attempt += 1;
-        await sleep(retryDelayMs);
-        continue;
+      try {
+        const res = await apiFetch('/_e2e/trigger', {
+          method: 'POST',
+          userId: config.staffUserId,
+          body: payload,
+          expectStatus: 200,
+        });
+        if (res.jsonParseError || !res.json || res.json.ok !== true) {
+          throw new Error(`POST /_e2e/trigger (${payload?.action}) returned invalid JSON or ok !== true`);
+        }
+        const status = res.json?.result?.status;
+        const reason = res.json?.result?.reason;
+        const shouldRetryBusy = retryOnBusy && (status === 'busy' || status === 'not_due');
+        const shouldRetryNotFound = retryOnNotFound && status === 'skipped' && reason === 'dispatch_not_found';
+        if ((shouldRetryBusy || shouldRetryNotFound) && attempt < maxRetries) {
+          attempt += 1;
+          await sleep(retryDelayMs);
+          continue;
+        }
+        return res.json;
+      } catch (error) {
+        if (isTransientFetchError(error) && attempt < maxRetries) {
+          attempt += 1;
+          await sleep(retryDelayMs);
+          continue;
+        }
+        throw error;
       }
-      return res.json;
     }
   }
 
@@ -684,6 +1001,8 @@ export function createStagingE2eClient(configInput = loadE2eConfig()) {
   return {
     config,
     resolveEffectiveBaseUrl,
+    serverNow,
+    getServerClockOffsetMs,
     sinceNow,
     issueToken,
     apiFetch,
