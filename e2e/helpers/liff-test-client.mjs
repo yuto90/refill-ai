@@ -746,7 +746,7 @@ export function createStagingE2eClient(
     // Only sync client clock offset for positive Unix timestamps (>= 1970-01-01T00:00:01Z)
     // so historical 1900-1969 IMF-fixdates can never produce non-positive E2E token iat values.
     if (serverMs === null || serverMs < 1000) {
-      return;
+      return false;
     }
     const nowMs = Date.now();
     if (!force && serverClockSynced) {
@@ -755,11 +755,12 @@ export function createStagingE2eClient(
       // Date headers (e.g. historical leap-second dates) so subsequent requests and afterAll
       // cleanup never fail with HTTP 401.
       if (serverMs < expectedServerNowMs - MAX_BACKWARD_CLOCK_STEP_MS) {
-        return;
+        return false;
       }
     }
     serverClockOffsetMs = serverMs - nowMs;
     serverClockSynced = true;
+    return true;
   }
 
   function serverNow() {
@@ -835,14 +836,19 @@ export function createStagingE2eClient(
   }
 
   async function resyncClockFromHealth() {
-    const base = await resolveEffectiveBaseUrl();
-    const res = await fetch(`${base}/health`, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(fetchTimeoutMs),
-    });
-    if (res.ok) {
-      updateServerClockOffset(res.headers, { force: true });
+    try {
+      const base = await resolveEffectiveBaseUrl();
+      const res = await fetch(`${base}/health`, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(fetchTimeoutMs),
+      });
+      if (!res.ok) {
+        return false;
+      }
+      return updateServerClockOffset(res.headers, { force: true });
+    } catch {
+      return false;
     }
   }
 
@@ -957,12 +963,29 @@ export function createStagingE2eClient(
           expectStatus: [200, 401],
         });
         if (res.status === 401) {
-          if (!resyncedAfter401 && attempt < maxAttempts) {
-            resyncedAfter401 = true;
-            await resyncClockFromHealth();
-            continue;
-          }
           const errCode = typeof res.json?.error === 'string' ? res.json.error : 'unknown';
+          if (!resyncedAfter401 && attempt < maxAttempts) {
+            let synced = false;
+            let healthAttempt = 0;
+            while (attempt < maxAttempts) {
+              healthAttempt += 1;
+              if (await resyncClockFromHealth()) {
+                synced = true;
+                break;
+              }
+              attempt += 1;
+              if (attempt < maxAttempts) {
+                await sleep(baseDelayMs * healthAttempt);
+              }
+            }
+            if (synced) {
+              resyncedAfter401 = true;
+              continue;
+            }
+            throw new Error(
+              `API POST /_e2e/reset expected status 200 but received 401 (error=${errCode}; clock resync via /health failed)`,
+            );
+          }
           throw new Error(`API POST /_e2e/reset expected status 200 but received 401 (error=${errCode})`);
         }
         if (res.jsonParseError || !res.json || res.json.ok !== true) {
