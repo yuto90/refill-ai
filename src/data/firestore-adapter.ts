@@ -4522,18 +4522,8 @@ class TenantAdapter implements AdminRepository {
         && input.status !== 'canceled',
       );
 
-      // Distinguish unresolved tenant cases BEFORE mutating billingSignups or tenant billing:
-      // 1) No billingSignups and no effectiveTenantId on subscription_sync
-      // 2) abortIfTenantUnresolved (e.g. Stripe lookup had a transient 502) and effectiveTenantId is still null
-      //    even when an unlinked billingSignups row exists (unless that signup is already known terminal canceled).
-      if (
-        !isCheckoutSwitch
-        && !effectiveTenantId
-        && (
-          !existingSignup
-          || (input.abortIfTenantUnresolved === true && !signupTerminalCanceled)
-        )
-      ) {
+      // Distinguish unresolved tenant when neither billingSignups nor tenant is known on subscription_sync.
+      if (!isCheckoutSwitch && !existingSignup && !effectiveTenantId) {
         return {
           status: 'tenant_unresolved',
           applied: false,
@@ -4615,8 +4605,8 @@ class TenantAdapter implements AdminRepository {
         | 'terminal_canceled'
         | 'unknown_subscription_created_at'
         | undefined;
-      // Never fabricate event.created as subscriptionCreatedAt for non-checkout events;
-      // always preserve known subscriptionCreatedAt from Stripe / billingSignups / same-sub tenant.
+      // Never fabricate session.created or event.created as subscriptionCreatedAt in ANY mode;
+      // ONLY preserve verified subscriptionCreatedAt from Stripe Subscription / billingSignups / same-sub tenant.
       const inputSubCreatedAt = normalizeStripeEventCreated(input.subscriptionCreatedAt);
       const signupSubCreatedAt =
         existingSignup?.stripeSubscriptionId === incomingSubId
@@ -4626,11 +4616,10 @@ class TenantAdapter implements AdminRepository {
         !tenantHasDifferentSub && existingTenantBilling?.stripeSubscriptionId === incomingSubId
           ? normalizeStripeEventCreated(existingTenantBilling.subscriptionCreatedAt)
           : 0;
-      const knownIncomingSubCreatedAt = minPositiveTimestamp(
+      const incomingSubCreatedAt = minPositiveTimestamp(
         minPositiveTimestamp(inputSubCreatedAt, signupSubCreatedAt),
         sameTenantSubCreatedAt,
       );
-      const incomingSubCreatedAt = knownIncomingSubCreatedAt || (isCheckoutSwitch ? incomingCreated : 0);
       const incomingHasExplicitPlan = input.planType !== undefined && input.planTypeResolved !== false;
 
       // Never promote an unknown different subscription over an existing tenant subscription
@@ -5017,9 +5006,9 @@ class TenantAdapter implements AdminRepository {
       const resolvedSubCreatedAt = isSameSubscription
         ? minPositiveTimestamp(
             existingBilling!.subscriptionCreatedAt,
-            signup.subscriptionCreatedAt ?? signup.lastStripeEventCreated,
+            signup.subscriptionCreatedAt,
           )
-        : (signup.subscriptionCreatedAt ?? signup.lastStripeEventCreated);
+        : normalizeStripeEventCreated(signup.subscriptionCreatedAt);
 
       const nextSignup: BillingSignup = {
         ...signup,

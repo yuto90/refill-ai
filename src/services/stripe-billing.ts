@@ -760,13 +760,6 @@ function extractPlanTypeFromInvoice(obj: Record<string, unknown>): BillingPlanTy
   return null;
 }
 
-function readPositiveUnixSeconds(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return Math.trunc(value);
-  }
-  return null;
-}
-
 function extractPeriodEndFromInvoice(obj: Record<string, unknown>): Date | null {
   const lines = obj.lines as { data?: unknown[] } | undefined;
   if (lines && Array.isArray(lines.data) && lines.data.length > 0) {
@@ -880,6 +873,28 @@ export async function processStripeWebhookEvent({
     return { status: 'retry_later', eventId, eventType };
   };
 
+  const fetchSubscriptionWithClassification = async (
+    subscriptionId: string,
+  ): Promise<
+    | { status: 'ok'; snapshot: StripeSubscriptionSnapshot }
+    | { status: 'retryable' }
+    | { status: 'not_found' }
+  > => {
+    try {
+      const snapshot = await stripeClient!.getSubscription(subscriptionId);
+      return { status: 'ok', snapshot };
+    } catch (err) {
+      const errKind = classifyStripeLookupError(err);
+      if (errKind === 'retryable') {
+        return { status: 'retryable' };
+      }
+      if (errKind === 'not_found') {
+        return { status: 'not_found' };
+      }
+      throw err;
+    }
+  };
+
   const syncWithSameSecondResolution = async (
     syncInput: Parameters<FirestoreAdapter['syncStripeBillingAtomically']>[0],
   ) => {
@@ -887,19 +902,14 @@ export async function processStripeWebhookEvent({
     if (first.status !== 'same_second_conflict' || !stripeClient) {
       return first;
     }
-    let authoritative: StripeSubscriptionSnapshot;
-    try {
-      authoritative = await stripeClient.getSubscription(first.subscriptionId);
-    } catch (err) {
-      const errKind = classifyStripeLookupError(err);
-      if (errKind === 'retryable') {
-        return { status: 'lookup_retryable' as const };
-      }
-      if (errKind === 'not_found') {
-        return { status: 'lookup_not_found' as const };
-      }
-      throw err;
+    const fetched = await fetchSubscriptionWithClassification(first.subscriptionId);
+    if (fetched.status === 'retryable') {
+      return { status: 'lookup_retryable' as const };
     }
+    if (fetched.status === 'not_found') {
+      return { status: 'lookup_not_found' as const };
+    }
+    const authoritative = fetched.snapshot;
     const resolvedPlan = resolvePlanTypeWithConfidence(
       config,
       authoritative.priceId,
@@ -942,23 +952,19 @@ export async function processStripeWebhookEvent({
         let subSnapshot: StripeSubscriptionSnapshot | null = null;
         let subscriptionNotFound = false;
         if (subscriptionId && stripeClient) {
-          try {
-            subSnapshot = await stripeClient.getSubscription(subscriptionId);
-          } catch (err) {
-            const errKind = classifyStripeLookupError(err);
-            if (errKind === 'retryable') {
-              return releaseAndRetryLater();
-            }
-            if (errKind === 'not_found') {
-              subscriptionNotFound = true;
-              logError(JSON.stringify({
-                event: 'stripe_webhook_subscription_not_found',
-                stripeEventId: eventId,
-                stripeEventType: eventType,
-              }));
-            } else {
-              throw err;
-            }
+          const fetched = await fetchSubscriptionWithClassification(subscriptionId);
+          if (fetched.status === 'retryable') {
+            return releaseAndRetryLater();
+          }
+          if (fetched.status === 'not_found') {
+            subscriptionNotFound = true;
+            logError(JSON.stringify({
+              event: 'stripe_webhook_subscription_not_found',
+              stripeEventId: eventId,
+              stripeEventType: eventType,
+            }));
+          } else {
+            subSnapshot = fetched.snapshot;
           }
         } else if (obj.subscription && typeof obj.subscription === 'object') {
           subSnapshot = parseSubscriptionObject(obj.subscription);
@@ -979,9 +985,8 @@ export async function processStripeWebhookEvent({
           const currentPeriodEnd = subSnapshot?.currentPeriodEnd ?? null;
           const cancelAtPeriodEnd = subSnapshot?.cancelAtPeriodEnd ?? false;
 
-          const subCreatedAt = subSnapshot?.createdAtSeconds
-            ?? readPositiveUnixSeconds(obj.created)
-            ?? eventCreated;
+          // ONLY use the Stripe Subscription's immutable created timestamp; NEVER substitute session.created or event.created.
+          const subCreatedAt = subSnapshot?.createdAtSeconds ?? 0;
 
           const syncRes = await syncWithSameSecondResolution({
             mode: 'checkout_completed',
@@ -1084,36 +1089,29 @@ export async function processStripeWebhookEvent({
       });
 
       if (syncRes.status === 'needs_subscription_created_at' && stripeClient) {
-        try {
-          const authoritative = await stripeClient.getSubscription(syncRes.subscriptionId);
-          if (typeof authoritative.createdAtSeconds === 'number' && authoritative.createdAtSeconds > 0) {
-            syncRes = await syncWithSameSecondResolution({
-              mode: 'subscription_sync',
-              ...(snapshot.customerId && { stripeCustomerId: snapshot.customerId }),
-              stripeSubscriptionId: snapshot.id,
-              metadataTenantId: snapshot.metadataTenantId ?? authoritative.metadataTenantId,
-              fallbackTenantId: fallbackBilling?.tenantId ?? null,
-              planType,
-              planTypeResolved: resolvedPlan.resolved,
-              status,
-              trialEnd: snapshot.trialEnd,
-              currentPeriodEnd: snapshot.currentPeriodEnd,
-              cancelAtPeriodEnd,
-              subscriptionCreatedAt: authoritative.createdAtSeconds,
-              stripeEventCreated: eventCreated,
-              webhookClaim,
-            });
-          }
-        } catch (err) {
-          const errKind = classifyStripeLookupError(err);
-          if (errKind === 'retryable') {
-            return releaseAndRetryLater();
-          }
-          if (errKind === 'not_found') {
-            syncRes = { status: 'lookup_not_found' as const };
-          } else {
-            throw err;
-          }
+        const fetched = await fetchSubscriptionWithClassification(syncRes.subscriptionId);
+        if (fetched.status === 'retryable') {
+          return releaseAndRetryLater();
+        }
+        if (fetched.status === 'not_found') {
+          syncRes = { status: 'lookup_not_found' as const };
+        } else if (typeof fetched.snapshot.createdAtSeconds === 'number' && fetched.snapshot.createdAtSeconds > 0) {
+          syncRes = await syncWithSameSecondResolution({
+            mode: 'subscription_sync',
+            ...(snapshot.customerId && { stripeCustomerId: snapshot.customerId }),
+            stripeSubscriptionId: snapshot.id,
+            metadataTenantId: snapshot.metadataTenantId ?? fetched.snapshot.metadataTenantId,
+            fallbackTenantId: fallbackBilling?.tenantId ?? null,
+            planType,
+            planTypeResolved: resolvedPlan.resolved,
+            status,
+            trialEnd: snapshot.trialEnd,
+            currentPeriodEnd: snapshot.currentPeriodEnd,
+            cancelAtPeriodEnd,
+            subscriptionCreatedAt: fetched.snapshot.createdAtSeconds,
+            stripeEventCreated: eventCreated,
+            webhookClaim,
+          });
         }
       }
 
@@ -1171,113 +1169,117 @@ export async function processStripeWebhookEvent({
         const needsSubscriptionLookup = !existingForSub || existingForSub.planTypeResolved === false;
         let attemptedLookup = false;
         let subSnapshot: StripeSubscriptionSnapshot | null = null;
-        let lookupErrorKind: 'retryable' | 'not_found' | 'permanent' | null = null;
+        let subscriptionNotFound = false;
         if (stripeClient && needsSubscriptionLookup) {
           attemptedLookup = true;
-          try {
-            subSnapshot = await stripeClient.getSubscription(subscriptionId);
-          } catch (err) {
-            // Best-effort enrichment for same-sub / initial suspension; unresolved-tenant & cross-sub checks use lookupErrorKind.
-            subSnapshot = null;
-            lookupErrorKind = classifyStripeLookupError(err);
-          }
-        }
-
-        const buildPaymentFailedSyncInput = (snapshot: StripeSubscriptionSnapshot | null) => {
-          const resolvedMetaTenant = invoiceTenantId ?? snapshot?.metadataTenantId ?? null;
-          const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
-            ? fallbackBilling.planType
-            : null;
-          const resolvedPlan = resolvePlanTypeWithConfidence(
-            config,
-            snapshot?.priceId ?? invoicePriceId,
-            snapshot?.metadataPlanType ?? invoicePlanType ?? resolvedFallbackPlan,
-          );
-          const resolvedPeriodEnd = snapshot?.currentPeriodEnd ?? invoicePeriodEnd;
-          const resolvedTrialEnd = snapshot?.trialEnd;
-          // NEVER fabricate eventCreated as subscriptionCreatedAt when Stripe subscription.created is unknown.
-          const resolvedSubCreatedAt = snapshot?.createdAtSeconds ?? 0;
-
-          return {
-            mode: 'subscription_sync' as const,
-            ...(customerId && { stripeCustomerId: customerId }),
-            stripeSubscriptionId: subscriptionId,
-            metadataTenantId: resolvedMetaTenant,
-            fallbackTenantId: fallbackBilling?.tenantId ?? null,
-            planType: resolvedPlan.planType,
-            planTypeResolved: resolvedPlan.resolved,
-            status: 'past_due' as const,
-            ...(resolvedTrialEnd !== undefined && { trialEnd: resolvedTrialEnd }),
-            ...(resolvedPeriodEnd !== null && { currentPeriodEnd: resolvedPeriodEnd }),
-            ...(snapshot && { cancelAtPeriodEnd: snapshot.cancelAtPeriodEnd }),
-            ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
-            stripeEventCreated: eventCreated,
-            preserveCanceled: true,
-            ...(lookupErrorKind === 'retryable' && { abortIfTenantUnresolved: true }),
-            webhookClaim,
-          };
-        };
-
-        let syncRes = await syncWithSameSecondResolution(buildPaymentFailedSyncInput(subSnapshot));
-
-        // If a concurrent change occurred after initial check and we haven't queried Stripe yet, query now.
-        if (
-          (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved')
-          && stripeClient
-          && !attemptedLookup
-        ) {
-          attemptedLookup = true;
-          try {
-            subSnapshot = await stripeClient.getSubscription(subscriptionId);
-          } catch (err) {
-            subSnapshot = null;
-            lookupErrorKind = classifyStripeLookupError(err);
-          }
-          if (subSnapshot) {
-            syncRes = await syncWithSameSecondResolution(buildPaymentFailedSyncInput(subSnapshot));
-          }
-        }
-
-        if (syncRes.status === 'lookup_retryable') {
-          return releaseAndRetryLater();
-        }
-        if (syncRes.status === 'lookup_not_found') {
-          logError(JSON.stringify({
-            event: 'stripe_webhook_subscription_not_found',
-            stripeEventId: eventId,
-            stripeEventType: eventType,
-          }));
-        } else if (syncRes.status === 'stale_claim') {
-          return { status: 'stale_claim', eventId, eventType };
-        } else if (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved') {
-          if (lookupErrorKind === 'retryable') {
+          const fetched = await fetchSubscriptionWithClassification(subscriptionId);
+          if (fetched.status === 'retryable') {
             return releaseAndRetryLater();
           }
-          logError(JSON.stringify({
-            event: lookupErrorKind === 'not_found'
-              ? 'stripe_webhook_subscription_not_found'
-              : (syncRes.status === 'tenant_unresolved'
+          if (fetched.status === 'not_found') {
+            subscriptionNotFound = true;
+            logError(JSON.stringify({
+              event: 'stripe_webhook_subscription_not_found',
+              stripeEventId: eventId,
+              stripeEventType: eventType,
+            }));
+          } else {
+            subSnapshot = fetched.snapshot;
+          }
+        }
+
+        if (!subscriptionNotFound) {
+          const buildPaymentFailedSyncInput = (snapshot: StripeSubscriptionSnapshot | null) => {
+            const resolvedMetaTenant = invoiceTenantId ?? snapshot?.metadataTenantId ?? null;
+            const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
+              ? fallbackBilling.planType
+              : null;
+            const resolvedPlan = resolvePlanTypeWithConfidence(
+              config,
+              snapshot?.priceId ?? invoicePriceId,
+              snapshot?.metadataPlanType ?? invoicePlanType ?? resolvedFallbackPlan,
+            );
+            const resolvedPeriodEnd = snapshot?.currentPeriodEnd ?? invoicePeriodEnd;
+            const resolvedTrialEnd = snapshot?.trialEnd;
+            // NEVER fabricate eventCreated as subscriptionCreatedAt when Stripe subscription.created is unknown.
+            const resolvedSubCreatedAt = snapshot?.createdAtSeconds ?? 0;
+
+            return {
+              mode: 'subscription_sync' as const,
+              ...(customerId && { stripeCustomerId: customerId }),
+              stripeSubscriptionId: subscriptionId,
+              metadataTenantId: resolvedMetaTenant,
+              fallbackTenantId: fallbackBilling?.tenantId ?? null,
+              planType: resolvedPlan.planType,
+              planTypeResolved: resolvedPlan.resolved,
+              status: 'past_due' as const,
+              ...(resolvedTrialEnd !== undefined && { trialEnd: resolvedTrialEnd }),
+              ...(resolvedPeriodEnd !== null && { currentPeriodEnd: resolvedPeriodEnd }),
+              ...(snapshot && { cancelAtPeriodEnd: snapshot.cancelAtPeriodEnd }),
+              ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
+              stripeEventCreated: eventCreated,
+              preserveCanceled: true,
+              webhookClaim,
+            };
+          };
+
+          let syncRes = await syncWithSameSecondResolution(buildPaymentFailedSyncInput(subSnapshot));
+
+          // If a concurrent change occurred after initial check and we haven't queried Stripe yet, query now.
+          if (
+            (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved')
+            && stripeClient
+            && !attemptedLookup
+          ) {
+            attemptedLookup = true;
+            const fetched = await fetchSubscriptionWithClassification(subscriptionId);
+            if (fetched.status === 'retryable') {
+              return releaseAndRetryLater();
+            }
+            if (fetched.status === 'not_found') {
+              syncRes = { status: 'lookup_not_found' as const };
+            } else {
+              subSnapshot = fetched.snapshot;
+              syncRes = await syncWithSameSecondResolution(buildPaymentFailedSyncInput(subSnapshot));
+            }
+          }
+
+          if (syncRes.status === 'lookup_retryable') {
+            return releaseAndRetryLater();
+          }
+          if (syncRes.status === 'lookup_not_found') {
+            logError(JSON.stringify({
+              event: 'stripe_webhook_subscription_not_found',
+              stripeEventId: eventId,
+              stripeEventType: eventType,
+            }));
+          } else if (syncRes.status === 'stale_claim') {
+            return { status: 'stale_claim', eventId, eventType };
+          } else if (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved') {
+            logError(JSON.stringify({
+              event: syncRes.status === 'tenant_unresolved'
                 ? 'stripe_webhook_tenant_unresolved'
-                : 'stripe_webhook_skipped_unknown_subscription_created_at'),
-            stripeEventId: eventId,
-            stripeEventType: eventType,
-          }));
-        } else if (syncRes.status === 'tenant_mismatch') {
-          logError(JSON.stringify({
-            event: 'stripe_webhook_tenant_mismatch',
-            stripeEventId: eventId,
-            stripeEventType: eventType,
-            linkedTenantId: syncRes.linkedTenantId,
-          }));
-        } else {
-          applied = syncRes.applied;
-          logInfo(JSON.stringify({
-            event: 'stripe_webhook_invoice_payment_failed',
-            stripeEventId: eventId,
-            ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
-            billingStatus: 'past_due',
-            applied,
-          }));
+                : 'stripe_webhook_skipped_unknown_subscription_created_at',
+              stripeEventId: eventId,
+              stripeEventType: eventType,
+            }));
+          } else if (syncRes.status === 'tenant_mismatch') {
+            logError(JSON.stringify({
+              event: 'stripe_webhook_tenant_mismatch',
+              stripeEventId: eventId,
+              stripeEventType: eventType,
+              linkedTenantId: syncRes.linkedTenantId,
+            }));
+          } else {
+            applied = syncRes.applied;
+            logInfo(JSON.stringify({
+              event: 'stripe_webhook_invoice_payment_failed',
+              stripeEventId: eventId,
+              ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
+              billingStatus: 'past_due',
+              applied,
+            }));
+          }
         }
       }
     } else if (eventType === 'invoice.paid') {
@@ -1294,23 +1296,19 @@ export async function processStripeWebhookEvent({
         let subSnapshot: StripeSubscriptionSnapshot | null = null;
         let subscriptionNotFound = false;
         if (stripeClient) {
-          try {
-            subSnapshot = await stripeClient.getSubscription(subscriptionId);
-          } catch (err) {
-            const errKind = classifyStripeLookupError(err);
-            if (errKind === 'retryable') {
-              return releaseAndRetryLater();
-            }
-            if (errKind === 'not_found') {
-              subscriptionNotFound = true;
-              logError(JSON.stringify({
-                event: 'stripe_webhook_subscription_not_found',
-                stripeEventId: eventId,
-                stripeEventType: eventType,
-              }));
-            } else {
-              throw err;
-            }
+          const fetched = await fetchSubscriptionWithClassification(subscriptionId);
+          if (fetched.status === 'retryable') {
+            return releaseAndRetryLater();
+          }
+          if (fetched.status === 'not_found') {
+            subscriptionNotFound = true;
+            logError(JSON.stringify({
+              event: 'stripe_webhook_subscription_not_found',
+              stripeEventId: eventId,
+              stripeEventType: eventType,
+            }));
+          } else {
+            subSnapshot = fetched.snapshot;
           }
         }
 
