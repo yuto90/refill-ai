@@ -124,6 +124,16 @@ if (args[0] === 'config' && args[1] === 'get-value' && args[2] === 'project') {
   process.exit(0);
 }
 
+if (args[0] === 'projects' && args[1] === 'describe') {
+  if (process.env.MOCK_FAIL_PROJECTS_DESCRIBE === '1') {
+    process.stderr.write('ERROR: (gcloud.projects.describe) PERMISSION_DENIED\n');
+    process.exit(1);
+  }
+  const num = process.env.MOCK_PROJECT_NUMBER ?? '123456789012';
+  process.stdout.write(num + '\n');
+  process.exit(0);
+}
+
 if (args[0] === 'secrets' && args[1] === 'describe') {
   const name = args[2];
   const project = getFlag('--project=');
@@ -758,6 +768,7 @@ describe_error_cases=(
   "unavail-not-found|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream endpoint not found|upstream endpoint not found"
   "cred-not-found|1|Failed to load credential file: [/tmp/missing.json]. File /tmp/missing.json was not found.|Failed to load credential file"
   "other-project-not-found|1|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/other-staging-project/secrets/e2e-auth-secret] not found.|other-staging-project"
+  "other-project-number-not-found|17|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/999999999999/secrets/e2e-auth-secret] not found.|projects/999999999999/secrets/e2e-auth-secret"
   "unavail-embedded-not-found|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream returned NOT_FOUND: Secret [e2e-auth-secret] not found.|upstream returned NOT_FOUND"
   "word-boundary-foundry|1|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [e2e-auth-secret] not foundry.|not foundry."
 )
@@ -788,6 +799,7 @@ writeFileSync(process.env.MOCK_STATE, JSON.stringify(state, null, 2));
     err_out="$fixture/describe-${case_id}-${mode}.out"
     rc=0
     env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+      MOCK_PROJECT_NUMBER=123456789012 \
       MOCK_DESCRIBE_ERROR_MSG="$err_msg" \
       MOCK_DESCRIBE_ERROR_CODE="$expected_rc" \
       STAGING_GCP_PROJECT_ID=refill-staging-fixture \
@@ -798,8 +810,8 @@ writeFileSync(process.env.MOCK_STATE, JSON.stringify(state, null, 2));
       cat "$err_out" >&2
       exit 1
     fi
-    if ! grep -Fq "$expected_snippet" "$err_out"; then
-      echo "FAIL [describe ${case_id} (${mode})]: original error snippet '${expected_snippet}' was lost:" >&2
+    if ! grep -Fq "$err_msg" "$err_out"; then
+      echo "FAIL [describe ${case_id} (${mode})]: full original error message was not preserved:" >&2
       cat "$err_out" >&2
       exit 1
     fi
@@ -814,7 +826,33 @@ if (createCalls.length !== 0) {
 '
   done
 done
-echo "PASS: non-secret-NOT_FOUND gcloud secrets describe errors (incl. credential/endpoint not found) preserve exit code & stderr with 0 create calls"
+echo "PASS: non-secret-NOT_FOUND gcloud secrets describe errors (incl. credential/endpoint/other-project-number) preserve exit code & stderr with 0 create calls"
+
+# Also verify numeric project NOT_FOUND aborts safely when gcloud projects describe fails.
+for mode in no-rotate rotate; do
+  reset_state
+  extra=()
+  if [[ "$mode" == 'rotate' ]]; then
+    extra=(--rotate)
+  fi
+  proj_fail_out="$fixture/projects-describe-fail-${mode}.out"
+  proj_fail_msg='ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found.'
+  rc=0
+  env -u PROD_GCP_PROJECT_ID APP_ENV=staging \
+    MOCK_FAIL_PROJECTS_DESCRIBE=1 \
+    MOCK_DESCRIBE_ERROR_MSG="$proj_fail_msg" \
+    MOCK_DESCRIBE_ERROR_CODE=17 \
+    STAGING_GCP_PROJECT_ID=refill-staging-fixture \
+    STAGING_CLOUD_RUN_SERVICE=refill-staging-api \
+    bash "$setup_script" "${extra[@]}" >"$proj_fail_out" 2>&1 || rc=$?
+  if (( rc != 17 )); then
+    echo "FAIL [projects describe failure ($mode)]: expected exit 17, got $rc" >&2
+    cat "$proj_fail_out" >&2
+    exit 1
+  fi
+  grep -Fq "$proj_fail_msg" "$proj_fail_out"
+  assert_zero_mutating_calls "projects describe failure ($mode)"
+done
 
 # ---------------------------------------------------------------------------
 # 5f. Positive target-secret NOT_FOUND formats (project ID, project number, short name) all create cleanly

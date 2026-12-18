@@ -470,6 +470,22 @@ EOF
   exit 0
 fi
 
+PROJECT_NUMBER=''
+resolve_project_number() {
+  if [[ -n "$PROJECT_NUMBER" ]]; then
+    return 0
+  fi
+  local num_rc=0
+  local resolved=''
+  resolved=$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)' </dev/null 2>/dev/null) || num_rc=$?
+  resolved=$(trim "$resolved")
+  if (( num_rc == 0 )) && [[ "$resolved" =~ ^[0-9]+$ ]]; then
+    PROJECT_NUMBER="$resolved"
+    return 0
+  fi
+  return 1
+}
+
 is_target_secret_not_found() {
   local stderr_text=$1
   local line captured_proj captured_secret
@@ -482,7 +498,10 @@ is_target_secret_not_found() {
       captured_proj="${BASH_REMATCH[2]}"
       captured_secret="${BASH_REMATCH[3]}"
       if [[ "$captured_secret" == "$SECRET_NAME" ]]; then
-        if [[ "$captured_proj" == "$GCP_PROJECT_ID" || "$captured_proj" =~ ^[0-9]+$ ]]; then
+        if [[ "$captured_proj" == "$GCP_PROJECT_ID" ]]; then
+          return 0
+        fi
+        if [[ "$captured_proj" =~ ^[0-9]+$ ]] && resolve_project_number && [[ "$captured_proj" == "$PROJECT_NUMBER" ]]; then
           return 0
         fi
       fi
