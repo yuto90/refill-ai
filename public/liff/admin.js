@@ -23,6 +23,7 @@ const MIN_DURATION_MINUTES = 15;
 const MAX_DURATION_MINUTES = 480;
 const MAX_MENU_NAME_LENGTH = 40;
 const MAX_PRICE_YEN = 1_000_000;
+const SLOT_PREVIEW_DEBOUNCE_MS = 250;
 const VALID_ADMIN_SECTIONS = new Set(['register', 'summary', 'menus', 'report']);
 
 export function resolveAdminSection(route, search = '') {
@@ -247,11 +248,13 @@ async function mountAdminDashboard(ctx) {
   let recoveriesData = [];
   let reportSettings = { monthlyPushEnabled: true };
   let bannerState = null;
+  let disposeCurrentSection = null;
 
   const slotFormState = {
     date: defaultTiming.date,
     time: defaultTiming.time,
     durationMinutes: 60,
+    ignoreDurationFilter: false,
   };
 
   const menuFormState = {
@@ -308,6 +311,10 @@ async function mountAdminDashboard(ctx) {
   };
 
   const render = () => {
+    if (typeof disposeCurrentSection === 'function') {
+      disposeCurrentSection();
+      disposeCurrentSection = null;
+    }
     clearEl(root);
     renderAdminHeader(root, {
       title: 'スタッフ管理メニュー',
@@ -353,13 +360,21 @@ async function mountAdminDashboard(ctx) {
       renderSlotRegisterSection(main, {
         api,
         slotFormState,
+        onDispose: (fn) => {
+          disposeCurrentSection = fn;
+        },
         onRegistered: async (registeredDate, res) => {
           const exists = res?.status === 'exists';
+          const registeredTime = slotFormState.time;
+          const registeredDuration = slotFormState.durationMinutes;
+          if (!exists) {
+            slotFormState.ignoreDurationFilter = false;
+          }
           bannerState = {
             type: exists ? 'info' : 'success',
             message: exists
               ? '指定された日時のキャンセル枠はすでに登録済みです。'
-              : `${formatDateJa(registeredDate)} ${slotFormState.time}（${slotFormState.durationMinutes}分）のキャンセル枠を登録し、募集を開始しました。`,
+              : `${formatDateJa(registeredDate)} ${registeredTime}（${registeredDuration}分）のキャンセル枠を登録し、募集を開始しました。`,
           };
           summaryDate = registeredDate;
           await switchSection('summary', { preserveBanner: true });
@@ -457,10 +472,212 @@ async function mountAdminDashboard(ctx) {
   render();
 }
 
-function renderSlotRegisterSection(main, { api, slotFormState, onRegistered }) {
+function renderSlotRegisterSection(main, { api, slotFormState, onRegistered, onDispose }) {
   const minDate = todayJst();
   const maxDate = shiftScheduleDate(minDate, 365);
   const errorBox = el('div');
+
+  let previewSeq = 0;
+  let previewTimer = null;
+
+  const cancelPendingPreview = () => {
+    if (previewTimer !== null) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
+  };
+
+  if (typeof onDispose === 'function') {
+    onDispose(() => {
+      cancelPendingPreview();
+      previewSeq += 1;
+    });
+  }
+
+  const previewBox = el('div', {
+    id: 'admin-slot-preview',
+    className: 'slot-preview-box slot-preview-loading',
+    role: 'status',
+    'aria-live': 'polite',
+    'data-preview-state': 'loading',
+  });
+
+  const renderPreviewContent = (state) => {
+    clearEl(previewBox);
+    if (state.status === 'loading') {
+      previewBox.className = 'slot-preview-box slot-preview-loading';
+      previewBox.setAttribute('data-preview-state', 'loading');
+      previewBox.appendChild(
+        el('p', { className: 'slot-preview-note', textContent: '案内対象の人数を確認しています…' }),
+      );
+      return;
+    }
+
+    if (state.status === 'incomplete') {
+      previewBox.className = 'slot-preview-box slot-preview-muted';
+      previewBox.setAttribute('data-preview-state', 'incomplete');
+      previewBox.appendChild(
+        el('p', {
+          className: 'slot-preview-note',
+          textContent: '日付・開始時刻・枠長（15〜480分）を入力すると、案内対象の人数が表示されます。',
+        }),
+      );
+      return;
+    }
+
+    if (state.status === 'error') {
+      previewBox.className = 'slot-preview-box slot-preview-error';
+      previewBox.setAttribute('data-preview-state', 'error');
+      previewBox.appendChild(
+        el('p', {
+          className: 'slot-preview-note',
+          textContent: state.isValidationError
+            ? state.message
+            : '対象人数のプレビューを取得できませんでした。枠の登録自体はそのまま行えます。',
+        }),
+      );
+      return;
+    }
+
+    const data = state.data || {};
+    const dateCount = Number(data.dateWaitlistCount ?? 0);
+    const flexCount = Number(data.flexWaitlistCount ?? 0);
+    const totalEligible = Number(data.totalEligibleCount ?? 0);
+    const totalAll = Number(data.totalAllWaitlistCount ?? 0);
+    const ignoreDuration = Boolean(data.ignoreDurationFilter);
+
+    if (totalEligible > 0) {
+      previewBox.className = 'slot-preview-box slot-preview-eligible';
+      previewBox.setAttribute('data-preview-state', 'eligible');
+      previewBox.appendChild(
+        el('p', {
+          className: 'slot-preview-title',
+          textContent: `この条件で案内対象：合計 ${totalEligible} 人`,
+        }),
+      );
+      previewBox.appendChild(
+        el('p', {
+          className: 'slot-preview-breakdown',
+          textContent: `内訳：日付指定 ${dateCount} 人・ゆる登録 ${flexCount} 人`,
+        }),
+      );
+      if (ignoreDuration) {
+        previewBox.appendChild(
+          el('p', {
+            className: 'slot-preview-note',
+            textContent: '※ 時間条件を無視して、対象日時の待機者全員へ案内します。',
+          }),
+        );
+      }
+      return;
+    }
+
+    previewBox.className = 'slot-preview-box slot-preview-zero';
+    previewBox.setAttribute('data-preview-state', 'zero');
+    previewBox.appendChild(
+      el('p', {
+        className: 'slot-preview-title',
+        textContent: 'この枠の長さに入るキャンセル待ちは現在 0 人です',
+      }),
+    );
+
+    if (!ignoreDuration && totalAll > 0) {
+      previewBox.appendChild(
+        el('p', {
+          className: 'slot-preview-breakdown',
+          textContent: `時間条件を無視して全員に送る場合の対象：${totalAll} 人`,
+        }),
+      );
+      previewBox.appendChild(
+        el(
+          'ul',
+          { className: 'slot-preview-guidance' },
+          el('li', { textContent: '枠長を広げて案内対象を増やす' }),
+          el('li', {
+            textContent: `下の「時間条件を無視して待機者全員に送る」をオンにする（対象 ${totalAll} 人）`,
+          }),
+          el('li', { textContent: 'このまま登録して、後から登録されたキャンセル待ちを待つ' }),
+        ),
+      );
+    } else if (!ignoreDuration) {
+      previewBox.appendChild(
+        el(
+          'ul',
+          { className: 'slot-preview-guidance' },
+          el('li', { textContent: '枠長や日時を見直して再度確認する' }),
+          el('li', { textContent: '時間条件を無視して全員に送る場合も現在の対象は 0 人です' }),
+          el('li', { textContent: 'このまま登録して、後から登録されたキャンセル待ちを待つ' }),
+        ),
+      );
+    } else {
+      previewBox.appendChild(
+        el('p', {
+          className: 'slot-preview-note',
+          textContent: '時間条件を無視しても現在の対象は 0 人です。このまま登録して、後から登録されたキャンセル待ちを待つことができます。',
+        }),
+      );
+    }
+  };
+
+  const runPreview = async (seq) => {
+    const date = slotFormState.date;
+    const time = slotFormState.time;
+    const durationMinutes = Number(slotFormState.durationMinutes);
+    const ignoreDurationFilter = Boolean(slotFormState.ignoreDurationFilter);
+
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      !/^([01]\d|2[0-3]):[0-5]\d$/.test(time) ||
+      !Number.isInteger(durationMinutes) ||
+      durationMinutes < MIN_DURATION_MINUTES ||
+      durationMinutes > MAX_DURATION_MINUTES
+    ) {
+      if (seq === previewSeq) {
+        renderPreviewContent({ status: 'incomplete' });
+      }
+      return;
+    }
+
+    renderPreviewContent({ status: 'loading' });
+
+    const params = new URLSearchParams({
+      date,
+      time,
+      durationMinutes: String(durationMinutes),
+      ignoreDurationFilter: ignoreDurationFilter ? 'true' : 'false',
+    });
+
+    try {
+      const data = await api.get(`/admin/slots/preview?${params.toString()}`);
+      if (seq !== previewSeq) return;
+      renderPreviewContent({ status: 'ready', data });
+    } catch (err) {
+      if (seq !== previewSeq) return;
+      renderPreviewContent({
+        status: 'error',
+        message: err instanceof Error && err.message ? err.message : '対象人数の取得に失敗しました。',
+        isValidationError: Boolean(err && err.status === 400),
+      });
+    }
+  };
+
+  const schedulePreview = ({ immediate = false } = {}) => {
+    cancelPendingPreview();
+    const seq = ++previewSeq;
+    if (immediate) {
+      void runPreview(seq);
+      return;
+    }
+    previewTimer = setTimeout(() => {
+      previewTimer = null;
+      void runPreview(seq);
+    }, SLOT_PREVIEW_DEBOUNCE_MS);
+  };
+
+  const onDateChange = (e) => {
+    slotFormState.date = e.target.value;
+    schedulePreview();
+  };
 
   const dateInput = el('input', {
     id: 'admin-slot-date',
@@ -469,19 +686,22 @@ function renderSlotRegisterSection(main, { api, slotFormState, onRegistered }) {
     min: minDate,
     max: maxDate,
     value: slotFormState.date,
-    onChange: (e) => {
-      slotFormState.date = e.target.value;
-    },
+    onChange: onDateChange,
+    onInput: onDateChange,
   });
+
+  const onTimeChange = (e) => {
+    slotFormState.time = e.target.value;
+    schedulePreview();
+  };
 
   const timeInput = el('input', {
     id: 'admin-slot-time',
     className: 'input',
     type: 'time',
     value: slotFormState.time,
-    onChange: (e) => {
-      slotFormState.time = e.target.value;
-    },
+    onChange: onTimeChange,
+    onInput: onTimeChange,
   });
 
   const customDurationInput = el('input', {
@@ -494,11 +714,10 @@ function renderSlotRegisterSection(main, { api, slotFormState, onRegistered }) {
     step: 5,
     value: String(slotFormState.durationMinutes),
     onInput: (e) => {
-      const parsed = Number(e.target.value);
-      if (Number.isFinite(parsed)) {
-        slotFormState.durationMinutes = parsed;
-      }
+      const raw = String(e.target.value ?? '').trim();
+      slotFormState.durationMinutes = raw === '' ? Number.NaN : Number(raw);
       updateDurationButtons();
+      schedulePreview();
     },
   });
 
@@ -522,11 +741,45 @@ function renderSlotRegisterSection(main, { api, slotFormState, onRegistered }) {
         slotFormState.durationMinutes = minutes;
         customDurationInput.value = String(minutes);
         updateDurationButtons();
+        schedulePreview();
       },
     });
     durationButtons.push(btn);
   }
   updateDurationButtons();
+
+  const ignoreDurationCheckbox = el('input', {
+    id: 'admin-slot-ignore-duration',
+    className: 'slot-ignore-duration-checkbox',
+    type: 'checkbox',
+    checked: Boolean(slotFormState.ignoreDurationFilter),
+    onChange: (e) => {
+      slotFormState.ignoreDurationFilter = Boolean(e.target.checked);
+      ignoreDurationLabel.classList.toggle('checked', slotFormState.ignoreDurationFilter);
+      schedulePreview({ immediate: true });
+    },
+  });
+
+  const ignoreDurationLabel = el(
+    'label',
+    {
+      className: `slot-ignore-duration-label${slotFormState.ignoreDurationFilter ? ' checked' : ''}`,
+      htmlFor: 'admin-slot-ignore-duration',
+    },
+    ignoreDurationCheckbox,
+    el(
+      'span',
+      { className: 'slot-ignore-duration-copy' },
+      el('span', {
+        className: 'slot-ignore-duration-title',
+        textContent: '時間条件を無視して待機者全員に送る',
+      }),
+      el('span', {
+        className: 'slot-ignore-duration-desc',
+        textContent: 'オンにすると、メニュー所要時間が枠長より長い待機者にも案内します（休止メニュー・一時停止・1日1回制限などの基本ルールは維持されます）。',
+      }),
+    ),
+  );
 
   const submitBtn = el('button', {
     type: 'submit',
@@ -563,6 +816,7 @@ function renderSlotRegisterSection(main, { api, slotFormState, onRegistered }) {
                 date: slotFormState.date,
                 time: slotFormState.time,
                 durationMinutes,
+                ignoreDurationFilter: Boolean(slotFormState.ignoreDurationFilter),
               });
               await onRegistered(slotFormState.date, res);
             } catch (err) {
@@ -597,9 +851,13 @@ function renderSlotRegisterSection(main, { api, slotFormState, onRegistered }) {
         el('label', { className: 'sr-only', htmlFor: 'admin-slot-duration', textContent: '枠長（分・直接入力）' }),
         customDurationInput,
       ),
+      previewBox,
+      el('div', { className: 'form-group' }, ignoreDurationLabel),
       submitBtn,
     ),
   );
+
+  schedulePreview({ immediate: true });
 }
 
 function renderSummarySection(main, opts) {
@@ -1624,6 +1882,10 @@ async function mountAdminReviewView(ctx) {
   };
 
   const render = () => {
+    if (typeof disposeCurrentSection === 'function') {
+      disposeCurrentSection();
+      disposeCurrentSection = null;
+    }
     clearEl(root);
     renderAdminHeader(root, {
       title: '応募内容の確認',

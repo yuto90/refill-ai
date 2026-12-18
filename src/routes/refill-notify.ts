@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { assertTenantId, isScheduleDocumentId } from '../data/types.js';
 import {
   applicationTimeoutTaskId,
+  E2E_RESET_EPOCH_HEADER,
   refillCloudTaskId,
   refillEscalationTaskId,
   slotAutoCloseTaskId,
@@ -57,11 +58,15 @@ export function createRefillNotifyHandler(
       const rawResumeTrigger = c.req.header('X-Refill-Resume-Trigger');
       const resumeTriggerId = rawResumeTrigger === undefined ? undefined : readId(rawResumeTrigger);
       if (rawResumeTrigger !== undefined && !resumeTriggerId) return c.body(null, 400);
+      const rawE2eEpoch = c.req.header(E2E_RESET_EPOCH_HEADER);
+      const e2eResetEpoch = rawE2eEpoch === undefined ? undefined : readId(rawE2eEpoch);
+      if (rawE2eEpoch !== undefined && !e2eResetEpoch) return c.body(null, 400);
       input = {
         tenantId,
         slotId,
         batchNumber,
         ...(resumeTriggerId !== undefined && { resumeTriggerId }),
+        ...(e2eResetEpoch !== undefined && { e2eResetEpoch }),
       };
     } catch {
       return c.body(null, 400);
@@ -96,11 +101,15 @@ export function createRefillEscalationHandler(
       const rawScheduleAtMs = c.req.header('X-Refill-Escalation-At');
       const scheduleAtMs = rawScheduleAtMs === undefined ? undefined : readNonNegativeInt(rawScheduleAtMs);
       if (rawScheduleAtMs !== undefined && scheduleAtMs === undefined) return c.body(null, 400);
+      const rawE2eEpoch = c.req.header(E2E_RESET_EPOCH_HEADER);
+      const e2eResetEpoch = rawE2eEpoch === undefined ? undefined : readId(rawE2eEpoch);
+      if (rawE2eEpoch !== undefined && !e2eResetEpoch) return c.body(null, 400);
       input = {
         tenantId,
         slotId,
         batchNumber,
         ...(scheduleAtMs !== undefined && { scheduleAtMs }),
+        ...(e2eResetEpoch !== undefined && { e2eResetEpoch }),
       };
     } catch {
       return c.body(null, 400);
@@ -131,7 +140,15 @@ export function createApplicationTimeoutHandler(
       const slotId = readId(c.req.header('X-Refill-Slot-Id'));
       const applicationId = readId(c.req.header('X-Refill-Application-Id'));
       if (!slotId || !applicationId) return c.body(null, 400);
-      input = { tenantId, slotId, applicationId };
+      const rawE2eEpoch = c.req.header(E2E_RESET_EPOCH_HEADER);
+      const e2eResetEpoch = rawE2eEpoch === undefined ? undefined : readId(rawE2eEpoch);
+      if (rawE2eEpoch !== undefined && !e2eResetEpoch) return c.body(null, 400);
+      input = {
+        tenantId,
+        slotId,
+        applicationId,
+        ...(e2eResetEpoch !== undefined && { e2eResetEpoch }),
+      };
     } catch {
       return c.body(null, 400);
     }
@@ -160,7 +177,14 @@ export function createSlotAutoCloseHandler(
       assertTenantId(tenantId);
       const slotId = readId(c.req.header('X-Refill-Slot-Id'));
       if (!slotId) return c.body(null, 400);
-      input = { tenantId, slotId };
+      const rawE2eEpoch = c.req.header(E2E_RESET_EPOCH_HEADER);
+      const e2eResetEpoch = rawE2eEpoch === undefined ? undefined : readId(rawE2eEpoch);
+      if (rawE2eEpoch !== undefined && !e2eResetEpoch) return c.body(null, 400);
+      input = {
+        tenantId,
+        slotId,
+        ...(e2eResetEpoch !== undefined && { e2eResetEpoch }),
+      };
     } catch {
       return c.body(null, 400);
     }

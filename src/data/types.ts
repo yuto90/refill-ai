@@ -53,6 +53,7 @@ export interface Slot {
   startAt?: Date;
   label?: string;
   durationMinutes?: number;
+  ignoreDurationFilter?: boolean;
   applicationSequence?: number;
   refillBatchSequence?: number;
   nextBatchPendingTriggerId?: string;
@@ -84,6 +85,7 @@ export interface WaitlistMatchOptions {
   slotId?: string;
   targetDate: string;
   slotDurationMinutes: number;
+  ignoreDurationFilter?: boolean;
   excludeUserId?: string;
   excludeUserIds?: readonly string[];
   limit?: number;
@@ -139,6 +141,27 @@ export function effectiveSlotDuration(slot: Pick<Slot, 'durationMinutes'> | unde
 
 export function isBookableMenu(menu: Menu | undefined): menu is Menu {
   return menu !== undefined && menu.active !== false && isDuration(menu.durationMinutes);
+}
+
+export function fitsSlotDuration(
+  requiredDurationMinutes: number,
+  slotDurationMinutes: number,
+  ignoreDurationFilter = false,
+): boolean {
+  return ignoreDurationFilter === true || requiredDurationMinutes <= slotDurationMinutes;
+}
+
+export function isMenuEligibleForSlot(
+  menu: Menu | undefined,
+  slotDurationMinutes: number,
+  ignoreDurationFilter = false,
+): menu is Menu {
+  return (
+    isBookableMenu(menu)
+    && typeof menu.name === 'string'
+    && menu.name.trim().length > 0
+    && fitsSlotDuration(menu.durationMinutes, slotDurationMinutes, ignoreDurationFilter)
+  );
 }
 
 export function isScheduleDocumentId(id: unknown): id is string {
@@ -511,3 +534,53 @@ export type CloseSlotResult =
   | { status: 'already_closed'; closedReason?: SlotCloseReason }
   | { status: 'already_reserved'; approvedApplicationId?: string }
   | { status: 'not_found' };
+
+export const E2E_TENANT_SUBCOLLECTIONS = [
+  'slots',
+  'waitlists',
+  'flexWaitlists',
+  'flexDailyNotifications',
+  'menus',
+  'refillDispatches',
+  'waitlistGuards',
+  'waitlistProfiles',
+  'applications',
+  'recoveries',
+  'monthlyStats',
+  'settings',
+  'reportDispatches',
+  'e2ePushLogs',
+] as const;
+
+export type E2eTenantSubcollection = (typeof E2E_TENANT_SUBCOLLECTIONS)[number];
+
+export type E2ePushSource = 'public' | 'worker';
+
+export interface E2ePushLog {
+  toUserId: string;
+  messages: Record<string, unknown>[];
+  retryKey?: string;
+  createdAt: Date;
+  source: E2ePushSource;
+}
+
+export interface StoredE2ePushLog extends E2ePushLog {
+  id: string;
+}
+
+export interface E2ePushLogFilter {
+  toUserId?: string;
+  since?: Date;
+}
+
+export interface E2eTenantSettings {
+  resetEpoch: string;
+  updatedAt?: Date;
+}
+
+export interface E2eTenantResetSummary {
+  deletedCollections: Record<E2eTenantSubcollection, number>;
+  totalDeleted: number;
+  reportSettings: ReportSettings;
+  resetEpoch: string;
+}

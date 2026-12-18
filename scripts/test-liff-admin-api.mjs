@@ -2,12 +2,18 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import { createPublicApp } from '../dist/index.js';
 import { refillCloudTaskId, refillTaskId } from '../dist/refill-task.js';
 import { createLiffAdminApi } from '../dist/routes/liff-admin-api.js';
+import { createLineWorker } from '../dist/routes/line-worker.js';
 import { createRefillNotifyHandler } from '../dist/routes/refill-notify.js';
 import { createApplicationFlow } from '../dist/services/application-flow.js';
 import { createLineMessagingClient, LineMessagingError } from '../dist/services/line-messaging.js';
-import { createNextRefillBatchTrigger, createWaitlistRefill } from '../dist/services/waitlist-refill.js';
+import {
+  createNextRefillBatchTrigger,
+  createWaitlistRefill,
+  resolveRefillNotifyLimit,
+} from '../dist/services/waitlist-refill.js';
 
 const SHOP_A_LIFF_ID = '2001234567-ShopALiff';
 const SHOP_B_LIFF_ID = '2009876543-ShopBLiff';
@@ -143,6 +149,7 @@ test('staff auth guard protects all 14 admin endpoints with 401/403/404/400 and 
 
   const requests = [
     () => new Request('http://localhost/api/liff/shop-a/admin/summary?date=2026-12-20'),
+    () => new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=16:00&durationMinutes=60'),
     () => new Request('http://localhost/api/liff/shop-a/admin/slots', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1937,4 +1944,535 @@ test('reject API (Round 19): returns 503 on initial and post-marker-clear resume
   const rej4Res = await adminApp.fetch(new Request(rejectUrl, { method: 'POST', headers: authHeaders(TOKENS.staffA) }));
   assert.equal(rej4Res.status, 409);
   assert.equal((await rej4Res.json()).error, 'already_decided');
+});
+
+test('GET /admin/slots/preview validates query params, protects PII, and returns matching counts for filtered/unfiltered/zero slots', async () => {
+  // BASE_NOW is 2026-12-20T01:00:00Z = 2026-12-20 10:00 JST (Sunday -> holiday)
+  const { app, store } = setupHarness();
+
+  await store.createMenu('shop-a', 'menu-60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createMenu('shop-a', 'menu-120', { name: 'フル120', durationMinutes: 120, active: true });
+  await store.createMenu('shop-a', 'menu-off', { name: '休止30', durationMinutes: 30, active: false });
+
+  // Date waitlists on 2026-12-20:
+  // - CUSTOMER_1 (60m) + also has flex waitlist -> deduped (date only)
+  await store.createWaitlist('shop-a', 'wl-prev-1', {
+    targetDate: '2026-12-20', userId: CUSTOMER_1, menuId: 'menu-60', createdAt: new Date('2026-12-20T00:10:00Z'),
+  });
+  await store.upsertWaitlistProfile('shop-a', CUSTOMER_1, {
+    customerName: '山田秘密花子', visitType: 'returning', menuId: 'menu-60',
+  });
+  await store.saveFlexWaitlist('shop-a', CUSTOMER_1, ['holiday_afternoon'], new Date('2026-12-20T00:10:00Z'));
+
+  // - CUSTOMER_2 (120m date)
+  await store.createWaitlist('shop-a', 'wl-prev-2', {
+    targetDate: '2026-12-20', userId: CUSTOMER_2, menuId: 'menu-120', createdAt: new Date('2026-12-20T00:11:00Z'),
+  });
+  // - Inactive menu date waitlist (excluded always)
+  await store.createWaitlist('shop-a', 'wl-prev-off', {
+    targetDate: '2026-12-20', userId: 'Ucust-inactive-001', menuId: 'menu-off', createdAt: new Date('2026-12-20T00:12:00Z'),
+  });
+
+  // Flex-only waitlist on holiday_afternoon:
+  // - CUSTOMER_3 (120m) -> eligible only when ignoreDurationFilter=true
+  await store.upsertWaitlistProfile('shop-a', CUSTOMER_3, {
+    customerName: '鈴木秘密太郎', visitType: 'new', menuId: 'menu-120',
+  });
+  await store.saveFlexWaitlist('shop-a', CUSTOMER_3, ['holiday_afternoon'], new Date('2026-12-20T00:15:00Z'));
+
+  // - Flex user already notified today (JST 1/day cap -> excluded always)
+  await store.upsertWaitlistProfile('shop-a', 'Ucust-daily-capped', {
+    customerName: '上限秘密済', visitType: 'new', menuId: 'menu-60',
+  });
+  await store.saveFlexWaitlist('shop-a', 'Ucust-daily-capped', ['holiday_afternoon'], new Date('2026-12-20T00:16:00Z'));
+  await store.markFlexWaitlistNotified('shop-a', 'Ucust-daily-capped', '2026-12-20');
+
+  // 1) Invalid query parameters -> 400
+  const invalidQueries = [
+    ['time=14:00&durationMinutes=60', 'invalid_date'],
+    ['date=2026-02-30&time=14:00&durationMinutes=60', 'invalid_date'],
+    ['date=2026-12-20&durationMinutes=60', 'invalid_time'],
+    ['date=2026-12-20&time=24:00&durationMinutes=60', 'invalid_time'],
+    ['date=2026-12-20&time=9:00&durationMinutes=60', 'invalid_time'],
+    ['date=2026-12-20&time=14:00', 'invalid_duration'],
+    ['date=2026-12-20&time=14:00&durationMinutes=14', 'invalid_duration'],
+    ['date=2026-12-20&time=14:00&durationMinutes=481', 'invalid_duration'],
+    ['date=2026-12-20&time=14:00&durationMinutes=60.5', 'invalid_duration'],
+    ['date=2026-12-20&time=14:00&durationMinutes=abc', 'invalid_duration'],
+    ['date=2026-12-20&time=14:00&durationMinutes=60&ignoreDurationFilter=1', 'invalid_request'],
+    ['date=2026-12-20&time=14:00&durationMinutes=60&ignoreDurationFilter=yes', 'invalid_request'],
+    ['date=2026-12-20&time=14:00&durationMinutes=60&ignoreDurationFilter=', 'invalid_request'],
+    ['date=2026-12-20&time=10:30&durationMinutes=60', 'slot_too_close'],
+    ['date=2026-12-19&time=14:00&durationMinutes=60', 'slot_too_close'],
+  ];
+  for (const [qs, expectedError] of invalidQueries) {
+    const res = await app.fetch(
+      new Request(`http://localhost/api/liff/shop-a/admin/slots/preview?${qs}`, {
+        headers: authHeaders(TOKENS.staffA),
+      }),
+    );
+    assert.equal(res.status, 400, `Expected 400 for ?${qs}`);
+    assertSecurityHeaders(res);
+    const body = await res.json();
+    assert.equal(body.error, expectedError, `Expected error=${expectedError} for ?${qs}`);
+  }
+
+  // 2) Normal 60m preview (ignoreDurationFilter omitted -> false): 1 date (CUSTOMER_1), 0 flex, totalAll=3 (CUSTOMER_1, CUSTOMER_2, CUSTOMER_3)
+  const filteredRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=14:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(filteredRes.status, 200);
+  assertSecurityHeaders(filteredRes);
+  const filteredText = await filteredRes.text();
+  for (const secret of [CUSTOMER_1, CUSTOMER_2, CUSTOMER_3, '山田秘密花子', '鈴木秘密太郎', '上限秘密済']) {
+    assert.equal(filteredText.includes(secret), false, `Preview response must not leak PII: ${secret}`);
+  }
+  const filteredBody = JSON.parse(filteredText);
+  assert.deepEqual(Object.keys(filteredBody).sort(), [
+    'dateWaitlistCount',
+    'flexWaitlistCount',
+    'ignoreDurationFilter',
+    'totalAllWaitlistCount',
+    'totalEligibleCount',
+  ]);
+  assert.deepEqual(filteredBody, {
+    dateWaitlistCount: 1,
+    flexWaitlistCount: 0,
+    totalEligibleCount: 1,
+    totalAllWaitlistCount: 3,
+    ignoreDurationFilter: false,
+  });
+
+  // 3) 60m preview with ignoreDurationFilter=true: 2 date + 1 flex = 3
+  const unfilteredRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=14:00&durationMinutes=60&ignoreDurationFilter=true', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(unfilteredRes.status, 200);
+  assertSecurityHeaders(unfilteredRes);
+  assert.deepEqual(await unfilteredRes.json(), {
+    dateWaitlistCount: 2,
+    flexWaitlistCount: 1,
+    totalEligibleCount: 3,
+    totalAllWaitlistCount: 3,
+    ignoreDurationFilter: true,
+  });
+
+  // 4) 30m preview (0 eligible, but totalAllWaitlistCount=3)
+  const zeroRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=14:00&durationMinutes=30&ignoreDurationFilter=false', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(zeroRes.status, 200);
+  assertSecurityHeaders(zeroRes);
+  assert.deepEqual(await zeroRes.json(), {
+    dateWaitlistCount: 0,
+    flexWaitlistCount: 0,
+    totalEligibleCount: 0,
+    totalAllWaitlistCount: 3,
+    ignoreDurationFilter: false,
+  });
+});
+
+test('POST /admin/slots accepts boolean ignoreDurationFilter, rejects non-boolean with 400, and persists flag', async () => {
+  const { app, store } = setupHarness();
+
+  // Reject non-boolean ignoreDurationFilter with 400
+  for (const badVal of ['true', 1, null, {}]) {
+    const res = await app.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/slots', {
+        method: 'POST',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify({
+          date: '2026-12-20',
+          time: '14:00',
+          durationMinutes: 60,
+          ignoreDurationFilter: badVal,
+        }),
+      }),
+    );
+    assert.equal(res.status, 400);
+    assertSecurityHeaders(res);
+    assert.equal((await res.json()).error, 'invalid_request');
+  }
+
+  // Create slot with ignoreDurationFilter: true
+  const createTrueRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({
+        date: '2026-12-20',
+        time: '14:00',
+        durationMinutes: 60,
+        ignoreDurationFilter: true,
+      }),
+    }),
+  );
+  assert.equal(createTrueRes.status, 201);
+  assertSecurityHeaders(createTrueRes);
+  const createTrueBody = await createTrueRes.json();
+  assert.equal(createTrueBody.ignoreDurationFilter, true);
+  assert.equal(createTrueBody.slot.ignoreDurationFilter, true);
+  assert.equal((await store.getSlot('shop-a', 'slot-20261220-1400'))?.ignoreDurationFilter, true);
+
+  // Create slot with ignoreDurationFilter omitted -> defaults to false
+  const createDefaultRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({
+        date: '2026-12-20',
+        time: '15:00',
+        durationMinutes: 60,
+      }),
+    }),
+  );
+  assert.equal(createDefaultRes.status, 201);
+  const createDefaultBody = await createDefaultRes.json();
+  assert.equal(createDefaultBody.ignoreDurationFilter, false);
+  assert.equal(createDefaultBody.slot.ignoreDurationFilter, false);
+  assert.equal((await store.getSlot('shop-a', 'slot-20261220-1500'))?.ignoreDurationFilter, undefined);
+});
+
+test('GET /admin/slots/preview returns all zeros for existing/blocked slots where POST returns 409, and matches escalation cutoff (Round 1 #1 & #2)', async () => {
+  // 2026-12-20 is Sunday (holiday). Start at 13:15 JST (04:15Z).
+  const { app, store, refillTasks, setNow } = setupHarness({
+    now: new Date('2026-12-20T04:15:00Z'), // 13:15 JST
+    env: { APPLICATION_REVIEW_TIMEOUT_MINUTES: '30' },
+  });
+
+  await store.createMenu('shop-a', 'menu-60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createWaitlist('shop-a', 'wl-r1-date', {
+    targetDate: '2026-12-20', userId: CUSTOMER_1, menuId: 'menu-60', createdAt: new Date('2026-12-20T00:10:00Z'),
+  });
+  await store.upsertWaitlistProfile('shop-a', CUSTOMER_2, {
+    customerName: 'ゆるテスト', visitType: 'new', menuId: 'menu-60',
+  });
+  await store.saveFlexWaitlist('shop-a', CUSTOMER_2, ['holiday_afternoon'], new Date('2026-12-20T00:11:00Z'));
+
+  // 1) Round 1 #1 via HTTP API: 15:00 JST slot (cutoff 14:00 JST, escalation 30m)
+  //    At 13:15 JST (13:45 < 14:00): date=1, flex=1, total=2
+  const preview1315 = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(preview1315.status, 200);
+  assertSecurityHeaders(preview1315);
+  assert.deepEqual(await preview1315.json(), {
+    dateWaitlistCount: 1,
+    flexWaitlistCount: 1,
+    totalEligibleCount: 2,
+    totalAllWaitlistCount: 2,
+    ignoreDurationFilter: false,
+  });
+
+  //    At 13:45 JST (14:15 >= 14:00): date=1, flex=0, total=1
+  setNow(new Date('2026-12-20T04:45:00Z'));
+  const preview1345 = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(preview1345.status, 200);
+  assertSecurityHeaders(preview1345);
+  assert.deepEqual(await preview1345.json(), {
+    dateWaitlistCount: 1,
+    flexWaitlistCount: 0,
+    totalEligibleCount: 1,
+    totalAllWaitlistCount: 1,
+    ignoreDurationFilter: false,
+  });
+
+  // 2) Round 1 #2: Existing blocked slot at 15:00 JST -> preview returns all zeros (both ignoreDurationFilter=false/true),
+  //    and POST /admin/slots still returns 409 slot_exists without enqueuing refill tasks.
+  setNow(new Date('2026-12-20T04:15:00Z')); // back to 13:15 JST
+  await store.createSlot('shop-a', 'slot-20261220-1500', {
+    startAt: new Date('2026-12-20T06:00:00Z'), // 15:00 JST
+    durationMinutes: 60,
+  });
+  await store.setSlotBlocked('shop-a', 'slot-20261220-1500', true);
+
+  for (const ignoreFlag of ['false', 'true']) {
+    const blockedPreviewRes = await app.fetch(
+      new Request(
+        `http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60&ignoreDurationFilter=${ignoreFlag}`,
+        { headers: authHeaders(TOKENS.staffA) },
+      ),
+    );
+    assert.equal(blockedPreviewRes.status, 200);
+    assertSecurityHeaders(blockedPreviewRes);
+    assert.deepEqual(await blockedPreviewRes.json(), {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 0,
+      totalAllWaitlistCount: 0,
+      ignoreDurationFilter: ignoreFlag === 'true',
+    });
+  }
+
+  const postBlockedRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ date: '2026-12-20', time: '15:00', durationMinutes: 60 }),
+    }),
+  );
+  assert.equal(postBlockedRes.status, 409);
+  assertSecurityHeaders(postBlockedRes);
+  assert.equal((await postBlockedRes.json()).error, 'slot_exists');
+  assert.equal(refillTasks.length, 0);
+
+  // Unregistered time on the same day (16:00 JST) still previews positive recipients
+  const openTimePreviewRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=16:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(openTimePreviewRes.status, 200);
+  assert.deepEqual(await openTimePreviewRes.json(), {
+    dateWaitlistCount: 1,
+    flexWaitlistCount: 1,
+    totalEligibleCount: 2,
+    totalAllWaitlistCount: 2,
+    ignoreDurationFilter: false,
+  });
+});
+
+test('GET /admin/slots/preview uses REFILL_NOTIFY_LIMIT for multi-batch date cutoff via HTTP API (Round 2 #1)', async () => {
+  // 2026-12-20 13:10 JST (04:10Z), slot 15:00 JST (cutoff 14:00 JST), REFILL_NOTIFY_LIMIT=3, delay=30m
+  const { app, store } = setupHarness({
+    now: new Date('2026-12-20T04:10:00Z'),
+    env: {
+      APPLICATION_REVIEW_TIMEOUT_MINUTES: '30',
+      REFILL_NOTIFY_LIMIT: '3',
+    },
+  });
+
+  await store.createMenu('shop-a', 'menu-60', { name: 'カット60', durationMinutes: 60, active: true });
+  for (let i = 1; i <= 4; i++) {
+    await store.createWaitlist('shop-a', `wl-r2-${i}`, {
+      targetDate: '2026-12-20',
+      userId: `Ucust-r2-date-${i}`,
+      menuId: 'menu-60',
+      createdAt: new Date(`2026-12-20T00:0${i}:00Z`),
+    });
+  }
+  await store.upsertWaitlistProfile('shop-a', 'Ucust-r2-flex-1', {
+    customerName: 'ゆるR2', visitType: 'new', menuId: 'menu-60',
+  });
+  await store.saveFlexWaitlist('shop-a', 'Ucust-r2-flex-1', ['holiday_afternoon'], new Date('2026-12-20T00:10:00Z'));
+
+  const res = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(res.status, 200);
+  assertSecurityHeaders(res);
+  assert.deepEqual(await res.json(), {
+    dateWaitlistCount: 4,
+    flexWaitlistCount: 0,
+    totalEligibleCount: 4,
+    totalAllWaitlistCount: 4,
+    ignoreDurationFilter: false,
+  });
+});
+
+test('Public API preview and private worker share resolveRefillNotifyLimit with exact startup & runtime parity across all boundaries (Round 4 & Round 5)', async () => {
+  // 1) Boundary parity between createLiffAdminApi (public service) and createLineWorker (private worker)
+  const validCases = [
+    [undefined, 3],
+    ['', 3],
+    ['   ', 3],
+    ['5', 5],
+    ['+5', 5],
+    ['05', 5],
+    [' 5 ', 5],
+    [' 05 ', 5],
+    ['1e1', 10],
+  ];
+  for (const [rawLimit, expected] of validCases) {
+    const env = createEnv({
+      ...(rawLimit !== undefined && { REFILL_NOTIFY_LIMIT: rawLimit }),
+      LINE_TASK_QUEUE: 'refill-test-queue',
+    });
+    assert.equal(resolveRefillNotifyLimit(undefined, env), expected);
+    const store = createInMemoryFirestoreAdapter();
+    // Both public service (createPublicApp / createLiffAdminApi) and private worker MUST initialize without throwing
+    assert.doesNotThrow(() => createPublicApp({
+      getStore: () => store,
+      env,
+      verifyToken: createVerifyToken(),
+      logError: () => {},
+    }));
+    assert.doesNotThrow(() => createLiffAdminApi({
+      getStore: () => store,
+      env,
+      verifyToken: createVerifyToken(),
+      logError: () => {},
+    }));
+    assert.doesNotThrow(() => createLineWorker('refill-test-queue', {
+      getStore: () => store,
+      push: async () => {},
+      enqueue: async () => {},
+      enqueueEscalation: async () => {},
+      enqueueTimeout: async () => {},
+      env,
+      logInfo: () => {},
+      logError: () => {},
+    }));
+  }
+
+  const invalidCases = ['0', '-1', '1.5', 'abc', 'Infinity', 'NaN', '9007199254740992'];
+  for (const badLimit of invalidCases) {
+    const env = createEnv({
+      REFILL_NOTIFY_LIMIT: badLimit,
+      LINE_TASK_QUEUE: 'refill-test-queue',
+    });
+    const store = createInMemoryFirestoreAdapter();
+    assert.throws(
+      () => resolveRefillNotifyLimit(undefined, env),
+      /REFILL_NOTIFY_LIMIT must be a positive integer/,
+      `resolveRefillNotifyLimit should reject ${badLimit}`,
+    );
+    assert.throws(
+      () => createPublicApp({
+        getStore: () => store,
+        env,
+        verifyToken: createVerifyToken(),
+        logError: () => {},
+      }),
+      /REFILL_NOTIFY_LIMIT must be a positive integer/,
+      `createPublicApp should reject ${badLimit}`,
+    );
+    assert.throws(
+      () => createLiffAdminApi({
+        getStore: () => store,
+        env,
+        verifyToken: createVerifyToken(),
+        logError: () => {},
+      }),
+      /REFILL_NOTIFY_LIMIT must be a positive integer/,
+      `createLiffAdminApi should reject ${badLimit}`,
+    );
+    assert.throws(
+      () => createLineWorker('refill-test-queue', {
+        getStore: () => store,
+        push: async () => {},
+        enqueue: async () => {},
+        enqueueEscalation: async () => {},
+        enqueueTimeout: async () => {},
+        env,
+        logInfo: () => {},
+        logError: () => {},
+      }),
+      /REFILL_NOTIFY_LIMIT must be a positive integer/,
+      `createLineWorker should reject ${badLimit}`,
+    );
+  }
+
+  // 2) End-to-end parity across createPublicApp (/health + preview + slot registration) and private line-worker (/health + initial push)
+  for (const rawLimit of ['5', '+5', ' 05 ']) {
+    const nowDate = new Date('2026-12-20T04:10:00Z'); // 13:10 JST
+    const nowFn = () => new Date(nowDate.getTime());
+    const store = createInMemoryFirestoreAdapter(nowFn);
+    const sharedEnv = createEnv({
+      REFILL_NOTIFY_LIMIT: rawLimit,
+      APPLICATION_REVIEW_TIMEOUT_MINUTES: '30',
+      LINE_TASK_QUEUE: 'refill-test-queue',
+    });
+
+    await store.createMenu('shop-a', 'menu-60', { name: 'カット60', durationMinutes: 60, active: true });
+    const expectedUserIds = [];
+    for (let i = 1; i <= 5; i++) {
+      const userId = `Ucust-r4-${i}`;
+      expectedUserIds.push(userId);
+      await store.createWaitlist('shop-a', `wl-r4-${i}`, {
+        targetDate: '2026-12-20',
+        userId,
+        menuId: 'menu-60',
+        createdAt: new Date(`2026-12-20T00:0${i}:00Z`),
+      });
+    }
+
+    const enqueuedRefills = [];
+    const workerPushes = [];
+    const publicApp = createPublicApp({
+      getStore: () => store,
+      enqueueRefill: async (task) => { enqueuedRefills.push(task); },
+      enqueueAutoClose: async () => {},
+      enqueueTimeout: async () => {},
+      now: nowFn,
+      env: sharedEnv,
+      logError: () => {},
+      verifyToken: createVerifyToken(),
+    });
+    const workerApp = createLineWorker('refill-test-queue', {
+      getStore: () => store,
+      push: async (tenantId, to, messages) => {
+        workerPushes.push({ tenantId, to, messages });
+      },
+      enqueue: async () => {},
+      enqueueEscalation: async () => {},
+      enqueueTimeout: async () => {},
+      now: nowFn,
+      env: sharedEnv,
+      logInfo: () => {},
+      logError: () => {},
+    });
+
+    // 0) Both public service and private worker return 200 on /health
+    const publicHealth = await publicApp.fetch(new Request('http://localhost/health'));
+    assert.equal(publicHealth.status, 200);
+    const workerHealth = await workerApp.request('/health');
+    assert.equal(workerHealth.status, 200);
+
+    // 1) Public API preview (no flex waitlists, 5 same-date/same-menu waiting customers) -> MUST return 5
+    const previewRes = await publicApp.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60', {
+        headers: authHeaders(TOKENS.staffA),
+      }),
+    );
+    assert.equal(previewRes.status, 200);
+    assertSecurityHeaders(previewRes);
+    assert.deepEqual(await previewRes.json(), {
+      dateWaitlistCount: 5,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 5,
+      totalAllWaitlistCount: 5,
+      ignoreDurationFilter: false,
+    });
+
+    // 2) Register slot via public API -> enqueues Batch 1
+    const postRes = await publicApp.fetch(
+      new Request('http://localhost/api/liff/shop-a/admin/slots', {
+        method: 'POST',
+        headers: jsonHeaders(TOKENS.staffA),
+        body: JSON.stringify({ date: '2026-12-20', time: '15:00', durationMinutes: 60 }),
+      }),
+    );
+    assert.equal(postRes.status, 201);
+    assert.equal(enqueuedRefills.length, 1);
+
+    // 3) Private worker executes Batch 1 -> MUST push to all 5 customers (exact match with preview!)
+    const task = enqueuedRefills[0];
+    const workerRes = await workerApp.request('/internal/refill-notify', {
+      method: 'POST',
+      headers: {
+        'X-CloudTasks-QueueName': 'refill-test-queue',
+        'X-CloudTasks-TaskName': refillCloudTaskId(task),
+        'X-Refill-Tenant': task.tenantId,
+        'X-Refill-Slot-Id': encodeURIComponent(task.slotId),
+        'X-Refill-Batch': String(task.batchNumber),
+      },
+    });
+    assert.equal(workerRes.status, 204);
+    assert.deepEqual(workerPushes.map((p) => p.to), expectedUserIds);
+  }
 });

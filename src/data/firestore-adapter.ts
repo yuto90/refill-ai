@@ -1,19 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import { refillEscalationTaskId } from '../refill-task.js';
+import { getE2eExecutionScope, StaleE2eEpochError } from '../services/e2e-auth.js';
 import {
+  E2E_TENANT_SUBCOLLECTIONS,
   APPLICATION_TTL_DAYS,
   assertTenantId,
   calculateFlexWaitlistExpiresAt,
   DEFAULT_APPLICATION_TIMEOUT_MINUTES,
   DEFAULT_SLOT_DURATION_MINUTES,
   effectiveSlotDuration,
+  fitsSlotDuration,
   hasRefillLeadTime,
   isAmountYen,
   isBookableMenu,
   isCustomerVisitType,
   isDuration,
   isFlexWaitlistBand,
+  isMenuEligibleForSlot,
   isScheduleDate,
   isScheduleDocumentId,
   isTenantId,
@@ -39,6 +43,11 @@ import {
   type CloseSlotResult,
   type CompleteRefillDispatchResult,
   type DailyScheduleSummary,
+  type E2ePushLog,
+  type E2ePushLogFilter,
+  type E2eTenantResetSummary,
+  type E2eTenantSettings,
+  type E2eTenantSubcollection,
   type FlexDailyNotification,
   type FlexWaitlist,
   type FlexWaitlistBand,
@@ -61,6 +70,7 @@ import {
   type Slot,
   type SlotCloseReason,
   type StoredApplication,
+  type StoredE2ePushLog,
   type StoredMenu,
   type StoredRefillDispatch,
   type StoredWaitlist,
@@ -86,7 +96,9 @@ interface Collections {
   applications: Application;
   recoveries: Recovery;
   monthlyStats: MonthlyStats;
-  settings: ReportSettings;
+  settings: ReportSettings | E2eTenantSettings;
+  reportDispatches: { month?: string };
+  e2ePushLogs: E2ePushLog;
 }
 
 type RecordData = Collections[keyof Collections];
@@ -117,6 +129,7 @@ interface Store extends Reader {
   create(path: string, data: RecordData): Promise<void>;
   runTransaction<T>(operation: (transaction: Transaction) => Promise<T>): Promise<T>;
   listTenantIds(): Promise<string[]>;
+  deleteCollection(path: string, options?: { excludeIds?: ReadonlySet<string> }): Promise<number>;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -174,12 +187,13 @@ function readSlot(value: unknown): Slot | undefined {
     nextBatchLeaseUntil?: Date | Timestamp;
   }) | undefined;
   if (!slot) return undefined;
-  const { startAt, closedAt, nextBatchLeaseUntil, ...data } = slot;
+  const { startAt, closedAt, nextBatchLeaseUntil, ignoreDurationFilter, ...data } = slot;
   return {
     ...data,
     ...(startAt && { startAt: asDate(startAt) }),
     ...(closedAt && { closedAt: asDate(closedAt) }),
     ...(nextBatchLeaseUntil && { nextBatchLeaseUntil: asDate(nextBatchLeaseUntil) }),
+    ...(ignoreDurationFilter === true && { ignoreDurationFilter: true }),
   };
 }
 
@@ -688,6 +702,7 @@ class TenantAdapter implements AdminRepository {
     const resolvedBatchNumber = initial.batchNumber ?? 1;
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const current = this.readRefillDispatch(await transaction.get(path));
       if (current?.dispatchedAt && !current.escalationPending) return 'complete';
       const now = this.now();
@@ -1426,6 +1441,7 @@ class TenantAdapter implements AdminRepository {
       waitlistsPath = collectionPath(tenantId, 'waitlists');
     }
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const [rawDispatch, rawSlot, slotApps, rawDaily, rawFlex, rawProfile, userWaitlists] = await Promise.all([
         transaction.get(dispatchPath),
         transaction.get(slotPath),
@@ -1510,7 +1526,7 @@ class TenantAdapter implements AdminRepository {
         let resolvedMenuName = '';
         if (profile.menuId !== undefined) {
           const menu = rawMenu as Menu | undefined;
-          if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > durationMinutes) {
+          if (!isMenuEligibleForSlot(menu, durationMinutes, slot.ignoreDurationFilter === true)) {
             return { status: 'recipient_invalid' };
           }
           resolvedMenuId = profile.menuId;
@@ -1561,7 +1577,7 @@ class TenantAdapter implements AdminRepository {
       let resolvedDateMenuName: string | undefined;
       if (recipient?.menuId) {
         const menu = rawMenu as Menu | undefined;
-        if (!isBookableMenu(menu) || !menu.name?.trim() || menu.durationMinutes > durationMinutes) {
+        if (!isMenuEligibleForSlot(menu, durationMinutes, slot.ignoreDurationFilter === true)) {
           return { status: 'recipient_invalid' };
         }
         resolvedDateMenuName = menu.name.trim();
@@ -2271,9 +2287,18 @@ class TenantAdapter implements AdminRepository {
     if (slot.startAt !== undefined && !(slot.startAt instanceof Date && Number.isFinite(slot.startAt.getTime()))) {
       throw new TypeError('startAt must be a valid Date');
     }
+    if (slot.ignoreDurationFilter !== undefined && typeof slot.ignoreDurationFilter !== 'boolean') {
+      throw new TypeError('ignoreDurationFilter must be a boolean');
+    }
+    const { ignoreDurationFilter, ...slotRest } = slot;
+    const data: Slot = {
+      status: 'open',
+      ...slotRest,
+      ...(ignoreDurationFilter === true && { ignoreDurationFilter: true }),
+    };
     return this.store.runTransaction(async (transaction) => {
       if (await transaction.get(path) !== undefined) return { status: 'exists' as const };
-      transaction.create(path, { status: 'open', ...slot });
+      transaction.create(path, data);
       if (slot.startAt !== undefined) {
         const statsPath = documentPath(tenantId, 'monthlyStats', jstYearMonth(slot.startAt));
         transaction.increment(statsPath, 'slotsPosted', 1, this.now());
@@ -2347,7 +2372,7 @@ class TenantAdapter implements AdminRepository {
   }
 
   async createSlot(
-    tenantId: string, slotId: string, { startAt, label, durationMinutes }: Omit<Slot, 'status'> = {},
+    tenantId: string, slotId: string, { startAt, label, durationMinutes, ignoreDurationFilter }: Omit<Slot, 'status'> = {},
   ): Promise<void> {
     const path = documentPath(tenantId, 'slots', slotId);
     if (durationMinutes !== undefined && !isDuration(durationMinutes)) {
@@ -2356,11 +2381,15 @@ class TenantAdapter implements AdminRepository {
     if (startAt !== undefined && !(startAt instanceof Date && Number.isFinite(startAt.getTime()))) {
       throw new TypeError('startAt must be a valid Date');
     }
+    if (ignoreDurationFilter !== undefined && typeof ignoreDurationFilter !== 'boolean') {
+      throw new TypeError('ignoreDurationFilter must be a boolean');
+    }
     const data: Slot = {
       status: 'open',
       ...(startAt && { startAt }),
       ...(label !== undefined && { label }),
       ...(durationMinutes !== undefined && { durationMinutes }),
+      ...(ignoreDurationFilter === true && { ignoreDurationFilter: true }),
     };
     if (!startAt) {
       await this.store.create(path, data);
@@ -2473,7 +2502,8 @@ class TenantAdapter implements AdminRepository {
   }
 
   async listMatchingWaitlists(
-    tenantId: string, { slotId, targetDate, slotDurationMinutes, excludeUserId, excludeUserIds, limit }: WaitlistMatchOptions,
+    tenantId: string,
+    { slotId, targetDate, slotDurationMinutes, ignoreDurationFilter = false, excludeUserId, excludeUserIds, limit }: WaitlistMatchOptions,
   ): Promise<StoredWaitlist[]> {
     const waitlistsPath = collectionPath(tenantId, 'waitlists');
     if (!isDuration(slotDurationMinutes)) return [];
@@ -2497,7 +2527,9 @@ class TenantAdapter implements AdminRepository {
     const menuIds = new Set(menuCandidates.map(({ menuId }) => menuId));
     const eligibleMenus = new Set(await Promise.all([...menuIds].map(async (id) => {
       const menu = await this.getMenu(tenantId, id);
-      return isDuration(menu?.durationMinutes) && menu.durationMinutes <= slotDurationMinutes ? id : undefined;
+      return isDuration(menu?.durationMinutes) && fitsSlotDuration(menu.durationMinutes, slotDurationMinutes, ignoreDurationFilter)
+        ? id
+        : undefined;
     })));
     const matched: StoredWaitlist[] = [
       ...menuCandidates.filter(({ menuId }) => eligibleMenus.has(menuId)),
@@ -3151,6 +3183,7 @@ class TenantAdapter implements AdminRepository {
     const waitlistsPath = collectionPath(tenantId, 'waitlists');
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const slot = readSlot(await transaction.get(slotPath));
       const target = readApplication(await transaction.get(appPath));
       if (!slot || !target || target.slotId !== slotId) return { status: 'not_found' };
@@ -3266,6 +3299,7 @@ class TenantAdapter implements AdminRepository {
     if (!isDuration(timeoutMinutes)) throw new TypeError('reviewTimeoutMinutes must be a positive integer');
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const slot = readSlot(await transaction.get(slotPath));
       const target = readApplication(await transaction.get(appPath));
       if (!slot || !target || target.slotId !== slotId) return { status: 'not_found' };
@@ -3446,6 +3480,7 @@ class TenantAdapter implements AdminRepository {
     }
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const slot = readSlot(await transaction.get(slotPath));
       if (!slot) return { status: 'not_found' };
       if (slot.status === 'reserved') {
@@ -3627,12 +3662,272 @@ class TenantAdapter implements AdminRepository {
   async listTenantIds(): Promise<string[]> {
     return this.store.listTenantIds();
   }
+
+  private async assertE2eExecutionScopeInTransaction(
+    transaction: Transaction,
+    tenantId: string,
+  ): Promise<void> {
+    const scope = getE2eExecutionScope();
+    if (!scope || scope.tenantId !== tenantId) return;
+
+    if (scope.expectedResetEpoch !== undefined) {
+      const e2eRaw = await transaction.get(documentPath(tenantId, 'settings', 'e2e'));
+      const currentEpoch =
+        e2eRaw && typeof e2eRaw === 'object' && isScheduleDocumentId((e2eRaw as Partial<E2eTenantSettings>).resetEpoch)
+          ? (e2eRaw as E2eTenantSettings).resetEpoch
+          : null;
+      if (currentEpoch !== scope.expectedResetEpoch) {
+        throw new StaleE2eEpochError();
+      }
+    }
+
+    if (scope.requireMonthlyPushEnabled === true) {
+      const reportSettings = readReportSettings(
+        await transaction.get(documentPath(tenantId, 'settings', 'report')),
+      );
+      if (reportSettings?.monthlyPushEnabled === false) {
+        throw new StaleE2eEpochError();
+      }
+    }
+  }
+
+  async recordE2ePushLog(
+    tenantId: string,
+    entry: E2ePushLog,
+  ): Promise<'sent' | 'already_accepted'> {
+    assertTenantId(tenantId);
+    if (typeof entry.toUserId !== 'string' || entry.toUserId.length === 0) {
+      throw new TypeError('Invalid toUserId');
+    }
+    if (!Array.isArray(entry.messages) || entry.messages.length < 1 || entry.messages.length > 5) {
+      throw new TypeError('Invalid push log messages');
+    }
+    if (!(entry.createdAt instanceof Date) || !Number.isFinite(entry.createdAt.getTime())) {
+      throw new TypeError('Invalid createdAt');
+    }
+    if (entry.source !== 'public' && entry.source !== 'worker') {
+      throw new TypeError('Invalid source');
+    }
+
+    const retryKey = typeof entry.retryKey === 'string' && entry.retryKey.length > 0
+      ? entry.retryKey
+      : undefined;
+    const docId = retryKey !== undefined
+      ? `retry-${createHash('sha256').update(retryKey).digest('hex')}`
+      : `push-${randomUUID()}`;
+    const path = documentPath(tenantId, 'e2ePushLogs', docId);
+    const record: E2ePushLog = {
+      toUserId: entry.toUserId,
+      messages: structuredClone(entry.messages),
+      ...(retryKey !== undefined && { retryKey }),
+      createdAt: new Date(entry.createdAt.getTime()),
+      source: entry.source,
+    };
+
+    return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
+      if (retryKey !== undefined) {
+        const existing = await transaction.get(path);
+        if (existing !== undefined) {
+          return 'already_accepted';
+        }
+      }
+      transaction.create(path, record);
+      return 'sent';
+    });
+  }
+
+  async listE2ePushLogs(
+    tenantId: string,
+    filter: E2ePushLogFilter = {},
+  ): Promise<StoredE2ePushLog[]> {
+    assertTenantId(tenantId);
+    const rows = await this.store.listCollection<'e2ePushLogs'>(
+      collectionPath(tenantId, 'e2ePushLogs'),
+    );
+    const logs: StoredE2ePushLog[] = [];
+    for (const { id, data } of rows) {
+      if (!data || typeof data !== 'object') continue;
+      const raw = data as Partial<Omit<E2ePushLog, 'createdAt'>> & { createdAt?: Date | Timestamp };
+      if (typeof raw.toUserId !== 'string' || !Array.isArray(raw.messages) || !raw.createdAt) continue;
+      const createdAt = asDate(raw.createdAt);
+      if (!(createdAt instanceof Date) || !Number.isFinite(createdAt.getTime())) continue;
+      if (filter.toUserId !== undefined && raw.toUserId !== filter.toUserId) continue;
+      if (filter.since !== undefined && createdAt.getTime() < filter.since.getTime()) continue;
+      const source = raw.source === 'worker' ? 'worker' : 'public';
+      logs.push({
+        id,
+        toUserId: raw.toUserId,
+        messages: structuredClone(raw.messages as Record<string, unknown>[]),
+        ...(typeof raw.retryKey === 'string' && raw.retryKey.length > 0 ? { retryKey: raw.retryKey } : {}),
+        createdAt,
+        source,
+      });
+    }
+    logs.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+    return logs;
+  }
+
+  async getE2eResetEpoch(tenantId: string): Promise<string | undefined> {
+    const path = documentPath(tenantId, 'settings', 'e2e');
+    const raw = await this.store.get(path);
+    if (!raw || typeof raw !== 'object') return undefined;
+    const epoch = (raw as Partial<E2eTenantSettings>).resetEpoch;
+    return isScheduleDocumentId(epoch) ? epoch : undefined;
+  }
+
+  async resetTenantForE2e(tenantId: string): Promise<E2eTenantResetSummary> {
+    assertTenantId(tenantId);
+    const now = this.now();
+    const reportSettings: ReportSettings = {
+      monthlyPushEnabled: false,
+      updatedAt: now,
+    };
+    const resetEpoch = `e2e-${randomUUID()}`;
+    const reportSettingsPath = documentPath(tenantId, 'settings', 'report');
+    const e2eSettingsPath = documentPath(tenantId, 'settings', 'e2e');
+
+    // Step 1: Atomically disable monthly report push and rotate resetEpoch FIRST so
+    // `settings/report` is NEVER absent (which would default monthlyPushEnabled to true)
+    // and stale worker tasks from the previous epoch are immediately fenced.
+    await this.store.runTransaction(async (transaction) => {
+      transaction.set(reportSettingsPath, reportSettings);
+      transaction.set(e2eSettingsPath, {
+        resetEpoch,
+        updatedAt: now,
+      });
+    });
+
+    const deletedCollections = {} as Record<E2eTenantSubcollection, number>;
+    let totalDeleted = 0;
+
+    // Step 2: Delete all non-settings, non-push-log subcollections.
+    for (const subcollection of E2E_TENANT_SUBCOLLECTIONS) {
+      if (subcollection === 'settings' || subcollection === 'e2ePushLogs') continue;
+      const deleted = await this.store.deleteCollection(collectionPath(tenantId, subcollection));
+      deletedCollections[subcollection] = deleted;
+      totalDeleted += deleted;
+    }
+
+    // Step 3: Delete stray settings/* docs while preserving settings/report and settings/e2e.
+    const protectedSettingsIds = new Set(['report', 'e2e']);
+    const deletedSettings = await this.store.deleteCollection(
+      collectionPath(tenantId, 'settings'),
+      { excludeIds: protectedSettingsIds },
+    );
+    deletedCollections.settings = deletedSettings;
+    totalDeleted += deletedSettings;
+
+    // Step 4: Delete e2ePushLogs LAST after monthlyPushEnabled=false and epoch rotation are settled.
+    const deletedPushLogs = await this.store.deleteCollection(
+      collectionPath(tenantId, 'e2ePushLogs'),
+    );
+    deletedCollections.e2ePushLogs = deletedPushLogs;
+    totalDeleted += deletedPushLogs;
+
+    return {
+      deletedCollections,
+      totalDeleted,
+      reportSettings,
+      resetEpoch,
+    };
+  }
+
+  async backdateApplicationReviewDeadlineForE2e(
+    tenantId: string,
+    slotId: string,
+    applicationId: string,
+    reviewDeadlineAt: Date,
+  ): Promise<boolean> {
+    const appPath = documentPath(tenantId, 'applications', applicationId);
+    documentPath(tenantId, 'slots', slotId);
+    if (!(reviewDeadlineAt instanceof Date) || !Number.isFinite(reviewDeadlineAt.getTime())) {
+      throw new TypeError('Invalid reviewDeadlineAt');
+    }
+    return this.store.runTransaction(async (transaction) => {
+      const app = readApplication(await transaction.get(appPath));
+      if (!app || app.slotId !== slotId) return false;
+      if (app.status !== 'reviewing') return false;
+      if (app.reviewDeadlineAt && app.reviewDeadlineAt.getTime() <= reviewDeadlineAt.getTime()) {
+        return true;
+      }
+      transaction.update(appPath, { reviewDeadlineAt: new Date(reviewDeadlineAt.getTime()) });
+      return true;
+    });
+  }
+
+  async backdateRefillDispatchEscalationForE2e(
+    tenantId: string,
+    dispatchId: string,
+    pastDate: Date,
+  ): Promise<'updated' | 'busy' | 'not_found'> {
+    const dispatchPath = documentPath(tenantId, 'refillDispatches', dispatchId);
+    if (!(pastDate instanceof Date) || !Number.isFinite(pastDate.getTime())) {
+      throw new TypeError('Invalid pastDate');
+    }
+    const pastMs = pastDate.getTime();
+    return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
+      const dispatch = this.readRefillDispatch(await transaction.get(dispatchPath));
+      if (!dispatch) return 'not_found';
+      const currentNow = this.now();
+      if (
+        (dispatch.dispatchedAt === undefined || dispatch.escalationPending === true) &&
+        dispatch.leaseUntil.getTime() > currentNow.getTime()
+      ) {
+        return 'busy';
+      }
+      const updatedRecipients = dispatch.recipients.map((recipient) => (
+        typeof recipient.pushAttemptedAtMs === 'number' && Number.isFinite(recipient.pushAttemptedAtMs)
+          ? { ...recipient, pushAttemptedAtMs: Math.min(recipient.pushAttemptedAtMs, pastMs) }
+          : recipient
+      ));
+      const patch: Partial<RefillDispatch> = {
+        leaseUntil: new Date(pastMs),
+        escalationScheduleAt: new Date(pastMs),
+        escalationScheduleAtMs: pastMs,
+        recipients: updatedRecipients,
+        ...(dispatch.firstNotifiedAt !== undefined && { firstNotifiedAt: new Date(pastMs) }),
+        ...(dispatch.dispatchedAt !== undefined && { dispatchedAt: new Date(pastMs) }),
+      };
+      transaction.update(dispatchPath, patch);
+      return 'updated';
+    });
+  }
+
+  async moveSlotStartAtIntoAutoCloseWindowForE2e(
+    tenantId: string,
+    slotId: string,
+    adjustedStartAt: Date,
+    leadMinutes = REFILL_LEAD_MINUTES,
+  ): Promise<boolean> {
+    const slotPath = documentPath(tenantId, 'slots', slotId);
+    if (!(adjustedStartAt instanceof Date) || !Number.isFinite(adjustedStartAt.getTime())) {
+      throw new TypeError('Invalid adjustedStartAt');
+    }
+    if (typeof leadMinutes !== 'number' || !Number.isFinite(leadMinutes) || leadMinutes < 0) {
+      throw new TypeError('Invalid leadMinutes');
+    }
+    return this.store.runTransaction(async (transaction) => {
+      const slot = readSlot(await transaction.get(slotPath));
+      if (!slot) return false;
+      if (slot.status !== 'open' && slot.status !== 'blocked') return false;
+      if (slot.startAt !== undefined) {
+        const closeAtMs = slot.startAt.getTime() - leadMinutes * 60_000;
+        if (this.now().getTime() >= closeAtMs) {
+          return true;
+        }
+      }
+      transaction.update(slotPath, { startAt: new Date(adjustedStartAt.getTime()) });
+      return true;
+    });
+  }
 }
 
 export type FirestoreAdapter = Pick<TenantAdapter, keyof TenantAdapter>;
 
 export function createFirestoreAdapter(
-  firestore: Pick<Firestore, 'collection' | 'doc' | 'runTransaction'>,
+  firestore: Pick<Firestore, 'collection' | 'doc' | 'runTransaction'> & Partial<Pick<Firestore, 'batch'>>,
   now = () => new Date(),
 ): FirestoreAdapter {
   return new TenantAdapter({
@@ -3665,6 +3960,53 @@ export function createFirestoreAdapter(
         .map((ref) => ref.id)
         .filter((id) => isTenantId(id))
         .sort((a, b) => a.localeCompare(b));
+    },
+    async deleteCollection(path: string, options?: { excludeIds?: ReadonlySet<string> }) {
+      const DELETE_BATCH_SIZE = 400;
+      const excludeIds = options?.excludeIds;
+      const excludeCount = excludeIds?.size ?? 0;
+      const colRef = firestore.collection(path) as ReturnType<Firestore['collection']> & {
+        select?: () => { limit?: (n: number) => { get: () => Promise<{ empty: boolean; docs: Array<{ id: string; ref: FirebaseFirestore.DocumentReference }> }> } };
+      };
+      if (
+        typeof colRef.select === 'function' &&
+        typeof firestore.batch === 'function'
+      ) {
+        let deleted = 0;
+        for (;;) {
+          const query = colRef.select();
+          if (typeof query?.limit !== 'function') break;
+          const snapshot = await query.limit(DELETE_BATCH_SIZE + excludeCount).get();
+          if (snapshot.empty || snapshot.docs.length === 0) break;
+          const deletable = (excludeIds && excludeIds.size > 0
+            ? snapshot.docs.filter((doc) => !excludeIds.has(doc.id))
+            : snapshot.docs).slice(0, DELETE_BATCH_SIZE);
+          if (deletable.length === 0) break;
+          const batch = firestore.batch();
+          for (const doc of deletable) {
+            batch.delete(doc.ref);
+          }
+          await batch.commit();
+          deleted += deletable.length;
+        }
+        return deleted;
+      }
+
+      const snapshot = await firestore.collection(path).get();
+      const deletable = excludeIds && excludeIds.size > 0
+        ? snapshot.docs.filter((doc) => !excludeIds.has(doc.id))
+        : snapshot.docs;
+      let deleted = 0;
+      for (let i = 0; i < deletable.length; i += DELETE_BATCH_SIZE) {
+        const chunk = deletable.slice(i, i + DELETE_BATCH_SIZE);
+        await firestore.runTransaction(async (transaction) => {
+          for (const doc of chunk) {
+            transaction.delete(firestore.doc(`${path}/${doc.id}`));
+          }
+        });
+        deleted += chunk.length;
+      }
+      return deleted;
     },
     runTransaction(operation) {
       return firestore.runTransaction((transaction) => operation({
@@ -3821,6 +4163,21 @@ export function createInMemoryFirestoreAdapter(now = () => new Date()): Firestor
     listCollection,
     query,
     listTenantIds,
+    async deleteCollection(path: string, options?: { excludeIds?: ReadonlySet<string> }) {
+      const excludeIds = options?.excludeIds;
+      return runTransaction(async (transaction) => {
+        const prefix = path + '/';
+        let deleted = 0;
+        for (const key of records.keys()) {
+          if (!key.startsWith(prefix)) continue;
+          const docId = key.slice(prefix.length);
+          if (excludeIds?.has(docId)) continue;
+          transaction.delete(key);
+          deleted++;
+        }
+        return deleted;
+      });
+    },
     async get(path) {
       return structuredClone(records.get(path));
     },

@@ -443,7 +443,7 @@ terraform -chdir=infra/envs/prod fmt -check
 
 | 環境変数 | 既定値 | 対象 | 役割 |
 | --- | --- | --- | --- |
-| `REFILL_NOTIFY_LIMIT` | `3` | 非公開ワーカー | キャンセル枠登録時および次バッチ自動 Push で 1 回に案内を送る人数（正の整数） |
+| `REFILL_NOTIFY_LIMIT` | `3` | 公開サービス / 非公開ワーカー | キャンセル枠登録時・次バッチ自動 Push・送信前プレビューで 1 回に案内を送る人数（正の整数。変更時は両サービスの値を揃えてください） |
 | `APPLICATION_REVIEW_TIMEOUT_MINUTES` | `30` | 公開サービス / 非公開ワーカー | スタッフが応募確認に無回答の場合、次の応募者へ自動繰り上げするまでの分数（正の整数。未設定時は `APPLICATION_TIMEOUT_MINUTES` も参照。変更時は両サービスの値を揃えてください） |
 | `MONTHLY_REPORT_SCHEDULER_JOB_NAME` | `refill-staging-monthly-report`（staging）／`refill-prod-monthly-report`（prod） | 非公開ワーカー | `POST /internal/monthly-report` が検証する `X-CloudScheduler-JobName` の想定ジョブ名（既定値で `scripts/setup-monthly-report-scheduler.sh` と一致） |
 
