@@ -552,29 +552,47 @@ export function createFetchStripeBillingClient({
       body = formParams ? formParams.toString() : '';
     }
 
+    const signal = AbortSignal.timeout(timeoutMs);
     let response: Response;
     try {
       response = await fetchImpl(url, {
         method,
         headers,
         ...(body !== undefined && { body }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       });
     } catch (error) {
-      if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      if (
+        signal.aborted
+        || (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'))
+      ) {
         throw new StripeApiError('timeout', undefined, true);
       }
       throw new StripeApiError('network', undefined, true);
     }
 
     if (!response.ok) {
+      void response.body?.cancel?.().catch(() => {});
       const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
       throw new StripeApiError('http_error', response.status, retryable);
     }
 
+    let rawText: string;
+    try {
+      rawText = await response.text();
+    } catch (error) {
+      if (
+        signal.aborted
+        || (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'))
+      ) {
+        throw new StripeApiError('timeout', response.status || undefined, true);
+      }
+      throw new StripeApiError('network', response.status || undefined, true);
+    }
+
     let parsed: unknown;
     try {
-      parsed = await response.json();
+      parsed = JSON.parse(rawText);
     } catch {
       throw new StripeApiError('invalid_response', response.status, false);
     }
@@ -940,6 +958,12 @@ export async function processStripeWebhookEvent({
       const checkoutSessionId = obj.id;
       const customerId = readStringId(obj.customer);
       const subscriptionId = readStringId(obj.subscription);
+      const checkoutMode = typeof obj.mode === 'string' && obj.mode.trim().length > 0
+        ? obj.mode.trim()
+        : null;
+      const isNonSubscriptionCheckout =
+        (checkoutMode !== null && checkoutMode !== 'subscription')
+        || !subscriptionId;
       const rawTenantMeta = readMetadataField(obj, 'tenantId')
         ?? (typeof obj.client_reference_id === 'string' ? obj.client_reference_id.trim() : null);
       const metadataTenantId = isTenantId(rawTenantMeta) ? rawTenantMeta : null;
@@ -949,6 +973,14 @@ export async function processStripeWebhookEvent({
       const customerEmail = extractCustomerEmailFromCheckoutSession(obj);
 
       if (isStripeCheckoutSessionId(checkoutSessionId) && customerId) {
+        if (isNonSubscriptionCheckout) {
+          logInfo(JSON.stringify({
+            event: 'stripe_webhook_non_subscription_checkout_ignored',
+            stripeEventId: eventId,
+            stripeEventType: eventType,
+            ...(checkoutMode !== null && { mode: checkoutMode }),
+          }));
+        } else {
         let subSnapshot: StripeSubscriptionSnapshot | null = null;
         let subscriptionNotFound = false;
         if (subscriptionId && stripeClient) {
@@ -1043,6 +1075,7 @@ export async function processStripeWebhookEvent({
               applied,
             }));
           }
+        }
         }
       }
     } else if (

@@ -417,6 +417,17 @@ export function evaluateBillingSignupLinkEligibility({
     return { ok: true, isSameContract: false };
   }
 
+  // If current tenant billing already has a subscription, NEVER allow linking a signup with null/missing subscriptionId.
+  if (existingBilling.stripeSubscriptionId !== null && signup.stripeSubscriptionId === null) {
+    return {
+      ok: false,
+      status: existingBilling.status !== 'canceled'
+        ? 'tenant_already_has_other_subscription'
+        : 'stale_signup_for_tenant',
+      existingSubscriptionId: existingBilling.stripeSubscriptionId,
+    };
+  }
+
   const sameCheckout =
     existingBilling.checkoutSessionId !== null
     && existingBilling.checkoutSessionId === signup.checkoutSessionId;
@@ -4258,6 +4269,16 @@ class TenantAdapter implements AdminRepository {
       const incomingSubId = input.stripeSubscriptionId !== undefined
         ? normalizeOptionalString(input.stripeSubscriptionId)
         : undefined;
+      // Never clear an existing subscriptionId to null/empty (or switch away without a new subscriptionId).
+      if (
+        existing?.stripeSubscriptionId
+        && (
+          (input.stripeSubscriptionId !== undefined && !incomingSubId)
+          || (input.allowSubscriptionSwitch === true && !incomingSubId)
+        )
+      ) {
+        return { applied: false, billing: existing };
+      }
       const isDifferentSubscription =
         existing?.stripeSubscriptionId !== null
         && existing?.stripeSubscriptionId !== undefined
@@ -4537,6 +4558,18 @@ class TenantAdapter implements AdminRepository {
           await transaction.get(tenantBillingPath(effectiveTenantId)),
           effectiveTenantId,
         );
+      }
+
+      // Defense in depth: NEVER clear or overwrite an existing subscription with a null/missing subscriptionId.
+      if (existingTenantBilling?.stripeSubscriptionId && !incomingSubId) {
+        return {
+          status: 'synced',
+          applied: false,
+          tenantId: effectiveTenantId,
+          ...(existingSignup !== undefined && { signup: existingSignup }),
+          billing: existingTenantBilling,
+          skippedTenantReason: 'different_subscription',
+        };
       }
 
       const tenantHasDifferentSub = Boolean(

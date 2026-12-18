@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
@@ -4554,4 +4555,345 @@ test('R7-3 [P2]: checkout_completed without true Stripe Subscription created nev
     body: JSON.stringify({ date: '2026-12-20', time: '16:00', durationMinutes: 60 }),
   });
   assert.equal(activeSlotRes.status, 201);
+});
+
+test('R8-1 [P1]: non-subscription Checkout (mode=setup / subscription=null) and null-subscription Adapter calls never clear sub_current (past_due, 402) or allow old sub_old promotion', async () => {
+  const ts = (offset) => BASE_NOW_SEC + offset;
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+  await store.createMenuIfAbsent('salon-a', 'm1', { name: 'カット', durationMinutes: 60 });
+
+  // Seed current past_due subscription sub_current (created=ts(200))
+  await store.upsertBillingSignup('cs_test_r8_1_curr01', {
+    stripeCustomerId: 'cus_r8_1_curr',
+    stripeSubscriptionId: 'sub_r8_1_curr',
+    planType: 'monthly',
+    status: 'past_due',
+    linkedTenantId: 'salon-a',
+    subscriptionCreatedAt: ts(200),
+    stripeEventCreated: ts(205),
+  });
+  await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: 'cus_r8_1_curr',
+    stripeSubscriptionId: 'sub_r8_1_curr',
+    checkoutSessionId: 'cs_test_r8_1_curr01',
+    planType: 'monthly',
+    status: 'past_due',
+    subscriptionCreatedAt: ts(200),
+    stripeEventCreated: ts(205),
+  });
+
+  // Register old sub_old (created=ts(100)) in mock Stripe
+  mockStripe.subscriptions.set('sub_r8_1_old', {
+    id: 'sub_r8_1_old',
+    customerId: 'cus_r8_1_old',
+    status: 'active',
+    priceId: TEST_PRICE_MONTHLY,
+    trialEnd: null,
+    currentPeriodEnd: new Date('2027-12-20T00:00:00.000Z'),
+    cancelAtPeriodEnd: false,
+    createdAtSeconds: ts(100),
+    metadataTenantId: 'salon-a',
+    metadataPlanType: 'monthly',
+  });
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    verifyToken: createTestVerifyToken(),
+    enqueueRefill: async () => {},
+    enqueueTimeout: async () => {},
+    enqueueAutoClose: async () => {},
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const postWebhook = (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+      },
+      body: raw,
+    });
+  };
+
+  // 1) mode: 'setup', subscription: null Checkout -> accepted with HTTP 200, 0 writes to billingSignups or billing/current!
+  const setupRes = await postWebhook({
+    id: 'evt_test_r8_1_setup',
+    type: 'checkout.session.completed',
+    created: ts(210),
+    data: {
+      object: {
+        id: 'cs_test_r8_1_setup1',
+        mode: 'setup',
+        customer: 'cus_r8_1_curr',
+        subscription: null,
+        payment_status: 'no_payment_required',
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+  });
+  assert.equal(setupRes.status, 200);
+  assert.equal(await store.getBillingSignup('cs_test_r8_1_setup1'), undefined);
+  let current = await store.getTenantBilling('salon-a');
+  assert.equal(current?.stripeSubscriptionId, 'sub_r8_1_curr');
+  assert.equal(current?.status, 'past_due');
+  assert.equal(current?.subscriptionCreatedAt, ts(200));
+
+  // Slots MUST remain suspended (402)
+  const slotAfterSetup = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/slots', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer staff-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ date: '2026-12-20', time: '16:00', durationMinutes: 60 }),
+  });
+  assert.equal(slotAfterSetup.status, 402);
+
+  // 2) Delayed old sub_old (created=ts(100)) Checkout -> MUST be rejected, keeping sub_r8_1_curr (past_due, ts(200))
+  const oldRes = await postWebhook({
+    id: 'evt_test_r8_1_old_chk',
+    type: 'checkout.session.completed',
+    created: ts(100),
+    data: {
+      object: {
+        id: 'cs_test_r8_1_old001',
+        mode: 'subscription',
+        customer: 'cus_r8_1_old',
+        subscription: 'sub_r8_1_old',
+        payment_status: 'paid',
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal(oldRes.status, 200);
+  current = await store.getTenantBilling('salon-a');
+  assert.equal(current?.stripeSubscriptionId, 'sub_r8_1_curr');
+  assert.equal(current?.status, 'past_due');
+  assert.equal(current?.subscriptionCreatedAt, ts(200));
+
+  // 3) Direct Adapter defense: syncStripeBillingAtomically & upsertTenantBilling with stripeSubscriptionId: null MUST NOT clear sub_current
+  const directSync = await store.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r8_1_null01',
+    stripeCustomerId: 'cus_r8_1_curr',
+    stripeSubscriptionId: null,
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    status: 'active',
+    stripeEventCreated: ts(220),
+  });
+  assert.equal(directSync.applied, false);
+  assert.equal(await store.getBillingSignup('cs_test_r8_1_null01'), undefined);
+  assert.equal((await store.getTenantBilling('salon-a'))?.stripeSubscriptionId, 'sub_r8_1_curr');
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'past_due');
+
+  const directUpsert = await store.upsertTenantBilling('salon-a', {
+    stripeSubscriptionId: null,
+    status: 'active',
+    stripeEventCreated: ts(230),
+    allowSubscriptionSwitch: true,
+  });
+  assert.equal(directUpsert.applied, false);
+  assert.equal((await store.getTenantBilling('salon-a'))?.stripeSubscriptionId, 'sub_r8_1_curr');
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'past_due');
+
+  // 4) CLI eligibility defense: signup with stripeSubscriptionId: null MUST be rejected when tenant has sub_current
+  await store.upsertBillingSignup('cs_test_r8_1_cli_null', {
+    stripeCustomerId: 'cus_r8_1_curr',
+    stripeSubscriptionId: null,
+    planType: 'monthly',
+    status: 'active',
+    linkedTenantId: null,
+    subscriptionCreatedAt: ts(300),
+    stripeEventCreated: ts(300),
+  });
+  const cliNullRes = await linkBillingToTenant({
+    store,
+    stripeClient: mockStripe,
+    sessionId: 'cs_test_r8_1_cli_null',
+    tenantId: 'salon-a',
+    tenantExists: async () => true,
+  });
+  assert.equal(cliNullRes.ok, false);
+  assert.equal((await store.getTenantBilling('salon-a'))?.stripeSubscriptionId, 'sub_r8_1_curr');
+});
+
+test('R8-2 [P2]: createFetchStripeBillingClient classifies mid-body timeout as timeout (retryable -> 503), mid-body TCP destroy as network (retryable -> 503), and completed malformed JSON as invalid_response (non-retryable)', async () => {
+  const ts = (offset) => BASE_NOW_SEC + offset;
+  let stubMode = 'ok'; // 'body_timeout' | 'tcp_destroy' | 'bad_json' | 'ok'
+  const openSockets = new Set();
+
+  const server = http.createServer((req, res) => {
+    openSockets.add(req.socket);
+    req.socket.on('close', () => openSockets.delete(req.socket));
+
+    if (stubMode === 'body_timeout') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"id":"sub_r8_2","status":');
+      // Intentionally keep response open until client AbortSignal.timeout fires
+      return;
+    }
+    if (stubMode === 'tcp_destroy') {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '200' });
+      res.write('{"id":"sub_r8_2","status":');
+      setTimeout(() => req.socket.destroy(), 15);
+      return;
+    }
+    if (stubMode === 'bad_json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('not-json');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'sub_r8_2',
+      customer: 'cus_r8_2',
+      status: 'active',
+      created: ts(100),
+      cancel_at_period_end: false,
+      items: { data: [{ price: { id: TEST_PRICE_YEARLY } }] },
+      metadata: { tenantId: 'salon-a', planType: 'yearly' },
+    }));
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const apiBaseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const realClient = createFetchStripeBillingClient({
+      secretKey: TEST_SECRET_KEY,
+      apiBaseUrl,
+      timeoutMs: 220,
+    });
+
+    // Case 1: Mid-body timeout -> StripeApiError('timeout', ..., retryable: true) -> Webhook 503 + claim released -> retry succeeds 200
+    {
+      const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+      const app = createPublicApp({
+        getStore: () => store,
+        stripeClient: realClient,
+        env: baseEnv(),
+        now: () => BASE_NOW,
+        logInfo: () => {},
+        logError: () => {},
+      });
+      const evt = {
+        id: 'evt_test_r8_2_timeout',
+        type: 'checkout.session.completed',
+        created: ts(100),
+        data: {
+          object: {
+            id: 'cs_test_r8_2_to001',
+            mode: 'subscription',
+            customer: 'cus_r8_2',
+            subscription: 'sub_r8_2',
+            payment_status: 'paid',
+          },
+        },
+      };
+      const post = () => {
+        const raw = JSON.stringify(evt);
+        return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+          },
+          body: raw,
+        });
+      };
+
+      stubMode = 'body_timeout';
+      await assert.rejects(
+        () => realClient.getSubscription('sub_r8_2'),
+        (err) => err instanceof StripeApiError && err.kind === 'timeout' && err.retryable === true,
+      );
+
+      const res503 = await post();
+      assert.equal(res503.status, 503);
+      assert.equal(await store.getStripeWebhookEvent('evt_test_r8_2_timeout'), undefined);
+      assert.equal(await store.getTenantBilling('salon-a'), undefined);
+
+      stubMode = 'ok';
+      const res200 = await post();
+      assert.equal(res200.status, 200);
+      assert.equal((await res200.json()).duplicate, undefined);
+      assert.equal((await store.getTenantBilling('salon-a'))?.stripeSubscriptionId, 'sub_r8_2');
+      assert.equal((await store.getTenantBilling('salon-a'))?.status, 'active');
+    }
+
+    // Case 2: Mid-body TCP destroy -> StripeApiError('network', ..., retryable: true) -> Webhook 503 + claim released -> retry succeeds 200
+    {
+      const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+      const app = createPublicApp({
+        getStore: () => store,
+        stripeClient: realClient,
+        env: baseEnv(),
+        now: () => BASE_NOW,
+        logInfo: () => {},
+        logError: () => {},
+      });
+      const evt = {
+        id: 'evt_test_r8_2_tcpkill',
+        type: 'checkout.session.completed',
+        created: ts(100),
+        data: {
+          object: {
+            id: 'cs_test_r8_2_tcp01',
+            mode: 'subscription',
+            customer: 'cus_r8_2',
+            subscription: 'sub_r8_2',
+            payment_status: 'paid',
+          },
+        },
+      };
+      const post = () => {
+        const raw = JSON.stringify(evt);
+        return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+          },
+          body: raw,
+        });
+      };
+
+      stubMode = 'tcp_destroy';
+      await assert.rejects(
+        () => realClient.getSubscription('sub_r8_2'),
+        (err) => err instanceof StripeApiError && err.kind === 'network' && err.retryable === true,
+      );
+
+      const res503 = await post();
+      assert.equal(res503.status, 503);
+      assert.equal(await store.getStripeWebhookEvent('evt_test_r8_2_tcpkill'), undefined);
+      assert.equal(await store.getTenantBilling('salon-a'), undefined);
+
+      stubMode = 'ok';
+      const res200 = await post();
+      assert.equal(res200.status, 200);
+      assert.equal((await res200.json()).duplicate, undefined);
+      assert.equal((await store.getTenantBilling('salon-a'))?.stripeSubscriptionId, 'sub_r8_2');
+      assert.equal((await store.getTenantBilling('salon-a'))?.status, 'active');
+    }
+
+    // Case 3: Completed HTTP 200 response with invalid JSON -> StripeApiError('invalid_response', 200, false)
+    stubMode = 'bad_json';
+    await assert.rejects(
+      () => realClient.getSubscription('sub_r8_2'),
+      (err) => err instanceof StripeApiError && err.kind === 'invalid_response' && err.status === 200 && err.retryable === false,
+    );
+  } finally {
+    for (const sock of openSockets) {
+      sock.destroy();
+    }
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
