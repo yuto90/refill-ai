@@ -54,6 +54,49 @@ export function parseSafeHttpsUrlString(raw: string | undefined): string | null 
   }
 }
 
+export function parseSafeHttpsOrigin(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed
+    || /[\u0000-\u001f\u007f\s]/.test(trimmed)
+    || trimmed.includes('\\')
+    || trimmed.includes('@')
+    || trimmed.includes('?')
+    || trimmed.includes('#')
+    || /\/\/+$/.test(trimmed.slice('https://'.length))
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== 'https:'
+      || !parsed.hostname
+      || parsed.username !== ''
+      || parsed.password !== ''
+      || (parsed.pathname !== '' && parsed.pathname !== '/')
+      || parsed.search !== ''
+      || parsed.hash !== ''
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveBillingPublicOrigin(env: NodeJS.ProcessEnv = process.env): string | null {
+  const candidates = [env.PUBLIC_BASE_URL, env.LP_PUBLIC_BASE_URL, env.LP_SITE_URL];
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return parseSafeHttpsOrigin(raw);
+    }
+  }
+  return null;
+}
+
 export function resolveOfficialLineUrl(env: NodeJS.ProcessEnv = process.env): string {
   return parseSafeHttpsUrlString(env.LP_OFFICIAL_LINE_URL) ?? DEFAULT_OFFICIAL_LINE_URL;
 }
@@ -219,20 +262,31 @@ export type StripeWebhookVerifyResult =
         | 'signature_mismatch';
     };
 
+function toRawBuffer(rawBody: string | Uint8Array | Buffer): Buffer {
+  if (typeof rawBody === 'string') {
+    return Buffer.from(rawBody, 'utf8');
+  }
+  return Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+}
+
 export function signStripeWebhookPayload(
-  rawBody: string,
+  rawBody: string | Uint8Array | Buffer,
   webhookSecret: string,
   timestampSeconds: number = Math.floor(Date.now() / 1000),
 ): string {
   const ts = Math.trunc(timestampSeconds);
+  const signedPayload = Buffer.concat([
+    Buffer.from(`${ts}.`, 'utf8'),
+    toRawBuffer(rawBody),
+  ]);
   const sig = createHmac('sha256', webhookSecret)
-    .update(`${ts}.${rawBody}`, 'utf8')
+    .update(signedPayload)
     .digest('hex');
   return `t=${ts},v1=${sig}`;
 }
 
 export function verifyStripeWebhookSignature(params: {
-  rawBody: string;
+  rawBody: string | Uint8Array | Buffer;
   signatureHeader: string | undefined;
   webhookSecret: string;
   nowSeconds?: number;
@@ -280,8 +334,12 @@ export function verifyStripeWebhookSignature(params: {
     return { ok: false, reason: 'timestamp_out_of_range' };
   }
 
+  const signedPayload = Buffer.concat([
+    Buffer.from(`${timestamp}.`, 'utf8'),
+    toRawBuffer(rawBody),
+  ]);
   const expectedDigest = createHmac('sha256', webhookSecret)
-    .update(`${timestamp}.${rawBody}`, 'utf8')
+    .update(signedPayload)
     .digest();
 
   for (const candidate of v1Signatures) {
@@ -298,6 +356,26 @@ export function verifyStripeWebhookSignature(params: {
   }
 
   return { ok: false, reason: 'signature_mismatch' };
+}
+
+export function decodeWebhookJsonPayload(
+  rawBytes: Uint8Array | Buffer,
+): { ok: true; value: Record<string, unknown> } | { ok: false } {
+  const buf = toRawBuffer(rawBytes);
+  const sliced =
+    buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf
+      ? buf.subarray(3)
+      : buf;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(sliced.toString('utf8'));
+  } catch {
+    return { ok: false };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false };
+  }
+  return { ok: true, value: parsed as Record<string, unknown> };
 }
 
 export class StripeApiError extends Error {
@@ -662,6 +740,7 @@ export type ProcessStripeWebhookEventResult =
   | { status: 'processed'; eventId: string; eventType: string; applied: boolean }
   | { status: 'duplicate'; eventId: string; eventType: string }
   | { status: 'in_progress'; eventId: string; eventType: string }
+  | { status: 'stale_claim'; eventId: string; eventType: string }
   | { status: 'ignored'; eventId: string; eventType: string }
   | { status: 'invalid_event' };
 
@@ -690,7 +769,7 @@ export async function processStripeWebhookEvent({
     stripeCreated: eventCreated,
   });
 
-  if (claim === 'already_completed') {
+  if (claim.status === 'already_completed') {
     logInfo(JSON.stringify({
       event: 'stripe_webhook_duplicate',
       stripeEventId: eventId,
@@ -699,9 +778,39 @@ export async function processStripeWebhookEvent({
     return { status: 'duplicate', eventId, eventType };
   }
 
-  if (claim === 'in_progress') {
+  if (claim.status === 'in_progress') {
     return { status: 'in_progress', eventId, eventType };
   }
+
+  const claimToken = claim.claimToken;
+  const webhookClaim = { eventId, claimToken };
+
+  const syncWithSameSecondResolution = async (
+    syncInput: Parameters<FirestoreAdapter['syncStripeBillingAtomically']>[0],
+  ) => {
+    const first = await store.syncStripeBillingAtomically(syncInput);
+    if (first.status !== 'same_second_conflict' || !stripeClient) {
+      return first;
+    }
+    const authoritative = await stripeClient.getSubscription(first.subscriptionId);
+    const resolvedPlan = resolvePlanTypeFromPriceId(
+      config,
+      authoritative.priceId,
+      authoritative.metadataPlanType ?? syncInput.planType ?? null,
+    );
+    const resolvedStatus = mapStripeSubscriptionStatus(authoritative.status);
+    return store.syncStripeBillingAtomically({
+      ...syncInput,
+      ...(authoritative.customerId && { stripeCustomerId: authoritative.customerId }),
+      stripeSubscriptionId: authoritative.id,
+      planType: resolvedPlan,
+      status: resolvedStatus,
+      trialEnd: authoritative.trialEnd,
+      currentPeriodEnd: authoritative.currentPeriodEnd,
+      cancelAtPeriodEnd: resolvedStatus === 'canceled' ? false : authoritative.cancelAtPeriodEnd,
+      authoritativeSnapshot: true,
+    });
+  };
 
   try {
     let applied = false;
@@ -740,9 +849,12 @@ export async function processStripeWebhookEvent({
         const currentPeriodEnd = subSnapshot?.currentPeriodEnd ?? null;
         const cancelAtPeriodEnd = subSnapshot?.cancelAtPeriodEnd ?? false;
 
-        const signupRes = await store.upsertBillingSignup(checkoutSessionId, {
+        const syncRes = await syncWithSameSecondResolution({
+          mode: 'checkout_completed',
+          checkoutSessionId,
           stripeCustomerId: customerId,
           stripeSubscriptionId: subscriptionId,
+          metadataTenantId: resolvedTenantId,
           planType,
           status,
           trialEnd,
@@ -750,34 +862,31 @@ export async function processStripeWebhookEvent({
           cancelAtPeriodEnd,
           storeName,
           customerEmail,
-          linkedTenantId: resolvedTenantId,
           stripeEventCreated: eventCreated,
+          webhookClaim,
         });
-        applied = signupRes.applied;
 
-        if (resolvedTenantId) {
-          const tenantRes = await store.upsertTenantBilling(resolvedTenantId, {
-            stripeCustomerId: customerId,
-            stripeSubscriptionId: subscriptionId,
-            planType,
-            status,
-            trialEnd,
-            currentPeriodEnd,
-            cancelAtPeriodEnd,
-            checkoutSessionId,
-            stripeEventCreated: eventCreated,
-          });
-          applied = applied || tenantRes.applied;
+        if (syncRes.status === 'stale_claim') {
+          return { status: 'stale_claim', eventId, eventType };
         }
-
-        logInfo(JSON.stringify({
-          event: 'stripe_webhook_checkout_completed',
-          stripeEventId: eventId,
-          ...(resolvedTenantId && { tenantId: resolvedTenantId }),
-          planType,
-          billingStatus: status,
-          applied,
-        }));
+        if (syncRes.status === 'tenant_mismatch') {
+          logError(JSON.stringify({
+            event: 'stripe_webhook_tenant_mismatch',
+            stripeEventId: eventId,
+            stripeEventType: eventType,
+            linkedTenantId: syncRes.linkedTenantId,
+          }));
+        } else {
+          applied = syncRes.applied;
+          logInfo(JSON.stringify({
+            event: 'stripe_webhook_checkout_completed',
+            stripeEventId: eventId,
+            ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
+            planType,
+            billingStatus: status,
+            applied,
+          }));
+        }
       }
     } else if (
       eventType === 'customer.subscription.updated'
@@ -791,116 +900,103 @@ export async function processStripeWebhookEvent({
         ? false
         : snapshot.cancelAtPeriodEnd;
 
-      const signup = await store.findBillingSignupBySubscriptionId(snapshot.id);
-      const existingTenantBilling = snapshot.metadataTenantId
-        ? await store.getTenantBilling(snapshot.metadataTenantId)
+      const fallbackBilling = snapshot.metadataTenantId
+        ? undefined
         : await store.findTenantBillingBySubscriptionId(snapshot.id);
-      const targetTenantId =
-        snapshot.metadataTenantId
-        ?? existingTenantBilling?.tenantId
-        ?? signup?.linkedTenantId
-        ?? null;
-
       const planType = resolvePlanTypeFromPriceId(
         config,
         snapshot.priceId,
-        snapshot.metadataPlanType ?? existingTenantBilling?.planType ?? signup?.planType ?? null,
+        snapshot.metadataPlanType ?? fallbackBilling?.planType ?? null,
       );
 
-      if (signup) {
-        const res = await store.upsertBillingSignup(signup.checkoutSessionId, {
-          ...(snapshot.customerId && { stripeCustomerId: snapshot.customerId }),
-          stripeSubscriptionId: snapshot.id,
-          planType,
-          status,
-          trialEnd: snapshot.trialEnd,
-          currentPeriodEnd: snapshot.currentPeriodEnd,
-          cancelAtPeriodEnd,
-          ...(targetTenantId && { linkedTenantId: targetTenantId }),
-          stripeEventCreated: eventCreated,
-        });
-        applied = applied || res.applied;
-      }
-
-      if (targetTenantId) {
-        const res = await store.upsertTenantBilling(targetTenantId, {
-          ...(snapshot.customerId && { stripeCustomerId: snapshot.customerId }),
-          stripeSubscriptionId: snapshot.id,
-          planType,
-          status,
-          trialEnd: snapshot.trialEnd,
-          currentPeriodEnd: snapshot.currentPeriodEnd,
-          cancelAtPeriodEnd,
-          ...(signup && { checkoutSessionId: signup.checkoutSessionId }),
-          stripeEventCreated: eventCreated,
-        });
-        applied = applied || res.applied;
-      }
-
-      logInfo(JSON.stringify({
-        event: eventType === 'customer.subscription.deleted'
-          ? 'stripe_webhook_subscription_deleted'
-          : 'stripe_webhook_subscription_updated',
-        stripeEventId: eventId,
-        ...(targetTenantId && { tenantId: targetTenantId }),
+      const syncRes = await syncWithSameSecondResolution({
+        mode: 'subscription_sync',
+        ...(snapshot.customerId && { stripeCustomerId: snapshot.customerId }),
+        stripeSubscriptionId: snapshot.id,
+        metadataTenantId: snapshot.metadataTenantId,
+        fallbackTenantId: fallbackBilling?.tenantId ?? null,
         planType,
-        billingStatus: status,
+        status,
+        trialEnd: snapshot.trialEnd,
+        currentPeriodEnd: snapshot.currentPeriodEnd,
         cancelAtPeriodEnd,
-        applied,
-      }));
+        stripeEventCreated: eventCreated,
+        webhookClaim,
+      });
+
+      if (syncRes.status === 'stale_claim') {
+        return { status: 'stale_claim', eventId, eventType };
+      }
+      if (syncRes.status === 'tenant_mismatch') {
+        logError(JSON.stringify({
+          event: 'stripe_webhook_tenant_mismatch',
+          stripeEventId: eventId,
+          stripeEventType: eventType,
+          linkedTenantId: syncRes.linkedTenantId,
+        }));
+      } else {
+        applied = syncRes.applied;
+        logInfo(JSON.stringify({
+          event: eventType === 'customer.subscription.deleted'
+            ? 'stripe_webhook_subscription_deleted'
+            : 'stripe_webhook_subscription_updated',
+          stripeEventId: eventId,
+          ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
+          planType,
+          billingStatus: status,
+          cancelAtPeriodEnd,
+          applied,
+        }));
+      }
     } else if (eventType === 'invoice.payment_failed') {
       const subscriptionId = extractSubscriptionIdFromInvoice(obj);
       const customerId = readStringId(obj.customer);
       if (subscriptionId) {
-        const signup = await store.findBillingSignupBySubscriptionId(subscriptionId);
         const invoiceTenantId = extractTenantIdFromInvoice(obj);
-        const existingTenantBilling = invoiceTenantId
-          ? await store.getTenantBilling(invoiceTenantId)
+        const fallbackBilling = invoiceTenantId
+          ? undefined
           : await store.findTenantBillingBySubscriptionId(subscriptionId);
-        const targetTenantId =
-          invoiceTenantId
-          ?? existingTenantBilling?.tenantId
-          ?? signup?.linkedTenantId
-          ?? null;
 
-        if (signup) {
-          const res = await store.upsertBillingSignup(signup.checkoutSessionId, {
-            ...(customerId && { stripeCustomerId: customerId }),
-            stripeSubscriptionId: subscriptionId,
-            status: 'past_due',
-            stripeEventCreated: eventCreated,
-            preserveCanceled: true,
-          });
-          applied = applied || res.applied;
+        const syncRes = await syncWithSameSecondResolution({
+          mode: 'subscription_sync',
+          ...(customerId && { stripeCustomerId: customerId }),
+          stripeSubscriptionId: subscriptionId,
+          metadataTenantId: invoiceTenantId,
+          fallbackTenantId: fallbackBilling?.tenantId ?? null,
+          status: 'past_due',
+          stripeEventCreated: eventCreated,
+          preserveCanceled: true,
+          webhookClaim,
+        });
+
+        if (syncRes.status === 'stale_claim') {
+          return { status: 'stale_claim', eventId, eventType };
         }
-
-        if (targetTenantId) {
-          const res = await store.upsertTenantBilling(targetTenantId, {
-            ...(customerId && { stripeCustomerId: customerId }),
-            stripeSubscriptionId: subscriptionId,
-            status: 'past_due',
-            stripeEventCreated: eventCreated,
-            preserveCanceled: true,
-          });
-          applied = applied || res.applied;
+        if (syncRes.status === 'tenant_mismatch') {
+          logError(JSON.stringify({
+            event: 'stripe_webhook_tenant_mismatch',
+            stripeEventId: eventId,
+            stripeEventType: eventType,
+            linkedTenantId: syncRes.linkedTenantId,
+          }));
+        } else {
+          applied = syncRes.applied;
+          logInfo(JSON.stringify({
+            event: 'stripe_webhook_invoice_payment_failed',
+            stripeEventId: eventId,
+            ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
+            billingStatus: 'past_due',
+            applied,
+          }));
         }
-
-        logInfo(JSON.stringify({
-          event: 'stripe_webhook_invoice_payment_failed',
-          stripeEventId: eventId,
-          ...(targetTenantId && { tenantId: targetTenantId }),
-          billingStatus: 'past_due',
-          applied,
-        }));
       }
     } else if (eventType === 'invoice.paid') {
       const subscriptionId = extractSubscriptionIdFromInvoice(obj);
       const customerId = readStringId(obj.customer);
       if (subscriptionId) {
-        const signup = await store.findBillingSignupBySubscriptionId(subscriptionId);
         const invoiceTenantId = extractTenantIdFromInvoice(obj);
-        const existingTenantBilling = invoiceTenantId
-          ? await store.getTenantBilling(invoiceTenantId)
+        const fallbackBilling = invoiceTenantId
+          ? undefined
           : await store.findTenantBillingBySubscriptionId(subscriptionId);
 
         let subSnapshot: StripeSubscriptionSnapshot | null = null;
@@ -908,84 +1004,74 @@ export async function processStripeWebhookEvent({
           subSnapshot = await stripeClient.getSubscription(subscriptionId);
         }
 
-        const targetTenantId =
-          invoiceTenantId
-          ?? subSnapshot?.metadataTenantId
-          ?? existingTenantBilling?.tenantId
-          ?? signup?.linkedTenantId
-          ?? null;
-
+        const resolvedMetaTenant = invoiceTenantId ?? subSnapshot?.metadataTenantId ?? null;
         const periodEnd = subSnapshot?.currentPeriodEnd ?? extractPeriodEndFromInvoice(obj);
         const nextStatus: BillingStatus = subSnapshot
           ? mapStripeSubscriptionStatus(subSnapshot.status)
-          : (existingTenantBilling?.status === 'trialing' || signup?.status === 'trialing'
-            ? (obj.amount_paid === 0 ? 'trialing' : 'active')
-            : 'active');
+          : (obj.amount_paid === 0 && fallbackBilling?.status === 'trialing' ? 'trialing' : 'active');
         const planType = subSnapshot
           ? resolvePlanTypeFromPriceId(
               config,
               subSnapshot.priceId,
-              subSnapshot.metadataPlanType ?? existingTenantBilling?.planType ?? signup?.planType ?? null,
+              subSnapshot.metadataPlanType ?? fallbackBilling?.planType ?? null,
             )
-          : (existingTenantBilling?.planType ?? signup?.planType ?? 'monthly');
+          : fallbackBilling?.planType;
 
-        if (signup) {
-          const res = await store.upsertBillingSignup(signup.checkoutSessionId, {
-            ...(customerId && { stripeCustomerId: customerId }),
-            stripeSubscriptionId: subscriptionId,
-            planType,
-            status: nextStatus,
-            ...(subSnapshot && {
-              trialEnd: subSnapshot.trialEnd,
-              cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd,
-            }),
-            ...(periodEnd !== null && { currentPeriodEnd: periodEnd }),
-            ...(targetTenantId && { linkedTenantId: targetTenantId }),
-            stripeEventCreated: eventCreated,
-            preserveCanceled: !subSnapshot,
-          });
-          applied = applied || res.applied;
+        const syncRes = await syncWithSameSecondResolution({
+          mode: 'subscription_sync',
+          ...(customerId && { stripeCustomerId: customerId }),
+          stripeSubscriptionId: subscriptionId,
+          metadataTenantId: resolvedMetaTenant,
+          fallbackTenantId: fallbackBilling?.tenantId ?? null,
+          ...(planType !== undefined && { planType }),
+          status: nextStatus,
+          ...(subSnapshot && {
+            trialEnd: subSnapshot.trialEnd,
+            cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd,
+          }),
+          ...(periodEnd !== null && { currentPeriodEnd: periodEnd }),
+          stripeEventCreated: eventCreated,
+          preserveCanceled: true,
+          webhookClaim,
+        });
+
+        if (syncRes.status === 'stale_claim') {
+          return { status: 'stale_claim', eventId, eventType };
         }
-
-        if (targetTenantId) {
-          const res = await store.upsertTenantBilling(targetTenantId, {
-            ...(customerId && { stripeCustomerId: customerId }),
-            stripeSubscriptionId: subscriptionId,
-            planType,
-            status: nextStatus,
-            ...(subSnapshot && {
-              trialEnd: subSnapshot.trialEnd,
-              cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd,
-            }),
-            ...(periodEnd !== null && { currentPeriodEnd: periodEnd }),
-            ...(signup && { checkoutSessionId: signup.checkoutSessionId }),
-            stripeEventCreated: eventCreated,
-            preserveCanceled: !subSnapshot,
-          });
-          applied = applied || res.applied;
+        if (syncRes.status === 'tenant_mismatch') {
+          logError(JSON.stringify({
+            event: 'stripe_webhook_tenant_mismatch',
+            stripeEventId: eventId,
+            stripeEventType: eventType,
+            linkedTenantId: syncRes.linkedTenantId,
+          }));
+        } else {
+          applied = syncRes.applied;
+          logInfo(JSON.stringify({
+            event: 'stripe_webhook_invoice_paid',
+            stripeEventId: eventId,
+            ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
+            ...(planType !== undefined && { planType }),
+            billingStatus: nextStatus,
+            applied,
+          }));
         }
-
-        logInfo(JSON.stringify({
-          event: 'stripe_webhook_invoice_paid',
-          stripeEventId: eventId,
-          ...(targetTenantId && { tenantId: targetTenantId }),
-          planType,
-          billingStatus: nextStatus,
-          applied,
-        }));
       }
     } else {
       handled = false;
     }
 
-    await store.completeStripeWebhookEvent(eventId);
+    const completed = await store.completeStripeWebhookEvent(eventId, claimToken);
+    if (!completed) {
+      return { status: 'stale_claim', eventId, eventType };
+    }
 
     return handled
       ? { status: 'processed', eventId, eventType, applied }
       : { status: 'ignored', eventId, eventType };
   } catch (error) {
     try {
-      await store.releaseStripeWebhookEvent(eventId);
+      await store.releaseStripeWebhookEvent(eventId, claimToken);
     } catch {
       // Best-effort claim release; stale processing lease still allows retry.
     }

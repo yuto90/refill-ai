@@ -27,7 +27,6 @@ import {
   type EnqueueSlotAutoCloseInput,
   type RefillTask,
 } from '../refill-task.js';
-import { resolveSiteBaseUrl } from '../lp/render.js';
 import { createApplicationFlow, type ApplicationFlow } from '../services/application-flow.js';
 import {
   requireLiffAuth,
@@ -47,6 +46,7 @@ import {
   canTenantPostSlots,
   createFetchStripeBillingClient,
   parseSafeHttpsUrlString,
+  resolveBillingPublicOrigin,
   resolveStripeBillingConfig,
   StripeApiError,
   type StripeBillingClient,
@@ -1300,13 +1300,23 @@ export function createLiffAdminApi({
     }
 
     const liffRes = tryResolveLiffConfig(auth.tenantId, env);
-    const returnUrl = liffRes.ok
-      ? buildLiffAdminUrl(liffRes.config.liffId)
-      : `${resolveSiteBaseUrl(env, c.req.url, {
-          host: c.req.header('host'),
-          forwardedHost: c.req.header('x-forwarded-host'),
-          forwardedProto: c.req.header('x-forwarded-proto'),
-        })}/liff/${encodeURIComponent(auth.tenantId)}?view=admin`;
+    let returnUrl: string;
+    if (liffRes.ok) {
+      returnUrl = buildLiffAdminUrl(liffRes.config.liffId);
+    } else {
+      const publicOrigin = resolveBillingPublicOrigin(env);
+      if (!publicOrigin) {
+        return jsonResponse(
+          c,
+          {
+            error: 'billing_not_configured',
+            message: 'お支払い管理画面の戻り先 URL が未設定です。運営までお問い合わせください。',
+          },
+          503,
+        );
+      }
+      returnUrl = new URL(`/liff/${encodeURIComponent(auth.tenantId)}?view=admin`, publicOrigin).toString();
+    }
 
     try {
       const portal = await client.createBillingPortalSession({

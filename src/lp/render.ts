@@ -1579,6 +1579,8 @@ export function renderTokushohoHtml(ctx: RenderPageContext): {
 
 export interface RenderSignupThanksContext extends RenderPageContext {
   sessionId?: string | null;
+  plan?: string | null;
+  trial?: string | null;
 }
 
 export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
@@ -1587,7 +1589,7 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
   officialLineUrl: string;
   referenceCode: string | null;
 } {
-  const { content, env, requestUrl, headers, sessionId } = ctx;
+  const { content, env, requestUrl, headers, sessionId, plan, trial } = ctx;
   const isProd = isProdEnv(env);
   const siteBase = resolveSiteBaseUrl(env, requestUrl, headers);
   const canonicalUrl = `${siteBase}/signup/thanks`;
@@ -1599,6 +1601,28 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
   const referenceCode = formatThanksReferenceCode(sessionId);
   const csp = buildLpContentSecurityPolicy();
   const thanks = content.signupThanks;
+  const variant: 'monitor' | 'no_trial' | 'trial' =
+    plan === 'monitor' ? 'monitor' : trial === '0' ? 'no_trial' : 'trial';
+  const headingText = variant === 'monitor'
+    ? thanks.monitor.heading
+    : variant === 'no_trial'
+      ? thanks.noTrial.heading
+      : thanks.heading;
+  const leadText = variant === 'monitor'
+    ? thanks.monitor.lead
+    : variant === 'no_trial'
+      ? thanks.noTrial.lead
+      : thanks.lead;
+  const reminderText = variant === 'monitor'
+    ? thanks.monitor.trialReminder
+    : variant === 'no_trial'
+      ? thanks.noTrial.trialReminder
+      : thanks.trialReminder;
+  const descriptionText = variant === 'monitor'
+    ? thanks.monitor.description
+    : variant === 'no_trial'
+      ? thanks.noTrial.description
+      : content.seo.signupThanksDescription;
 
   const stepsHtml = thanks.steps
     .map(
@@ -1628,7 +1652,7 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
     '<html lang="ja">',
     renderHead({
       title: content.seo.signupThanksTitle,
-      description: content.seo.signupThanksDescription,
+      description: descriptionText,
       canonicalUrl,
       ogImageUrl,
       isProd,
@@ -1641,12 +1665,12 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
     renderHeader(content, consultFormUrl),
     '  <main id="main-content" class="lp-privacy-main lp-thanks-main">',
     '    <div class="lp-container">',
-    '      <article class="lp-privacy-article lp-thanks-article">',
+    '      <article class="lp-privacy-article lp-thanks-article" data-thanks-variant="' + variant + '">',
     '        <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
     '        <div class="lp-thanks-hero">',
     `          <span class="lp-thanks-check" aria-hidden="true">${SVG_CHECK_CIRCLE}</span>`,
-    `          <h1 class="lp-privacy-title lp-thanks-title">${escapeHtml(thanks.heading)}</h1>`,
-    `          <p class="lp-privacy-lead lp-thanks-lead">${escapeHtml(thanks.lead)}</p>`,
+    `          <h1 class="lp-privacy-title lp-thanks-title">${escapeHtml(headingText)}</h1>`,
+    `          <p class="lp-privacy-lead lp-thanks-lead">${escapeHtml(leadText)}</p>`,
     '        </div>',
     '        <section class="lp-thanks-line-card" data-official-line-card>',
     '          <div class="lp-thanks-line-head">',
@@ -1667,7 +1691,7 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
     stepsHtml,
     '          </ol>',
     '        </section>',
-    `        <p class="lp-thanks-trial-note">${escapeHtml(thanks.trialReminder)}</p>`,
+    `        <p class="lp-thanks-trial-note">${escapeHtml(reminderText)}</p>`,
     '        <div class="lp-privacy-back">',
     `          <a class="lp-btn lp-btn-outline" href="/">${escapeHtml(content.ui.backToTopLabel)}</a>`,
     '        </div>',

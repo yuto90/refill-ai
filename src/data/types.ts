@@ -653,6 +653,7 @@ export interface UpsertBillingSignupInput {
   linkedTenantId?: string | null;
   stripeEventCreated?: number;
   preserveCanceled?: boolean;
+  authoritativeSnapshot?: boolean;
 }
 
 export interface TenantBilling {
@@ -680,6 +681,8 @@ export interface UpsertTenantBillingInput {
   checkoutSessionId?: string | null;
   stripeEventCreated?: number;
   preserveCanceled?: boolean;
+  allowSubscriptionSwitch?: boolean;
+  authoritativeSnapshot?: boolean;
 }
 
 export interface StripeWebhookEvent {
@@ -687,11 +690,65 @@ export interface StripeWebhookEvent {
   type: string;
   status: 'processing' | 'completed';
   stripeCreated: number;
+  claimToken?: string;
   claimedAt: Date;
   completedAt?: Date;
 }
 
-export type ClaimStripeWebhookEventResult = 'claimed' | 'already_completed' | 'in_progress';
+export type ClaimStripeWebhookEventResult =
+  | { status: 'claimed'; claimToken: string }
+  | { status: 'already_completed' }
+  | { status: 'in_progress' };
+
+export type StripeBillingSyncMode = 'checkout_completed' | 'subscription_sync';
+
+export interface SyncStripeBillingInput {
+  mode: StripeBillingSyncMode;
+  checkoutSessionId?: string | null;
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  metadataTenantId?: string | null;
+  fallbackTenantId?: string | null;
+  planType?: BillingPlanType;
+  status: BillingStatus;
+  trialEnd?: Date | null;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+  storeName?: string | null;
+  customerEmail?: string | null;
+  stripeEventCreated: number;
+  preserveCanceled?: boolean;
+  authoritativeSnapshot?: boolean;
+  webhookClaim?: {
+    eventId: string;
+    claimToken: string;
+  };
+}
+
+export type SyncStripeBillingResult =
+  | {
+      status: 'synced';
+      applied: boolean;
+      tenantId: string | null;
+      signup?: BillingSignup;
+      billing?: TenantBilling;
+      skippedTenantReason?: 'different_subscription' | 'older_event' | 'terminal_canceled';
+    }
+  | {
+      status: 'same_second_conflict';
+      applied: false;
+      tenantId: string | null;
+      subscriptionId: string;
+    }
+  | {
+      status: 'tenant_mismatch';
+      applied: false;
+      linkedTenantId: string;
+    }
+  | {
+      status: 'stale_claim';
+      applied: false;
+    };
 
 export type LinkBillingSignupResult =
   | { status: 'linked'; signup: BillingSignup; billing: TenantBilling }

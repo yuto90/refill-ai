@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
 import { createPublicApp } from '../dist/index.js';
@@ -7,11 +8,13 @@ import {
   createFetchStripeBillingClient,
   formatThanksReferenceCode,
   mapStripeSubscriptionStatus,
+  parseSafeHttpsOrigin,
+  resolveBillingPublicOrigin,
   signStripeWebhookPayload,
   StripeApiError,
   verifyStripeWebhookSignature,
 } from '../dist/services/stripe-billing.js';
-import { runCli as runLinkCli } from './link-billing-tenant.mjs';
+import { linkBillingToTenant, runCli as runLinkCli } from './link-billing-tenant.mjs';
 import { runCli as runCheckoutLinkCli } from './create-checkout-link.mjs';
 
 const TEST_SECRET_KEY = 'sk_test_super_secret_key_do_not_log_123456';
@@ -1025,10 +1028,12 @@ test('Admin LIFF billing APIs enforce auth/staff-only access, hide internal Stri
     );
   }
 
-  // 5) trialing -> allowed again
+  // 5) New subscription in trialing -> allowed again
   await store.upsertTenantBilling('salon-a', {
+    stripeSubscriptionId: 'sub_test_resub_trial_100',
     status: 'trialing',
     stripeEventCreated: BASE_NOW_SEC + 100,
+    allowSubscriptionSwitch: true,
   });
   const trialingSlotRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/slots', {
     method: 'POST',
@@ -1224,4 +1229,665 @@ test('Admin LIFF UI renders billing status, cancelAtPeriodEnd note, past_due war
     if (prevWin === undefined) delete globalThis.window;
     else globalThis.window = prevWin;
   }
+});
+
+test('R1-1 [blocker]: concurrent CLI link commits Firestore first so losing tenant triggers 0 Stripe metadata updates, and webhook rejects cross-tenant mismatch', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+  await store.createMenuIfAbsent('salon-a', 'm1', { name: 'カット', durationMinutes: 60 });
+  await store.createMenuIfAbsent('salon-b', 'm1', { name: 'カット', durationMinutes: 60 });
+
+  await store.upsertBillingSignup('cs_test_race_000001', {
+    stripeCustomerId: 'cus_test_race_a',
+    stripeSubscriptionId: 'sub_test_race_a',
+    planType: 'monthly',
+    status: 'trialing',
+    storeName: TEST_STORE_NAME,
+    customerEmail: TEST_EMAIL,
+    linkedTenantId: null,
+    stripeEventCreated: BASE_NOW_SEC,
+  });
+
+  // Concurrent link attempts for salon-a and salon-b on the same checkout session
+  const [resA, resB] = await Promise.all([
+    linkBillingToTenant({
+      store,
+      stripeClient: mockStripe,
+      sessionId: 'cs_test_race_000001',
+      tenantId: 'salon-a',
+      tenantExists: async () => true,
+    }),
+    linkBillingToTenant({
+      store,
+      stripeClient: mockStripe,
+      sessionId: 'cs_test_race_000001',
+      tenantId: 'salon-b',
+      tenantExists: async () => true,
+    }),
+  ]);
+
+  assert.equal(resA.ok, true);
+  assert.equal(resB.ok, false);
+  assert.equal(resB.code, 'already_linked_other_tenant');
+  // Stripe metadata update MUST have been called ONLY once, exclusively for salon-a (0 calls for salon-b)
+  assert.equal(mockStripe.calls.updateSubscriptionMetadata.length, 1);
+  assert.equal(mockStripe.calls.updateSubscriptionMetadata[0].metadata.tenantId, 'salon-a');
+  assert.equal((await store.getBillingSignup('cs_test_race_000001'))?.linkedTenantId, 'salon-a');
+  assert.equal(await store.getTenantBilling('salon-b'), undefined);
+
+  // Multi-layer webhook defense: webhook for sub_test_race_a carrying conflicting metadata.tenantId = salon-b
+  // MUST NOT create billing doc on salon-b and MUST NOT rewrite linkedTenantId away from salon-a
+  const logs = [];
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: (m) => logs.push(m),
+    logError: (m) => logs.push(m),
+  });
+  const mismatchEvent = {
+    id: 'evt_test_mismatch_01',
+    type: 'customer.subscription.updated',
+    created: BASE_NOW_SEC + 10,
+    data: {
+      object: {
+        id: 'sub_test_race_a',
+        customer: 'cus_test_race_a',
+        status: 'active',
+        cancel_at_period_end: false,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-b', planType: 'monthly' },
+      },
+    },
+  };
+  const rawBody = JSON.stringify(mismatchEvent);
+  const res = await app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'stripe-signature': signStripeWebhookPayload(rawBody, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+    },
+    body: rawBody,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(await store.getTenantBilling('salon-b'), undefined, 'Conflicting tenant B must NOT receive a billing doc');
+  assert.equal((await store.getBillingSignup('cs_test_race_000001'))?.linkedTenantId, 'salon-a');
+  assert.ok(logs.some((l) => l.includes('stripe_webhook_tenant_mismatch')));
+  assertNoSecretsOrPii(logs);
+});
+
+test('R1-2 [major]: atomic webhook transaction closes link-vs-payment_failed race so tenant is guaranteed suspended (402)', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+  await store.createMenuIfAbsent('salon-a', 'm1', { name: 'カット', durationMinutes: 60 });
+  await store.upsertBillingSignup('cs_test_race_payfail1', {
+    stripeCustomerId: 'cus_test_pf1',
+    stripeSubscriptionId: 'sub_test_pf1',
+    planType: 'monthly',
+    status: 'trialing',
+    linkedTenantId: null,
+    stripeEventCreated: BASE_NOW_SEC,
+  });
+
+  // Wrap store to simulate CLI linking salon-a AFTER webhook's pre-transaction lookup saw unlinked
+  // and RIGHT BEFORE webhook enters syncStripeBillingAtomically!
+  let injectedLink = false;
+  const racingStore = Object.create(store);
+  racingStore.syncStripeBillingAtomically = async (input) => {
+    if (!injectedLink) {
+      injectedLink = true;
+      const linkRes = await linkBillingToTenant({
+        store,
+        stripeClient: mockStripe,
+        sessionId: 'cs_test_race_payfail1',
+        tenantId: 'salon-a',
+        tenantExists: async () => true,
+      });
+      assert.equal(linkRes.ok, true);
+    }
+    return store.syncStripeBillingAtomically(input);
+  };
+
+  const app = createPublicApp({
+    getStore: () => racingStore,
+    stripeClient: mockStripe,
+    verifyToken: createTestVerifyToken(),
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const payFailEvent = {
+    id: 'evt_test_race_pf_01',
+    type: 'invoice.payment_failed',
+    created: BASE_NOW_SEC + 30,
+    data: {
+      object: {
+        id: 'in_test_race_pf',
+        customer: 'cus_test_pf1',
+        subscription: 'sub_test_pf1',
+      },
+    },
+  };
+  const rawBody = JSON.stringify(payFailEvent);
+  const webhookRes = await app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'stripe-signature': signStripeWebhookPayload(rawBody, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+    },
+    body: rawBody,
+  });
+  assert.equal(webhookRes.status, 200);
+  assert.equal(injectedLink, true);
+
+  // BOTH billingSignups AND tenants/salon-a/billing/current MUST be past_due
+  assert.equal((await store.getBillingSignup('cs_test_race_payfail1'))?.status, 'past_due');
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'past_due');
+
+  // POST /admin/slots MUST be rejected with 402 billing_suspended
+  const slotRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/slots', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer staff-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ date: '2026-12-20', time: '15:00', durationMinutes: 60 }),
+  });
+  assert.equal(slotRes.status, 402);
+  assert.equal((await slotRes.json()).error, 'billing_suspended');
+});
+
+test('R1-3 [major]: old canceled subscription A events never overwrite active new subscription B or customer ID, and CLI re-link never inherits old subscription status', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+  await store.createMenuIfAbsent('salon-a', 'm1', { name: 'カット', durationMinutes: 60 });
+
+  // Tenant starts with old Sub A (canceled with newer timestamp T+500)
+  await store.upsertBillingSignup('cs_test_old_sub_a001', {
+    stripeCustomerId: 'cus_old_a',
+    stripeSubscriptionId: 'sub_old_a',
+    planType: 'monthly',
+    status: 'canceled',
+    linkedTenantId: 'salon-a',
+    stripeEventCreated: BASE_NOW_SEC + 500,
+  });
+  await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: 'cus_old_a',
+    stripeSubscriptionId: 'sub_old_a',
+    checkoutSessionId: 'cs_test_old_sub_a001',
+    planType: 'monthly',
+    status: 'canceled',
+    stripeEventCreated: BASE_NOW_SEC + 500,
+  });
+
+  // New Sub B signup created at T+400 (active), linked via CLI -> MUST NOT inherit old Sub A's canceled status!
+  await store.upsertBillingSignup('cs_test_new_sub_b001', {
+    stripeCustomerId: 'cus_new_b',
+    stripeSubscriptionId: 'sub_new_b',
+    planType: 'yearly',
+    status: 'active',
+    currentPeriodEnd: new Date('2027-12-20T00:00:00.000Z'),
+    linkedTenantId: null,
+    stripeEventCreated: BASE_NOW_SEC + 400,
+  });
+
+  const relink = await linkBillingToTenant({
+    store,
+    stripeClient: mockStripe,
+    sessionId: 'cs_test_new_sub_b001',
+    tenantId: 'salon-a',
+    tenantExists: async () => true,
+  });
+  assert.equal(relink.ok, true);
+  let current = await store.getTenantBilling('salon-a');
+  assert.equal(current?.stripeSubscriptionId, 'sub_new_b');
+  assert.equal(current?.stripeCustomerId, 'cus_new_b');
+  assert.equal(current?.status, 'active');
+  assert.equal(current?.planType, 'yearly');
+
+  // Late customer.subscription.deleted for OLD Sub A with even newer timestamp T+900 arrives -> MUST NOT overwrite Sub B!
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+  const oldDelEvent = {
+    id: 'evt_test_old_sub_del1',
+    type: 'customer.subscription.deleted',
+    created: BASE_NOW_SEC + 900,
+    data: {
+      object: {
+        id: 'sub_old_a',
+        customer: 'cus_old_a',
+        status: 'canceled',
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  };
+  const rawBody = JSON.stringify(oldDelEvent);
+  const res = await app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'stripe-signature': signStripeWebhookPayload(rawBody, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+    },
+    body: rawBody,
+  });
+  assert.equal(res.status, 200);
+
+  current = await store.getTenantBilling('salon-a');
+  assert.equal(current?.stripeSubscriptionId, 'sub_new_b');
+  assert.equal(current?.stripeCustomerId, 'cus_new_b');
+  assert.equal(current?.status, 'active');
+  assert.equal(current?.planType, 'yearly');
+});
+
+test('R1-4 [major]: same-second event.created never reverts canceled to active, and non-terminal same-second conflicts resolve via Stripe authoritative subscription', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  await store.upsertBillingSignup('cs_test_samesec_001', {
+    stripeCustomerId: 'cus_samesec_1',
+    stripeSubscriptionId: 'sub_samesec_1',
+    planType: 'monthly',
+    status: 'active',
+    linkedTenantId: 'salon-a',
+    stripeEventCreated: BASE_NOW_SEC,
+  });
+  await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: 'cus_samesec_1',
+    stripeSubscriptionId: 'sub_samesec_1',
+    checkoutSessionId: 'cs_test_samesec_001',
+    planType: 'monthly',
+    status: 'active',
+    stripeEventCreated: BASE_NOW_SEC,
+  });
+
+  const postEvent = async (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+      },
+      body: raw,
+    });
+  };
+
+  // Part A: Same-second non-terminal conflict (T+20 past_due followed by T+20 active, authoritative Stripe says past_due)
+  const sameSecTs = BASE_NOW_SEC + 20;
+  mockStripe.subscriptions.set('sub_samesec_1', {
+    id: 'sub_samesec_1',
+    customerId: 'cus_samesec_1',
+    status: 'past_due',
+    priceId: TEST_PRICE_MONTHLY,
+    trialEnd: null,
+    currentPeriodEnd: new Date('2027-01-20T00:00:00.000Z'),
+    cancelAtPeriodEnd: false,
+    metadataTenantId: 'salon-a',
+    metadataPlanType: 'monthly',
+  });
+  assert.equal((await postEvent({
+    id: 'evt_test_samesec_pf1',
+    type: 'customer.subscription.updated',
+    created: sameSecTs,
+    data: {
+      object: {
+        id: 'sub_samesec_1',
+        customer: 'cus_samesec_1',
+        status: 'past_due',
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+  })).status, 200);
+  assert.equal((await postEvent({
+    id: 'evt_test_samesec_act1',
+    type: 'customer.subscription.updated',
+    created: sameSecTs,
+    data: {
+      object: {
+        id: 'sub_samesec_1',
+        customer: 'cus_samesec_1',
+        status: 'active',
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+  })).status, 200);
+  assert.equal(mockStripe.calls.getSubscription.includes('sub_samesec_1'), true);
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'past_due');
+
+  // Part B: Same-second canceled followed by delayed updated(active) at EXACT same event.created -> MUST stay canceled!
+  const cancelTs = BASE_NOW_SEC + 50;
+  assert.equal((await postEvent({
+    id: 'evt_test_samesec_del1',
+    type: 'customer.subscription.deleted',
+    created: cancelTs,
+    data: {
+      object: {
+        id: 'sub_samesec_1',
+        customer: 'cus_samesec_1',
+        status: 'canceled',
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+  })).status, 200);
+  assert.equal((await postEvent({
+    id: 'evt_test_samesec_late1',
+    type: 'customer.subscription.updated',
+    created: cancelTs,
+    data: {
+      object: {
+        id: 'sub_samesec_1',
+        customer: 'cus_samesec_1',
+        status: 'active',
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+  })).status, 200);
+
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'canceled');
+  assert.equal((await store.getBillingSignup('cs_test_samesec_001'))?.status, 'canceled');
+});
+
+test('R1-5 [major]: webhook claim fencing token prevents stale worker A from releasing, mutating, or completing worker B claim', async () => {
+  let currentNow = new Date('2026-12-20T01:00:00.000Z');
+  const store = createInMemoryFirestoreAdapter(() => currentNow);
+  const eventId = 'evt_test_fencing_001';
+
+  // Worker A claims at T=0
+  const claimA = await store.claimStripeWebhookEvent(eventId, {
+    type: 'invoice.payment_failed',
+    stripeCreated: BASE_NOW_SEC,
+  });
+  assert.equal(claimA.status, 'claimed');
+  assert.ok(claimA.claimToken);
+
+  // Advance clock by 5 minutes + 1 second -> Worker B takes over stale claim
+  currentNow = new Date(currentNow.getTime() + 5 * 60 * 1000 + 1000);
+  const claimB = await store.claimStripeWebhookEvent(eventId, {
+    type: 'invoice.payment_failed',
+    stripeCreated: BASE_NOW_SEC,
+  });
+  assert.equal(claimB.status, 'claimed');
+  assert.notEqual(claimB.claimToken, claimA.claimToken);
+
+  // Stale Worker A tries to release B's claim -> MUST fail (false) and preserve B's claim
+  assert.equal(await store.releaseStripeWebhookEvent(eventId, claimA.claimToken), false);
+  assert.equal((await store.getStripeWebhookEvent(eventId))?.claimToken, claimB.claimToken);
+
+  // Stale Worker A tries to complete B's claim -> MUST fail (false) and remain processing
+  assert.equal(await store.completeStripeWebhookEvent(eventId, claimA.claimToken), false);
+  assert.equal((await store.getStripeWebhookEvent(eventId))?.status, 'processing');
+
+  // Stale Worker A tries to apply billing mutation using claimA -> MUST return stale_claim with 0 mutations
+  const staleSync = await store.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_stale_sync_01',
+    stripeCustomerId: 'cus_stale_1',
+    stripeSubscriptionId: 'sub_stale_1',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    status: 'active',
+    stripeEventCreated: BASE_NOW_SEC,
+    webhookClaim: { eventId, claimToken: claimA.claimToken },
+  });
+  assert.equal(staleSync.status, 'stale_claim');
+  assert.equal(await store.getTenantBilling('salon-a'), undefined);
+
+  // Worker C trying to claim 1s later MUST see in_progress (B still owns the lock)
+  currentNow = new Date(currentNow.getTime() + 1000);
+  const claimC = await store.claimStripeWebhookEvent(eventId, {
+    type: 'invoice.payment_failed',
+    stripeCreated: BASE_NOW_SEC,
+  });
+  assert.deepEqual(claimC, { status: 'in_progress' });
+
+  // Worker B completes cleanly with its own claimToken
+  assert.equal(await store.completeStripeWebhookEvent(eventId, claimB.claimToken), true);
+  assert.equal((await store.getStripeWebhookEvent(eventId))?.status, 'completed');
+});
+
+test('R1-6 [major]: Checkout and Portal reject Host-header / plaintext HTTP fallback and only use explicit trusted HTTPS bare-origin env vars', async () => {
+  assert.equal(parseSafeHttpsOrigin('https://akiume.sagaraka.jp'), 'https://akiume.sagaraka.jp');
+  assert.equal(parseSafeHttpsOrigin('https://akiume.sagaraka.jp/'), 'https://akiume.sagaraka.jp');
+  assert.equal(parseSafeHttpsOrigin('http://akiume.sagaraka.jp'), null);
+  assert.equal(parseSafeHttpsOrigin('https://akiume.sagaraka.jp/path'), null);
+  assert.equal(parseSafeHttpsOrigin('https://akiume.sagaraka.jp/?a=1'), null);
+  assert.equal(parseSafeHttpsOrigin('https://akiume.sagaraka.jp/#hash'), null);
+  assert.equal(parseSafeHttpsOrigin('https://user@akiume.sagaraka.jp'), null);
+
+  assert.equal(resolveBillingPublicOrigin({}), null);
+  assert.equal(
+    resolveBillingPublicOrigin({
+      PUBLIC_BASE_URL: 'https://primary.example.jp',
+      LP_PUBLIC_BASE_URL: 'https://secondary.example.jp',
+      LP_SITE_URL: 'https://tertiary.example.jp',
+    }),
+    'https://primary.example.jp',
+  );
+  assert.equal(
+    resolveBillingPublicOrigin({
+      LP_PUBLIC_BASE_URL: 'https://secondary.example.jp',
+      LP_SITE_URL: 'https://tertiary.example.jp',
+    }),
+    'https://secondary.example.jp',
+  );
+
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+
+  // 1) No origin env var configured + spoofed Host & plaintext http -> MUST return 503 billing_not_configured
+  const noOriginApp = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    env: baseEnv({ PUBLIC_BASE_URL: '', LP_PUBLIC_BASE_URL: '', LP_SITE_URL: '' }),
+    now: () => BASE_NOW,
+  });
+  const spoofedRes = await noOriginApp.request('http://127.0.0.1:8080/api/billing/checkout', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      host: 'evil.attacker.example',
+      'x-forwarded-host': 'evil.attacker.example',
+      'x-forwarded-proto': 'https',
+    },
+    body: JSON.stringify({ plan: 'monthly' }),
+  });
+  assert.equal(spoofedRes.status, 503);
+  assert.equal((await spoofedRes.json()).error, 'billing_not_configured');
+  assert.equal(mockStripe.calls.createCheckoutSession.length, 0);
+
+  // 2) PUBLIC_BASE_URL configured -> used exclusively, ignoring spoofed Host header
+  const trustedApp = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    env: baseEnv({ PUBLIC_BASE_URL: 'https://trusted.akiume.jp', LP_SITE_URL: 'https://other.akiume.jp' }),
+    now: () => BASE_NOW,
+  });
+  const okRes = await trustedApp.request('http://127.0.0.1:8080/api/billing/checkout', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      host: 'evil.attacker.example',
+      'x-forwarded-host': 'evil.attacker.example',
+    },
+    body: JSON.stringify({ plan: 'monthly' }),
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal(
+    mockStripe.calls.createCheckoutSession[0].successUrl,
+    'https://trusted.akiume.jp/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
+  );
+  assert.equal(
+    mockStripe.calls.createCheckoutSession[0].cancelUrl,
+    'https://trusted.akiume.jp/#pricing',
+  );
+});
+
+test('R1-7 [major]: POST /webhook/stripe verifies HMAC over raw request bytes including UTF-8 BOM', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+  mockStripe.subscriptions.set('sub_bom_001', {
+    id: 'sub_bom_001',
+    customerId: 'cus_bom_001',
+    status: 'trialing',
+    priceId: TEST_PRICE_MONTHLY,
+    trialEnd: new Date('2027-01-20T00:00:00.000Z'),
+    currentPeriodEnd: new Date('2027-01-20T00:00:00.000Z'),
+    cancelAtPeriodEnd: false,
+    metadataTenantId: null,
+    metadataPlanType: 'monthly',
+  });
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const jsonBytes = Buffer.from(
+    JSON.stringify({
+      id: 'evt_test_bom_000001',
+      type: 'checkout.session.completed',
+      created: BASE_NOW_SEC,
+      data: {
+        object: {
+          id: 'cs_test_bom_session01',
+          customer: 'cus_bom_001',
+          subscription: 'sub_bom_001',
+          payment_status: 'no_payment_required',
+          metadata: { planType: 'monthly' },
+        },
+      },
+    }),
+    'utf8',
+  );
+  const rawPayloadWithBom = Buffer.concat([bom, jsonBytes]);
+  const sig = signStripeWebhookPayload(rawPayloadWithBom, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+
+  const res = await app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'stripe-signature': sig,
+    },
+    body: rawPayloadWithBom,
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { received: true });
+  const saved = await store.getBillingSignup('cs_test_bom_session01');
+  assert.equal(saved?.stripeCustomerId, 'cus_bom_001');
+  assert.equal(saved?.status, 'trialing');
+});
+
+test('R1-8 & R1-9 [minor]: create-checkout-link.mjs rejects non-bare-origin base URLs, appends plan=monitor/trial=0, and /signup/thanks hides 30-day free trial copy for monitor plan', async () => {
+  const mockStripe = createMockStripeClient();
+
+  for (const badBaseUrl of [
+    'https://example.invalid/?from=demo',
+    'https://example.invalid/#hash',
+    'https://example.invalid/nested/path',
+    'http://example.invalid',
+  ]) {
+    const errOut = [];
+    const code = await runCheckoutLinkCli(
+      ['--tenant', 'salon-a', '--plan', 'monitor', '--base-url', badBaseUrl, '--dry-run'],
+      {
+        env: baseEnv(),
+        stripeClient: mockStripe,
+        stdout: (l) => errOut.push(l),
+        stderr: (l) => errOut.push(l),
+      },
+    );
+    assert.equal(code, 1, `Invalid --base-url ${badBaseUrl} must be rejected`);
+  }
+
+  // Env var with query/fragment also rejected
+  const badEnvOut = [];
+  assert.equal(
+    await runCheckoutLinkCli(['--tenant', 'salon-a', '--plan', 'monitor', '--dry-run'], {
+      env: baseEnv({ PUBLIC_BASE_URL: 'https://example.invalid/?from=demo' }),
+      stripeClient: mockStripe,
+      stdout: (l) => badEnvOut.push(l),
+      stderr: (l) => badEnvOut.push(l),
+    }),
+    1,
+  );
+
+  // Valid monitor link includes &plan=monitor in successUrl
+  const monitorOut = [];
+  assert.equal(
+    await runCheckoutLinkCli(['--tenant', 'salon-a', '--plan', 'monitor', '--dry-run'], {
+      env: baseEnv({ PUBLIC_BASE_URL: 'https://akiume.sagaraka.jp/' }),
+      stripeClient: mockStripe,
+      stdout: (l) => monitorOut.push(l),
+      stderr: (l) => monitorOut.push(l),
+    }),
+    0,
+  );
+  const monitorPlan = JSON.parse(monitorOut.join('\n'));
+  assert.equal(
+    monitorPlan.successUrl,
+    'https://akiume.sagaraka.jp/signup/thanks?session_id={CHECKOUT_SESSION_ID}&plan=monitor',
+  );
+  assert.equal(monitorPlan.cancelUrl, 'https://akiume.sagaraka.jp/#pricing');
+
+  // /signup/thanks?plan=monitor omits 30-day free trial copy; standard page includes it; XSS plan value ignored
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const app = createPublicApp({
+    getStore: () => store,
+    env: { APP_ENV: 'prod', LP_SITE_URL: 'https://akiume.sagaraka.jp' },
+  });
+
+  const monitorRes = await app.request(
+    'https://akiume.sagaraka.jp/signup/thanks?session_id=cs_live_1234567890abcdef&plan=monitor',
+  );
+  assert.equal(monitorRes.status, 200);
+  const monitorHtml = await monitorRes.text();
+  assert.ok(monitorHtml.includes('モニター継続プランのお申し込み・お支払い設定が完了しました'));
+  assert.equal(monitorHtml.includes('30日間の無料お試し'), false);
+  assert.equal(monitorHtml.includes('30日間無料お試し'), false);
+  assert.ok(monitorHtml.includes('REF-90ABCDEF'));
+
+  const standardHtml = await (
+    await app.request('https://akiume.sagaraka.jp/signup/thanks?session_id=cs_live_1234567890abcdef')
+  ).text();
+  assert.ok(standardHtml.includes('30日間無料お試しのお申し込みを受け付けました'));
+  assert.ok(standardHtml.includes('30日間の無料お試し期間中'));
+
+  const xssPlanHtml = await (
+    await app.request('https://akiume.sagaraka.jp/signup/thanks?plan=%3Cscript%3Ealert(1)%3C%2Fscript%3E')
+  ).text();
+  assert.ok(xssPlanHtml.includes('30日間無料お試しのお申し込みを受け付けました'));
+  assert.equal(xssPlanHtml.includes('alert(1)'), false);
+});
+
+test('R1-10 [minor]: docs/onboarding.md documents non-uniqueness of REF-XXXXXXXX, multi-factor Session ID resolution, and PUBLIC_BASE_URL HTTPS origin requirement', async () => {
+  const onboardingDoc = await readFile(new URL('../docs/onboarding.md', import.meta.url), 'utf8');
+  assert.ok(onboardingDoc.includes('一意の ID ではありません'));
+  assert.ok(onboardingDoc.includes('PUBLIC_BASE_URL'));
+  assert.ok(onboardingDoc.includes('Stripe Dashboard'));
+  assert.ok(onboardingDoc.includes('linkedTenantId == null'));
+  assert.ok(onboardingDoc.includes('--dry-run'));
 });

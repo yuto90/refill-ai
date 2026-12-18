@@ -7,6 +7,7 @@ import {
   DEFAULT_TRIAL_PERIOD_DAYS,
   formatThanksReferenceCode,
   isCliBillingPlan,
+  parseSafeHttpsOrigin,
   parseSafeHttpsUrlString,
   resolvePriceIdForPlan,
   resolveStripeBillingConfig,
@@ -114,11 +115,13 @@ export function parseCliArgs(argv) {
 
   let baseUrl = '';
   if (options.baseUrl !== undefined) {
-    const safeBase = parseSafeHttpsUrlString(options.baseUrl);
-    if (!safeBase) {
-      throw new Error('--base-url には有効な https:// URL を指定してください。');
+    const safeOrigin = parseSafeHttpsOrigin(options.baseUrl);
+    if (!safeOrigin) {
+      throw new Error(
+        '--base-url にはパス・クエリ・フラグメントを含まない有効な https:// オリジン（例: https://akiume.sagaraka.jp）を指定してください。',
+      );
     }
-    baseUrl = safeBase.replace(/\/+$/, '');
+    baseUrl = safeOrigin;
   }
 
   return {
@@ -133,12 +136,28 @@ export function parseCliArgs(argv) {
 
 export function resolveCheckoutLinkBaseUrl(cliBaseUrl, env = process.env) {
   if (cliBaseUrl) {
-    return cliBaseUrl.replace(/\/+$/, '');
+    const safeOrigin = parseSafeHttpsOrigin(cliBaseUrl);
+    if (!safeOrigin) {
+      throw new Error(
+        'ベース URL はパス・クエリ・フラグメントを含まない有効な https:// オリジンである必要があります。',
+      );
+    }
+    return safeOrigin;
   }
-  const fromEnv = parseSafeHttpsUrlString(env.LP_SITE_URL)
-    ?? parseSafeHttpsUrlString(env.LP_PUBLIC_BASE_URL);
-  if (fromEnv) {
-    return fromEnv.replace(/\/+$/, '');
+  for (const [key, raw] of [
+    ['PUBLIC_BASE_URL', env.PUBLIC_BASE_URL],
+    ['LP_PUBLIC_BASE_URL', env.LP_PUBLIC_BASE_URL],
+    ['LP_SITE_URL', env.LP_SITE_URL],
+  ]) {
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const safeOrigin = parseSafeHttpsOrigin(raw);
+      if (!safeOrigin) {
+        throw new Error(
+          `環境変数 ${key} はパス・クエリ・フラグメントを含まない有効な https:// オリジンである必要があります。`,
+        );
+      }
+      return safeOrigin;
+    }
   }
   return DEFAULT_PUBLIC_BASE_URL;
 }
@@ -172,9 +191,14 @@ export async function createTenantCheckoutLink({
 
   // monitor plan is always no-trial (permanent ¥1,980/month).
   const trialPeriodDays = plan === 'monitor' || noTrial ? 0 : DEFAULT_TRIAL_PERIOD_DAYS;
-  const resolvedBaseUrl = resolveCheckoutLinkBaseUrl(baseUrl, env);
-  const successUrl = `${resolvedBaseUrl}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`;
-  const cancelUrl = `${resolvedBaseUrl}/#pricing`;
+  const resolvedOrigin = resolveCheckoutLinkBaseUrl(baseUrl, env);
+  const thanksSuffix = plan === 'monitor'
+    ? '&plan=monitor'
+    : trialPeriodDays === 0
+      ? '&trial=0'
+      : '';
+  const successUrl = `${new URL('/signup/thanks', resolvedOrigin).toString()}?session_id={CHECKOUT_SESSION_ID}${thanksSuffix}`;
+  const cancelUrl = new URL('/#pricing', resolvedOrigin).toString();
 
   if (dryRun) {
     return {

@@ -544,6 +544,7 @@ node scripts/monthly-report.mjs --project '<GCP_PROJECT_ID>' --month '2026-03' -
 | `STRIPE_PRICE_ID_MONTHLY` | 通常プラン月額（2,980 円税込）の Stripe Price ID | `POST /api/billing/checkout`（`plan: "monthly"`）で使用 |
 | `STRIPE_PRICE_ID_YEARLY` | 通常プラン年額（29,800 円税込）の Stripe Price ID | `POST /api/billing/checkout`（`plan: "yearly"`）で使用 |
 | `STRIPE_PRICE_ID_MONITOR` | DM 限定モニター継続（永年月額 1,980 円税込）の Stripe Price ID | `scripts/create-checkout-link.mjs --plan monitor` 専用（LP セルフサーブ API では拒否） |
+| `PUBLIC_BASE_URL`（または `LP_PUBLIC_BASE_URL` / `LP_SITE_URL`） | Checkout 完了後の `/signup/thanks`・`/#pricing` および Portal 戻り先（LIFF ID 未設定時）に使用する公開 HTTPS オリジン（例：`https://akiume.sagaraka.jp`） | 優先順 `PUBLIC_BASE_URL` → `LP_PUBLIC_BASE_URL` → `LP_SITE_URL`。パス・クエリ・フラグメント・userinfo を含まない厳密な `https://` ベアオリジンのみ有効。リクエスト `Host` ヘッダや平文 HTTP へはフォールバックせず、未設定・不正時は `POST /api/billing/checkout` が `503 billing_not_configured` を返却 |
 | `LP_OFFICIAL_LINE_URL` | `/signup/thanks` に表示するアキウメ運営用公式 LINE 友だち追加 URL | `https://` のみ有効。未設定・不正時は既定値 `https://lin.ee/vywUXpXy`（`@575jzzcj`）へフォールバック |
 
 > **Cloud Run への環境変数反映ルール（[`docs/lp.md`](./lp.md) と共通）**
@@ -575,11 +576,15 @@ Stripe ダッシュボードで公開サービスの以下エンドポイント�
 
 1. 店舗が 30 日間無料お試し Checkout を完了すると、`/signup/thanks?session_id=...` に遷移し、アキウメ運営用公式 LINE（`https://lin.ee/vywUXpXy` / `@575jzzcj`）友だち追加ボタンと初期設定代行案内、および問い合わせ用参照コード（`REF-XXXXXXXX`）が表示されます。
 2. 同時に `checkout.session.completed` Webhook が Firestore `billingSignups/{checkoutSessionId}` へ未紐付け（`linkedTenantId: null`）で記録します。
-3. 公式 LINE で店舗名とメニュー表のスクショを受領したら、手順 3〜4 の `scripts/onboard-tenant.sh`（および初回メニュー代行時は `scripts/import-menus.mjs`）で店舗を作成します。
-4. 最後に `scripts/link-billing-tenant.mjs` を 1 回実行し、申込レコードと店舗を紐付けます（Stripe Subscription の `metadata.tenantId` 更新・`tenants/{tenantId}/billing/current` 作成・`billingSignups/{sessionId}.linkedTenantId` 更新を同時実行）。
+3. 公式 LINE で店舗名とメニュー表のスクショ（および参照コード）を受領したら、手順 3〜4 の `scripts/onboard-tenant.sh`（および初回メニュー代行時は `scripts/import-menus.mjs`）で店舗を作成します。
+4. **完全な Checkout Session ID（`cs_test_...` / `cs_live_...`）を複数条件で確定する**:
+   - **重要**: サンクス画面に表示される短縮参照コード `REF-XXXXXXXX` は、Checkout Session ID の末尾 8 文字（英数字大文字）を抜粋したものであり、**一意の ID ではありません**。同名店舗や末尾一致による誤紐付けを防ぐため、必ず以下のいずれかで **複数条件（店舗名・申込日時・金額／プラン・Session ID 末尾 8 文字）を照合** して完全な `cs_...` ID を 1 件に確定してください。
+     - **Stripe Dashboard**: 「支払い（Payments）」→「Checkout Sessions」から、受領した **店舗名（`custom_fields: store_name`）・申込日時・金額／プラン** および **Session ID 末尾 8 文字（大文字小文字無視）** がすべて一致する 1 件を開き、完全な `cs_...` ID をコピーします。
+     - **Firestore コンソール（`billingSignups` コレクション）**: `linkedTenantId == null` の未紐付けドキュメントから、`storeName`・`createdAt`・`planType` およびドキュメント ID（`cs_...`）の末尾 8 文字がすべて一致する 1 件を特定します。
+5. 確定した完全な `<CHECKOUT_SESSION_ID>` を使い、`scripts/link-billing-tenant.mjs` を必ず `--dry-run` で確認してから本実行します（Firestore 側で排他的に `billingSignups/{sessionId}.linkedTenantId` と `tenants/{tenantId}/billing/current` を確定した後に、Stripe Subscription の `metadata.tenantId` を更新します）。
 
 ```sh
-# まず --dry-run で紐付け対象を確認（副作用なし）
+# まず --dry-run で紐付け対象（planType / billingStatus / 既存紐付け有無）を確認（副作用なし）
 node scripts/link-billing-tenant.mjs \
   --session '<CHECKOUT_SESSION_ID>' \
   --tenant '<店舗ID>' \

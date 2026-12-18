@@ -228,18 +228,13 @@ export async function linkBillingToTenant({
     };
   }
 
-  let stripeMetadataUpdated = false;
-  if (signup.stripeSubscriptionId) {
-    if (!stripeClient) {
-      throw new Error('STRIPE_SECRET_KEY が未設定のため Stripe Subscription metadata を更新できません。');
-    }
-    await stripeClient.updateSubscriptionMetadata(signup.stripeSubscriptionId, {
-      tenantId,
-      planType: signup.planType,
-    });
-    stripeMetadataUpdated = true;
+  // Validate Stripe client availability before mutating Firestore so we don't half-apply without STRIPE_SECRET_KEY.
+  if (signup.stripeSubscriptionId && !stripeClient) {
+    throw new Error('STRIPE_SECRET_KEY が未設定のため Stripe Subscription metadata を更新できません。');
   }
 
+  // 1. Exclusively commit Firestore link FIRST so concurrent CLI runs targeting a different tenant fail cleanly
+  //    with 0 Stripe API mutations.
   const linkResult = await store.linkBillingSignupToTenant(sessionId, tenantId);
   if (linkResult.status === 'already_linked_other_tenant') {
     return {
@@ -262,6 +257,20 @@ export async function linkBillingToTenant({
       code: 'signup_not_found',
       message: '指定された Checkout Session の申込レコードが見つかりません。',
     };
+  }
+
+  // 2. Only after Firestore ownership is confirmed for this tenantId, update Stripe Subscription metadata.
+  let stripeMetadataUpdated = false;
+  const subscriptionId = linkResult.billing.stripeSubscriptionId ?? linkResult.signup.stripeSubscriptionId;
+  if (subscriptionId) {
+    if (!stripeClient) {
+      throw new Error('STRIPE_SECRET_KEY が未設定のため Stripe Subscription metadata を更新できません。');
+    }
+    await stripeClient.updateSubscriptionMetadata(subscriptionId, {
+      tenantId,
+      planType: linkResult.billing.planType,
+    });
+    stripeMetadataUpdated = true;
   }
 
   return {

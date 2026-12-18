@@ -1,13 +1,14 @@
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { getRuntimeFirestoreAdapter, type FirestoreAdapter } from '../data/firestore-adapter.js';
-import { resolveSiteBaseUrl } from '../lp/render.js';
 import {
   createFetchStripeBillingClient,
+  decodeWebhookJsonPayload,
   DEFAULT_TRIAL_PERIOD_DAYS,
   isSelfServeBillingPlan,
   parseSafeHttpsUrlString,
   processStripeWebhookEvent,
+  resolveBillingPublicOrigin,
   resolvePriceIdForPlan,
   resolveStripeBillingConfig,
   sanitizeOptionalStoreName,
@@ -129,8 +130,9 @@ export function createStripeBillingApi({
     const config = resolveStripeBillingConfig(env);
     const priceId = resolvePriceIdForPlan(config, plan);
     const client = config.secretKey ? resolveClient(config.secretKey) : null;
+    const publicOrigin = resolveBillingPublicOrigin(env);
 
-    if (!config.secretKey || !priceId || !client) {
+    if (!config.secretKey || !priceId || !client || !publicOrigin) {
       return jsonResponse(
         c,
         {
@@ -141,13 +143,8 @@ export function createStripeBillingApi({
       );
     }
 
-    const publicBaseUrl = resolveSiteBaseUrl(env, c.req.url, {
-      host: c.req.header('host'),
-      forwardedHost: c.req.header('x-forwarded-host'),
-      forwardedProto: c.req.header('x-forwarded-proto'),
-    });
-    const successUrl = `${publicBaseUrl}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`;
-    const cancelUrl = `${publicBaseUrl}/#pricing`;
+    const successUrl = `${publicOrigin}/signup/thanks?session_id={CHECKOUT_SESSION_ID}`;
+    const cancelUrl = new URL('/#pricing', publicOrigin).toString();
 
     try {
       const session = await client.createCheckoutSession({
@@ -211,15 +208,15 @@ export function createStripeBillingApi({
       return jsonResponse(c, { error: 'webhook_not_configured' }, 503);
     }
 
-    let rawBody: string;
+    let rawBytes: Uint8Array;
     try {
-      rawBody = await c.req.text();
+      rawBytes = new Uint8Array(await c.req.arrayBuffer());
     } catch {
       return jsonResponse(c, { error: 'invalid_payload' }, 400);
     }
 
     const verification = verifyStripeWebhookSignature({
-      rawBody,
+      rawBody: rawBytes,
       signatureHeader: c.req.header('stripe-signature'),
       webhookSecret: config.webhookSecret,
       nowSeconds: Math.floor(now().getTime() / 1000),
@@ -233,20 +230,15 @@ export function createStripeBillingApi({
       return jsonResponse(c, { error: 'invalid_signature' }, 400);
     }
 
-    let event: unknown;
-    try {
-      event = JSON.parse(rawBody);
-    } catch {
-      return jsonResponse(c, { error: 'invalid_payload' }, 400);
-    }
-    if (!event || typeof event !== 'object' || Array.isArray(event)) {
+    const decoded = decodeWebhookJsonPayload(rawBytes);
+    if (!decoded.ok) {
       return jsonResponse(c, { error: 'invalid_payload' }, 400);
     }
 
     const client = resolveClient(config.secretKey);
     try {
       const result = await processStripeWebhookEvent({
-        event: event as Record<string, unknown>,
+        event: decoded.value,
         store: getStore(),
         config,
         stripeClient: client,
@@ -260,7 +252,7 @@ export function createStripeBillingApi({
       if (result.status === 'duplicate') {
         return jsonResponse(c, { received: true, duplicate: true }, 200);
       }
-      if (result.status === 'in_progress') {
+      if (result.status === 'in_progress' || result.status === 'stale_claim') {
         return jsonResponse(c, { error: 'event_in_progress' }, 503);
       }
       return jsonResponse(c, { received: true }, 200);
