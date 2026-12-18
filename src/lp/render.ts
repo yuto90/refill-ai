@@ -1,8 +1,8 @@
 import type {
   AssuranceIconKey,
+  FlexPointIconKey,
   FlowStepItem,
   LpContent,
-  RichText,
   StepScreenConfig,
   TimelineSlot,
 } from './content.js';
@@ -111,6 +111,33 @@ const ASSURANCE_ICONS: Record<AssuranceIconKey, string> = {
     + '<path d="M10.5 11V16M13.5 11V16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'
     + '</svg>',
 };
+
+const FLEX_POINT_ICONS: Record<FlexPointIconKey, string> = {
+  tap:
+    '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+    + '<rect x="4" y="4" width="7" height="7" rx="2" stroke="currentColor" stroke-width="2"/>'
+    + '<rect x="13" y="4" width="7" height="7" rx="2" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="2"/>'
+    + '<rect x="4" y="13" width="7" height="7" rx="2" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="2"/>'
+    + '<rect x="13" y="13" width="7" height="7" rx="2" stroke="currentColor" stroke-width="2"/>'
+    + '</svg>',
+  priority:
+    '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+    + '<rect x="4" y="5" width="16" height="15" rx="2.5" stroke="currentColor" stroke-width="2"/>'
+    + '<path d="M8 3V6.5M16 3V6.5M4 9.5H20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'
+    + '<path d="M9 14.5L11 16.5L15.5 12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+    + '</svg>',
+  calm:
+    '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+    + '<path d="M18 15V10.5C18 7.46 15.76 5 12.75 4.58V3.75C12.75 3.34 12.41 3 12 3C11.59 3 11.25 3.34 11.25 3.75V4.58C8.24 5 6 7.46 6 10.5V15L4.5 17H19.5L18 15Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>'
+    + '<path d="M9.75 19.25C10.25 20.15 11.06 20.75 12 20.75C12.94 20.75 13.75 20.15 14.25 19.25" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'
+    + '</svg>',
+};
+
+const SVG_FLEX_SLOT_CHECK =
+  '<svg class="lp-flex-cell-check" width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">'
+  + '<circle cx="7" cy="7" r="7" fill="#FFFFFF" fill-opacity="0.22"/>'
+  + '<path d="M3.8 7.2L6 9.4L10.3 4.8" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>'
+  + '</svg>';
 
 const SVG_HERO_STAGE_PC =
   '<svg class="lp-hero-bg lp-hero-bg-pc" viewBox="0 0 1440 680" fill="none" preserveAspectRatio="xMidYMid slice" aria-hidden="true">'
@@ -555,15 +582,6 @@ export function renderRobotsTxt(isProd: boolean): string {
     : 'User-agent: *\nDisallow: /\n';
 }
 
-function renderRichText(segments: RichText): string {
-  return segments
-    .map((segment) => {
-      const escaped = escapeHtml(segment.text);
-      return segment.strong ? `<strong>${escaped}</strong>` : escaped;
-    })
-    .join('');
-}
-
 function renderCtaControl(params: {
   slot: 'header' | 'hero' | 'final';
   consultFormUrl: string | null;
@@ -752,6 +770,90 @@ function renderDemoMediaBlock(content: LpContent, demoMedia: ResolvedDemoMedia):
   }
 
   return '';
+}
+
+function renderFlexWaitSection(content: LpContent): string {
+  const flex = content.flexWait;
+
+  const rowsHtml = flex.rows
+    .map((row) => {
+      const cellsHtml = row.slots
+        .map((slot) => {
+          const selectedClass = slot.selected ? ' is-selected' : '';
+          const checkHtml = slot.selected ? SVG_FLEX_SLOT_CHECK : '<span class="lp-flex-cell-ring" aria-hidden="true"></span>';
+          const stateSuffix = slot.selected ? ` (${flex.selectedStateLabel})` : '';
+          const cellAriaLabel = `${row.label} ${slot.periodLabel} ${slot.timeRange}${stateSuffix}`;
+          return [
+            `<div class="lp-flex-cell${selectedClass}" data-flex-slot="${escapeHtml(slot.id)}" data-selected="${slot.selected ? 'true' : 'false'}" aria-label="${escapeHtml(cellAriaLabel)}">`,
+            '  <div class="lp-flex-cell-top">',
+            `    <span class="lp-flex-cell-period">${escapeHtml(slot.periodLabel)}</span>`,
+            `    ${checkHtml}`,
+            '  </div>',
+            `  <span class="lp-flex-cell-time">${escapeHtml(slot.timeRange)}</span>`,
+            '</div>',
+          ].join('\n');
+        })
+        .join('\n');
+
+      return [
+        `<div class="lp-flex-row" data-flex-row="${escapeHtml(row.id)}">`,
+        `  <p class="lp-flex-row-label">${escapeHtml(row.label)}</p>`,
+        '  <div class="lp-flex-row-cells">',
+        cellsHtml,
+        '  </div>',
+        '</div>',
+      ].join('\n');
+    })
+    .join('\n');
+
+  const pointsHtml = flex.points
+    .map(
+      (point) => [
+        '<li class="lp-flex-point">',
+        `  <span class="lp-flex-point-icon" aria-hidden="true">${FLEX_POINT_ICONS[point.icon]}</span>`,
+        '  <div class="lp-flex-point-body">',
+        `    <h3 class="lp-flex-point-title">${escapeHtml(point.title)}</h3>`,
+        `    <p class="lp-flex-point-desc">${escapeHtml(point.body)}</p>`,
+        '  </div>',
+        '</li>',
+      ].join('\n'),
+    )
+    .join('\n');
+
+  const headingHtml = flex.headingLines
+    .map((part) => `<span class="lp-flex-title-part">${escapeHtml(part)}</span>`)
+    .join('');
+
+  return [
+    '    <section class="lp-section lp-surface-white" id="flex-wait">',
+    '      <div class="lp-container">',
+    `        <h2 class="lp-section-title">${headingHtml}</h2>`,
+    `        <p class="lp-section-lead lp-flex-lead">${escapeHtml(flex.lead)}</p>`,
+    '        <div class="lp-flex-layout">',
+    `          <div class="lp-flex-phone-wrap" role="img" aria-label="${escapeHtml(flex.phoneAriaLabel)}">`,
+    '            <div class="lp-phone-shell lp-phone-flex">',
+    '              <div class="lp-flex-phone-screen">',
+    '                <div class="lp-flex-phone-notch" aria-hidden="true"></div>',
+    '                <div class="lp-step-phone-top lp-flex-phone-top" aria-hidden="true"></div>',
+    '                <div class="lp-flex-screen-body">',
+    `                  <p class="lp-flex-screen-title">${escapeHtml(flex.screenTitle)}</p>`,
+    '                  <div class="lp-flex-matrix" data-flex-grid="2x3">',
+    rowsHtml,
+    '                  </div>',
+    `                  <span class="lp-mock-btn lp-mock-btn-emerald lp-mock-btn-full lp-flex-mock-submit" aria-hidden="true">${escapeHtml(flex.submitLabel)}</span>`,
+    `                  <p class="lp-flex-mock-expiry">${escapeHtml(flex.expiryNote)}</p>`,
+    '                </div>',
+    '              </div>',
+    '            </div>',
+    '          </div>',
+    '          <ul class="lp-flex-points">',
+    pointsHtml,
+    '          </ul>',
+    '        </div>',
+    `        <p class="lp-flex-footnote">${escapeHtml(flex.footnote)}</p>`,
+    '      </div>',
+    '    </section>',
+  ].join('\n');
 }
 
 function renderReportBarChartSvg(content: LpContent): string {
@@ -1103,7 +1205,6 @@ export function renderLpHtml(ctx: RenderPageContext): {
     `          <p class="lp-hero-sub">${subCopyHtml}</p>`,
     '          <div class="lp-cta-block lp-hero-cta-block">',
     '            <div class="lp-hero-cta-wrap">',
-    `              <span class="lp-cta-limit-tag">${escapeHtml(content.hero.ctaLimitTag)}</span>`,
     `              ${heroCta}`,
     '            </div>',
     `            <p class="lp-cta-note">${escapeHtml(content.hero.ctaNote)}</p>`,
@@ -1134,7 +1235,9 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '      </div>',
     '    </section>',
     '',
-    '    <section class="lp-section lp-surface-white" id="report">',
+    renderFlexWaitSection(content),
+    '',
+    '    <section class="lp-section lp-surface-gray" id="report">',
     '      <div class="lp-container">',
     `        <h2 class="lp-section-title">${escapeHtml(content.report.heading)}</h2>`,
     '        <div class="lp-report-showcase">',
@@ -1177,19 +1280,13 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '      </div>',
     '    </section>',
     '',
-    '    <section class="lp-section lp-surface-gray" id="pricing">',
+    '    <section class="lp-section lp-surface-white" id="pricing">',
     '      <div class="lp-container">',
     `        <h2 class="lp-section-title">${escapeHtml(content.pricing.heading)}</h2>`,
     `        <p class="lp-section-lead">${escapeHtml(content.pricing.lead)}</p>`,
     '        <div class="lp-pricing-grid">',
-    '          <article class="lp-plan-card lp-plan-monitor" data-pricing-plan="monitor">',
-    '            <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
-    `            <h3 class="lp-plan-name">${escapeHtml(content.pricing.monitor.name)}</h3>`,
-    `            <p class="lp-plan-offer">${escapeHtml(content.pricing.monitor.offerHeadline)}</p>`,
-    `            <p class="lp-plan-note">${escapeHtml(content.pricing.monitor.noteLine1)}</p>`,
-    `            <p class="lp-plan-note lp-plan-note-highlight">${renderRichText(content.pricing.monitor.noteLine2)}</p>`,
-    '          </article>',
     '          <article class="lp-plan-card lp-plan-standard" data-pricing-plan="standard">',
+    '            <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
     `            <h3 class="lp-plan-name">${escapeHtml(content.pricing.standard.name)}</h3>`,
     '            <p class="lp-plan-price">',
     `              <span class="lp-price-prefix">${escapeHtml(content.pricing.standard.pricePrefix)}</span>`,
@@ -1202,7 +1299,7 @@ export function renderLpHtml(ctx: RenderPageContext): {
     '      </div>',
     '    </section>',
     '',
-    '    <section class="lp-section lp-surface-white" id="faq">',
+    '    <section class="lp-section lp-surface-gray" id="faq">',
     '      <div class="lp-container lp-faq-container">',
     `        <h2 class="lp-section-title">${escapeHtml(content.faq.heading)}</h2>`,
     `        <div class="lp-faq-list" aria-label="${escapeHtml(content.ui.faqListAriaLabel)}">`,

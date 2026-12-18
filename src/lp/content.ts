@@ -1,10 +1,3 @@
-export interface TextSegment {
-  text: string;
-  strong?: boolean;
-}
-
-export type RichText = readonly TextSegment[];
-
 export type DemoMediaMode = 'mock' | 'video' | 'gif';
 
 export interface DemoMediaConfig {
@@ -74,6 +67,27 @@ export interface AssuranceItem {
   icon: AssuranceIconKey;
   title: string;
   body: string;
+}
+
+export type FlexPointIconKey = 'tap' | 'priority' | 'calm';
+
+export interface FlexPointItem {
+  icon: FlexPointIconKey;
+  title: string;
+  body: string;
+}
+
+export interface FlexSlotCell {
+  id: string;
+  periodLabel: string;
+  timeRange: string;
+  selected: boolean;
+}
+
+export interface FlexMatrixRow {
+  id: 'weekday' | 'weekend';
+  label: string;
+  slots: readonly FlexSlotCell[];
 }
 
 export interface ReportChartBar {
@@ -155,7 +169,6 @@ export interface LpContent {
     };
     catchLines: readonly string[];
     subCopyLines: readonly string[];
-    ctaLimitTag: string;
     ctaNote: string;
     visual: HeroVisualContent;
     demoMedia: DemoMediaConfig;
@@ -169,6 +182,18 @@ export interface LpContent {
   howTo: {
     heading: string;
     steps: readonly FlowStepItem[];
+  };
+  flexWait: {
+    headingLines: readonly string[];
+    lead: string;
+    phoneAriaLabel: string;
+    screenTitle: string;
+    selectedStateLabel: string;
+    rows: readonly FlexMatrixRow[];
+    submitLabel: string;
+    expiryNote: string;
+    points: readonly FlexPointItem[];
+    footnote: string;
   };
   report: {
     heading: string;
@@ -194,12 +219,6 @@ export interface LpContent {
       priceAmount: string;
       priceTax: string;
       details: string;
-    };
-    monitor: {
-      name: string;
-      offerHeadline: string;
-      noteLine1: string;
-      noteLine2: RichText;
     };
   };
   faq: {
@@ -246,7 +265,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   seo: {
     lpTitle: 'アキウメ｜今の公式LINEはそのまま。キャンセル枠だけ、自動で埋める。',
     lpDescription:
-      '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム「アキウメ」。急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。月額2,980円（税込）・初期費用0円。先着3店舗限定で3か月無料モニター募集中。',
+      '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム「アキウメ」。急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。月額2,980円（税込）・初期費用0円。まずは15分の無料オンライン相談・画面デモから始められます。',
     privacyTitle: 'プライバシーポリシー｜アキウメ',
     privacyDescription:
       'アキウメにおける個人情報の取り扱い方針（プライバシーポリシー）をご案内します。',
@@ -262,9 +281,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   cta: {
     // 外部相談フォーム（Google フォーム／Tally）を作成したら、ここか環境変数 LP_CONSULT_FORM_URL に設定します。
     defaultConsultFormUrl: '',
-    headerLabel: '無料モニター相談',
-    mainLabel: '先着3店舗・3か月無料モニターに相談する',
-    finalLabel: '1分フォームで無料モニターに相談する',
+    headerLabel: '無料で導入相談',
+    mainLabel: '無料で導入相談・デモを申し込む',
+    finalLabel: '1分フォームで導入相談・デモを申し込む',
     pendingLabel: '相談フォーム準備中',
     pendingNote: '相談フォームの公開準備を進めています。公開までしばらくお待ちください。',
     externalLinkAriaSuffix: '（新しいタブで開く）',
@@ -305,7 +324,6 @@ export const DEFAULT_LP_CONTENT: LpContent = {
       '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけの後付けシステム。',
       '急なキャンセルが出たときだけ、希望者へ自動でLINE通知します。',
     ],
-    ctaLimitTag: '【先着3店舗限定】',
     ctaNote: '既存の予約台帳・配信ツールと100%共存 ／ 合わなければURLを消すだけ',
     visual: {
       ariaLabel: '公式LINE通知・スタッフ承認・当日予約タイムラインの画面イメージ',
@@ -388,6 +406,53 @@ export const DEFAULT_LP_CONTENT: LpContent = {
       },
     ],
   },
+  flexWait: {
+    headingLines: ['日付が決まっていなくても、', '"ゆるく"待てる。'],
+    lead: '「土日の午前」「平日の夜」など、お客さまは曜日と時間帯をタップするだけ。空きが出たら、その日を指定して待っている方を優先し、次にゆる登録の方へ少人数ずつ案内します。',
+    phoneAriaLabel: '曜日・時間帯のゆる登録スマホ画面イメージ',
+    screenTitle: '曜日・時間帯でゆるく待つ',
+    selectedStateLabel: '選択中',
+    rows: [
+      {
+        id: 'weekday',
+        label: '平日',
+        slots: [
+          { id: 'weekday-morning', periodLabel: '午前', timeRange: '〜12時', selected: false },
+          { id: 'weekday-afternoon', periodLabel: '午後', timeRange: '12〜17時', selected: false },
+          { id: 'weekday-evening', periodLabel: '夜', timeRange: '17時〜', selected: true },
+        ],
+      },
+      {
+        id: 'weekend',
+        label: '土日祝',
+        slots: [
+          { id: 'weekend-morning', periodLabel: '午前', timeRange: '〜12時', selected: true },
+          { id: 'weekend-afternoon', periodLabel: '午後', timeRange: '12〜17時', selected: false },
+          { id: 'weekend-evening', periodLabel: '夜', timeRange: '17時〜', selected: false },
+        ],
+      },
+    ],
+    submitLabel: 'この内容で待つ',
+    expiryNote: '有効期限：60日後まで',
+    points: [
+      {
+        icon: 'tap',
+        title: '1〜2タップで登録・解除',
+        body: '日付が決まっていない常連さんも気軽に登録',
+      },
+      {
+        icon: 'priority',
+        title: '日付指定の方が優先',
+        body: 'その日を待っていた方へ先に案内、埋まらなければゆる登録の方へ',
+      },
+      {
+        icon: 'calm',
+        title: '通知しすぎない',
+        body: '60日で自動終了、案内は1日1回まで、案内から1タップで停止',
+      },
+    ],
+    footnote: '普段から案内先が自然に集まりやすく、直前のキャンセル枠も埋まりやすくなります。',
+  },
   report: {
     heading: '戻ってきた売上が、毎月LINEで見える。',
     phoneAriaLabel: '毎月の回復売上LINEレポート画面イメージ',
@@ -432,22 +497,13 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   },
   pricing: {
     heading: '空き枠1つで、数か月分をまかなえる料金。',
-    lead: '初期費用は0円。まずは無料モニターで、実際に空き枠が埋まる手応えを試せます。',
+    lead: '初期費用は0円。メニュー表を送るだけで、面倒な初期設定も運営が代行します。',
     standard: {
-      name: '通常プラン',
+      name: 'スタンダードプラン',
       pricePrefix: '月額',
       priceAmount: '2,980円',
       priceTax: '（税込）',
-      details: '初期費用 0円・年払い 29,800円（税込）・いつでも解約OK',
-    },
-    monitor: {
-      name: '先着3店舗モニター',
-      offerHeadline: '3か月無料 ＋ 初期設定代行',
-      noteLine1: 'カード登録なし・自動課金なし',
-      noteLine2: [
-        { text: '続ける場合も ' },
-        { text: 'ずっと月額 1,980円（税込）', strong: true },
-      ],
+      details: '初期費用 0円（メニュー登録などの初期設定も運営が無料で代行）／年払い 29,800円（税込）／いつでも解約OK・解約金なし',
     },
   },
   faq: {
@@ -466,12 +522,22 @@ export const DEFAULT_LP_CONTENT: LpContent = {
       {
         question: '公式LINEの無料プラン（月200通）でも使えますか？',
         answer:
-          'はい、使えます。一斉配信ではなく希望日を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各店舗の公式LINEプラン枠を使用します）。',
+          'はい、使えます。一斉配信ではなく希望日や希望の曜日・時間帯を登録した方へ少人数ずつ通知するため、無料プランの枠内でも十分に運用を始められます（※配信通数は各店舗の公式LINEプラン枠を使用します）。',
       },
       {
         question: '複数メニューや所要時間の違いにも対応できますか？',
         answer:
           'はい。スタッフ側で空いた枠の時間（例：60分・90分など）を指定して募集でき、空いた時間に入るメニュー希望者へ案内したうえで、応募内容を見て「OK・確定」か「見送り」を選べます。',
+      },
+      {
+        question: '最初のメニュー登録や初期設定は大変ですか？',
+        answer:
+          'いいえ、手作業で入力していただく必要はありません。普段お使いのメニュー表（写真・スクリーンショット・PDF・文章など、メニュー名と所要時間・料金がわかるもの）を送っていただければ、初期のメニュー登録や設定はすべて運営が無料で代行します。導入後にご自身で追加・修正することもできます。',
+      },
+      {
+        question: 'お客さまは日付を決めないと登録できませんか？',
+        answer:
+          'いいえ。「土日祝の午前」「平日の夜」など曜日と時間帯だけでもゆるく登録できます。空きが出たときは、その日を指定して待っている方を優先して案内し、埋まらなければゆる登録の方へ少人数ずつ案内します。登録は60日で自動的に終わり、案内は1日1回までなので、通知が多すぎてブロックされる心配も抑えられます。',
       },
       {
         question: '実際にどれくらい効果があったか分かりますか？',
@@ -489,9 +555,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
           'はい。リッチメニューやSNSに置いたURLを外すだけで元の状態に戻せます。違約金や解約手続きの縛りもありません。',
       },
       {
-        question: '3か月無料モニターが終わったら自動で課金されますか？',
+        question: 'まずは話だけ聞いたり、実際の画面を見せてもらうこともできますか？',
         answer:
-          'いいえ、自動課金は一切ありません。無料期間中はカード登録も不要です。3か月使ってみて継続したいと感じていただけた場合のみ、お支払い手続きのご案内をお送りします。合わなければURLを外して終了できます。',
+          'はい、もちろんです。オンラインで15分ほど実際のスマホ画面をお見せしながら、現在の公式LINE環境で問題なく併用できるか一緒に確認できます。相談だけで終わっても問題なく、無理な営業は一切ありません。',
       },
       {
         question: '料金はいくらですか？',
@@ -502,7 +568,7 @@ export const DEFAULT_LP_CONTENT: LpContent = {
   },
   finalCta: {
     heading: '次のキャンセルから、自動で埋め戻してみませんか？',
-    lead: '入力1分の簡易フォーム。無理な営業はなく、オンライン15分相談から始められます。',
+    lead: '入力1分の簡易フォーム。メニュー表を送るだけで初期設定は運営が代行し、オンライン15分相談から始められます。',
   },
   footer: {
     serviceName: 'アキウメ',

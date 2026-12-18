@@ -2,18 +2,30 @@ import { type FirestoreAdapter } from '../data/firestore-adapter.js';
 import {
   effectiveSlotDuration,
   hasRefillLeadTime,
+  isBookableMenu,
   isDuration,
   isScheduleDate,
   isScheduleDocumentId,
   isTenantId,
+  jstDateString,
+  normalizeFlexWaitlistBands,
   REFILL_LEAD_MINUTES,
   refillTargetDate,
+  type FlexWaitlistBand,
   type Menu,
   type ScheduledSlot,
   type StoredApplication,
   type StoredMenu,
 } from '../data/types.js';
+import {
+  classifyFlexWaitlistBand,
+  FLEX_WAITLIST_BAND_META,
+  isHolidayJstDate,
+} from './flex-waitlist-band.js';
 import { formatSlotTimeRange } from './store-admin.js';
+
+export const FLEX_OPEN_SLOT_MAX_OFFSET_DAYS = 30;
+const SLOT_FETCH_CONCURRENCY = 8;
 
 export interface OpenSlotSummary {
   slotId: string;
@@ -27,7 +39,12 @@ export interface OpenSlotSummary {
 export type OpenSlotFinderRepository = Partial<
   Pick<
     FirestoreAdapter,
-    'listSlotsByDate' | 'getMenu' | 'listMenus' | 'listApplicationsByUser' | 'listApplicationsBySlot'
+    | 'listSlotsByDate'
+    | 'listOpenSlots'
+    | 'getMenu'
+    | 'listMenus'
+    | 'listApplicationsByUser'
+    | 'listApplicationsBySlot'
   >
 >;
 
@@ -58,6 +75,20 @@ export interface FindOpenSlotsBatchInput {
   menus?: readonly StoredMenu[];
   now?: Date;
   leadMinutes?: number;
+  logError?: (message: string) => void;
+}
+
+export interface FindOpenSlotsForFlexWaitlistInput {
+  store: OpenSlotFinderRepository;
+  tenantId: string;
+  userId: string;
+  bands: readonly FlexWaitlistBand[];
+  menuId?: string;
+  freeTextMenu?: string;
+  menus?: readonly StoredMenu[];
+  now?: Date;
+  leadMinutes?: number;
+  maxOffsetDays?: number;
   logError?: (message: string) => void;
 }
 
@@ -343,4 +374,193 @@ export async function findOpenSlotsForDate({
     logError,
   });
   return results ?? [];
+}
+
+function shiftJstDate(jstDate: string, days: number): string {
+  return new Date(Date.parse(`${jstDate}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+function isBeforeFlexLeadTimeCutoff(startAt: Date, now: Date, leadMinutes: number): boolean {
+  return startAt.getTime() - now.getTime() > leadMinutes * 60_000;
+}
+
+export async function findOpenSlotsForFlexWaitlist({
+  store,
+  tenantId,
+  userId,
+  bands,
+  menuId,
+  freeTextMenu,
+  menus,
+  now = new Date(),
+  leadMinutes = REFILL_LEAD_MINUTES,
+  maxOffsetDays = FLEX_OPEN_SLOT_MAX_OFFSET_DAYS,
+  logError = console.error,
+}: FindOpenSlotsForFlexWaitlistInput): Promise<OpenSlotSummary[]> {
+  if (!isTenantId(tenantId) || !isScheduleDocumentId(userId)) return [];
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) return [];
+  if (!isValidLeadMinutes(leadMinutes)) return [];
+  if (!Number.isInteger(maxOffsetDays) || maxOffsetDays < 0) return [];
+  const hasListOpenSlots = typeof store.listOpenSlots === 'function';
+  const hasListSlotsByDate = typeof store.listSlotsByDate === 'function';
+  if (!hasListOpenSlots && !hasListSlotsByDate) return [];
+
+  let normalizedBands: FlexWaitlistBand[];
+  try {
+    normalizedBands = normalizeFlexWaitlistBands(bands);
+  } catch {
+    return [];
+  }
+
+  try {
+    const menuById = new Map<string, Menu | undefined>();
+    const hasPreloadedMenus = menus !== undefined;
+    if (menus !== undefined) {
+      for (const menu of menus) {
+        if (menu && typeof menu.id === 'string') {
+          menuById.set(menu.id, menu);
+        }
+      }
+    }
+
+    let requiredDurationMinutes: number | undefined;
+    if (menuId !== undefined) {
+      if (!isScheduleDocumentId(menuId)) return [];
+      let menu: Menu | undefined;
+      try {
+        if (menuById.has(menuId)) {
+          menu = menuById.get(menuId);
+        } else if (!hasPreloadedMenus && typeof store.getMenu === 'function') {
+          menu = await store.getMenu(tenantId, menuId);
+        }
+      } catch (error) {
+        logSafeError(logError, 'get_menu', tenantId, error);
+        return [];
+      }
+      if (
+        !menu ||
+        typeof menu.name !== 'string' ||
+        menu.name.trim().length === 0 ||
+        !isDuration(menu.durationMinutes)
+      ) {
+        return [];
+      }
+      requiredDurationMinutes = menu.durationMinutes;
+    } else {
+      const label = typeof freeTextMenu === 'string' ? freeTextMenu.trim() : '';
+      if (label.length === 0) return [];
+      if (menus !== undefined && menus.some((menu) => isBookableMenu(menu))) {
+        return [];
+      }
+    }
+
+    const bandSet = new Set<FlexWaitlistBand>(normalizedBands);
+    const minDate = jstDateString(now);
+    const maxDate = shiftJstDate(minDate, maxOffsetDays);
+
+    const candidateById = new Map<string, CandidateSlot>();
+    const considerSlot = (slot: ScheduledSlot, expectedDate?: string): void => {
+      if (!slot || !isScheduleDocumentId(slot.id)) return;
+      if (slot.status !== 'open') return;
+      if (!(slot.startAt instanceof Date) || !Number.isFinite(slot.startAt.getTime())) return;
+      const slotDate = jstDateString(slot.startAt);
+      if (expectedDate !== undefined && slotDate !== expectedDate) return;
+      if (slotDate < minDate || slotDate > maxDate) return;
+      if (!bandSet.has(classifyFlexWaitlistBand(slot.startAt))) return;
+      const durationMinutes = effectiveSlotDuration(slot);
+      if (durationMinutes === undefined) return;
+      if (!isBeforeFlexLeadTimeCutoff(slot.startAt, now, leadMinutes)) return;
+      if (
+        requiredDurationMinutes !== undefined &&
+        requiredDurationMinutes > durationMinutes
+      ) {
+        return;
+      }
+      if (!candidateById.has(slot.id)) {
+        candidateById.set(slot.id, { slot, durationMinutes });
+      }
+    };
+
+    if (hasListOpenSlots) {
+      let openSlots: ScheduledSlot[];
+      try {
+        const fetched = await store.listOpenSlots!(tenantId, { fromDate: minDate, toDate: maxDate });
+        openSlots = Array.isArray(fetched) ? fetched : [];
+      } catch (error) {
+        logSafeError(logError, 'list_open_slots', tenantId, error);
+        return [];
+      }
+      for (const slot of openSlots) {
+        considerSlot(slot);
+      }
+    } else {
+      let wantsWeekday = false;
+      let wantsHoliday = false;
+      for (const band of normalizedBands) {
+        if (FLEX_WAITLIST_BAND_META[band].dayType === 'holiday') {
+          wantsHoliday = true;
+        } else {
+          wantsWeekday = true;
+        }
+      }
+
+      const datesToFetch: string[] = [];
+      for (let offset = 0; offset <= maxOffsetDays; offset += 1) {
+        const candidateDate = shiftJstDate(minDate, offset);
+        const isHoliday = isHolidayJstDate(candidateDate);
+        if ((isHoliday && wantsHoliday) || (!isHoliday && wantsWeekday)) {
+          datesToFetch.push(candidateDate);
+        }
+      }
+
+      if (datesToFetch.length === 0) return [];
+
+      let loggedListSlotsError = false;
+      for (let i = 0; i < datesToFetch.length; i += SLOT_FETCH_CONCURRENCY) {
+        const batch = datesToFetch.slice(i, i + SLOT_FETCH_CONCURRENCY);
+        const batchResults = await Promise.all(
+          batch.map(async (targetDate) => {
+            try {
+              const slots = await store.listSlotsByDate!(tenantId, targetDate);
+              return { targetDate, slots: Array.isArray(slots) ? slots : [] };
+            } catch (error) {
+              if (!loggedListSlotsError) {
+                loggedListSlotsError = true;
+                logSafeError(logError, 'list_slots', tenantId, error);
+              }
+              return { targetDate, slots: [] as ScheduledSlot[] };
+            }
+          }),
+        );
+
+        for (const { targetDate, slots } of batchResults) {
+          for (const slot of slots) {
+            considerSlot(slot, targetDate);
+          }
+        }
+      }
+    }
+
+    if (candidateById.size === 0) return [];
+
+    const candidates = [...candidateById.values()].sort(
+      (a, b) => a.slot.startAt.getTime() - b.slot.startAt.getTime() || a.slot.id.localeCompare(b.slot.id),
+    );
+    const candidateSlotIds = new Set(candidates.map((candidate) => candidate.slot.id));
+
+    let appliedSlotIds: Set<string>;
+    try {
+      appliedSlotIds = await resolveAppliedSlotIds(store, tenantId, userId, candidateSlotIds);
+    } catch (error) {
+      logSafeError(logError, 'list_applications', tenantId, error);
+      return [];
+    }
+
+    return candidates
+      .filter((candidate) => !appliedSlotIds.has(candidate.slot.id))
+      .map((candidate) => toOpenSlotSummary(candidate.slot, candidate.durationMinutes));
+  } catch (error) {
+    logSafeError(logError, 'find_open_slots_flex', tenantId, error);
+    return [];
+  }
 }

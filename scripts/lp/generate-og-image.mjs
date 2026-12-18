@@ -36,7 +36,7 @@ export function buildOgImageSvg({
   headlineLine2 = 'キャンセル枠だけ、',
   headlineLine3 = '自動で埋める。',
   subLine1 = '予約台帳も普段のLINE運用も変えずに、URLを1つ置くだけ',
-  subLine2 = '月額2,980円（税込）・初期費用0円 ／ 先着3店舗・3か月無料',
+  subLine2 = '月額2,980円(税込)・初期費用0円 ／ オンライン15分・無料導入相談',
 } = {}) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${OG_IMAGE_WIDTH}" height="${OG_IMAGE_HEIGHT}" viewBox="0 0 ${OG_IMAGE_WIDTH} ${OG_IMAGE_HEIGHT}">
   <defs>
@@ -127,7 +127,7 @@ export function buildOgImageSvg({
 
   <line x1="72" y1="386" x2="628" y2="386" stroke="#E2E8F0" stroke-width="1.5" />
   <text x="72" y="428" fill="#666666" font-family="${OG_FONT_FAMILY}" font-size="20" font-weight="400">${escapeXml(subLine1)}</text>
-  <text x="72" y="468" fill="#1A1A1A" font-family="${OG_FONT_FAMILY}" font-size="19" font-weight="700">${escapeXml(subLine2)}</text>
+  <text x="72" y="468" fill="#1A1A1A" font-family="${OG_FONT_FAMILY}" font-size="18" font-weight="700">${escapeXml(subLine2)}</text>
 
   <!-- Right White-Bezel Phone Preview -->
   <g filter="url(#cardShadow)">

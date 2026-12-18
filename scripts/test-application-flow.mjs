@@ -4,6 +4,8 @@ import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.j
 import { DEFAULT_APPLICATION_TIMEOUT_MINUTES } from '../dist/data/types.js';
 import {
   APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
+  buildBookingConfirmedCard,
+  buildFlexWaitlistRegisterUri,
   createApplicationFlow,
   resolveApplicationTimeoutMinutes,
 } from '../dist/services/application-flow.js';
@@ -91,6 +93,8 @@ test('resolveApplicationTimeoutMinutes defaults to 30m with configurable overrid
   assert.equal('handleEvent' in f.flow, false);
   assert.equal(DEFAULT_APPLICATION_TIMEOUT_MINUTES, 30);
   assert.equal(resolveApplicationTimeoutMinutes({ env: {} }), 30);
+  assert.equal(resolveApplicationTimeoutMinutes({ env: { [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: '030' } }), 30);
+  assert.equal(resolveApplicationTimeoutMinutes({ env: { [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: ' 030 ' } }), 30);
   assert.equal(resolveApplicationTimeoutMinutes({ env: { [APPLICATION_REVIEW_TIMEOUT_ENV_KEY]: '45' } }), 45);
   assert.equal(resolveApplicationTimeoutMinutes({
     reviewTimeoutMinutes: 15,
@@ -174,6 +178,7 @@ test('handles timeout promotion, custom review timeout, and next refill batch tr
     slotId: 'slot-exhaust',
     reason: 'applicants_exhausted',
     triggerApplicationId: app2Id,
+    targetBatchNumber: 1,
   }]);
   assert.equal(f.customerPushes('U_A1').length, 0);
   assert.equal(f.customerPushes('U_A2').length, 0);
@@ -567,8 +572,16 @@ test('direct submitApplication validates/saves profiles and approveApplication e
   assert.equal(approved.menuName, 'カット');
 
   assert.equal(f.customerPushes('U_D2').length, 1);
-  assert.match(f.customerPushes('U_D2')[0].messages[0].text, /ご予約が確定しました/);
-  assert.match(f.customerPushes('U_D2')[0].messages[0].text, /メニュー：カット/);
+  const winnerCard = f.customerPushes('U_D2')[0].messages[0];
+  assert.equal(winnerCard.type, 'flex');
+  assert.match(winnerCard.altText, /ご予約が確定しました/);
+  assert.match(JSON.stringify(winnerCard.contents), /ご予約が確定しました/);
+  assert.match(JSON.stringify(winnerCard.contents), /メニュー：カット/);
+  assert.deepEqual(winnerCard.contents.footer.contents[0].action, {
+    type: 'uri',
+    label: 'またゆるく待つ',
+    uri: 'https://liff.line.me/2000000001-SalonALiff?tab=register&mode=flex',
+  });
 
   for (const loser of ['U_D1', 'U_D3']) {
     const msgs = f.customerPushes(loser);
@@ -672,6 +685,7 @@ test('direct rejectApplication promotes next applicant and triggers next refill 
     slotId: 'slot-rej-flow',
     reason: 'applicants_exhausted',
     triggerApplicationId: sub2.application.id,
+    targetBatchNumber: 1,
   }]);
   assert.equal(f.customerPushes('U_R2').length, 0);
 });
@@ -1067,4 +1081,458 @@ test('approveApplication records recovery with menu price or null for free-text 
   assert.equal(reportFree.slotsPosted, 1);
   assert.equal(reportFree.applications, 1);
   assert.equal(reportFree.fillRate, 1);
+});
+
+test('auto-deletes flex waitlist on approval regardless of source, labels flex staff cards, and sends confirmation Flex card safely', async () => {
+  const f = createFixture({
+    initialTime: '2026-12-19T00:00:00Z', // 2026-12-19 (Sat) 09:00 JST
+    env: {
+      LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1',
+      LINE_TENANT_STAFF_USER_IDS_SALON_B: 'U_STAFF_B1',
+    },
+  });
+  const slotStart1 = new Date('2026-12-19T02:00:00Z'); // Sat 11:00 JST (holiday_morning)
+  const slotStart2 = new Date('2026-12-19T04:00:00Z'); // Sat 13:00 JST (holiday_afternoon)
+  await f.store.createMenu('salon-a', 'cut', { name: 'カット', durationMinutes: 45 });
+  await f.store.createSlot('salon-a', 'slot-flex-src', { startAt: slotStart1, durationMinutes: 45 });
+  await f.store.createSlot('salon-a', 'slot-date-src', { startAt: slotStart2, durationMinutes: 45 });
+
+  // 1. Dispatched via flex waitlist -> staff review card shows "ゆる登録から" even after promotion from queue
+  await f.store.saveFlexWaitlist('salon-a', 'U_FLEX_WIN', ['holiday_morning'], f.getClock());
+  await f.store.saveFlexWaitlist('salon-b', 'U_FLEX_WIN', ['holiday_morning'], f.getClock()); // other tenant must remain untouched
+  await f.store.saveFlexWaitlist('salon-a', 'U_FLEX_LOSE', ['holiday_morning'], f.getClock());
+  await f.store.acquireRefillDispatch('salon-a', 'disp-flex-1', {
+    slotId: 'slot-flex-src',
+    batchNumber: 1,
+    source: 'flex',
+    band: 'holiday_morning',
+    recipients: [
+      { userId: 'U_FLEX_LOSE', menuId: 'cut', menuName: 'カット', source: 'flex', band: 'holiday_morning' },
+      { userId: 'U_FLEX_WIN', menuId: 'cut', menuName: 'カット', source: 'flex', band: 'holiday_morning' },
+    ],
+  });
+
+  // Also test a date-waitlist applicant first in queue so we verify flex badge survives promotion
+  await f.store.createWaitlist('salon-a', 'wl-date-first', {
+    targetDate: '2026-12-19',
+    userId: 'U_DATE_FIRST',
+    menuId: 'cut',
+  });
+  const subDateFirst = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    userId: 'U_DATE_FIRST',
+    profile: { customerName: '日付 太郎', visitType: 'new', menuId: 'cut' },
+  });
+  assert.equal(subDateFirst.status, 'submitted');
+  const firstStaffCard = f.staffPushes('salon-a')[0].messages[0];
+  assert.equal(JSON.stringify(firstStaffCard).includes('ゆる登録から'), false);
+
+  const subFlexLose = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    userId: 'U_FLEX_LOSE',
+    profile: { customerName: 'ゆる 見送り', visitType: 'returning', menuId: 'cut' },
+  });
+  const subFlexWin = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    userId: 'U_FLEX_WIN',
+    profile: { customerName: 'ゆる 当選', visitType: 'returning', menuId: 'cut' },
+  });
+  assert.equal(subFlexLose.status, 'submitted');
+  assert.equal(subFlexWin.status, 'submitted');
+  assert.equal(subFlexWin.application.source, 'flex');
+
+  // Reject date applicant -> promotes U_FLEX_LOSE -> staff card shows "ゆる登録から"
+  await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    applicationId: subDateFirst.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  const flexLoseStaffCard = f.staffPushes('salon-a')[1].messages[0];
+  assert.equal(JSON.stringify(flexLoseStaffCard).includes('ゆる登録から'), true);
+
+  // Reject U_FLEX_LOSE -> promotes U_FLEX_WIN -> staff card shows "ゆる登録から"
+  await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    applicationId: subFlexLose.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  const flexWinStaffCard = f.staffPushes('salon-a')[2].messages[0];
+  assert.equal(JSON.stringify(flexWinStaffCard).includes('ゆる登録から'), true);
+
+  // Approve U_FLEX_WIN -> flex waitlist auto-deleted in salon-a only; winner gets confirmation Flex card with "またゆるく待つ"; rejected flex applicant gets "埋まりました"
+  const appRes = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-flex-src',
+    applicationId: subFlexWin.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(appRes.status, 'approved');
+  assert.equal(await f.store.getFlexWaitlist('salon-a', 'U_FLEX_WIN', f.getClock()), null);
+  assert.notEqual(await f.store.getFlexWaitlist('salon-b', 'U_FLEX_WIN', f.getClock()), null);
+  assert.notEqual(await f.store.getFlexWaitlist('salon-a', 'U_FLEX_LOSE', f.getClock()), null);
+
+  const winPush = f.customerPushes('U_FLEX_WIN')[0].messages[0];
+  assert.equal(winPush.type, 'flex');
+  assert.deepEqual(winPush.contents.footer.contents[0].action, {
+    type: 'uri',
+    label: 'またゆるく待つ',
+    uri: buildFlexWaitlistRegisterUri('salon-a', { LINE_TENANT_LIFF_ID_SALON_A: '2000000001-SalonALiff' }),
+  });
+  assert.equal(
+    winPush.contents.footer.contents[0].action.uri,
+    'https://liff.line.me/2000000001-SalonALiff?tab=register&mode=flex',
+  );
+  assert.match(f.customerPushes('U_FLEX_LOSE')[0].messages[0].text, /埋まりました/);
+
+  // 2. Approved via DATE-specified path STILL auto-deletes winner's flex waitlist!
+  await f.store.createWaitlist('salon-a', 'wl-both', {
+    targetDate: '2026-12-19',
+    userId: 'U_BOTH',
+    menuId: 'cut',
+  });
+  await f.store.saveFlexWaitlist('salon-a', 'U_BOTH', ['holiday_afternoon'], f.getClock());
+  const subBoth = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-date-src',
+    userId: 'U_BOTH',
+    profile: { customerName: '両方登録 太郎', visitType: 'returning', menuId: 'cut' },
+  });
+  assert.equal(subBoth.status, 'submitted');
+  // Has waiting date waitlist -> NOT tagged as flex on staff review card
+  const bothStaffCard = f.staffPushes('salon-a').at(-1).messages[0];
+  assert.equal(JSON.stringify(bothStaffCard).includes('ゆる登録から'), false);
+
+  const approveBoth = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-date-src',
+    applicationId: subBoth.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(approveBoth.status, 'approved');
+  assert.equal(await f.store.getFlexWaitlist('salon-a', 'U_BOTH', f.getClock()), null);
+
+  // 3. Direct application without dispatch (no date waitlist, has active flex waitlist) -> staff card shows "ゆる登録から"
+  await f.store.createSlot('salon-a', 'slot-direct-flex', { startAt: slotStart2, durationMinutes: 45 });
+  await f.store.saveFlexWaitlist('salon-a', 'U_DIRECT_FLEX', ['holiday_afternoon'], f.getClock());
+  const subDirectFlex = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-direct-flex',
+    userId: 'U_DIRECT_FLEX',
+    profile: { customerName: '直接ゆる 花子', visitType: 'new', menuId: 'cut' },
+  });
+  assert.equal(subDirectFlex.status, 'submitted');
+  assert.equal(JSON.stringify(f.staffPushes('salon-a').at(-1).messages[0]).includes('ゆる登録から'), true);
+
+  // 4. Missing/invalid LIFF ID on approval still delivers confirmation card (without footer button) and logs PII-free error
+  const fNoLiff = createFixture({
+    initialTime: '2026-12-19T00:00:00Z',
+    env: {
+      LINE_TENANT_LIFF_ID_SALON_A: '',
+      LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1',
+    },
+  });
+  await fNoLiff.store.createSlot('salon-a', 'slot-noliff', { startAt: slotStart1, durationMinutes: 30 });
+  const subNoLiff = await fNoLiff.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-noliff',
+    userId: 'U_SECRET_NOLIFF',
+    profile: { customerName: '秘匿 花子', visitType: 'new', freeTextMenu: '秘匿トリートメント' },
+  });
+  assert.equal(subNoLiff.status, 'submitted');
+  const approveNoLiff = await fNoLiff.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-noliff',
+    applicationId: subNoLiff.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(approveNoLiff.status, 'approved');
+  const noLiffCard = fNoLiff.customerPushes('U_SECRET_NOLIFF')[0].messages[0];
+  assert.equal(noLiffCard.type, 'flex');
+  assert.equal(noLiffCard.contents.footer, undefined);
+  assert.equal(noLiffCard.altText.includes('秘匿'), false);
+  assert.ok(fNoLiff.errors.some((e) => e.includes('application_approved_flex_uri_failed')));
+  for (const log of fNoLiff.errors) {
+    assert.equal(log.includes('U_SECRET_NOLIFF'), false);
+    assert.equal(log.includes('秘匿'), false);
+  }
+
+  // Direct builder ignores invalid non-LIFF URI
+  const badUriCard = buildBookingConfirmedCard({
+    timeRange: '12/19 11:00〜11:45',
+    durationMinutes: 45,
+    menuName: 'カット',
+    flexRegisterUri: 'https://example.invalid/phish',
+  });
+  assert.equal(badUriCard.contents.footer, undefined);
+});
+
+test('persists source="date" on queued applications so cancelling date waitlist before promotion never mislabels staff card as flex, and deletes flexWaitlist atomically inside approve transaction', async () => {
+  const f = createFixture({
+    initialTime: '2026-12-19T00:00:00Z', // Sat 09:00 JST
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1' },
+  });
+  const slotStart = new Date('2026-12-19T02:00:00Z'); // Sat 11:00 JST (holiday_morning)
+  await f.store.createMenu('salon-a', 'cut', { name: 'カット', durationMinutes: 45 });
+  await f.store.createSlot('salon-a', 'slot-promote-src', { startAt: slotStart, durationMinutes: 45 });
+
+  // First applicant enters reviewing
+  const subFirst = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-promote-src',
+    userId: 'U_FIRST',
+    profile: { customerName: '先着 太郎', visitType: 'new', menuId: 'cut' },
+  });
+  assert.equal(subFirst.status, 'submitted');
+  assert.equal(subFirst.application.source, 'date');
+
+  // Second applicant has BOTH waiting date waitlist AND active flex waitlist -> applies via date path (queued)
+  await f.store.createWaitlist('salon-a', 'wl-queued-date', {
+    targetDate: '2026-12-19',
+    userId: 'U_QUEUED_DATE',
+    menuId: 'cut',
+  });
+  await f.store.saveFlexWaitlist('salon-a', 'U_QUEUED_DATE', ['holiday_morning'], f.getClock());
+
+  const subSecond = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-promote-src',
+    userId: 'U_QUEUED_DATE',
+    profile: { customerName: '日付待機 花子', visitType: 'returning', menuId: 'cut' },
+  });
+  assert.equal(subSecond.status, 'submitted');
+  assert.equal(subSecond.promotedToReview, false);
+  assert.equal(subSecond.application.source, 'date');
+
+  // While still queued, U_QUEUED_DATE cancels their date waitlist (leaving only active flex waitlist!)
+  assert.equal(
+    (await f.store.cancelWaitlist('salon-a', { waitlistId: 'wl-queued-date', userId: 'U_QUEUED_DATE' })).status,
+    'cancelled',
+  );
+
+  // Reject U_FIRST -> U_QUEUED_DATE promoted to reviewing -> staff card MUST NOT show "ゆる登録から"
+  const rej = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-promote-src',
+    applicationId: subFirst.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(rej.status, 'promoted');
+  const promotedCard = f.staffPushes('salon-a').at(-1).messages[0];
+  assert.equal(JSON.stringify(promotedCard).includes('ゆる登録から'), false);
+
+  // Approve U_QUEUED_DATE -> flex waitlist is deleted atomically inside store.approveApplication
+  // even if a separate deleteFlexWaitlist method is never called!
+  const deleteCalls = [];
+  const origDelete = f.store.deleteFlexWaitlist.bind(f.store);
+  f.store.deleteFlexWaitlist = async (...args) => {
+    deleteCalls.push(args);
+    return origDelete(...args);
+  };
+  const approved = await f.flow.approveApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-promote-src',
+    applicationId: subSecond.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(approved.status, 'approved');
+  assert.equal(deleteCalls.length, 0, 'approval must delete flexWaitlist atomically inside approveApplication transaction');
+  assert.equal(await f.store.getFlexWaitlist('salon-a', 'U_QUEUED_DATE', f.getClock()), null);
+
+  // Legacy application with source=undefined still falls back to resolveApplicationSource on promotion
+  await f.store.createSlot('salon-a', 'slot-legacy-src', { startAt: slotStart, durationMinutes: 45 });
+  await f.store.saveFlexWaitlist('salon-a', 'U_LEGACY_FLEX', ['holiday_morning'], f.getClock());
+  await f.store.submitApplication('salon-a', {
+    applicationId: 'app-leg-1',
+    slotId: 'slot-legacy-src',
+    userId: 'U_LEG_1',
+    customerName: 'レガシー1',
+    visitType: 'new',
+    menuId: 'cut',
+  });
+  await f.store.submitApplication('salon-a', {
+    applicationId: 'app-leg-2',
+    slotId: 'slot-legacy-src',
+    userId: 'U_LEGACY_FLEX',
+    customerName: 'レガシーゆる',
+    visitType: 'returning',
+    menuId: 'cut',
+  });
+  await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-legacy-src',
+    applicationId: 'app-leg-1',
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(JSON.stringify(f.staffPushes('salon-a').at(-1).messages[0]).includes('ゆる登録から'), true);
+});
+
+test('persists nextBatchPending on exhaustion enqueue failure, retries cleanly on timeout/reject redelivery, and rejects submitApplication on transient source lookup failure', async () => {
+  let failNextBatch = true;
+  const f = createFixture({
+    initialTime: '2026-12-19T00:00:00Z',
+    env: { LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_1' },
+    reviewTimeoutMinutes: 15,
+    nextBatchImpl: async () => {
+      if (failNextBatch) throw new Error('cloud tasks unavailable');
+    },
+  });
+  const slotStart = new Date('2026-12-19T03:00:00Z');
+  await f.store.createSlot('salon-a', 'slot-to-retry', { startAt: slotStart, durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-rej-retry', { startAt: slotStart, durationMinutes: 30 });
+  await f.store.createSlot('salon-a', 'slot-src-err', { startAt: slotStart, durationMinutes: 30 });
+
+  // 1. Timeout exhaustion with failing next-batch enqueue -> returns 'retry' (503) & persists nextBatchPendingTriggerId
+  const subTo = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-to-retry',
+    userId: 'U_TO_1',
+    profile: { customerName: '期限 太郎', visitType: 'new', freeTextMenu: 'カット' },
+  });
+  assert.equal(subTo.status, 'submitted');
+  f.advanceMinutes(15);
+
+  const toRes1 = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-to-retry',
+    applicationId: subTo.application.id,
+  });
+  assert.deepEqual(toRes1, { status: 'retry' });
+  assert.equal((await f.store.getSlot('salon-a', 'slot-to-retry')).nextBatchPendingTriggerId, subTo.application.id);
+
+  // Cloud Tasks redelivers timeout after recovery -> retries next-batch enqueue and clears nextBatchPendingTriggerId
+  failNextBatch = false;
+  const toRes2 = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-to-retry',
+    applicationId: subTo.application.id,
+  });
+  assert.deepEqual(toRes2, {
+    status: 'already_decided',
+    currentStatus: 'timed_out',
+    nextBatchRequested: true,
+  });
+  assert.equal((await f.store.getSlot('salon-a', 'slot-to-retry')).nextBatchPendingTriggerId, undefined);
+  assert.equal(f.nextBatchCalls.length, 1);
+
+  // Third delivery -> no duplicate next-batch enqueue
+  const toRes3 = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-to-retry',
+    applicationId: subTo.application.id,
+  });
+  assert.deepEqual(toRes3, { status: 'already_decided', currentStatus: 'timed_out' });
+  assert.equal(f.nextBatchCalls.length, 1);
+
+  // 2. Reject exhaustion with failing next-batch enqueue -> persists nextBatchPendingTriggerId and recovers on retry
+  failNextBatch = true;
+  const subRej = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-retry',
+    userId: 'U_REJ_1',
+    profile: { customerName: '見送り 花子', visitType: 'returning', freeTextMenu: 'カット' },
+  });
+  assert.equal(subRej.status, 'submitted');
+
+  const rejRes1 = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-retry',
+    applicationId: subRej.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.equal(rejRes1.status, 'exhausted');
+  assert.equal(rejRes1.nextBatchRequested, false);
+  assert.equal(rejRes1.nextBatchPending, true);
+  assert.equal((await f.store.getSlot('salon-a', 'slot-rej-retry')).nextBatchPendingTriggerId, subRej.application.id);
+
+  failNextBatch = false;
+  const rejRes2 = await f.flow.rejectApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-rej-retry',
+    applicationId: subRej.application.id,
+    staffUserId: 'U_STAFF_1',
+  });
+  assert.deepEqual(rejRes2, {
+    status: 'already_decided',
+    currentStatus: 'rejected',
+    nextBatchRequested: true,
+  });
+  assert.equal((await f.store.getSlot('salon-a', 'slot-rej-retry')).nextBatchPendingTriggerId, undefined);
+  assert.equal(f.nextBatchCalls.length, 2);
+
+  // 3. Transient source lookup failure during submitApplication throws (never creates sourceless application) & logs PII-free
+  const secretName = '経路秘匿 太郎';
+  const secretUserId = 'U_SRC_ERR_999';
+  const origListDispatches = f.store.listRefillDispatchesBySlot.bind(f.store);
+  f.store.listRefillDispatchesBySlot = async () => {
+    throw new Error(`firestore timeout ${secretUserId} ${secretName}`);
+  };
+  await assert.rejects(
+    f.flow.submitApplication({
+      tenantId: 'salon-a',
+      slotId: 'slot-src-err',
+      userId: secretUserId,
+      profile: { customerName: secretName, visitType: 'new', freeTextMenu: 'カット' },
+    }),
+    /firestore timeout/,
+  );
+  f.store.listRefillDispatchesBySlot = origListDispatches;
+  assert.deepEqual(await f.store.listApplicationsBySlot('salon-a', 'slot-src-err'), []);
+  assert.ok(f.errors.some((e) => e.includes('application_source_lookup_failed')));
+  for (const log of f.errors) {
+    assert.equal(log.includes(secretName), false);
+    assert.equal(log.includes(secretUserId), false);
+  }
+
+  // 4. Crash right after timeoutApplication commits (nextBatchLeaseUntil active) -> redelivery returns 'retry' (HTTP 503),
+  // then after lease expires redelivery enqueues next batch and clears nextBatchPendingTriggerId!
+  await f.store.createSlot('salon-a', 'slot-crash-lease', { startAt: slotStart, durationMinutes: 30 });
+  const subCrash = await f.flow.submitApplication({
+    tenantId: 'salon-a',
+    slotId: 'slot-crash-lease',
+    userId: 'U_CRASH_1',
+    profile: { customerName: 'クラッシュ 太郎', visitType: 'new', freeTextMenu: 'カット' },
+  });
+  assert.equal(subCrash.status, 'submitted');
+  f.advanceMinutes(15);
+
+  // Simulate worker crash immediately after Firestore commit (before enqueueNextRefillBatch)
+  const rawTimeout = await f.store.timeoutApplication('salon-a', {
+    slotId: 'slot-crash-lease',
+    applicationId: subCrash.application.id,
+    reviewTimeoutMinutes: 15,
+  });
+  assert.equal(rawTimeout.status, 'timed_out');
+  assert.equal(rawTimeout.exhausted, true);
+
+  // Redelivery 5s later while lease (25s) is STILL active -> MUST return 'retry' (503), NOT 204!
+  const callsBeforeCrashRetry = f.nextBatchCalls.length;
+  f.setClock(new Date(f.getClock().getTime() + 5_000));
+  const busyRes = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-crash-lease',
+    applicationId: subCrash.application.id,
+  });
+  assert.deepEqual(busyRes, { status: 'retry' });
+  assert.equal(f.nextBatchCalls.length, callsBeforeCrashRetry);
+  assert.equal((await f.store.getSlot('salon-a', 'slot-crash-lease')).nextBatchPendingTriggerId, subCrash.application.id);
+
+  // Redelivery after 25s lease expires -> acquires lease, enqueues next batch, clears nextBatchPendingTriggerId!
+  f.setClock(new Date(f.getClock().getTime() + 25_000));
+  const recoveredRes = await f.flow.handleApplicationTimeout({
+    tenantId: 'salon-a',
+    slotId: 'slot-crash-lease',
+    applicationId: subCrash.application.id,
+  });
+  assert.deepEqual(recoveredRes, {
+    status: 'already_decided',
+    currentStatus: 'timed_out',
+    nextBatchRequested: true,
+  });
+  assert.equal(f.nextBatchCalls.length, callsBeforeCrashRetry + 1);
+  assert.equal((await f.store.getSlot('salon-a', 'slot-crash-lease')).nextBatchPendingTriggerId, undefined);
 });

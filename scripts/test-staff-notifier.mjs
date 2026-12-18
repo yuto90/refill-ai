@@ -457,3 +457,33 @@ test('isolates staff push failures from customer application acceptance and auto
     true,
   );
 });
+
+test('marks flex-waitlist applications with "ゆる登録から" while leaving date-specified cards unchanged', () => {
+  const env = { LINE_TENANT_LIFF_ID_SALON_A: salonALiffId };
+  const baseEvent = {
+    type: 'application_received',
+    slotId: 'slot-flex-1',
+    applicationId: 'app-flex-1',
+    startAt: new Date('2026-12-19T01:00:00Z'), // 12/19 10:00 JST
+    durationMinutes: 45,
+    customerName: 'ゆる 太郎',
+    visitType: 'returning',
+    menuName: 'カット',
+    reviewTimeoutMinutes: 30,
+  };
+
+  const flexCard = buildApplicationReviewCard({ ...baseEvent, source: 'flex' }, { tenantId: 'salon-a', env });
+  const flexBodyTexts = flexCard.contents.body.contents.filter((c) => c.type === 'text').map((c) => c.text);
+  assert.ok(flexBodyTexts.includes('ゆる登録から'));
+  assert.equal(flexCard.altText.includes('ゆる 太郎'), false);
+  assert.match(formatStaffNotification({ ...baseEvent, source: 'flex' }), /経路：ゆる登録から/);
+
+  const dateCard = buildApplicationReviewCard({ ...baseEvent, source: 'date' }, { tenantId: 'salon-a', env });
+  const dateBodyTexts = dateCard.contents.body.contents.filter((c) => c.type === 'text').map((c) => c.text);
+  assert.equal(dateBodyTexts.includes('ゆる登録から'), false);
+  assert.equal(formatStaffNotification({ ...baseEvent, source: 'date' }).includes('ゆる登録から'), false);
+
+  const defaultCard = buildApplicationReviewCard(baseEvent, { tenantId: 'salon-a', env });
+  const defaultBodyTexts = defaultCard.contents.body.contents.filter((c) => c.type === 'text').map((c) => c.text);
+  assert.equal(defaultBodyTexts.includes('ゆる登録から'), false);
+});
