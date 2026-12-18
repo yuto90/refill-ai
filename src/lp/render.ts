@@ -7,6 +7,10 @@ import type {
   TimelineSlot,
 } from './content.js';
 import { renderBrandSymbolSvg } from './logo.js';
+import {
+  formatThanksReferenceCode,
+  resolveOfficialLineUrl,
+} from '../services/stripe-billing.js';
 
 export const ALLOWED_LP_ASSETS = Object.freeze({
   'styles.css': 'text/css; charset=utf-8',
@@ -990,10 +994,11 @@ function renderHead(params: {
   canonicalUrl: string;
   ogImageUrl: string;
   isProd: boolean;
+  forceNoindex?: boolean;
   content: LpContent;
   includeScript: boolean;
 }): string {
-  const { title, description, canonicalUrl, ogImageUrl, isProd, content, includeScript } = params;
+  const { title, description, canonicalUrl, ogImageUrl, isProd, forceNoindex, content, includeScript } = params;
   const lines = [
     '<head>',
     '  <meta charset="utf-8">',
@@ -1002,7 +1007,7 @@ function renderHead(params: {
     `  <meta name="description" content="${escapeHtml(description)}">`,
   ];
 
-  if (!isProd) {
+  if (!isProd || forceNoindex === true) {
     lines.push('  <meta name="robots" content="noindex, nofollow">');
   }
 
@@ -1570,4 +1575,109 @@ export function renderTokushohoHtml(ctx: RenderPageContext): {
   ].join('\n');
 
   return { html, csp };
+}
+
+export interface RenderSignupThanksContext extends RenderPageContext {
+  sessionId?: string | null;
+}
+
+export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
+  html: string;
+  csp: string;
+  officialLineUrl: string;
+  referenceCode: string | null;
+} {
+  const { content, env, requestUrl, headers, sessionId } = ctx;
+  const isProd = isProdEnv(env);
+  const siteBase = resolveSiteBaseUrl(env, requestUrl, headers);
+  const canonicalUrl = `${siteBase}/signup/thanks`;
+  const ogImageUrl = `${siteBase}${content.seo.ogImagePath}`;
+  const consultFormUrl = resolveConsultFormUrl(env, content);
+  const contactFormUrl = resolveContactFormUrl(env, content);
+  const footerContactEmail = resolveContactEmail(env);
+  const officialLineUrl = resolveOfficialLineUrl(env);
+  const referenceCode = formatThanksReferenceCode(sessionId);
+  const csp = buildLpContentSecurityPolicy();
+  const thanks = content.signupThanks;
+
+  const stepsHtml = thanks.steps
+    .map(
+      (step, index) => [
+        '          <li class="lp-thanks-step">',
+        `            <span class="lp-thanks-step-num" aria-hidden="true">${String(index + 1)}</span>`,
+        `            <span class="lp-thanks-step-text">${escapeHtml(step)}</span>`,
+        '          </li>',
+      ].join('\n'),
+    )
+    .join('\n');
+
+  const referenceHtml = referenceCode
+    ? [
+        '        <div class="lp-thanks-ref" data-thanks-reference>',
+        `          <p class="lp-thanks-ref-label">${escapeHtml(thanks.referenceLabel)}</p>`,
+        `          <p class="lp-thanks-ref-code" data-thanks-reference-code>${escapeHtml(referenceCode)}</p>`,
+        `          <p class="lp-thanks-ref-note">${escapeHtml(thanks.referenceNote)}</p>`,
+        '        </div>',
+      ].join('\n')
+    : '';
+
+  const lineAriaLabel = escapeHtml(`${thanks.lineButtonLabel}${content.cta.externalLinkAriaSuffix}`);
+
+  const html = [
+    '<!DOCTYPE html>',
+    '<html lang="ja">',
+    renderHead({
+      title: content.seo.signupThanksTitle,
+      description: content.seo.signupThanksDescription,
+      canonicalUrl,
+      ogImageUrl,
+      isProd,
+      forceNoindex: true,
+      content,
+      includeScript: false,
+    }),
+    '<body>',
+    `  <a class="lp-skip-link" href="#main-content">${escapeHtml(content.ui.skipToMain)}</a>`,
+    renderHeader(content, consultFormUrl),
+    '  <main id="main-content" class="lp-privacy-main lp-thanks-main">',
+    '    <div class="lp-container">',
+    '      <article class="lp-privacy-article lp-thanks-article">',
+    '        <div class="lp-plan-accent-bar" aria-hidden="true"></div>',
+    '        <div class="lp-thanks-hero">',
+    `          <span class="lp-thanks-check" aria-hidden="true">${SVG_CHECK_CIRCLE}</span>`,
+    `          <h1 class="lp-privacy-title lp-thanks-title">${escapeHtml(thanks.heading)}</h1>`,
+    `          <p class="lp-privacy-lead lp-thanks-lead">${escapeHtml(thanks.lead)}</p>`,
+    '        </div>',
+    '        <section class="lp-thanks-line-card" data-official-line-card>',
+    '          <div class="lp-thanks-line-head">',
+    `            ${SVG_LINE_BUBBLE}`,
+    '            <div class="lp-thanks-line-title-group">',
+    `              <h2 class="lp-thanks-line-title">${escapeHtml(thanks.lineCardTitle)}</h2>`,
+    `              <p class="lp-thanks-line-id"><span>${escapeHtml(thanks.lineBasicIdLabel)}</span><strong>${escapeHtml(thanks.lineBasicId)}</strong></p>`,
+    '            </div>',
+    '          </div>',
+    `          <p class="lp-thanks-notice">${escapeHtml(thanks.onboardingNotice)}</p>`,
+    `          <a class="lp-btn lp-btn-primary lp-thanks-line-btn" href="${escapeHtml(officialLineUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${lineAriaLabel}" data-official-line-cta="true"><span>${escapeHtml(thanks.lineButtonLabel)}</span>${SVG_ARROW_RIGHT}</a>`,
+    `          <p class="lp-thanks-line-help">${escapeHtml(thanks.lineHelpNote)}</p>`,
+    '        </section>',
+    referenceHtml,
+    '        <section class="lp-thanks-steps-section">',
+    `          <h2 class="lp-thanks-steps-heading">${escapeHtml(thanks.stepsHeading)}</h2>`,
+    '          <ol class="lp-thanks-steps">',
+    stepsHtml,
+    '          </ol>',
+    '        </section>',
+    `        <p class="lp-thanks-trial-note">${escapeHtml(thanks.trialReminder)}</p>`,
+    '        <div class="lp-privacy-back">',
+    `          <a class="lp-btn lp-btn-outline" href="/">${escapeHtml(content.ui.backToTopLabel)}</a>`,
+    '        </div>',
+    '      </article>',
+    '    </div>',
+    '  </main>',
+    renderFooter(content, contactFormUrl, footerContactEmail, true),
+    '</body>',
+    '</html>',
+  ].filter(Boolean).join('\n');
+
+  return { html, csp, officialLineUrl, referenceCode };
 }

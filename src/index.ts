@@ -14,8 +14,10 @@ import { createLiffAdminApi } from './routes/liff-admin-api.js';
 import { createLiffCustomerApi } from './routes/liff-customer-api.js';
 import { createLiffPagesApp } from './routes/liff-pages.js';
 import { createLpPagesApp } from './routes/lp-pages.js';
+import { createStripeBillingApi } from './routes/stripe-billing-api.js';
 import type { LpContent } from './lp/content.js';
 import { createApplicationFlow, type ApplicationFlow } from './services/application-flow.js';
+import type { StripeBillingClient } from './services/stripe-billing.js';
 import {
   assertE2eSafetyForStartup,
   createE2eAwareTokenVerifier,
@@ -57,6 +59,7 @@ export interface PublicAppOptions {
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   monthlyReportDispatchStore?: MonthlyReportDispatchStore;
+  stripeClient?: StripeBillingClient;
   logInfo?: (message: string) => void;
   logError?: (message: string) => void;
 }
@@ -95,6 +98,7 @@ export function createPublicApp({
   now = () => new Date(),
   env = process.env,
   monthlyReportDispatchStore,
+  stripeClient,
   logInfo = console.log,
   logError = console.error,
 }: PublicAppOptions = {}) {
@@ -247,6 +251,7 @@ export function createPublicApp({
     enqueueAutoClose: effectiveEnqueueAutoClose,
     staffNotifier: notifier,
     applicationFlow: flow,
+    ...(stripeClient !== undefined && { stripeClient }),
     now,
     env,
     logError,
@@ -272,6 +277,16 @@ export function createPublicApp({
       logError,
     }));
   }
+
+  app.route('/', createStripeBillingApi({
+    getStore,
+    ...(stripeClient !== undefined && { stripeClient }),
+    ...(fetchRequest !== undefined && { fetch: fetchRequest }),
+    now,
+    env,
+    logInfo,
+    logError,
+  }));
 
   app.route('/', createLpPagesApp({
     env,

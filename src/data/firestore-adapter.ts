@@ -13,6 +13,8 @@ import {
   fitsSlotDuration,
   hasRefillLeadTime,
   isAmountYen,
+  isBillingPlanType,
+  isBillingStatus,
   isBookableMenu,
   isCustomerVisitType,
   isDuration,
@@ -20,6 +22,8 @@ import {
   isMenuEligibleForSlot,
   isScheduleDate,
   isScheduleDocumentId,
+  isStripeCheckoutSessionId,
+  isStripeEventId,
   isTenantId,
   isYearMonth,
   jstDateString,
@@ -38,8 +42,12 @@ import {
   type Application,
   type ApproveApplicationResult,
   type BeginRefillPushAttemptResult,
+  type BillingPlanType,
+  type BillingSignup,
+  type BillingStatus,
   type CancelWaitlistResult,
   type ClaimFlexDailyNotificationResult,
+  type ClaimStripeWebhookEventResult,
   type CloseSlotResult,
   type CompleteRefillDispatchResult,
   type DailyScheduleSummary,
@@ -53,6 +61,7 @@ import {
   type FlexWaitlistBand,
   type InitialMenuImportErrorCode,
   type InitialMenuImportOptions,
+  type LinkBillingSignupResult,
   type Menu,
   type MenuUpdatePatch,
   type MonthlyReport,
@@ -74,9 +83,13 @@ import {
   type StoredMenu,
   type StoredRefillDispatch,
   type StoredWaitlist,
+  type StripeWebhookEvent,
   type SubmitApplicationInput,
   type SubmitApplicationResult,
+  type TenantBilling,
   type UpdateRecoveryAmountResult,
+  type UpsertBillingSignupInput,
+  type UpsertTenantBillingInput,
   type Waitlist,
   type WaitlistMatchOptions,
   type WaitlistProfile,
@@ -99,6 +112,9 @@ interface Collections {
   settings: ReportSettings | E2eTenantSettings;
   reportDispatches: { month?: string };
   e2ePushLogs: E2ePushLog;
+  billing: TenantBilling;
+  billingSignups: BillingSignup;
+  stripeWebhookEvents: StripeWebhookEvent;
 }
 
 type RecordData = Collections[keyof Collections];
@@ -175,6 +191,131 @@ function documentPath(tenantId: string, collection: Collection, id: string): str
   if (!isScheduleDocumentId(id)) throw new TypeError('Invalid document ID');
   return `${path}/${id}`;
 }
+
+function tenantBillingPath(tenantId: string): string {
+  return documentPath(tenantId, 'billing', 'current');
+}
+
+function billingSignupPath(checkoutSessionId: string): string {
+  if (!isStripeCheckoutSessionId(checkoutSessionId)) {
+    throw new TypeError('Invalid checkoutSessionId');
+  }
+  return `billingSignups/${checkoutSessionId}`;
+}
+
+function stripeWebhookEventPath(eventId: string): string {
+  if (!isStripeEventId(eventId)) {
+    throw new TypeError('Invalid stripe eventId');
+  }
+  return `stripeWebhookEvents/${eventId}`;
+}
+
+function asNullableDate(value: unknown): Date | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Timestamp) return value.toDate();
+  if (value instanceof Date && Number.isFinite(value.getTime())) return new Date(value.getTime());
+  return null;
+}
+
+function normalizeOptionalString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeStripeEventCreated(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value);
+  }
+  return 0;
+}
+
+function readBillingSignup(value: unknown): BillingSignup | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  if (
+    !isStripeCheckoutSessionId(raw.checkoutSessionId)
+    || typeof raw.stripeCustomerId !== 'string' || !raw.stripeCustomerId
+    || !isBillingPlanType(raw.planType)
+    || !isBillingStatus(raw.status)
+  ) {
+    return undefined;
+  }
+  const createdAt = asNullableDate(raw.createdAt);
+  const updatedAt = asNullableDate(raw.updatedAt);
+  if (!createdAt || !updatedAt) return undefined;
+  return {
+    checkoutSessionId: raw.checkoutSessionId,
+    stripeCustomerId: raw.stripeCustomerId,
+    stripeSubscriptionId: normalizeOptionalString(raw.stripeSubscriptionId),
+    planType: raw.planType,
+    status: raw.status,
+    trialEnd: asNullableDate(raw.trialEnd),
+    currentPeriodEnd: asNullableDate(raw.currentPeriodEnd),
+    cancelAtPeriodEnd: raw.cancelAtPeriodEnd === true,
+    storeName: normalizeOptionalString(raw.storeName),
+    customerEmail: normalizeOptionalString(raw.customerEmail),
+    linkedTenantId: isTenantId(raw.linkedTenantId) ? raw.linkedTenantId : null,
+    lastStripeEventCreated: normalizeStripeEventCreated(raw.lastStripeEventCreated),
+    createdAt,
+    updatedAt,
+  };
+}
+
+function readTenantBilling(value: unknown, fallbackTenantId?: string): TenantBilling | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  const tenantId = isTenantId(raw.tenantId)
+    ? raw.tenantId
+    : (isTenantId(fallbackTenantId) ? fallbackTenantId : null);
+  if (
+    !tenantId
+    || !isBillingPlanType(raw.planType)
+    || !isBillingStatus(raw.status)
+  ) {
+    return undefined;
+  }
+  const updatedAt = asNullableDate(raw.updatedAt);
+  if (!updatedAt) return undefined;
+  return {
+    tenantId,
+    stripeCustomerId: normalizeOptionalString(raw.stripeCustomerId),
+    stripeSubscriptionId: normalizeOptionalString(raw.stripeSubscriptionId),
+    planType: raw.planType,
+    status: raw.status,
+    trialEnd: asNullableDate(raw.trialEnd),
+    currentPeriodEnd: asNullableDate(raw.currentPeriodEnd),
+    cancelAtPeriodEnd: raw.cancelAtPeriodEnd === true,
+    checkoutSessionId: isStripeCheckoutSessionId(raw.checkoutSessionId) ? raw.checkoutSessionId : null,
+    lastStripeEventCreated: normalizeStripeEventCreated(raw.lastStripeEventCreated),
+    updatedAt,
+  };
+}
+
+function readStripeWebhookEvent(value: unknown): StripeWebhookEvent | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  if (
+    !isStripeEventId(raw.eventId)
+    || typeof raw.type !== 'string' || !raw.type
+    || (raw.status !== 'processing' && raw.status !== 'completed')
+  ) {
+    return undefined;
+  }
+  const claimedAt = asNullableDate(raw.claimedAt);
+  if (!claimedAt) return undefined;
+  const completedAt = asNullableDate(raw.completedAt);
+  return {
+    eventId: raw.eventId,
+    type: raw.type,
+    status: raw.status,
+    stripeCreated: normalizeStripeEventCreated(raw.stripeCreated),
+    claimedAt,
+    ...(completedAt !== null && { completedAt }),
+  };
+}
+
+const DEFAULT_STRIPE_EVENT_STALE_MS = 5 * 60 * 1000;
 
 function asDate(value: Date | Timestamp): Date {
   return value instanceof Timestamp ? value.toDate() : value;
@@ -3921,6 +4062,351 @@ class TenantAdapter implements AdminRepository {
       transaction.update(slotPath, { startAt: new Date(adjustedStartAt.getTime()) });
       return true;
     });
+  }
+
+  async hasTenantData(tenantId: string): Promise<boolean> {
+    assertTenantId(tenantId);
+    const rootDoc = await this.store.get(tenantDocumentPath(tenantId));
+    if (rootDoc !== undefined) return true;
+    const ids = await this.store.listTenantIds();
+    return ids.includes(tenantId);
+  }
+
+  async getTenantBilling(tenantId: string): Promise<TenantBilling | undefined> {
+    return readTenantBilling(await this.store.get(tenantBillingPath(tenantId)), tenantId);
+  }
+
+  async upsertTenantBilling(
+    tenantId: string,
+    input: UpsertTenantBillingInput,
+  ): Promise<{ applied: boolean; billing: TenantBilling }> {
+    const path = tenantBillingPath(tenantId);
+    if (!isBillingStatus(input.status)) {
+      throw new TypeError('Invalid billing status');
+    }
+    if (input.planType !== undefined && !isBillingPlanType(input.planType)) {
+      throw new TypeError('Invalid billing planType');
+    }
+    if (input.checkoutSessionId !== undefined && input.checkoutSessionId !== null && !isStripeCheckoutSessionId(input.checkoutSessionId)) {
+      throw new TypeError('Invalid checkoutSessionId');
+    }
+
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readTenantBilling(await transaction.get(path), tenantId);
+      const now = this.now();
+      const incomingCreated = normalizeStripeEventCreated(input.stripeEventCreated);
+      const existingCreated = existing?.lastStripeEventCreated ?? 0;
+
+      if (existing && incomingCreated > 0 && incomingCreated < existingCreated) {
+        return { applied: false, billing: existing };
+      }
+
+      const incomingSubId = input.stripeSubscriptionId !== undefined
+        ? normalizeOptionalString(input.stripeSubscriptionId)
+        : undefined;
+      const isDifferentSubscription =
+        existing?.stripeSubscriptionId !== null
+        && existing?.stripeSubscriptionId !== undefined
+        && incomingSubId !== undefined
+        && incomingSubId !== null
+        && incomingSubId !== existing.stripeSubscriptionId;
+
+      if (
+        existing
+        && !isDifferentSubscription
+        && input.preserveCanceled === true
+        && existing.status === 'canceled'
+        && input.status !== 'canceled'
+      ) {
+        return { applied: false, billing: existing };
+      }
+
+      const next: TenantBilling = {
+        tenantId,
+        stripeCustomerId: input.stripeCustomerId !== undefined
+          ? normalizeOptionalString(input.stripeCustomerId)
+          : (existing?.stripeCustomerId ?? null),
+        stripeSubscriptionId: incomingSubId !== undefined
+          ? incomingSubId
+          : (existing?.stripeSubscriptionId ?? null),
+        planType: input.planType ?? existing?.planType ?? 'monthly',
+        status: input.status,
+        trialEnd: input.trialEnd !== undefined
+          ? asNullableDate(input.trialEnd)
+          : (existing?.trialEnd ?? null),
+        currentPeriodEnd: input.currentPeriodEnd !== undefined
+          ? asNullableDate(input.currentPeriodEnd)
+          : (existing?.currentPeriodEnd ?? null),
+        cancelAtPeriodEnd: input.cancelAtPeriodEnd !== undefined
+          ? Boolean(input.cancelAtPeriodEnd)
+          : (existing?.cancelAtPeriodEnd ?? false),
+        checkoutSessionId: input.checkoutSessionId !== undefined
+          ? input.checkoutSessionId
+          : (existing?.checkoutSessionId ?? null),
+        lastStripeEventCreated: Math.max(existingCreated, incomingCreated),
+        updatedAt: now,
+      };
+
+      transaction.set(path, next);
+      return { applied: true, billing: next };
+    });
+  }
+
+  async getBillingSignup(checkoutSessionId: string): Promise<BillingSignup | undefined> {
+    return readBillingSignup(await this.store.get(billingSignupPath(checkoutSessionId)));
+  }
+
+  async upsertBillingSignup(
+    checkoutSessionId: string,
+    input: UpsertBillingSignupInput,
+  ): Promise<{ applied: boolean; signup: BillingSignup }> {
+    const path = billingSignupPath(checkoutSessionId);
+    if (!isBillingStatus(input.status)) {
+      throw new TypeError('Invalid billing status');
+    }
+    if (input.planType !== undefined && !isBillingPlanType(input.planType)) {
+      throw new TypeError('Invalid billing planType');
+    }
+    if (input.linkedTenantId !== undefined && input.linkedTenantId !== null && !isTenantId(input.linkedTenantId)) {
+      throw new TypeError('Invalid linkedTenantId');
+    }
+
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readBillingSignup(await transaction.get(path));
+      const now = this.now();
+      const incomingCreated = normalizeStripeEventCreated(input.stripeEventCreated);
+      const existingCreated = existing?.lastStripeEventCreated ?? 0;
+
+      if (existing && incomingCreated > 0 && incomingCreated < existingCreated) {
+        return { applied: false, signup: existing };
+      }
+
+      if (
+        existing
+        && input.preserveCanceled === true
+        && existing.status === 'canceled'
+        && input.status !== 'canceled'
+      ) {
+        return { applied: false, signup: existing };
+      }
+
+      const resolvedCustomerId = normalizeOptionalString(input.stripeCustomerId) ?? existing?.stripeCustomerId;
+      if (!resolvedCustomerId) {
+        throw new TypeError('stripeCustomerId is required for billingSignup');
+      }
+
+      const next: BillingSignup = {
+        checkoutSessionId,
+        stripeCustomerId: resolvedCustomerId,
+        stripeSubscriptionId: input.stripeSubscriptionId !== undefined
+          ? normalizeOptionalString(input.stripeSubscriptionId)
+          : (existing?.stripeSubscriptionId ?? null),
+        planType: input.planType ?? existing?.planType ?? 'monthly',
+        status: input.status,
+        trialEnd: input.trialEnd !== undefined
+          ? asNullableDate(input.trialEnd)
+          : (existing?.trialEnd ?? null),
+        currentPeriodEnd: input.currentPeriodEnd !== undefined
+          ? asNullableDate(input.currentPeriodEnd)
+          : (existing?.currentPeriodEnd ?? null),
+        cancelAtPeriodEnd: input.cancelAtPeriodEnd !== undefined
+          ? Boolean(input.cancelAtPeriodEnd)
+          : (existing?.cancelAtPeriodEnd ?? false),
+        storeName: input.storeName !== undefined
+          ? normalizeOptionalString(input.storeName)
+          : (existing?.storeName ?? null),
+        customerEmail: input.customerEmail !== undefined
+          ? normalizeOptionalString(input.customerEmail)
+          : (existing?.customerEmail ?? null),
+        linkedTenantId: input.linkedTenantId !== undefined
+          ? (input.linkedTenantId ?? existing?.linkedTenantId ?? null)
+          : (existing?.linkedTenantId ?? null),
+        lastStripeEventCreated: Math.max(existingCreated, incomingCreated),
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+
+      transaction.set(path, next);
+      return { applied: true, signup: next };
+    });
+  }
+
+  async findBillingSignupBySubscriptionId(stripeSubscriptionId: string): Promise<BillingSignup | undefined> {
+    const trimmed = normalizeOptionalString(stripeSubscriptionId);
+    if (!trimmed) return undefined;
+    const rows = await this.store.query<'billingSignups'>('billingSignups', 'stripeSubscriptionId', trimmed);
+    for (const row of rows) {
+      const parsed = readBillingSignup(row.data);
+      if (parsed && parsed.stripeSubscriptionId === trimmed) {
+        return parsed;
+      }
+    }
+    return undefined;
+  }
+
+  async findTenantBillingBySubscriptionId(stripeSubscriptionId: string): Promise<TenantBilling | undefined> {
+    const trimmed = normalizeOptionalString(stripeSubscriptionId);
+    if (!trimmed) return undefined;
+
+    const signup = await this.findBillingSignupBySubscriptionId(trimmed);
+    if (signup?.linkedTenantId) {
+      const linkedBilling = await this.getTenantBilling(signup.linkedTenantId);
+      if (linkedBilling && linkedBilling.stripeSubscriptionId === trimmed) {
+        return linkedBilling;
+      }
+    }
+
+    const tenantIds = await this.store.listTenantIds();
+    for (const tenantId of tenantIds) {
+      const billing = await this.getTenantBilling(tenantId);
+      if (billing && billing.stripeSubscriptionId === trimmed) {
+        return billing;
+      }
+    }
+    return undefined;
+  }
+
+  async linkBillingSignupToTenant(
+    checkoutSessionId: string,
+    tenantId: string,
+  ): Promise<LinkBillingSignupResult> {
+    const signupPath = billingSignupPath(checkoutSessionId);
+    const billingPath = tenantBillingPath(tenantId);
+
+    return this.store.runTransaction(async (transaction) => {
+      const signup = readBillingSignup(await transaction.get(signupPath));
+      if (!signup) {
+        return { status: 'signup_not_found' };
+      }
+
+      if (signup.linkedTenantId !== null && signup.linkedTenantId !== tenantId) {
+        return { status: 'already_linked_other_tenant', linkedTenantId: signup.linkedTenantId };
+      }
+
+      const existingBilling = readTenantBilling(await transaction.get(billingPath), tenantId);
+      if (
+        existingBilling
+        && existingBilling.stripeSubscriptionId
+        && signup.stripeSubscriptionId
+        && existingBilling.stripeSubscriptionId !== signup.stripeSubscriptionId
+        && existingBilling.status !== 'canceled'
+        && existingBilling.checkoutSessionId !== checkoutSessionId
+      ) {
+        return {
+          status: 'tenant_already_has_other_subscription',
+          existingSubscriptionId: existingBilling.stripeSubscriptionId,
+        };
+      }
+
+      const now = this.now();
+      const alreadyLinkedSame = signup.linkedTenantId === tenantId;
+
+      const nextSignup: BillingSignup = {
+        ...signup,
+        linkedTenantId: tenantId,
+        updatedAt: now,
+      };
+
+      const nextBilling: TenantBilling = {
+        tenantId,
+        stripeCustomerId: signup.stripeCustomerId,
+        stripeSubscriptionId: signup.stripeSubscriptionId,
+        planType: signup.planType,
+        status: existingBilling && existingBilling.lastStripeEventCreated > signup.lastStripeEventCreated
+          ? existingBilling.status
+          : signup.status,
+        trialEnd: existingBilling && existingBilling.lastStripeEventCreated > signup.lastStripeEventCreated
+          ? existingBilling.trialEnd
+          : signup.trialEnd,
+        currentPeriodEnd: existingBilling && existingBilling.lastStripeEventCreated > signup.lastStripeEventCreated
+          ? existingBilling.currentPeriodEnd
+          : signup.currentPeriodEnd,
+        cancelAtPeriodEnd: existingBilling && existingBilling.lastStripeEventCreated > signup.lastStripeEventCreated
+          ? existingBilling.cancelAtPeriodEnd
+          : signup.cancelAtPeriodEnd,
+        checkoutSessionId: signup.checkoutSessionId,
+        lastStripeEventCreated: Math.max(
+          signup.lastStripeEventCreated,
+          existingBilling?.lastStripeEventCreated ?? 0,
+        ),
+        updatedAt: now,
+      };
+
+      transaction.set(signupPath, nextSignup);
+      transaction.set(billingPath, nextBilling);
+
+      return alreadyLinkedSame
+        ? { status: 'already_linked_same_tenant', signup: nextSignup, billing: nextBilling }
+        : { status: 'linked', signup: nextSignup, billing: nextBilling };
+    });
+  }
+
+  async claimStripeWebhookEvent(
+    eventId: string,
+    meta: { type: string; stripeCreated: number; staleProcessingMs?: number },
+  ): Promise<ClaimStripeWebhookEventResult> {
+    const path = stripeWebhookEventPath(eventId);
+    const eventType = typeof meta.type === 'string' && meta.type.trim().length > 0 ? meta.type.trim() : 'unknown';
+    const stripeCreated = normalizeStripeEventCreated(meta.stripeCreated);
+    const staleProcessingMs =
+      typeof meta.staleProcessingMs === 'number' && Number.isFinite(meta.staleProcessingMs) && meta.staleProcessingMs > 0
+        ? meta.staleProcessingMs
+        : DEFAULT_STRIPE_EVENT_STALE_MS;
+
+    return this.store.runTransaction(async (transaction) => {
+      const existing = readStripeWebhookEvent(await transaction.get(path));
+      const now = this.now();
+      if (existing) {
+        if (existing.status === 'completed') {
+          return 'already_completed';
+        }
+        if (now.getTime() - existing.claimedAt.getTime() < staleProcessingMs) {
+          return 'in_progress';
+        }
+        transaction.set(path, {
+          eventId,
+          type: eventType,
+          status: 'processing',
+          stripeCreated,
+          claimedAt: now,
+        });
+        return 'claimed';
+      }
+      transaction.create(path, {
+        eventId,
+        type: eventType,
+        status: 'processing',
+        stripeCreated,
+        claimedAt: now,
+      });
+      return 'claimed';
+    });
+  }
+
+  async completeStripeWebhookEvent(eventId: string): Promise<void> {
+    const path = stripeWebhookEventPath(eventId);
+    await this.store.runTransaction(async (transaction) => {
+      const existing = readStripeWebhookEvent(await transaction.get(path));
+      if (!existing) return;
+      transaction.set(path, {
+        ...existing,
+        status: 'completed',
+        completedAt: this.now(),
+      });
+    });
+  }
+
+  async releaseStripeWebhookEvent(eventId: string): Promise<void> {
+    const path = stripeWebhookEventPath(eventId);
+    await this.store.runTransaction(async (transaction) => {
+      const existing = readStripeWebhookEvent(await transaction.get(path));
+      if (!existing || existing.status !== 'processing') return;
+      transaction.delete(path);
+    });
+  }
+
+  async getStripeWebhookEvent(eventId: string): Promise<StripeWebhookEvent | undefined> {
+    return readStripeWebhookEvent(await this.store.get(stripeWebhookEventPath(eventId)));
   }
 }
 

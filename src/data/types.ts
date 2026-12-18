@@ -584,3 +584,118 @@ export interface E2eTenantResetSummary {
   reportSettings: ReportSettings;
   resetEpoch: string;
 }
+
+export const BILLING_PLAN_TYPES = ['free_monitor', 'monthly', 'yearly', 'monitor'] as const;
+export type BillingPlanType = (typeof BILLING_PLAN_TYPES)[number];
+
+const BILLING_PLAN_TYPE_SET: ReadonlySet<string> = new Set(BILLING_PLAN_TYPES);
+
+export function isBillingPlanType(value: unknown): value is BillingPlanType {
+  return typeof value === 'string' && BILLING_PLAN_TYPE_SET.has(value);
+}
+
+export const BILLING_STATUSES = [
+  'free_monitor',
+  'trialing',
+  'active',
+  'past_due',
+  'unpaid',
+  'canceled',
+] as const;
+export type BillingStatus = (typeof BILLING_STATUSES)[number];
+
+const BILLING_STATUS_SET: ReadonlySet<string> = new Set(BILLING_STATUSES);
+
+export function isBillingStatus(value: unknown): value is BillingStatus {
+  return typeof value === 'string' && BILLING_STATUS_SET.has(value);
+}
+
+export const STRIPE_CHECKOUT_SESSION_ID_PATTERN = /^cs_(?:test|live)_[A-Za-z0-9_]{8,128}(?![\s\S])/;
+export const STRIPE_EVENT_ID_PATTERN = /^evt_[A-Za-z0-9_]{8,128}(?![\s\S])/;
+export const STRIPE_CUSTOMER_ID_PATTERN = /^cus_[A-Za-z0-9_]{4,128}(?![\s\S])/;
+export const STRIPE_SUBSCRIPTION_ID_PATTERN = /^sub_[A-Za-z0-9_]{4,128}(?![\s\S])/;
+
+export function isStripeCheckoutSessionId(value: unknown): value is string {
+  return typeof value === 'string' && STRIPE_CHECKOUT_SESSION_ID_PATTERN.test(value);
+}
+
+export function isStripeEventId(value: unknown): value is string {
+  return typeof value === 'string' && STRIPE_EVENT_ID_PATTERN.test(value);
+}
+
+export interface BillingSignup {
+  checkoutSessionId: string;
+  stripeCustomerId: string;
+  stripeSubscriptionId: string | null;
+  planType: BillingPlanType;
+  status: BillingStatus;
+  trialEnd: Date | null;
+  currentPeriodEnd: Date | null;
+  cancelAtPeriodEnd: boolean;
+  storeName: string | null;
+  customerEmail: string | null;
+  linkedTenantId: string | null;
+  lastStripeEventCreated: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface UpsertBillingSignupInput {
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  planType?: BillingPlanType;
+  status: BillingStatus;
+  trialEnd?: Date | null;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+  storeName?: string | null;
+  customerEmail?: string | null;
+  linkedTenantId?: string | null;
+  stripeEventCreated?: number;
+  preserveCanceled?: boolean;
+}
+
+export interface TenantBilling {
+  tenantId: string;
+  stripeCustomerId: string | null;
+  stripeSubscriptionId: string | null;
+  planType: BillingPlanType;
+  status: BillingStatus;
+  trialEnd: Date | null;
+  currentPeriodEnd: Date | null;
+  cancelAtPeriodEnd: boolean;
+  checkoutSessionId: string | null;
+  lastStripeEventCreated: number;
+  updatedAt: Date;
+}
+
+export interface UpsertTenantBillingInput {
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  planType?: BillingPlanType;
+  status: BillingStatus;
+  trialEnd?: Date | null;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+  checkoutSessionId?: string | null;
+  stripeEventCreated?: number;
+  preserveCanceled?: boolean;
+}
+
+export interface StripeWebhookEvent {
+  eventId: string;
+  type: string;
+  status: 'processing' | 'completed';
+  stripeCreated: number;
+  claimedAt: Date;
+  completedAt?: Date;
+}
+
+export type ClaimStripeWebhookEventResult = 'claimed' | 'already_completed' | 'in_progress';
+
+export type LinkBillingSignupResult =
+  | { status: 'linked'; signup: BillingSignup; billing: TenantBilling }
+  | { status: 'already_linked_same_tenant'; signup: BillingSignup; billing: TenantBilling }
+  | { status: 'already_linked_other_tenant'; linkedTenantId: string }
+  | { status: 'tenant_already_has_other_subscription'; existingSubscriptionId: string }
+  | { status: 'signup_not_found' };
