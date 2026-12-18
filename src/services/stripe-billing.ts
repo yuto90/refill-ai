@@ -54,17 +54,15 @@ export function parseSafeHttpsUrlString(raw: string | undefined): string | null 
   }
 }
 
+const STRICT_HTTPS_BARE_ORIGIN_PATTERN = /^https:\/\/[^/\\?#@\s]+\/?(?![\s\S])/i;
+
 export function parseSafeHttpsOrigin(raw: string | undefined): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (
     !trimmed
     || /[\u0000-\u001f\u007f\s]/.test(trimmed)
-    || trimmed.includes('\\')
-    || trimmed.includes('@')
-    || trimmed.includes('?')
-    || trimmed.includes('#')
-    || /\/\/+$/.test(trimmed.slice('https://'.length))
+    || !STRICT_HTTPS_BARE_ORIGIN_PATTERN.test(trimmed)
   ) {
     return null;
   }
@@ -422,6 +420,7 @@ export interface StripeSubscriptionSnapshot {
   trialEnd: Date | null;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
+  createdAtSeconds?: number | null;
   metadataTenantId: string | null;
   metadataPlanType: BillingPlanType | null;
 }
@@ -490,6 +489,10 @@ function parseSubscriptionObject(raw: unknown): StripeSubscriptionSnapshot {
 
   const rawTenantId = readMetadataField(obj, 'tenantId');
   const rawPlanType = readMetadataField(obj, 'planType');
+  const createdAtSeconds =
+    typeof obj.created === 'number' && Number.isFinite(obj.created) && obj.created > 0
+      ? Math.trunc(obj.created)
+      : null;
 
   return {
     id,
@@ -499,6 +502,7 @@ function parseSubscriptionObject(raw: unknown): StripeSubscriptionSnapshot {
     trialEnd: unixSecondsToDate(obj.trial_end),
     currentPeriodEnd: unixSecondsToDate(obj.current_period_end ?? itemPeriodEnd),
     cancelAtPeriodEnd: obj.cancel_at_period_end === true,
+    ...(createdAtSeconds !== null && { createdAtSeconds }),
     metadataTenantId: isTenantId(rawTenantId) ? rawTenantId : null,
     metadataPlanType: isBillingPlanType(rawPlanType) ? rawPlanType : null,
   };
@@ -849,6 +853,8 @@ export async function processStripeWebhookEvent({
         const currentPeriodEnd = subSnapshot?.currentPeriodEnd ?? null;
         const cancelAtPeriodEnd = subSnapshot?.cancelAtPeriodEnd ?? false;
 
+        const subCreatedAt = subSnapshot?.createdAtSeconds ?? eventCreated;
+
         const syncRes = await syncWithSameSecondResolution({
           mode: 'checkout_completed',
           checkoutSessionId,
@@ -862,6 +868,7 @@ export async function processStripeWebhookEvent({
           cancelAtPeriodEnd,
           storeName,
           customerEmail,
+          ...(subCreatedAt > 0 && { subscriptionCreatedAt: subCreatedAt }),
           stripeEventCreated: eventCreated,
           webhookClaim,
         });
@@ -920,6 +927,8 @@ export async function processStripeWebhookEvent({
         trialEnd: snapshot.trialEnd,
         currentPeriodEnd: snapshot.currentPeriodEnd,
         cancelAtPeriodEnd,
+        ...(typeof snapshot.createdAtSeconds === 'number' && snapshot.createdAtSeconds > 0
+          && { subscriptionCreatedAt: snapshot.createdAtSeconds }),
         stripeEventCreated: eventCreated,
         webhookClaim,
       });

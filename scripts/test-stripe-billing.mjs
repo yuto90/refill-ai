@@ -1891,3 +1891,506 @@ test('R1-10 [minor]: docs/onboarding.md documents non-uniqueness of REF-XXXXXXXX
   assert.ok(onboardingDoc.includes('linkedTenantId == null'));
   assert.ok(onboardingDoc.includes('--dry-run'));
 });
+
+test('R2-1 [P1]: authoritativeSnapshot from same-second Stripe lookup never rolls back newer sec+1 past_due committed while lookup was in flight', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const sec100 = BASE_NOW_SEC + 100;
+  const sec101 = BASE_NOW_SEC + 101;
+
+  await store.upsertBillingSignup('cs_test_r2_1_0001', {
+    stripeCustomerId: 'cus_r2_1',
+    stripeSubscriptionId: 'sub_r2_1',
+    planType: 'monthly',
+    status: 'trialing',
+    linkedTenantId: 'salon-a',
+    stripeEventCreated: sec100,
+  });
+  await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: 'cus_r2_1',
+    stripeSubscriptionId: 'sub_r2_1',
+    checkoutSessionId: 'cs_test_r2_1_0001',
+    planType: 'monthly',
+    status: 'trialing',
+    stripeEventCreated: sec100,
+  });
+
+  let releaseLookup;
+  const lookupStarted = new Promise((resolve) => {
+    releaseLookup = resolve;
+  });
+  let continueLookup;
+  const lookupGate = new Promise((resolve) => {
+    continueLookup = resolve;
+  });
+
+  const baseMock = createMockStripeClient();
+  const pausingStripe = {
+    ...baseMock,
+    async getSubscription(subscriptionId) {
+      baseMock.calls.getSubscription.push(subscriptionId);
+      releaseLookup();
+      await lookupGate;
+      // Stale snapshot returned by Stripe BEFORE sec 101 failure
+      return {
+        id: subscriptionId,
+        customerId: 'cus_r2_1',
+        status: 'active',
+        priceId: TEST_PRICE_MONTHLY,
+        trialEnd: null,
+        currentPeriodEnd: new Date('2027-01-20T00:00:00.000Z'),
+        cancelAtPeriodEnd: false,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: 'monthly',
+      };
+    },
+  };
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: pausingStripe,
+    verifyToken: createTestVerifyToken(),
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const postWebhook = (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+      },
+      body: raw,
+    });
+  };
+
+  // Start sec 100 conflicting update (trialing -> active at sec 100) which triggers Stripe getSubscription lookup
+  const sec100Promise = postWebhook({
+    id: 'evt_test_r2_1_sec100',
+    type: 'customer.subscription.updated',
+    created: sec100,
+    data: {
+      object: {
+        id: 'sub_r2_1',
+        customer: 'cus_r2_1',
+        status: 'active',
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+  });
+
+  await lookupStarted;
+
+  // While sec 100 lookup is paused, newer sec 101 invoice.payment_failed commits past_due to BOTH records
+  const sec101Res = await postWebhook({
+    id: 'evt_test_r2_1_sec101',
+    type: 'invoice.payment_failed',
+    created: sec101,
+    data: {
+      object: {
+        id: 'in_r2_1_fail',
+        customer: 'cus_r2_1',
+        subscription: 'sub_r2_1',
+      },
+    },
+  });
+  assert.equal(sec101Res.status, 200);
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'past_due');
+  assert.equal((await store.getBillingSignup('cs_test_r2_1_0001'))?.status, 'past_due');
+
+  // Now let sec 100 authoritativeSnapshot (active) finish -> MUST NOT roll back sec 101 past_due!
+  continueLookup();
+  const sec100Res = await sec100Promise;
+  assert.equal(sec100Res.status, 200);
+
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'past_due');
+  assert.equal((await store.getBillingSignup('cs_test_r2_1_0001'))?.status, 'past_due');
+
+  const slotRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/slots', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer staff-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ date: '2026-12-20', time: '16:00', durationMinutes: 60 }),
+  });
+  assert.equal(slotRes.status, 402);
+  assert.equal((await slotRes.json()).error, 'billing_suspended');
+});
+
+test('R2-2 [P1]: canceled old Sub A (sec 101) never blocks switching to new Sub B checkout (sec 100) and subsequent Sub B updates (sec 102)', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+  const sec50 = BASE_NOW_SEC + 50;
+  const sec100 = BASE_NOW_SEC + 100;
+  const sec101 = BASE_NOW_SEC + 101;
+  const sec102 = BASE_NOW_SEC + 102;
+
+  // Start with active Sub A (created at sec 50)
+  await store.upsertBillingSignup('cs_test_r2_2_suba01', {
+    stripeCustomerId: 'cus_r2_old_a',
+    stripeSubscriptionId: 'sub_r2_old_a',
+    planType: 'monthly',
+    status: 'active',
+    linkedTenantId: 'salon-a',
+    subscriptionCreatedAt: sec50,
+    stripeEventCreated: sec50,
+  });
+  await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: 'cus_r2_old_a',
+    stripeSubscriptionId: 'sub_r2_old_a',
+    checkoutSessionId: 'cs_test_r2_2_suba01',
+    planType: 'monthly',
+    status: 'active',
+    subscriptionCreatedAt: sec50,
+    stripeEventCreated: sec50,
+  });
+
+  mockStripe.subscriptions.set('sub_r2_new_b', {
+    id: 'sub_r2_new_b',
+    customerId: 'cus_r2_new_b',
+    status: 'active',
+    priceId: TEST_PRICE_YEARLY,
+    trialEnd: null,
+    currentPeriodEnd: new Date('2027-12-20T00:00:00.000Z'),
+    cancelAtPeriodEnd: false,
+    createdAtSeconds: sec100,
+    metadataTenantId: 'salon-a',
+    metadataPlanType: 'yearly',
+  });
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    verifyToken: createTestVerifyToken(),
+    enqueueRefill: async () => {},
+    enqueueTimeout: async () => {},
+    enqueueAutoClose: async () => {},
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const postWebhook = (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+      },
+      body: raw,
+    });
+  };
+
+  // 1) Sub A deleted at sec 101 -> tenant becomes canceled with lastStripeEventCreated = sec101
+  assert.equal((await postWebhook({
+    id: 'evt_test_r2_2_del_a',
+    type: 'customer.subscription.deleted',
+    created: sec101,
+    data: {
+      object: {
+        id: 'sub_r2_old_a',
+        customer: 'cus_r2_old_a',
+        status: 'canceled',
+        created: sec50,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  })).status, 200);
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'canceled');
+
+  // 2) New Sub B checkout.session.completed arrives with sec 100 (< sec 101!) -> MUST switch tenant to Sub B!
+  assert.equal((await postWebhook({
+    id: 'evt_test_r2_2_chk_b',
+    type: 'checkout.session.completed',
+    created: sec100,
+    data: {
+      object: {
+        id: 'cs_test_r2_2_subb01',
+        customer: 'cus_r2_new_b',
+        subscription: 'sub_r2_new_b',
+        payment_status: 'paid',
+        metadata: { tenantId: 'salon-a', planType: 'yearly' },
+      },
+    },
+  })).status, 200);
+
+  let current = await store.getTenantBilling('salon-a');
+  assert.equal(current?.stripeSubscriptionId, 'sub_r2_new_b');
+  assert.equal(current?.stripeCustomerId, 'cus_r2_new_b');
+  assert.equal(current?.status, 'active');
+  assert.equal(current?.planType, 'yearly');
+
+  // 3) Sub B update at sec 102 applies cleanly
+  const extendedEndSec = Math.floor(new Date('2028-12-20T00:00:00.000Z').getTime() / 1000);
+  assert.equal((await postWebhook({
+    id: 'evt_test_r2_2_upd_b',
+    type: 'customer.subscription.updated',
+    created: sec102,
+    data: {
+      object: {
+        id: 'sub_r2_new_b',
+        customer: 'cus_r2_new_b',
+        status: 'active',
+        created: sec100,
+        current_period_end: extendedEndSec,
+        cancel_at_period_end: false,
+        items: { data: [{ price: { id: TEST_PRICE_YEARLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'yearly' },
+      },
+    },
+  })).status, 200);
+
+  current = await store.getTenantBilling('salon-a');
+  assert.equal(current?.stripeSubscriptionId, 'sub_r2_new_b');
+  assert.equal(current?.currentPeriodEnd?.getTime(), extendedEndSec * 1000);
+
+  // Portal resolves to Sub B's customer cus_r2_new_b and slot posting succeeds (201)
+  const staffHeaders = { Authorization: 'Bearer staff-token', 'content-type': 'application/json' };
+  const portalRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing/portal', {
+    method: 'POST',
+    headers: staffHeaders,
+  });
+  assert.equal(portalRes.status, 200);
+  assert.equal(mockStripe.calls.createBillingPortalSession[0].customerId, 'cus_r2_new_b');
+
+  const slotRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/slots', {
+    method: 'POST',
+    headers: staffHeaders,
+    body: JSON.stringify({ date: '2026-12-20', time: '16:00', durationMinutes: 60 }),
+  });
+  assert.equal(slotRes.status, 201);
+});
+
+test('R2-3 [P2]: tenant-bound checkout (sec 100) completing after same-sub payment_failed (sec 101) converges BOTH signup and tenant to past_due without split-brain', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const sec100 = BASE_NOW_SEC + 100;
+  const sec101 = BASE_NOW_SEC + 101;
+
+  let checkoutStartedResolve;
+  const checkoutStarted = new Promise((resolve) => {
+    checkoutStartedResolve = resolve;
+  });
+  let checkoutResume;
+  const checkoutGate = new Promise((resolve) => {
+    checkoutResume = resolve;
+  });
+
+  const baseMock = createMockStripeClient();
+  const pausingStripe = {
+    ...baseMock,
+    async getSubscription(subscriptionId) {
+      checkoutStartedResolve();
+      await checkoutGate;
+      return {
+        id: subscriptionId,
+        customerId: 'cus_r2_3',
+        status: 'active',
+        priceId: TEST_PRICE_MONTHLY,
+        trialEnd: null,
+        currentPeriodEnd: new Date('2027-01-20T00:00:00.000Z'),
+        cancelAtPeriodEnd: false,
+        createdAtSeconds: sec100,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: 'monthly',
+      };
+    },
+  };
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: pausingStripe,
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const postWebhook = (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+      },
+      body: raw,
+    });
+  };
+
+  // Start sec 100 checkout.session.completed (pauses in getSubscription)
+  const checkoutPromise = postWebhook({
+    id: 'evt_test_r2_3_chk100',
+    type: 'checkout.session.completed',
+    created: sec100,
+    data: {
+      object: {
+        id: 'cs_test_r2_3_split01',
+        customer: 'cus_r2_3',
+        subscription: 'sub_r2_3',
+        payment_status: 'paid',
+        customer_details: { email: TEST_EMAIL },
+        custom_fields: [{ key: 'store_name', text: { value: TEST_STORE_NAME } }],
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+
+  await checkoutStarted;
+
+  // Before checkout commits, sec 101 invoice.payment_failed runs for same sub_r2_3 & salon-a
+  const failRes = await postWebhook({
+    id: 'evt_test_r2_3_pf101',
+    type: 'invoice.payment_failed',
+    created: sec101,
+    data: {
+      object: {
+        id: 'in_r2_3_fail',
+        customer: 'cus_r2_3',
+        subscription: 'sub_r2_3',
+        subscription_details: { metadata: { tenantId: 'salon-a' } },
+      },
+    },
+  });
+  assert.equal(failRes.status, 200);
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'past_due');
+
+  // Resume checkout -> BOTH billingSignups and tenants/salon-a/billing/current MUST be past_due!
+  checkoutResume();
+  assert.equal((await checkoutPromise).status, 200);
+
+  const signup = await store.getBillingSignup('cs_test_r2_3_split01');
+  const tenant = await store.getTenantBilling('salon-a');
+  assert.equal(signup?.status, 'past_due');
+  assert.equal(signup?.linkedTenantId, 'salon-a');
+  assert.equal(signup?.storeName, TEST_STORE_NAME);
+  assert.equal(signup?.lastStripeEventCreated, sec101);
+  assert.equal(tenant?.status, 'past_due');
+  assert.equal(tenant?.checkoutSessionId, 'cs_test_r2_3_split01');
+  assert.equal(tenant?.lastStripeEventCreated, sec101);
+});
+
+test('R2-4 [P2]: same-second currentPeriodEnd regression (700 -> 600) with identical status triggers Stripe authoritative lookup and keeps 700', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+  const sameSec = BASE_NOW_SEC + 200;
+  const period700 = BASE_NOW_SEC + 700;
+  const period600 = BASE_NOW_SEC + 600;
+
+  mockStripe.subscriptions.set('sub_r2_4', {
+    id: 'sub_r2_4',
+    customerId: 'cus_r2_4',
+    status: 'active',
+    priceId: TEST_PRICE_MONTHLY,
+    trialEnd: null,
+    currentPeriodEnd: new Date(period700 * 1000),
+    cancelAtPeriodEnd: false,
+    metadataTenantId: 'salon-a',
+    metadataPlanType: 'monthly',
+  });
+
+  await store.upsertBillingSignup('cs_test_r2_4_0001', {
+    stripeCustomerId: 'cus_r2_4',
+    stripeSubscriptionId: 'sub_r2_4',
+    planType: 'monthly',
+    status: 'active',
+    currentPeriodEnd: new Date(period700 * 1000),
+    cancelAtPeriodEnd: false,
+    linkedTenantId: 'salon-a',
+    stripeEventCreated: sameSec,
+  });
+  await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: 'cus_r2_4',
+    stripeSubscriptionId: 'sub_r2_4',
+    checkoutSessionId: 'cs_test_r2_4_0001',
+    planType: 'monthly',
+    status: 'active',
+    currentPeriodEnd: new Date(period700 * 1000),
+    cancelAtPeriodEnd: false,
+    stripeEventCreated: sameSec,
+  });
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  // Deliver same-second update with same status=active/cancel_at_period_end=false but regressed current_period_end=600
+  const raw = JSON.stringify({
+    id: 'evt_test_r2_4_period600',
+    type: 'customer.subscription.updated',
+    created: sameSec,
+    data: {
+      object: {
+        id: 'sub_r2_4',
+        customer: 'cus_r2_4',
+        status: 'active',
+        cancel_at_period_end: false,
+        current_period_end: period600,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  const res = await app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+    },
+    body: raw,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(mockStripe.calls.getSubscription.includes('sub_r2_4'), true, 'Must resolve same-second period diff via Stripe API');
+  assert.equal((await store.getTenantBilling('salon-a'))?.currentPeriodEnd?.getTime(), period700 * 1000);
+  assert.equal((await store.getBillingSignup('cs_test_r2_4_0001'))?.currentPeriodEnd?.getTime(), period700 * 1000);
+});
+
+test('R2-5 [P3]: pre-normalization URL syntax rejects /private/.., https:host, and https:///host across Checkout API and create-checkout-link.mjs', async () => {
+  const malformedOrigins = [
+    'https://example.invalid/private/..',
+    'https:example.invalid',
+    'https:///example.invalid',
+  ];
+
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+
+  for (const badOrigin of malformedOrigins) {
+    assert.equal(parseSafeHttpsOrigin(badOrigin), null, `parseSafeHttpsOrigin must reject ${badOrigin}`);
+
+    const app = createPublicApp({
+      getStore: () => store,
+      stripeClient: mockStripe,
+      env: baseEnv({ PUBLIC_BASE_URL: badOrigin, LP_PUBLIC_BASE_URL: '', LP_SITE_URL: '' }),
+      now: () => BASE_NOW,
+    });
+    const res = await app.request('https://akiume.sagaraka.jp/api/billing/checkout', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: 'monthly' }),
+    });
+    assert.equal(res.status, 503, `Checkout API must return 503 for PUBLIC_BASE_URL=${badOrigin}`);
+    assert.equal((await res.json()).error, 'billing_not_configured');
+
+    const cliOut = [];
+    const code = await runCheckoutLinkCli(
+      ['--tenant', 'salon-a', '--plan', 'monitor', '--base-url', badOrigin, '--dry-run'],
+      {
+        env: baseEnv(),
+        stripeClient: mockStripe,
+        stdout: (l) => cliOut.push(l),
+        stderr: (l) => cliOut.push(l),
+      },
+    );
+    assert.equal(code, 1, `create-checkout-link.mjs must reject --base-url=${badOrigin}`);
+  }
+});
