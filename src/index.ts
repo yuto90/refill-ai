@@ -19,6 +19,7 @@ import { createApplicationFlow, type ApplicationFlow } from './services/applicat
 import {
   assertE2eSafetyForStartup,
   createE2eAwareTokenVerifier,
+  isE2eTenantAllowed,
   resolveE2eAuthConfig,
 } from './services/e2e-auth.js';
 import {
@@ -125,10 +126,19 @@ export function createPublicApp({
     env,
   });
 
+  const resolveResetEpoch = resolveE2eAuthConfig(env).enabled
+    ? async (tenantId: string) => (
+        isE2eTenantAllowed(tenantId, env)
+          ? (await getStore().getE2eResetEpoch(tenantId)) ?? null
+          : null
+      )
+    : undefined;
+
   const notifier = staffNotifier ?? createStaffNotifier({
     pushMessage: effectivePushMessage,
     env,
     logError,
+    ...(resolveResetEpoch !== undefined && { resolveResetEpoch }),
   });
 
   const triggerNextBatch = createNextRefillBatchTrigger({

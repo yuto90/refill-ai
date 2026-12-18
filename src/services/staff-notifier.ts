@@ -72,6 +72,7 @@ export interface LineStaffNotificationChannelOptions {
 export interface StaffNotifierOptions extends LineStaffNotificationChannelOptions {
   channels?: readonly StaffNotificationChannel[];
   resolveReviewUri?: (tenantId: string, slotId: string, applicationId: string) => string;
+  resolveResetEpoch?: (tenantId: string) => Promise<string | null | undefined>;
 }
 
 export interface BuildApplicationReviewCardOptions {
@@ -360,15 +361,26 @@ export function createStaffNotifier({
   maxRecipients = MAX_STAFF_RECIPIENTS,
   logError = console.error,
   resolveReviewUri,
+  resolveResetEpoch,
 }: StaffNotifierOptions = {}): StaffNotifier {
   const activeChannels = channels ?? [
     createLineStaffNotificationChannel({ pushMessage: push, env, maxRecipients, logError }),
   ];
   const seenKeys = new Set<string>();
 
-  function claimDedupeKey(tenantId: string, dedupeKey: string | undefined): boolean {
+  async function claimDedupeKey(tenantId: string, dedupeKey: string | undefined): Promise<boolean> {
     if (!dedupeKey) return true;
-    const scopedKey = `${tenantId}\0${dedupeKey}`;
+    let resetEpoch: string | null | undefined;
+    if (resolveResetEpoch) {
+      try {
+        resetEpoch = await resolveResetEpoch(tenantId);
+      } catch {
+        resetEpoch = undefined;
+      }
+    }
+    const scopedKey = resetEpoch
+      ? `${tenantId}\0${resetEpoch}\0${dedupeKey}`
+      : `${tenantId}\0${dedupeKey}`;
     if (seenKeys.has(scopedKey)) return false;
     seenKeys.add(scopedKey);
     if (seenKeys.size > MAX_SEEN_DEDUPE_KEYS) {
@@ -390,7 +402,7 @@ export function createStaffNotifier({
     },
 
     async notify(tenantId, event, { dedupeKey } = {}) {
-      if (!claimDedupeKey(tenantId, dedupeKey)) return;
+      if (!(await claimDedupeKey(tenantId, dedupeKey))) return;
 
       let text: string;
       let messages: LineMessage[];

@@ -3,9 +3,11 @@ import { Firestore, Timestamp } from '@google-cloud/firestore';
 import { getRuntimeFirestoreAdapter, type FirestoreAdapter } from '../data/firestore-adapter.js';
 import {
   assertTenantId,
+  isScheduleDocumentId,
   isYearMonth,
   jstYearMonth,
   shiftYearMonth,
+  type E2eTenantSettings,
   type MonthlyReport,
   type ReportSettings,
 } from '../data/types.js';
@@ -16,7 +18,13 @@ import {
   tryResolveLiffConfig,
 } from './liff-config.js';
 import { LineMessagingError, pushMessage as defaultPushMessage, type LineMessage } from './line-messaging.js';
-import { isE2eTenantAllowed } from './e2e-auth.js';
+import {
+  getE2eExecutionScope,
+  isE2eTenantAllowed,
+  isStaleE2eEpochError,
+  runWithE2eExecutionScope,
+  StaleE2eEpochError,
+} from './e2e-auth.js';
 import { getStaffUserIds } from './staff-auth.js';
 import { MAX_STAFF_RECIPIENTS } from './staff-notifier.js';
 
@@ -45,6 +53,7 @@ export interface MonthlyReportDispatchStore {
       userId: string;
       succeeded: boolean;
       now: Date;
+      verifyE2eGuard?: () => Promise<boolean>;
     },
   ): Promise<MonthlyReportDispatchRecord>;
   markCompleted(
@@ -53,6 +62,7 @@ export interface MonthlyReportDispatchStore {
     update: {
       recipientCount: number;
       now: Date;
+      verifyE2eGuard?: () => Promise<boolean>;
     },
   ): Promise<MonthlyReportDispatchRecord>;
   clearTenant?(tenantId: string): Promise<number>;
@@ -83,6 +93,7 @@ export interface MonthlyReportTenantResult {
 export interface MonthlyReportRunOptions {
   month?: string;
   dryRun?: boolean;
+  bypassE2eCronGuard?: boolean;
 }
 
 export interface MonthlyReportRunSummary {
@@ -102,7 +113,7 @@ export interface MonthlyReportRunSummary {
 export type MonthlyReportStore = Pick<
   FirestoreAdapter,
   'listTenantIds' | 'getMonthlyReport' | 'getReportSettings'
->;
+> & Partial<Pick<FirestoreAdapter, 'getE2eResetEpoch'>>;
 
 export interface MonthlyReportServiceOptions {
   getStore?: () => MonthlyReportStore;
@@ -228,6 +239,35 @@ function applyCompleted(
   };
 }
 
+async function assertE2eScopeInFirestoreTransaction(
+  firestore: Pick<Firestore, 'doc'>,
+  transaction: FirebaseFirestore.Transaction,
+  tenantId: string,
+): Promise<void> {
+  const scope = getE2eExecutionScope();
+  if (!scope || scope.tenantId !== tenantId) return;
+
+  if (scope.expectedResetEpoch !== undefined) {
+    const e2eSnap = await transaction.get(firestore.doc(`tenants/${tenantId}/settings/e2e`));
+    const raw = e2eSnap.data();
+    const currentEpoch =
+      raw && typeof raw === 'object' && isScheduleDocumentId((raw as Partial<E2eTenantSettings>).resetEpoch)
+        ? (raw as E2eTenantSettings).resetEpoch
+        : null;
+    if (currentEpoch !== scope.expectedResetEpoch) {
+      throw new StaleE2eEpochError();
+    }
+  }
+
+  if (scope.requireMonthlyPushEnabled === true) {
+    const reportSnap = await transaction.get(firestore.doc(`tenants/${tenantId}/settings/report`));
+    const raw = reportSnap.data();
+    if (raw && typeof raw === 'object' && (raw as Partial<ReportSettings>).monthlyPushEnabled === false) {
+      throw new StaleE2eEpochError();
+    }
+  }
+}
+
 export function createFirestoreMonthlyReportDispatchStore(
   firestore: Pick<Firestore, 'doc' | 'runTransaction'>,
 ): MonthlyReportDispatchStore {
@@ -241,6 +281,7 @@ export function createFirestoreMonthlyReportDispatchStore(
     async recordStaffDelivery(tenantId, month, update) {
       const path = dispatchDocumentPath(tenantId, month);
       return firestore.runTransaction(async (transaction) => {
+        await assertE2eScopeInFirestoreTransaction(firestore, transaction, tenantId);
         const ref = firestore.doc(path);
         const existing = readDispatchRecord((await transaction.get(ref)).data());
         const next = applyStaffDelivery(existing, month, update);
@@ -252,6 +293,7 @@ export function createFirestoreMonthlyReportDispatchStore(
     async markCompleted(tenantId, month, update) {
       const path = dispatchDocumentPath(tenantId, month);
       return firestore.runTransaction(async (transaction) => {
+        await assertE2eScopeInFirestoreTransaction(firestore, transaction, tenantId);
         const ref = firestore.doc(path);
         const existing = readDispatchRecord((await transaction.get(ref)).data());
         const next = applyCompleted(existing, month, update);
@@ -288,6 +330,9 @@ export function createInMemoryMonthlyReportDispatchStore(): MonthlyReportDispatc
     recordStaffDelivery(tenantId, month, update) {
       const path = dispatchDocumentPath(tenantId, month);
       return serialize(async () => {
+        if (update.verifyE2eGuard && !(await update.verifyE2eGuard())) {
+          throw new StaleE2eEpochError();
+        }
         const existing = records.get(path);
         const next = applyStaffDelivery(existing, month, update);
         records.set(path, structuredClone(next));
@@ -298,6 +343,9 @@ export function createInMemoryMonthlyReportDispatchStore(): MonthlyReportDispatc
     markCompleted(tenantId, month, update) {
       const path = dispatchDocumentPath(tenantId, month);
       return serialize(async () => {
+        if (update.verifyE2eGuard && !(await update.verifyE2eGuard())) {
+          throw new StaleE2eEpochError();
+        }
         const existing = records.get(path);
         const next = applyCompleted(existing, month, update);
         records.set(path, structuredClone(next));
@@ -488,9 +536,16 @@ export function createMonthlyReportService({
     tenantId: string,
     month: string,
     dryRun: boolean,
+    bypassE2eCronGuard: boolean,
   ): Promise<MonthlyReportTenantResult> {
+    const isE2eTenant = isE2eTenantAllowed(tenantId, env);
+    const enforceE2eCronGuard = isE2eTenant && !bypassE2eCronGuard;
+    const initialE2eEpoch = isE2eTenant && typeof store.getE2eResetEpoch === 'function'
+      ? (await store.getE2eResetEpoch(tenantId)) ?? null
+      : undefined;
+
     const settings: ReportSettings = await store.getReportSettings(tenantId);
-    if (!settings.monthlyPushEnabled) {
+    if (!settings.monthlyPushEnabled && !(isE2eTenant && bypassE2eCronGuard)) {
       logInfo(JSON.stringify({
         event: 'monthly_report_tenant_skipped',
         tenantId,
@@ -635,106 +690,205 @@ export function createMonthlyReportService({
       };
     }
 
-    if (isE2eTenantAllowed(tenantId, env)) {
-      const latestSettings = await store.getReportSettings(tenantId);
-      if (!latestSettings.monthlyPushEnabled) {
-        logInfo(JSON.stringify({
-          event: 'monthly_report_tenant_skipped',
-          tenantId,
-          month,
-          dryRun,
-          reason: 'push_disabled',
-        }));
-        return {
-          tenantId,
-          month,
-          status: 'skipped',
-          reason: 'push_disabled',
-          recipientCount: recipients.length,
-          pendingRecipientCount: 0,
-          sentCount: 0,
-          alreadySentCount,
-          failedCount: 0,
-          report,
-        };
-      }
-    }
+    const verifyE2eGuard = isE2eTenant
+      ? async (): Promise<boolean> => {
+          if (initialE2eEpoch !== undefined && typeof store.getE2eResetEpoch === 'function') {
+            const currentEpoch = (await store.getE2eResetEpoch(tenantId)) ?? null;
+            if (currentEpoch !== initialE2eEpoch) return false;
+          }
+          if (enforceE2eCronGuard) {
+            const latestSettings = await store.getReportSettings(tenantId);
+            if (!latestSettings.monthlyPushEnabled) return false;
+          }
+          return true;
+        }
+      : undefined;
 
-    let sentCount = 0;
-    let failedCount = 0;
-
-    for (const staffUserId of pendingRecipients) {
-      const retryKey = monthlyReportRetryKey(tenantId, month, staffUserId);
-      let succeeded = false;
-      try {
-        await pushMessage(tenantId, staffUserId, [message], retryKey);
-        succeeded = true;
-        sentCount++;
-      } catch (error) {
-        failedCount++;
-        logError(JSON.stringify({
-          event: 'monthly_report_push_failed',
-          tenantId,
-          month,
-          ...describeError(error),
-        }));
-      }
-
-      try {
-        await dispatches.recordStaffDelivery(tenantId, month, {
-          recipientCount: recipients.length,
-          userId: staffUserId,
-          succeeded,
-          now: now(),
-        });
-      } catch (error) {
-        logError(JSON.stringify({
-          event: 'monthly_report_dispatch_record_failed',
-          tenantId,
-          month,
-          ...describeError(error),
-        }));
-      }
-    }
-
-    if (failedCount === 0) {
-      await dispatches.markCompleted(tenantId, month, {
+    if (verifyE2eGuard && !(await verifyE2eGuard())) {
+      logInfo(JSON.stringify({
+        event: 'monthly_report_tenant_skipped',
+        tenantId,
+        month,
+        dryRun,
+        reason: 'push_disabled',
+      }));
+      return {
+        tenantId,
+        month,
+        status: 'skipped',
+        reason: 'push_disabled',
         recipientCount: recipients.length,
-        now: now(),
-      });
+        pendingRecipientCount: 0,
+        sentCount: 0,
+        alreadySentCount,
+        failedCount: 0,
+        report,
+      };
     }
 
-    const status = failedCount === 0
-      ? 'sent'
-      : sentCount > 0 || alreadySentCount > 0
-        ? 'partial_failure'
-        : 'failed';
+    const executeDelivery = async (): Promise<MonthlyReportTenantResult> => {
+      let sentCount = 0;
+      let failedCount = 0;
 
-    logInfo(JSON.stringify({
-      event: 'monthly_report_tenant_completed',
-      tenantId,
-      month,
-      status,
-      recipientCount: recipients.length,
-      sentCount,
-      alreadySentCount,
-      failedCount,
-    }));
+      for (const staffUserId of pendingRecipients) {
+        const retryKey = monthlyReportRetryKey(tenantId, month, staffUserId);
+        let succeeded = false;
+        try {
+          await pushMessage(tenantId, staffUserId, [message], retryKey);
+          succeeded = true;
+          sentCount++;
+        } catch (error) {
+          if (isStaleE2eEpochError(error)) {
+            logInfo(JSON.stringify({
+              event: 'monthly_report_tenant_skipped',
+              tenantId,
+              month,
+              dryRun,
+              reason: 'push_disabled',
+            }));
+            return {
+              tenantId,
+              month,
+              status: 'skipped',
+              reason: 'push_disabled',
+              recipientCount: recipients.length,
+              pendingRecipientCount: 0,
+              sentCount,
+              alreadySentCount,
+              failedCount: 0,
+              report,
+            };
+          }
+          failedCount++;
+          logError(JSON.stringify({
+            event: 'monthly_report_push_failed',
+            tenantId,
+            month,
+            ...describeError(error),
+          }));
+        }
 
-    return {
-      tenantId,
-      month,
-      status,
-      recipientCount: recipients.length,
-      pendingRecipientCount: pendingRecipients.length,
-      sentCount,
-      alreadySentCount,
-      failedCount,
-      report,
+        try {
+          await dispatches.recordStaffDelivery(tenantId, month, {
+            recipientCount: recipients.length,
+            userId: staffUserId,
+            succeeded,
+            now: now(),
+            ...(verifyE2eGuard !== undefined && { verifyE2eGuard }),
+          });
+        } catch (error) {
+          if (isStaleE2eEpochError(error)) {
+            logInfo(JSON.stringify({
+              event: 'monthly_report_tenant_skipped',
+              tenantId,
+              month,
+              dryRun,
+              reason: 'push_disabled',
+            }));
+            return {
+              tenantId,
+              month,
+              status: 'skipped',
+              reason: 'push_disabled',
+              recipientCount: recipients.length,
+              pendingRecipientCount: 0,
+              sentCount,
+              alreadySentCount,
+              failedCount: 0,
+              report,
+            };
+          }
+          logError(JSON.stringify({
+            event: 'monthly_report_dispatch_record_failed',
+            tenantId,
+            month,
+            ...describeError(error),
+          }));
+        }
+      }
+
+      if (failedCount === 0) {
+        try {
+          await dispatches.markCompleted(tenantId, month, {
+            recipientCount: recipients.length,
+            now: now(),
+            ...(verifyE2eGuard !== undefined && { verifyE2eGuard }),
+          });
+        } catch (error) {
+          if (isStaleE2eEpochError(error)) {
+            logInfo(JSON.stringify({
+              event: 'monthly_report_tenant_skipped',
+              tenantId,
+              month,
+              dryRun,
+              reason: 'push_disabled',
+            }));
+            return {
+              tenantId,
+              month,
+              status: 'skipped',
+              reason: 'push_disabled',
+              recipientCount: recipients.length,
+              pendingRecipientCount: 0,
+              sentCount,
+              alreadySentCount,
+              failedCount: 0,
+              report,
+            };
+          }
+          throw error;
+        }
+      }
+
+      const status = failedCount === 0
+        ? 'sent'
+        : sentCount > 0 || alreadySentCount > 0
+          ? 'partial_failure'
+          : 'failed';
+
+      logInfo(JSON.stringify({
+        event: 'monthly_report_tenant_completed',
+        tenantId,
+        month,
+        status,
+        recipientCount: recipients.length,
+        sentCount,
+        alreadySentCount,
+        failedCount,
+      }));
+
+      return {
+        tenantId,
+        month,
+        status,
+        recipientCount: recipients.length,
+        pendingRecipientCount: pendingRecipients.length,
+        sentCount,
+        alreadySentCount,
+        failedCount,
+        report,
+      };
     };
+
+    if (isE2eTenant) {
+      return runWithE2eExecutionScope(
+        {
+          tenantId,
+          ...(initialE2eEpoch !== undefined && { expectedResetEpoch: initialE2eEpoch }),
+          ...(enforceE2eCronGuard && { requireMonthlyPushEnabled: true }),
+        },
+        executeDelivery,
+      );
+    }
+
+    return executeDelivery();
   }
 
-  async function run({ month, dryRun = false }: MonthlyReportRunOptions = {}): Promise<MonthlyReportRunSummary> {
+  async function run({
+    month,
+    dryRun = false,
+    bypassE2eCronGuard = false,
+  }: MonthlyReportRunOptions = {}): Promise<MonthlyReportRunSummary> {
     const targetMonth = month ?? previousJstYearMonth(now());
     if (!isYearMonth(targetMonth)) {
       throw new TypeError('Invalid month');
@@ -755,7 +909,14 @@ export function createMonthlyReportService({
 
     for (const tenantId of tenantIds) {
       try {
-        const result = await processTenant(store, dispatches, tenantId, targetMonth, dryRun);
+        const result = await processTenant(
+          store,
+          dispatches,
+          tenantId,
+          targetMonth,
+          dryRun,
+          bypassE2eCronGuard,
+        );
         results.push(result);
         sentDeliveries += result.sentCount;
         failedDeliveries += result.failedCount;

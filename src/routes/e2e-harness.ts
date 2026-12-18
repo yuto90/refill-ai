@@ -458,6 +458,7 @@ export function createE2eHarnessApi({
           listTenantIds: async () => [tenantId],
           getMonthlyReport: (tId, month) => store.getMonthlyReport(tId, month),
           getReportSettings: (tId) => store.getReportSettings(tId),
+          getE2eResetEpoch: (tId) => store.getE2eResetEpoch(tId),
         };
         const reportService = createMonthlyReportService({
           getStore: () => singleTenantStore,
@@ -473,6 +474,7 @@ export function createE2eHarnessApi({
         const summary = await reportService.run({
           month: targetMonth,
           dryRun: dryRun === true,
+          bypassE2eCronGuard: true,
         });
         return jsonResponse(c, {
           ok: true,

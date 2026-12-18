@@ -125,14 +125,25 @@ export function refillTaskId({ tenantId, slotId, batchNumber }: RefillTask): str
   return 'refill-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
 }
 
-export function refillCloudTaskId({ tenantId, slotId, batchNumber, resumeTriggerId }: RefillTask): string {
-  if (resumeTriggerId === undefined) {
-    return refillTaskId({ tenantId, slotId, batchNumber });
-  }
+export function refillCloudTaskId({
+  tenantId,
+  slotId,
+  batchNumber,
+  resumeTriggerId,
+  e2eResetEpoch,
+}: RefillTask): string {
   const batch = normalizeBatchNumber(batchNumber);
-  return 'refill-resume-' + createHash('sha256').update(
-    JSON.stringify([tenantId, slotId, 'batch', batch, 'resume', resumeTriggerId]),
-  ).digest('hex');
+  if (resumeTriggerId !== undefined) {
+    return 'refill-resume-' + createHash('sha256').update(
+      JSON.stringify([tenantId, slotId, 'batch', batch, 'resume', resumeTriggerId]),
+    ).digest('hex');
+  }
+  if (e2eResetEpoch !== undefined) {
+    return 'refill-e2e-' + createHash('sha256').update(
+      JSON.stringify([tenantId, slotId, 'batch', batch, 'e2e', e2eResetEpoch]),
+    ).digest('hex');
+  }
+  return refillTaskId({ tenantId, slotId, batchNumber });
 }
 
 export function refillEscalationTaskId({
@@ -140,25 +151,45 @@ export function refillEscalationTaskId({
   slotId,
   batchNumber,
   scheduleAtMs,
+  e2eResetEpoch,
 }: RefillEscalationTask): string {
   const batch = normalizeBatchNumber(batchNumber);
   if (scheduleAtMs !== undefined) {
     if (!Number.isSafeInteger(scheduleAtMs) || scheduleAtMs < 0) {
       throw new TypeError('scheduleAtMs must be a non-negative integer');
     }
-    return 'refill-escalate-' + createHash('sha256').update(
-      JSON.stringify([tenantId, slotId, 'batch', batch, 'at', scheduleAtMs]),
-    ).digest('hex');
+    const parts = e2eResetEpoch !== undefined
+      ? [tenantId, slotId, 'batch', batch, 'at', scheduleAtMs, 'e2e', e2eResetEpoch]
+      : [tenantId, slotId, 'batch', batch, 'at', scheduleAtMs];
+    return 'refill-escalate-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
   }
-  return 'refill-escalate-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, 'batch', batch])).digest('hex');
+  const parts = e2eResetEpoch !== undefined
+    ? [tenantId, slotId, 'batch', batch, 'e2e', e2eResetEpoch]
+    : [tenantId, slotId, 'batch', batch];
+  return 'refill-escalate-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-export function applicationTimeoutTaskId({ tenantId, slotId, applicationId }: ApplicationTimeoutTask): string {
-  return 'app-timeout-' + createHash('sha256').update(JSON.stringify([tenantId, slotId, applicationId])).digest('hex');
+export function applicationTimeoutTaskId({
+  tenantId,
+  slotId,
+  applicationId,
+  e2eResetEpoch,
+}: ApplicationTimeoutTask): string {
+  const parts = e2eResetEpoch !== undefined
+    ? [tenantId, slotId, applicationId, 'e2e', e2eResetEpoch]
+    : [tenantId, slotId, applicationId];
+  return 'app-timeout-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-export function slotAutoCloseTaskId({ tenantId, slotId }: SlotAutoCloseTask): string {
-  return 'slot-close-' + createHash('sha256').update(JSON.stringify([tenantId, slotId])).digest('hex');
+export function slotAutoCloseTaskId({
+  tenantId,
+  slotId,
+  e2eResetEpoch,
+}: SlotAutoCloseTask): string {
+  const parts = e2eResetEpoch !== undefined
+    ? [tenantId, slotId, 'e2e', e2eResetEpoch]
+    : [tenantId, slotId];
+  return 'slot-close-' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 let client: CloudTasksClient | undefined;
@@ -247,6 +278,7 @@ export async function enqueueRefillEscalation(input: EnqueueRefillEscalationInpu
       slotId: input.slotId,
       batchNumber,
       ...(input.scheduleAtMs !== undefined && { scheduleAtMs: input.scheduleAtMs }),
+      ...(input.e2eResetEpoch !== undefined && { e2eResetEpoch: input.e2eResetEpoch }),
     }),
     path: '/internal/refill-escalate',
     headers: {

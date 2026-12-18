@@ -10,7 +10,14 @@ import {
 } from '../dist/data/firestore-adapter.js';
 import { E2E_TENANT_SUBCOLLECTIONS } from '../dist/data/types.js';
 import { createPublicApp } from '../dist/index.js';
-import { E2E_RESET_EPOCH_HEADER, refillCloudTaskId, refillTaskId } from '../dist/refill-task.js';
+import {
+  applicationTimeoutTaskId,
+  E2E_RESET_EPOCH_HEADER,
+  refillCloudTaskId,
+  refillEscalationTaskId,
+  refillTaskId,
+  slotAutoCloseTaskId,
+} from '../dist/refill-task.js';
 import { createLineWorker } from '../dist/routes/line-worker.js';
 import {
   E2eConfigError,
@@ -605,6 +612,7 @@ test('/_e2e/* endpoints enforce tenant allowlist (404), auth (401), E2E token so
 
   const publicApp = createPublicApp({
     getStore: () => store,
+    monthlyReportDispatchStore: createInMemoryMonthlyReportDispatchStore(),
     verifyToken: async ({ idToken }) => {
       if (idToken === 'normal-staff-liff-token') {
         return { ok: true, userId: STAFF_USER };
@@ -1912,4 +1920,497 @@ test('Round 2 Regression #3: /_e2e/reset never leaves settings/report absent and
   assert.equal(raceSummary.results[0].status, 'skipped');
   assert.equal(raceSummary.results[0].reason, 'push_disabled');
   assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 0);
+});
+
+test('Round 3 Regression #1: In-flight E1 refill-notify pausing after entry check (both before dispatch and right before push) cannot write to E2 e2ePushLogs after /_e2e/reset', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+
+  for (const pausePoint of ['before_dispatch', 'before_push']) {
+    const baseStore = createInMemoryFirestoreAdapter(now);
+    let pauseGateResolve;
+    let pausedResolve;
+    const pausedPromise = new Promise((r) => { pausedResolve = r; });
+    const pauseGate = new Promise((r) => { pauseGateResolve = r; });
+    let armed = false;
+
+    const instrumentedStore = new Proxy(baseStore, {
+      get(target, prop, receiver) {
+        if (pausePoint === 'before_dispatch' && prop === 'acquireRefillDispatch') {
+          return async (...args) => {
+            if (armed) {
+              armed = false;
+              pausedResolve();
+              await pauseGate;
+            }
+            return target.acquireRefillDispatch(...args);
+          };
+        }
+        if (pausePoint === 'before_push' && prop === 'recordE2ePushLog') {
+          return async (...args) => {
+            if (armed) {
+              armed = false;
+              pausedResolve();
+              await pauseGate;
+            }
+            return target.recordE2ePushLog(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const publicApp = createPublicApp({
+      getStore: () => baseStore,
+      enqueueRefill: async () => {},
+      enqueueTimeout: async () => {},
+      enqueueAutoClose: async () => {},
+      now,
+      env,
+      logInfo: () => {},
+      logError: () => {},
+    });
+
+    const worker = createLineWorker(WORKER_QUEUE, {
+      getStore: () => instrumentedStore,
+      enqueue: async () => {},
+      enqueueEscalation: async () => {},
+      enqueueTimeout: async () => {},
+      now,
+      env,
+      logInfo: () => {},
+      logError: () => {},
+    });
+
+    const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+    const SAME_SLOT_ID = `slot-midflight-${pausePoint}`;
+
+    // Reset #1 -> E1 & seed E1 slot + waitlist
+    const reset1 = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${staffToken}` },
+    })).json();
+    const epoch1 = reset1.resetEpoch;
+
+    await baseStore.createMenu(TEST_TENANT, 'menu-cut', { name: 'カット', durationMinutes: 60, active: true });
+    await baseStore.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+      startAt: new Date('2026-04-01T05:00:00Z'),
+      durationMinutes: 60,
+    });
+    await baseStore.registerWaitlist(TEST_TENANT, {
+      waitlistId: 'wl-e1',
+      targetDate: '2026-04-01',
+      userId: CUSTOMER_USER_1,
+      menuId: 'menu-cut',
+    });
+
+    // Arm pause and fire E1 refill-notify (passes entry check E1 === E1, then pauses!)
+    armed = true;
+    const e1Task = {
+      tenantId: TEST_TENANT,
+      slotId: SAME_SLOT_ID,
+      batchNumber: 1,
+      resumeTriggerId: epoch1,
+      e2eResetEpoch: epoch1,
+    };
+    const e1Promise = worker.request('/internal/refill-notify', {
+      method: 'POST',
+      headers: {
+        'X-CloudTasks-QueueName': WORKER_QUEUE,
+        'X-CloudTasks-TaskName': refillCloudTaskId(e1Task),
+        'X-Refill-Tenant': TEST_TENANT,
+        'X-Refill-Slot-Id': encodeURIComponent(SAME_SLOT_ID),
+        'X-Refill-Batch': '1',
+        'X-Refill-Resume-Trigger': encodeURIComponent(epoch1),
+        [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(epoch1),
+      },
+    });
+
+    // Wait until E1 is paused after passing entry check
+    await pausedPromise;
+
+    // While E1 is paused: run /_e2e/reset (E2) AND re-seed SAME_SLOT_ID + waitlist for E2!
+    const reset2 = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${staffToken}` },
+    })).json();
+    assert.notEqual(reset2.resetEpoch, epoch1);
+
+    await baseStore.createMenu(TEST_TENANT, 'menu-cut', { name: 'カット', durationMinutes: 60, active: true });
+    await baseStore.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+      startAt: new Date('2026-04-01T05:00:00Z'),
+      durationMinutes: 60,
+    });
+    await baseStore.registerWaitlist(TEST_TENANT, {
+      waitlistId: 'wl-e2',
+      targetDate: '2026-04-01',
+      userId: CUSTOMER_USER_2,
+      menuId: 'menu-cut',
+    });
+
+    // Resume E1!
+    pauseGateResolve();
+    const e1Res = await e1Promise;
+    assert.equal(e1Res.status, 204, `${pausePoint}: stale E1 worker task must terminate with 204`);
+
+    // E2 must have ZERO pushes and ZERO stale dispatches!
+    const e2Logs = await baseStore.listE2ePushLogs(TEST_TENANT);
+    assert.equal(e2Logs.length, 0, `${pausePoint}: resumed E1 task must not write into E2 e2ePushLogs`);
+    const e2Dispatches = await baseStore.listRefillDispatchesBySlot(TEST_TENANT, SAME_SLOT_ID);
+    assert.equal(e2Dispatches.length, 0, `${pausePoint}: resumed E1 task must not pollute E2 refillDispatches`);
+  }
+});
+
+test('Round 3 Regression #2: Monthly cron paused after 1st staff recipient aborts cleanly on /_e2e/reset (0 e2ePushLogs, 0 reportDispatches), while explicit /_e2e/trigger monthly-report still works', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const STAFF_USER_2 = 'Ue2e_staff_2';
+  const env = baseStagingE2eEnv({
+    LINE_TENANT_STAFF_USER_IDS_E2E_TEST_SALON: `${STAFF_USER},${STAFF_USER_2}`,
+  });
+
+  const store = createInMemoryFirestoreAdapter(now);
+  const dispatchStore = createInMemoryMonthlyReportDispatchStore();
+
+  let firstPushDoneResolve;
+  const firstPushDone = new Promise((r) => { firstPushDoneResolve = r; });
+  let releaseSecondPush;
+  const secondPushGate = new Promise((r) => { releaseSecondPush = r; });
+  let pushCallCount = 0;
+
+  const cronPush = createE2eAwarePushMessage({
+    getStore: () => store,
+    fallbackPush: async () => { throw new Error('Should not call real LINE API'); },
+    source: 'worker',
+    env,
+    now,
+  });
+
+  const pausingCronPush = async (tenantId, userId, messages, retryKey) => {
+    pushCallCount++;
+    if (pushCallCount === 2) {
+      firstPushDoneResolve();
+      await secondPushGate;
+    }
+    return cronPush(tenantId, userId, messages, retryKey);
+  };
+
+  const cronService = createMonthlyReportService({
+    getStore: () => store,
+    dispatchStore,
+    pushMessage: pausingCronPush,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    monthlyReportDispatchStore: dispatchStore,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+
+  // Setup: initial reset, then enable monthly push so cron begins delivering to 2 staff users
+  await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  });
+  await store.setReportSettings(TEST_TENANT, { monthlyPushEnabled: true });
+
+  // Start automatic monthly cron -> sends to staff 1, records staff 1 delivery, then pauses before staff 2!
+  const cronPromise = cronService.run({ month: '2026-03' });
+  await firstPushDone;
+
+  // Verify staff 1 push & dispatch exist before reset
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 1);
+  assert.ok((await dispatchStore.getDispatch(TEST_TENANT, '2026-03')) !== undefined);
+
+  // Run /_e2e/reset while cron is paused!
+  const resetRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  });
+  assert.equal(resetRes.status, 200);
+
+  // Resume paused cron -> 2nd push and dispatch writes MUST be aborted cleanly!
+  releaseSecondPush();
+  const cronSummary = await cronPromise;
+  assert.equal(cronSummary.results[0].status, 'skipped');
+  assert.equal(cronSummary.results[0].reason, 'push_disabled');
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 0, 'No 2nd push may be written after reset');
+  assert.equal(
+    await dispatchStore.getDispatch(TEST_TENANT, '2026-03'),
+    undefined,
+    'reportDispatches must NOT be recreated after reset',
+  );
+
+  // Meanwhile, explicit /_e2e/trigger monthly-report works immediately after /_e2e/reset (even with monthlyPushEnabled=false)!
+  const triggerRes = await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staffToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ action: 'monthly-report', targetMonth: '2026-03' }),
+  });
+  assert.equal(triggerRes.status, 200);
+  const triggerJson = await triggerRes.json();
+  assert.equal(triggerJson.result.sentTenants, 1);
+  assert.equal(triggerJson.result.results[0].sentCount, 2);
+  assert.equal((await store.listE2ePushLogs(TEST_TENANT)).length, 2);
+});
+
+test('Round 3 Regression #3: slot-auto-close, application-timeout, and refill-escalate include resetEpoch in Cloud Tasks IDs to avoid code 6 ALREADY_EXISTS across resets', async () => {
+  let clock = new Date('2026-04-01T00:00:00Z'); // 09:00 JST
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const store = createInMemoryFirestoreAdapter(now);
+
+  const seenAutoCloseTaskIds = new Set();
+  const seenTimeoutTaskIds = new Set();
+  const seenEscalationTaskIds = new Set();
+  const duplicateDrops = [];
+  const autoCloseTasksByRun = [];
+  const timeoutTasksByRun = [];
+  const escalationTasksByRun = [];
+
+  const mockEnqueueAutoClose = async (task) => {
+    const taskId = slotAutoCloseTaskId(task);
+    if (seenAutoCloseTaskIds.has(taskId)) {
+      duplicateDrops.push({ kind: 'auto-close', taskId, task });
+      return;
+    }
+    seenAutoCloseTaskIds.add(taskId);
+    autoCloseTasksByRun.push({ taskId, task });
+  };
+  const mockEnqueueTimeout = async (task) => {
+    const taskId = applicationTimeoutTaskId(task);
+    if (seenTimeoutTaskIds.has(taskId)) {
+      duplicateDrops.push({ kind: 'timeout', taskId, task });
+      return;
+    }
+    seenTimeoutTaskIds.add(taskId);
+    timeoutTasksByRun.push({ taskId, task });
+  };
+  const mockEnqueueEscalation = async (task) => {
+    const taskId = refillEscalationTaskId(task);
+    if (seenEscalationTaskIds.has(taskId)) {
+      duplicateDrops.push({ kind: 'escalation', taskId, task });
+      return;
+    }
+    seenEscalationTaskIds.add(taskId);
+    escalationTasksByRun.push({ taskId, task });
+  };
+
+  const publicApp = createPublicApp({
+    getStore: () => store,
+    enqueueRefill: async () => {},
+    enqueueTimeout: mockEnqueueTimeout,
+    enqueueAutoClose: mockEnqueueAutoClose,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const worker = createLineWorker(WORKER_QUEUE, {
+    getStore: () => store,
+    enqueue: async () => {},
+    enqueueEscalation: mockEnqueueEscalation,
+    enqueueTimeout: mockEnqueueTimeout,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const customerToken = issueE2eToken({ secret: TEST_SECRET, sub: CUSTOMER_USER_1, tenantId: TEST_TENANT, now });
+  const SAME_DATETIME = '2026-04-01T14:00:00+09:00'; // same startAt across both runs!
+
+  const createdSlotIds = [];
+  const epochs = [];
+
+  for (let run = 1; run <= 2; run++) {
+    const resetJson = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${staffToken}` },
+    })).json();
+    epochs.push(resetJson.resetEpoch);
+
+    await store.createMenu(TEST_TENANT, 'menu-cut', { name: 'カット', durationMinutes: 60, active: true });
+
+    // Create slot at the EXACT SAME datetime via Admin API -> enqueues slot-auto-close!
+    const createSlotRes = await publicApp.request(`/api/liff/${TEST_TENANT}/admin/slots`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${staffToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        date: '2026-04-01',
+        time: '14:00',
+        durationMinutes: 60,
+      }),
+    });
+    assert.equal(createSlotRes.status, 201);
+    const slotId = (await createSlotRes.json()).slot.id;
+    createdSlotIds.push(slotId);
+
+    // Also enqueue application-timeout (same slotId + deterministic idempotencyKey -> same applicationId!)
+    const applyRes = await publicApp.request(`/api/liff/${TEST_TENANT}/slots/${encodeURIComponent(slotId)}/apply`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${customerToken}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'same-e2e-apply-key',
+      },
+      body: JSON.stringify({
+        profile: { customerName: 'テスト太郎', visitType: 'new', menuId: 'menu-cut' },
+      }),
+    });
+    assert.equal(applyRes.status, 201);
+
+    // Also verify refill-escalate task ID incorporates resetEpoch!
+    await mockEnqueueEscalation({
+      tenantId: TEST_TENANT,
+      slotId,
+      batchNumber: 1,
+      e2eResetEpoch: resetJson.resetEpoch,
+    });
+  }
+
+  // Same datetime produces the exact same slotId across resets, yet ZERO Cloud Tasks ALREADY_EXISTS drops!
+  assert.equal(createdSlotIds[0], createdSlotIds[1], 'Same datetime produces same deterministic slotId');
+  assert.equal(duplicateDrops.length, 0, 'Zero Cloud Tasks code 6 ALREADY_EXISTS drops allowed across resets');
+  assert.equal(autoCloseTasksByRun.length, 2);
+  assert.notEqual(autoCloseTasksByRun[0].taskId, autoCloseTasksByRun[1].taskId);
+  assert.equal(autoCloseTasksByRun[0].task.e2eResetEpoch, epochs[0]);
+  assert.equal(autoCloseTasksByRun[1].task.e2eResetEpoch, epochs[1]);
+  assert.equal(timeoutTasksByRun.length, 2);
+  assert.notEqual(timeoutTasksByRun[0].taskId, timeoutTasksByRun[1].taskId);
+  assert.equal(escalationTasksByRun.length, 2);
+  assert.notEqual(escalationTasksByRun[0].taskId, escalationTasksByRun[1].taskId);
+
+  // Move clock into auto-close window (13:05 JST = 55m before 14:00 JST)
+  clock = new Date('2026-04-01T04:05:00Z');
+
+  // Deliver Run 1's STALE slot-auto-close task -> worker returns 204 and leaves Run 2's slot OPEN!
+  const staleAutoCloseRes = await worker.request('/internal/slot-auto-close', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': autoCloseTasksByRun[0].taskId,
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': encodeURIComponent(createdSlotIds[0]),
+      [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(epochs[0]),
+    },
+  });
+  assert.equal(staleAutoCloseRes.status, 204);
+  assert.equal((await store.getSlot(TEST_TENANT, createdSlotIds[1]))?.status, 'open');
+
+  // Deliver Run 2's VALID slot-auto-close task -> worker returns 204 and CLOSES Run 2's slot!
+  const validAutoCloseRes = await worker.request('/internal/slot-auto-close', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': autoCloseTasksByRun[1].taskId,
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': encodeURIComponent(createdSlotIds[1]),
+      [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(epochs[1]),
+    },
+  });
+  assert.equal(validAutoCloseRes.status, 204);
+  assert.equal((await store.getSlot(TEST_TENANT, createdSlotIds[1]))?.status, 'closed');
+
+  // Verify non-E2E tenant (demo-salon) task IDs remain unchanged without e2eResetEpoch!
+  const demoBaseAutoCloseId = slotAutoCloseTaskId({ tenantId: DEMO_TENANT, slotId: 'slot-demo' });
+  assert.equal(demoBaseAutoCloseId, slotAutoCloseTaskId({ tenantId: DEMO_TENANT, slotId: 'slot-demo', e2eResetEpoch: undefined }));
+});
+
+test('Round 3 Regression #4: Multi-instance Public A close -> Public B /_e2e/reset -> Public A close same slotId records staff push every run', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+  const sharedStore = createInMemoryFirestoreAdapter(now);
+
+  // Two completely separate Public app instances (distinct in-memory staffNotifier caches) sharing Firestore!
+  const publicA = createPublicApp({
+    getStore: () => sharedStore,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+  const publicB = createPublicApp({
+    getStore: () => sharedStore,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const SAME_SLOT_ID = 'slot-multi-instance-autoclose';
+
+  // Run 1: Reset via Public B (E1), close slot via Public A -> Public A caches dedupe key under E1
+  assert.equal(
+    (await publicB.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${staffToken}` },
+    })).status,
+    200,
+  );
+  await sharedStore.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+  });
+  const closeRun1 = await publicA.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staffToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ action: 'slot-auto-close', slotId: SAME_SLOT_ID }),
+  });
+  assert.equal(closeRun1.status, 200);
+  assert.equal((await sharedStore.listE2ePushLogs(TEST_TENANT, { toUserId: STAFF_USER })).length, 1);
+
+  // Run 2: Reset via Public B (E2) — Public A's in-memory cache is NOT touched!
+  assert.equal(
+    (await publicB.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${staffToken}` },
+    })).status,
+    200,
+  );
+  await sharedStore.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Close the EXACT SAME slotId via Public A -> must resolve E2 from sharedStore and send 1 staff push!
+  const closeRun2 = await publicA.request(`/api/liff/${TEST_TENANT}/_e2e/trigger`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${staffToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ action: 'slot-auto-close', slotId: SAME_SLOT_ID }),
+  });
+  assert.equal(closeRun2.status, 200);
+  assert.equal((await closeRun2.json()).result.status, 'closed');
+  assert.equal(
+    (await sharedStore.listE2ePushLogs(TEST_TENANT, { toUserId: STAFF_USER })).length,
+    1,
+    'Public A must record staff push on Run 2 even though /_e2e/reset ran on Public B',
+  );
 });

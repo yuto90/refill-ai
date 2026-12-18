@@ -2,13 +2,28 @@ import { createHash } from 'node:crypto';
 import type { FirestoreAdapter } from '../data/firestore-adapter.js';
 import type { E2ePushSource } from '../data/types.js';
 import type { RefillTask } from '../refill-task.js';
-import { isE2eTenantAllowed } from './e2e-auth.js';
+import {
+  getE2eExecutionScope,
+  isE2eTenantAllowed,
+  isStaleE2eEpochError,
+  runWithE2eExecutionScope,
+  StaleE2eEpochError,
+  type E2eExecutionScope,
+} from './e2e-auth.js';
 import {
   validatePushMessageInput,
   type LineMessage,
   type PushMessageFn,
   type PushMessageResult,
 } from './line-messaging.js';
+
+export {
+  getE2eExecutionScope,
+  isStaleE2eEpochError,
+  runWithE2eExecutionScope,
+  StaleE2eEpochError,
+  type E2eExecutionScope,
+};
 
 export interface E2ePushCaptureOptions {
   getStore: () => Pick<FirestoreAdapter, 'recordE2ePushLog'>;

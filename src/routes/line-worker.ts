@@ -7,7 +7,13 @@ import {
   resolveApplicationTimeoutMinutes,
 } from '../refill-task.js';
 import { createApplicationFlow } from '../services/application-flow.js';
-import { assertE2eSafetyForStartup, isE2eTenantAllowed } from '../services/e2e-auth.js';
+import {
+  assertE2eSafetyForStartup,
+  isE2eTenantAllowed,
+  isStaleE2eEpochError,
+  resolveE2eAuthConfig,
+  runWithE2eExecutionScope,
+} from '../services/e2e-auth.js';
 import {
   createE2eAwareEnqueueRefill,
   createE2eAwarePushMessage,
@@ -93,31 +99,61 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
     env,
   });
 
-  async function isStaleE2eTask(
+  async function runWithE2eTaskGuard<T>(
     tenantId: string,
     taskEpoch: string | undefined,
+    fn: () => Promise<T>,
     resumeTriggerId?: string,
-  ): Promise<boolean> {
+  ): Promise<T | undefined> {
     if (!isE2eTenantAllowed(tenantId, env)) {
-      return false;
+      return fn();
     }
     const currentEpoch = await getStore().getE2eResetEpoch(tenantId);
     if (!currentEpoch) {
-      return taskEpoch !== undefined;
+      if (taskEpoch !== undefined) return undefined;
+      try {
+        return await runWithE2eExecutionScope(
+          { tenantId, expectedResetEpoch: null },
+          fn,
+        );
+      } catch (error) {
+        if (isStaleE2eEpochError(error)) return undefined;
+        throw error;
+      }
     }
-    if (taskEpoch !== undefined) {
-      return taskEpoch !== currentEpoch;
+    const matchesCurrent =
+      taskEpoch !== undefined
+        ? taskEpoch === currentEpoch
+        : resumeTriggerId !== undefined &&
+          (resumeTriggerId === currentEpoch || resumeTriggerId.startsWith(`${currentEpoch}-`));
+    if (!matchesCurrent) {
+      return undefined;
     }
-    if (
-      resumeTriggerId !== undefined &&
-      (resumeTriggerId === currentEpoch || resumeTriggerId.startsWith(`${currentEpoch}-`))
-    ) {
-      return false;
+    try {
+      return await runWithE2eExecutionScope(
+        { tenantId, expectedResetEpoch: currentEpoch },
+        fn,
+      );
+    } catch (error) {
+      if (isStaleE2eEpochError(error)) return undefined;
+      throw error;
     }
-    return true;
   }
 
-  const notifier = staffNotifier ?? createStaffNotifier({ pushMessage: effectivePush, env, logError });
+  const resolveResetEpoch = resolveE2eAuthConfig(env).enabled
+    ? async (tenantId: string) => (
+        isE2eTenantAllowed(tenantId, env)
+          ? (await getStore().getE2eResetEpoch(tenantId)) ?? null
+          : null
+      )
+    : undefined;
+
+  const notifier = staffNotifier ?? createStaffNotifier({
+    pushMessage: effectivePush,
+    env,
+    logError,
+    ...(resolveResetEpoch !== undefined && { resolveResetEpoch }),
+  });
   const triggerNextBatch = createNextRefillBatchTrigger({ getStore, enqueue: effectiveEnqueue, now });
   const reviewTimeoutMinutes = env.APPLICATION_REVIEW_TIMEOUT_MINUTES?.trim()
     ? undefined
@@ -190,22 +226,27 @@ export function createLineWorker(queue = process.env.LINE_TASK_QUEUE, {
   });
 
   app
-    .route('/', createRefillNotifyHandler(queue, async (task) => {
-      if (await isStaleE2eTask(task.tenantId, task.e2eResetEpoch, task.resumeTriggerId)) return;
-      return notify(task);
-    }))
-    .route('/', createRefillEscalationHandler(queue, async (task) => {
-      if (await isStaleE2eTask(task.tenantId, task.e2eResetEpoch)) return;
-      return escalate(task);
-    }))
-    .route('/', createApplicationTimeoutHandler(queue, async (task) => {
-      if (await isStaleE2eTask(task.tenantId, task.e2eResetEpoch)) return;
-      return applicationFlow.handleApplicationTimeout(task);
-    }))
-    .route('/', createSlotAutoCloseHandler(queue, async (task) => {
-      if (await isStaleE2eTask(task.tenantId, task.e2eResetEpoch)) return;
-      return applicationFlow.handleSlotAutoClose(task);
-    }))
+    .route('/', createRefillNotifyHandler(queue, (task) => runWithE2eTaskGuard(
+      task.tenantId,
+      task.e2eResetEpoch,
+      () => notify(task),
+      task.resumeTriggerId,
+    )))
+    .route('/', createRefillEscalationHandler(queue, (task) => runWithE2eTaskGuard(
+      task.tenantId,
+      task.e2eResetEpoch,
+      () => escalate(task),
+    )))
+    .route('/', createApplicationTimeoutHandler(queue, (task) => runWithE2eTaskGuard(
+      task.tenantId,
+      task.e2eResetEpoch,
+      () => applicationFlow.handleApplicationTimeout(task),
+    )))
+    .route('/', createSlotAutoCloseHandler(queue, (task) => runWithE2eTaskGuard(
+      task.tenantId,
+      task.e2eResetEpoch,
+      () => applicationFlow.handleSlotAutoClose(task),
+    )))
     .route('/', createMonthlyReportWorkerHandler({
       expectedJobName: monthlyReportJobName,
       runMonthlyReport: (options) => monthlyReport.run(options),

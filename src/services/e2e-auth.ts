@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isTenantId } from '../data/types.js';
 
@@ -430,4 +431,36 @@ export function createE2eAwareTokenVerifier<
   });
 
   return verify;
+}
+
+export interface E2eExecutionScope {
+  readonly tenantId: string;
+  readonly expectedResetEpoch?: string | null;
+  readonly requireMonthlyPushEnabled?: boolean;
+}
+
+export class StaleE2eEpochError extends Error {
+  readonly code = 'stale_e2e_epoch';
+
+  constructor(message = 'E2E execution aborted due to stale resetEpoch or disabled state') {
+    super(message);
+    this.name = 'StaleE2eEpochError';
+  }
+}
+
+export function isStaleE2eEpochError(error: unknown): error is StaleE2eEpochError {
+  return error instanceof StaleE2eEpochError;
+}
+
+const e2eExecutionScopeStorage = new AsyncLocalStorage<E2eExecutionScope>();
+
+export function runWithE2eExecutionScope<T>(
+  scope: E2eExecutionScope,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return e2eExecutionScopeStorage.run(scope, fn);
+}
+
+export function getE2eExecutionScope(): E2eExecutionScope | undefined {
+  return e2eExecutionScopeStorage.getStore();
 }

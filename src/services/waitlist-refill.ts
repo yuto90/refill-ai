@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { type FirestoreAdapter } from '../data/firestore-adapter.js';
+import { isStaleE2eEpochError } from './e2e-auth.js';
 import {
   effectiveSlotDuration,
   hasRefillLeadTime,
@@ -1620,6 +1621,7 @@ export function createWaitlistRefill({
           pushAcceptedAt = now();
           pushSucceeded = true;
         } catch (error) {
+          if (isStaleE2eEpochError(error)) throw error;
           if (isRetryableLinePushError(error)) {
             if (isExplicitRateLimit429Error(error)) {
               // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted so
@@ -1908,6 +1910,7 @@ export function createWaitlistRefill({
             pushAcceptedAt = now();
             pushSucceeded = true;
           } catch (error) {
+            if (isStaleE2eEpochError(error)) throw error;
             if (isRetryableLinePushError(error)) {
               if (isExplicitRateLimit429Error(error) && !wasAlreadyAttempted) {
                 // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted on single claim.
@@ -2009,6 +2012,7 @@ export function createWaitlistRefill({
             pushAcceptedAt = now();
             pushSucceeded = true;
           } catch (error) {
+            if (isStaleE2eEpochError(error)) throw error;
             if (isRetryableLinePushError(error)) {
               if (isExplicitRateLimit429Error(error) && !wasAlreadyAttempted) {
                 // Initial explicit 429 guarantees LINE did not deliver: clear pushAttempted

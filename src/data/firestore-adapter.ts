@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import { refillEscalationTaskId } from '../refill-task.js';
+import { getE2eExecutionScope, StaleE2eEpochError } from '../services/e2e-auth.js';
 import {
   E2E_TENANT_SUBCOLLECTIONS,
   APPLICATION_TTL_DAYS,
@@ -698,6 +699,7 @@ class TenantAdapter implements AdminRepository {
     const resolvedBatchNumber = initial.batchNumber ?? 1;
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const current = this.readRefillDispatch(await transaction.get(path));
       if (current?.dispatchedAt && !current.escalationPending) return 'complete';
       const now = this.now();
@@ -1436,6 +1438,7 @@ class TenantAdapter implements AdminRepository {
       waitlistsPath = collectionPath(tenantId, 'waitlists');
     }
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const [rawDispatch, rawSlot, slotApps, rawDaily, rawFlex, rawProfile, userWaitlists] = await Promise.all([
         transaction.get(dispatchPath),
         transaction.get(slotPath),
@@ -3161,6 +3164,7 @@ class TenantAdapter implements AdminRepository {
     const waitlistsPath = collectionPath(tenantId, 'waitlists');
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const slot = readSlot(await transaction.get(slotPath));
       const target = readApplication(await transaction.get(appPath));
       if (!slot || !target || target.slotId !== slotId) return { status: 'not_found' };
@@ -3276,6 +3280,7 @@ class TenantAdapter implements AdminRepository {
     if (!isDuration(timeoutMinutes)) throw new TypeError('reviewTimeoutMinutes must be a positive integer');
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const slot = readSlot(await transaction.get(slotPath));
       const target = readApplication(await transaction.get(appPath));
       if (!slot || !target || target.slotId !== slotId) return { status: 'not_found' };
@@ -3456,6 +3461,7 @@ class TenantAdapter implements AdminRepository {
     }
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const slot = readSlot(await transaction.get(slotPath));
       if (!slot) return { status: 'not_found' };
       if (slot.status === 'reserved') {
@@ -3638,6 +3644,34 @@ class TenantAdapter implements AdminRepository {
     return this.store.listTenantIds();
   }
 
+  private async assertE2eExecutionScopeInTransaction(
+    transaction: Transaction,
+    tenantId: string,
+  ): Promise<void> {
+    const scope = getE2eExecutionScope();
+    if (!scope || scope.tenantId !== tenantId) return;
+
+    if (scope.expectedResetEpoch !== undefined) {
+      const e2eRaw = await transaction.get(documentPath(tenantId, 'settings', 'e2e'));
+      const currentEpoch =
+        e2eRaw && typeof e2eRaw === 'object' && isScheduleDocumentId((e2eRaw as Partial<E2eTenantSettings>).resetEpoch)
+          ? (e2eRaw as E2eTenantSettings).resetEpoch
+          : null;
+      if (currentEpoch !== scope.expectedResetEpoch) {
+        throw new StaleE2eEpochError();
+      }
+    }
+
+    if (scope.requireMonthlyPushEnabled === true) {
+      const reportSettings = readReportSettings(
+        await transaction.get(documentPath(tenantId, 'settings', 'report')),
+      );
+      if (reportSettings?.monthlyPushEnabled === false) {
+        throw new StaleE2eEpochError();
+      }
+    }
+  }
+
   async recordE2ePushLog(
     tenantId: string,
     entry: E2ePushLog,
@@ -3672,6 +3706,7 @@ class TenantAdapter implements AdminRepository {
     };
 
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       if (retryKey !== undefined) {
         const existing = await transaction.get(path);
         if (existing !== undefined) {
@@ -3813,6 +3848,7 @@ class TenantAdapter implements AdminRepository {
     }
     const pastMs = pastDate.getTime();
     return this.store.runTransaction(async (transaction) => {
+      await this.assertE2eExecutionScopeInTransaction(transaction, tenantId);
       const dispatch = this.readRefillDispatch(await transaction.get(dispatchPath));
       if (!dispatch) return false;
       const updatedRecipients = dispatch.recipients.map((recipient) => (
