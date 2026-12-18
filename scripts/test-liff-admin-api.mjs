@@ -2132,3 +2132,108 @@ test('POST /admin/slots accepts boolean ignoreDurationFilter, rejects non-boolea
   assert.equal(createDefaultBody.slot.ignoreDurationFilter, false);
   assert.equal((await store.getSlot('shop-a', 'slot-20261220-1500'))?.ignoreDurationFilter, undefined);
 });
+
+test('GET /admin/slots/preview returns all zeros for existing/blocked slots where POST returns 409, and matches escalation cutoff (Round 1 #1 & #2)', async () => {
+  // 2026-12-20 is Sunday (holiday). Start at 13:15 JST (04:15Z).
+  const { app, store, refillTasks, setNow } = setupHarness({
+    now: new Date('2026-12-20T04:15:00Z'), // 13:15 JST
+    env: { APPLICATION_REVIEW_TIMEOUT_MINUTES: '30' },
+  });
+
+  await store.createMenu('shop-a', 'menu-60', { name: 'カット60', durationMinutes: 60, active: true });
+  await store.createWaitlist('shop-a', 'wl-r1-date', {
+    targetDate: '2026-12-20', userId: CUSTOMER_1, menuId: 'menu-60', createdAt: new Date('2026-12-20T00:10:00Z'),
+  });
+  await store.upsertWaitlistProfile('shop-a', CUSTOMER_2, {
+    customerName: 'ゆるテスト', visitType: 'new', menuId: 'menu-60',
+  });
+  await store.saveFlexWaitlist('shop-a', CUSTOMER_2, ['holiday_afternoon'], new Date('2026-12-20T00:11:00Z'));
+
+  // 1) Round 1 #1 via HTTP API: 15:00 JST slot (cutoff 14:00 JST, escalation 30m)
+  //    At 13:15 JST (13:45 < 14:00): date=1, flex=1, total=2
+  const preview1315 = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(preview1315.status, 200);
+  assertSecurityHeaders(preview1315);
+  assert.deepEqual(await preview1315.json(), {
+    dateWaitlistCount: 1,
+    flexWaitlistCount: 1,
+    totalEligibleCount: 2,
+    totalAllWaitlistCount: 2,
+    ignoreDurationFilter: false,
+  });
+
+  //    At 13:45 JST (14:15 >= 14:00): date=1, flex=0, total=1
+  setNow(new Date('2026-12-20T04:45:00Z'));
+  const preview1345 = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(preview1345.status, 200);
+  assertSecurityHeaders(preview1345);
+  assert.deepEqual(await preview1345.json(), {
+    dateWaitlistCount: 1,
+    flexWaitlistCount: 0,
+    totalEligibleCount: 1,
+    totalAllWaitlistCount: 1,
+    ignoreDurationFilter: false,
+  });
+
+  // 2) Round 1 #2: Existing blocked slot at 15:00 JST -> preview returns all zeros (both ignoreDurationFilter=false/true),
+  //    and POST /admin/slots still returns 409 slot_exists without enqueuing refill tasks.
+  setNow(new Date('2026-12-20T04:15:00Z')); // back to 13:15 JST
+  await store.createSlot('shop-a', 'slot-20261220-1500', {
+    startAt: new Date('2026-12-20T06:00:00Z'), // 15:00 JST
+    durationMinutes: 60,
+  });
+  await store.setSlotBlocked('shop-a', 'slot-20261220-1500', true);
+
+  for (const ignoreFlag of ['false', 'true']) {
+    const blockedPreviewRes = await app.fetch(
+      new Request(
+        `http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=15:00&durationMinutes=60&ignoreDurationFilter=${ignoreFlag}`,
+        { headers: authHeaders(TOKENS.staffA) },
+      ),
+    );
+    assert.equal(blockedPreviewRes.status, 200);
+    assertSecurityHeaders(blockedPreviewRes);
+    assert.deepEqual(await blockedPreviewRes.json(), {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 0,
+      totalAllWaitlistCount: 0,
+      ignoreDurationFilter: ignoreFlag === 'true',
+    });
+  }
+
+  const postBlockedRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots', {
+      method: 'POST',
+      headers: jsonHeaders(TOKENS.staffA),
+      body: JSON.stringify({ date: '2026-12-20', time: '15:00', durationMinutes: 60 }),
+    }),
+  );
+  assert.equal(postBlockedRes.status, 409);
+  assertSecurityHeaders(postBlockedRes);
+  assert.equal((await postBlockedRes.json()).error, 'slot_exists');
+  assert.equal(refillTasks.length, 0);
+
+  // Unregistered time on the same day (16:00 JST) still previews positive recipients
+  const openTimePreviewRes = await app.fetch(
+    new Request('http://localhost/api/liff/shop-a/admin/slots/preview?date=2026-12-20&time=16:00&durationMinutes=60', {
+      headers: authHeaders(TOKENS.staffA),
+    }),
+  );
+  assert.equal(openTimePreviewRes.status, 200);
+  assert.deepEqual(await openTimePreviewRes.json(), {
+    dateWaitlistCount: 1,
+    flexWaitlistCount: 1,
+    totalEligibleCount: 2,
+    totalAllWaitlistCount: 2,
+    ignoreDurationFilter: false,
+  });
+});

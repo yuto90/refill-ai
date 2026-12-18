@@ -449,13 +449,26 @@ export function createLiffAdminApi({
       throw error;
     }
 
-    const preview = await previewSlotRefillRecipients(getStore(), {
+    const store = getStore();
+    const existingSlot = await store.getSlot(auth.tenantId, spec.slotId);
+    if (existingSlot !== undefined) {
+      return jsonResponse(c, {
+        dateWaitlistCount: 0,
+        flexWaitlistCount: 0,
+        totalEligibleCount: 0,
+        totalAllWaitlistCount: 0,
+        ignoreDurationFilter,
+      });
+    }
+
+    const preview = await previewSlotRefillRecipients(store, {
       tenantId: auth.tenantId,
       startAt: spec.startAt,
       slotDurationMinutes: spec.durationMinutes,
       ignoreDurationFilter,
       slotId: spec.slotId,
       now: currentNow,
+      env,
     });
 
     return jsonResponse(c, {

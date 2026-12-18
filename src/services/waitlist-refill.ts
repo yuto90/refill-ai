@@ -533,6 +533,9 @@ export interface PreviewSlotRefillRecipientsInput {
   ignoreDurationFilter?: boolean;
   slotId?: string;
   now?: Date;
+  leadMinutes?: number;
+  escalationDelayMinutes?: number;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface SlotRefillRecipientPreview {
@@ -552,6 +555,9 @@ export async function previewSlotRefillRecipients(
     ignoreDurationFilter = false,
     slotId,
     now = new Date(),
+    leadMinutes = REFILL_LEAD_MINUTES,
+    escalationDelayMinutes,
+    env = process.env,
   }: PreviewSlotRefillRecipientsInput,
 ): Promise<SlotRefillRecipientPreview> {
   assertTenantId(tenantId);
@@ -567,6 +573,23 @@ export async function previewSlotRefillRecipients(
   if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
     throw new TypeError('now must be a valid Date');
   }
+  if (!Number.isSafeInteger(leadMinutes) || leadMinutes < 1) {
+    throw new TypeError('leadMinutes must be a positive integer');
+  }
+
+  const delayMinutes = resolveRefillEscalationDelayMinutes(escalationDelayMinutes, env);
+  const cutoffAtMs = slotAutoCloseAt(startAt, leadMinutes).getTime();
+  const nowMs = now.getTime();
+  if (nowMs >= cutoffAtMs) {
+    return {
+      dateWaitlistCount: 0,
+      flexWaitlistCount: 0,
+      totalEligibleCount: 0,
+      totalAllWaitlistCount: 0,
+      ignoreDurationFilter,
+    };
+  }
+  const canEscalateToFlex = nowMs + delayMinutes * 60_000 < cutoffAtMs;
 
   const targetDate = refillTargetDate(startAt);
   const band = classifyFlexWaitlistBand(startAt);
@@ -590,30 +613,32 @@ export async function previewSlotRefillRecipients(
     limit: Number.POSITIVE_INFINITY,
     menuCache,
   });
-  const allFlexResult = await collectEligibleFlexRecipients(store, {
-    tenantId,
-    ...(slotId !== undefined && { slotId }),
-    startAt,
-    targetDate,
-    slotDuration: slotDurationMinutes,
-    ignoreDurationFilter: true,
-    excluded: emptyExcluded,
-    seen: new Set(allDateRecipients.map((r) => r.userId)),
-    limit: Number.POSITIVE_INFINITY,
-    currentNow: now,
-    activeFlex,
-    dateWaitlistUserIds,
-    menus,
-    menuCache,
-    profileCache,
-    dailyNotifiedCache,
-  });
-  const totalAllWaitlistCount = allDateRecipients.length + allFlexResult.recipients.length;
+  const allFlexRecipients = allDateRecipients.length > 0 && !canEscalateToFlex
+    ? []
+    : (await collectEligibleFlexRecipients(store, {
+        tenantId,
+        ...(slotId !== undefined && { slotId }),
+        startAt,
+        targetDate,
+        slotDuration: slotDurationMinutes,
+        ignoreDurationFilter: true,
+        excluded: emptyExcluded,
+        seen: new Set(allDateRecipients.map((r) => r.userId)),
+        limit: Number.POSITIVE_INFINITY,
+        currentNow: now,
+        activeFlex,
+        dateWaitlistUserIds,
+        menus,
+        menuCache,
+        profileCache,
+        dailyNotifiedCache,
+      })).recipients;
+  const totalAllWaitlistCount = allDateRecipients.length + allFlexRecipients.length;
 
   if (ignoreDurationFilter) {
     return {
       dateWaitlistCount: allDateRecipients.length,
-      flexWaitlistCount: allFlexResult.recipients.length,
+      flexWaitlistCount: allFlexRecipients.length,
       totalEligibleCount: totalAllWaitlistCount,
       totalAllWaitlistCount,
       ignoreDurationFilter: true,
@@ -630,26 +655,28 @@ export async function previewSlotRefillRecipients(
     limit: Number.POSITIVE_INFINITY,
     menuCache,
   });
-  const filteredFlexResult = await collectEligibleFlexRecipients(store, {
-    tenantId,
-    ...(slotId !== undefined && { slotId }),
-    startAt,
-    targetDate,
-    slotDuration: slotDurationMinutes,
-    ignoreDurationFilter: false,
-    excluded: emptyExcluded,
-    seen: new Set(filteredDateRecipients.map((r) => r.userId)),
-    limit: Number.POSITIVE_INFINITY,
-    currentNow: now,
-    activeFlex,
-    dateWaitlistUserIds,
-    menus,
-    menuCache,
-    profileCache,
-    dailyNotifiedCache,
-  });
+  const filteredFlexRecipients = filteredDateRecipients.length > 0 && !canEscalateToFlex
+    ? []
+    : (await collectEligibleFlexRecipients(store, {
+        tenantId,
+        ...(slotId !== undefined && { slotId }),
+        startAt,
+        targetDate,
+        slotDuration: slotDurationMinutes,
+        ignoreDurationFilter: false,
+        excluded: emptyExcluded,
+        seen: new Set(filteredDateRecipients.map((r) => r.userId)),
+        limit: Number.POSITIVE_INFINITY,
+        currentNow: now,
+        activeFlex,
+        dateWaitlistUserIds,
+        menus,
+        menuCache,
+        profileCache,
+        dailyNotifiedCache,
+      })).recipients;
   const dateWaitlistCount = filteredDateRecipients.length;
-  const flexWaitlistCount = filteredFlexResult.recipients.length;
+  const flexWaitlistCount = filteredFlexRecipients.length;
   return {
     dateWaitlistCount,
     flexWaitlistCount,
