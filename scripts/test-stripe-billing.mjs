@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { createInMemoryFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import {
+  createInMemoryFirestoreAdapter,
+  evaluateBillingSignupLinkEligibility,
+} from '../dist/data/firestore-adapter.js';
 import { createPublicApp } from '../dist/index.js';
 import {
   canTenantPostSlots,
@@ -997,6 +1000,7 @@ test('Admin LIFF billing APIs enforce auth/staff-only access, hide internal Stri
   // 4) past_due / unpaid / canceled -> IMMEDIATELY blocked with HTTP 402 billing_suspended, while existing reads stay 200
   for (const [idx, blockedStatus] of ['past_due', 'unpaid', 'canceled'].entries()) {
     await store.upsertTenantBilling('salon-a', {
+      stripeSubscriptionId: 'sub_test_secret_id_99',
       status: blockedStatus,
       stripeEventCreated: BASE_NOW_SEC + 10 + idx,
     });
@@ -4896,4 +4900,249 @@ test('R8-2 [P2]: createFetchStripeBillingClient classifies mid-body timeout as t
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('R9-1 [P2]: non-subscription Checkout (mode=setup, mode=payment, missing subscription, subscription=null) returns HTTP 200 before claiming with 0 Firestore writes (including stripeWebhookEvents) and 0 Stripe calls', async () => {
+  const ts = (offset) => BASE_NOW_SEC + offset;
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const mockStripe = createMockStripeClient();
+
+  await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: 'cus_r9_1_curr',
+    stripeSubscriptionId: 'sub_r9_1_curr',
+    planType: 'monthly',
+    status: 'past_due',
+    subscriptionCreatedAt: ts(200),
+    stripeEventCreated: ts(205),
+  });
+
+  const logs = [];
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    env: baseEnv(),
+    now: () => BASE_NOW,
+    logInfo: (m) => logs.push(m),
+    logError: (m) => logs.push(m),
+  });
+
+  const cases = [
+    {
+      eventId: 'evt_test_r9_1_setup',
+      sessionObj: {
+        id: 'cs_test_r9_1_setup1',
+        mode: 'setup',
+        customer: 'cus_r9_1_curr',
+        subscription: null,
+        payment_status: 'no_payment_required',
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+    {
+      eventId: 'evt_test_r9_1_payment',
+      sessionObj: {
+        id: 'cs_test_r9_1_pay001',
+        mode: 'payment',
+        customer: 'cus_r9_1_curr',
+        subscription: 'sub_r9_1_unexpected',
+        payment_status: 'paid',
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+    {
+      eventId: 'evt_test_r9_1_missing',
+      sessionObj: {
+        id: 'cs_test_r9_1_miss01',
+        mode: 'subscription',
+        customer: 'cus_r9_1_curr',
+        payment_status: 'paid',
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+    {
+      eventId: 'evt_test_r9_1_nullsub',
+      sessionObj: {
+        id: 'cs_test_r9_1_null01',
+        mode: 'subscription',
+        customer: 'cus_r9_1_curr',
+        subscription: null,
+        payment_status: 'paid',
+        metadata: { tenantId: 'salon-a' },
+      },
+    },
+  ];
+
+  for (const { eventId, sessionObj } of cases) {
+    const raw = JSON.stringify({
+      id: eventId,
+      type: 'checkout.session.completed',
+      created: ts(220),
+      data: { object: sessionObj },
+    });
+    const res = await app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+      },
+      body: raw,
+    });
+    assert.equal(res.status, 200, `${eventId} must return HTTP 200`);
+    assert.equal(
+      await store.getStripeWebhookEvent(eventId),
+      undefined,
+      `${eventId} must NOT create stripeWebhookEvents document (0 Firestore writes)`,
+    );
+    assert.equal(await store.getBillingSignup(sessionObj.id), undefined);
+  }
+
+  assert.equal(mockStripe.calls.getSubscription.length, 0, 'Must make 0 Stripe API calls');
+  const current = await store.getTenantBilling('salon-a');
+  assert.equal(current?.stripeSubscriptionId, 'sub_r9_1_curr');
+  assert.equal(current?.status, 'past_due');
+  assert.equal(current?.subscriptionCreatedAt, ts(200));
+  assert.ok(logs.some((l) => l.includes('stripe_webhook_non_subscription_checkout_ignored')));
+});
+
+test('R9-2, R9-3 & R9-4 [P2/P3]: omitted/null stripeSubscriptionId is rejected uniformly across upsertTenantBilling, syncStripeBillingAtomically (unlinked signup), upsertBillingSignup, and evaluateBillingSignupLinkEligibility', async () => {
+  const ts = (offset) => BASE_NOW_SEC + offset;
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+
+  // R9-2: upsertTenantBilling with omitted (undefined) stripeSubscriptionId MUST NOT mutate existing subscription
+  await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: 'cus_r9_2_curr',
+    stripeSubscriptionId: 'sub_r9_2_curr',
+    planType: 'yearly',
+    status: 'past_due',
+    subscriptionCreatedAt: ts(200),
+    stripeEventCreated: ts(205),
+  });
+  const omitTenantRes = await store.upsertTenantBilling('salon-a', {
+    stripeCustomerId: null,
+    status: 'active',
+    subscriptionCreatedAt: ts(100),
+    stripeEventCreated: ts(300),
+  });
+  assert.equal(omitTenantRes.applied, false);
+  const tenantAfterOmit = await store.getTenantBilling('salon-a');
+  assert.equal(tenantAfterOmit?.stripeSubscriptionId, 'sub_r9_2_curr');
+  assert.equal(tenantAfterOmit?.stripeCustomerId, 'cus_r9_2_curr');
+  assert.equal(tenantAfterOmit?.status, 'past_due');
+  assert.equal(tenantAfterOmit?.planType, 'yearly');
+  assert.equal(tenantAfterOmit?.subscriptionCreatedAt, ts(200));
+  assert.equal(tenantAfterOmit?.lastStripeEventCreated, ts(205));
+
+  // R9-3: Unlinked billingSignups with existing stripeSubscriptionId MUST NOT be overwritten by null OR undefined stripeSubscriptionId
+  await store.upsertBillingSignup('cs_test_r9_3_unlinked', {
+    stripeCustomerId: 'cus_r9_3_sub',
+    stripeSubscriptionId: 'sub_r9_3_sub',
+    planType: 'yearly',
+    status: 'past_due',
+    linkedTenantId: null,
+    subscriptionCreatedAt: ts(200),
+    stripeEventCreated: ts(205),
+  });
+
+  // 3a) syncStripeBillingAtomically with stripeSubscriptionId: null
+  const syncNullRes = await store.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r9_3_unlinked',
+    stripeCustomerId: 'cus_r9_3_other',
+    stripeSubscriptionId: null,
+    planType: 'monthly',
+    status: 'active',
+    stripeEventCreated: ts(250),
+  });
+  assert.equal(syncNullRes.applied, false);
+
+  // 3b) syncStripeBillingAtomically with omitted (undefined) stripeSubscriptionId
+  const syncOmitRes = await store.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r9_3_unlinked',
+    stripeCustomerId: 'cus_r9_3_other',
+    planType: 'monthly',
+    status: 'active',
+    stripeEventCreated: ts(260),
+  });
+  assert.equal(syncOmitRes.applied, false);
+
+  // 3c) upsertBillingSignup with stripeSubscriptionId: null and omitted (undefined)
+  const upsertNullRes = await store.upsertBillingSignup('cs_test_r9_3_unlinked', {
+    stripeCustomerId: 'cus_r9_3_other',
+    stripeSubscriptionId: null,
+    planType: 'monthly',
+    status: 'active',
+    stripeEventCreated: ts(270),
+  });
+  assert.equal(upsertNullRes.applied, false);
+
+  const upsertOmitRes = await store.upsertBillingSignup('cs_test_r9_3_unlinked', {
+    stripeCustomerId: 'cus_r9_3_other',
+    planType: 'monthly',
+    status: 'active',
+    stripeEventCreated: ts(280),
+  });
+  assert.equal(upsertOmitRes.applied, false);
+
+  const signupAfter = await store.getBillingSignup('cs_test_r9_3_unlinked');
+  assert.equal(signupAfter?.stripeSubscriptionId, 'sub_r9_3_sub');
+  assert.equal(signupAfter?.stripeCustomerId, 'cus_r9_3_sub');
+  assert.equal(signupAfter?.status, 'past_due');
+  assert.equal(signupAfter?.planType, 'yearly');
+  assert.equal(signupAfter?.subscriptionCreatedAt, ts(200));
+  assert.equal(signupAfter?.lastStripeEventCreated, ts(205));
+
+  // R9-4: evaluateBillingSignupLinkEligibility rejects missing (undefined) stripeSubscriptionId identically to null
+  const existingCanceled = {
+    tenantId: 'salon-a',
+    stripeCustomerId: 'cus_r9_4_curr',
+    stripeSubscriptionId: 'sub_r9_4_curr',
+    planType: 'monthly',
+    status: 'canceled',
+    trialEnd: null,
+    currentPeriodEnd: null,
+    cancelAtPeriodEnd: false,
+    checkoutSessionId: 'cs_test_r9_4_curr01',
+    subscriptionCreatedAt: ts(100),
+    lastStripeEventCreated: ts(105),
+    updatedAt: BASE_NOW,
+  };
+  const signupUndefinedSub = {
+    checkoutSessionId: 'cs_test_r9_4_nosub1',
+    stripeCustomerId: 'cus_r9_4_new',
+    stripeSubscriptionId: undefined,
+    planType: 'yearly',
+    status: 'active',
+    trialEnd: null,
+    currentPeriodEnd: null,
+    cancelAtPeriodEnd: false,
+    storeName: null,
+    customerEmail: null,
+    linkedTenantId: null,
+    subscriptionCreatedAt: ts(200),
+    lastStripeEventCreated: ts(200),
+    createdAt: BASE_NOW,
+    updatedAt: BASE_NOW,
+  };
+  const eligUndefined = evaluateBillingSignupLinkEligibility({
+    signup: signupUndefinedSub,
+    tenantId: 'salon-a',
+    existingBilling: existingCanceled,
+  });
+  assert.deepEqual(eligUndefined, {
+    ok: false,
+    status: 'stale_signup_for_tenant',
+    existingSubscriptionId: 'sub_r9_4_curr',
+  });
+
+  const eligNull = evaluateBillingSignupLinkEligibility({
+    signup: { ...signupUndefinedSub, stripeSubscriptionId: null },
+    tenantId: 'salon-a',
+    existingBilling: existingCanceled,
+  });
+  assert.deepEqual(eligNull, {
+    ok: false,
+    status: 'stale_signup_for_tenant',
+    existingSubscriptionId: 'sub_r9_4_curr',
+  });
 });

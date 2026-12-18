@@ -856,6 +856,24 @@ export async function processStripeWebhookEvent({
     return { status: 'invalid_event' };
   }
 
+  // Ignore non-subscription Checkout sessions (e.g. mode=setup/payment or missing/null subscription)
+  // BEFORE claiming the webhook event so Firestore writes (including stripeWebhookEvents) and Stripe calls remain 0.
+  if (eventType === 'checkout.session.completed') {
+    const checkoutMode = typeof obj.mode === 'string' && obj.mode.trim().length > 0
+      ? obj.mode.trim()
+      : null;
+    const checkoutSubId = readStringId(obj.subscription);
+    if ((checkoutMode !== null && checkoutMode !== 'subscription') || !checkoutSubId) {
+      logInfo(JSON.stringify({
+        event: 'stripe_webhook_non_subscription_checkout_ignored',
+        stripeEventId: eventId,
+        stripeEventType: eventType,
+        ...(checkoutMode !== null && { mode: checkoutMode }),
+      }));
+      return { status: 'ignored', eventId, eventType };
+    }
+  }
+
   const claim = await store.claimStripeWebhookEvent(eventId, {
     type: eventType,
     stripeCreated: eventCreated,

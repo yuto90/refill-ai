@@ -408,23 +408,24 @@ export function evaluateBillingSignupLinkEligibility({
     return { ok: true, isSameContract: false };
   }
 
+  const existingSubId = normalizeOptionalString(existingBilling.stripeSubscriptionId);
+  const signupSubId = normalizeOptionalString(signup.stripeSubscriptionId);
+
   // Legacy free_monitor placeholder with no subscription or checkout can upgrade cleanly.
   if (
     existingBilling.status === 'free_monitor'
-    && existingBilling.stripeSubscriptionId === null
+    && !existingSubId
     && existingBilling.checkoutSessionId === null
   ) {
     return { ok: true, isSameContract: false };
   }
 
-  // If current tenant billing already has a subscription, NEVER allow linking a signup with null/missing subscriptionId.
-  if (existingBilling.stripeSubscriptionId !== null && signup.stripeSubscriptionId === null) {
+  // If current tenant billing already has a subscription, NEVER allow linking a signup with null/missing/undefined subscriptionId.
+  if (existingSubId && !signupSubId) {
     return {
       ok: false,
-      status: existingBilling.status !== 'canceled'
-        ? 'tenant_already_has_other_subscription'
-        : 'stale_signup_for_tenant',
-      existingSubscriptionId: existingBilling.stripeSubscriptionId,
+      status: 'stale_signup_for_tenant',
+      existingSubscriptionId: existingSubId,
     };
   }
 
@@ -432,14 +433,14 @@ export function evaluateBillingSignupLinkEligibility({
     existingBilling.checkoutSessionId !== null
     && existingBilling.checkoutSessionId === signup.checkoutSessionId;
   const sameSubscription =
-    existingBilling.stripeSubscriptionId !== null
-    && signup.stripeSubscriptionId !== null
-    && existingBilling.stripeSubscriptionId === signup.stripeSubscriptionId;
+    existingSubId !== null
+    && signupSubId !== null
+    && existingSubId === signupSubId;
   const isSameContract =
     (sameCheckout && (
-      existingBilling.stripeSubscriptionId === signup.stripeSubscriptionId
-      || existingBilling.stripeSubscriptionId === null
-      || signup.stripeSubscriptionId === null
+      existingSubId === signupSubId
+      || existingSubId === null
+      || signupSubId === null
     ))
     || (sameSubscription && (existingBilling.checkoutSessionId === null || sameCheckout));
 
@@ -4266,23 +4267,14 @@ class TenantAdapter implements AdminRepository {
       const incomingCreated = normalizeStripeEventCreated(input.stripeEventCreated);
       const existingCreated = existing?.lastStripeEventCreated ?? 0;
 
-      const incomingSubId = input.stripeSubscriptionId !== undefined
-        ? normalizeOptionalString(input.stripeSubscriptionId)
-        : undefined;
-      // Never clear an existing subscriptionId to null/empty (or switch away without a new subscriptionId).
-      if (
-        existing?.stripeSubscriptionId
-        && (
-          (input.stripeSubscriptionId !== undefined && !incomingSubId)
-          || (input.allowSubscriptionSwitch === true && !incomingSubId)
-        )
-      ) {
+      const incomingSubId = normalizeOptionalString(input.stripeSubscriptionId);
+      // Never clear or overwrite an existing subscription record when incoming stripeSubscriptionId is null/empty/omitted.
+      if (existing?.stripeSubscriptionId && !incomingSubId) {
         return { applied: false, billing: existing };
       }
       const isDifferentSubscription =
         existing?.stripeSubscriptionId !== null
         && existing?.stripeSubscriptionId !== undefined
-        && incomingSubId !== undefined
         && incomingSubId !== null
         && incomingSubId !== existing.stripeSubscriptionId;
 
@@ -4332,9 +4324,7 @@ class TenantAdapter implements AdminRepository {
         stripeCustomerId: input.stripeCustomerId !== undefined
           ? normalizeOptionalString(input.stripeCustomerId)
           : (existing?.stripeCustomerId ?? null),
-        stripeSubscriptionId: incomingSubId !== undefined
-          ? incomingSubId
-          : (existing?.stripeSubscriptionId ?? null),
+        stripeSubscriptionId: incomingSubId ?? (existing?.stripeSubscriptionId ?? null),
         planType: input.planType ?? existing?.planType ?? 'monthly',
         status: input.status,
         trialEnd: input.trialEnd !== undefined
@@ -4385,6 +4375,12 @@ class TenantAdapter implements AdminRepository {
       const now = this.now();
       const incomingCreated = normalizeStripeEventCreated(input.stripeEventCreated);
       const existingCreated = existing?.lastStripeEventCreated ?? 0;
+
+      const incomingSubId = normalizeOptionalString(input.stripeSubscriptionId);
+      // Never clear or overwrite an existing signup subscription when incoming stripeSubscriptionId is null/empty/omitted.
+      if (existing?.stripeSubscriptionId && !incomingSubId) {
+        return { applied: false, signup: existing };
+      }
 
       if (
         existing?.linkedTenantId !== null
@@ -4560,15 +4556,16 @@ class TenantAdapter implements AdminRepository {
         );
       }
 
-      // Defense in depth: NEVER clear or overwrite an existing subscription with a null/missing subscriptionId.
-      if (existingTenantBilling?.stripeSubscriptionId && !incomingSubId) {
+      // Defense in depth: NEVER clear or overwrite an existing subscription (on tenant OR unlinked signup)
+      // when incoming stripeSubscriptionId is null/missing/empty.
+      if ((existingTenantBilling?.stripeSubscriptionId || existingSignup?.stripeSubscriptionId) && !incomingSubId) {
         return {
           status: 'synced',
           applied: false,
           tenantId: effectiveTenantId,
           ...(existingSignup !== undefined && { signup: existingSignup }),
-          billing: existingTenantBilling,
-          skippedTenantReason: 'different_subscription',
+          ...(existingTenantBilling !== undefined && { billing: existingTenantBilling }),
+          ...(existingTenantBilling?.stripeSubscriptionId && { skippedTenantReason: 'different_subscription' }),
         };
       }
 
