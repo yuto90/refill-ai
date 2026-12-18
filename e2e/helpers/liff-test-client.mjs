@@ -737,15 +737,29 @@ export function createStagingE2eClient(
   /** @type {string | null} */
   let resolvedBaseUrl = null;
   let serverClockOffsetMs = 0;
+  let serverClockSynced = false;
+  const MAX_BACKWARD_CLOCK_STEP_MS = 60_000;
 
-  function updateServerClockOffset(headers) {
+  function updateServerClockOffset(headers, { force = false } = {}) {
     const serverDateHeader = headers?.get?.('date');
     const serverMs = parseHttpDateHeader(serverDateHeader);
     // Only sync client clock offset for positive Unix timestamps (>= 1970-01-01T00:00:01Z)
     // so historical 1900-1969 IMF-fixdates can never produce non-positive E2E token iat values.
-    if (serverMs !== null && serverMs >= 1000) {
-      serverClockOffsetMs = serverMs - Date.now();
+    if (serverMs === null || serverMs < 1000) {
+      return;
     }
+    const nowMs = Date.now();
+    if (!force && serverClockSynced) {
+      const expectedServerNowMs = nowMs + serverClockOffsetMs;
+      // Guard initialized auth clock against anomalous backward jumps (>60s) from stale/past
+      // Date headers (e.g. historical leap-second dates) so subsequent requests and afterAll
+      // cleanup never fail with HTTP 401.
+      if (serverMs < expectedServerNowMs - MAX_BACKWARD_CLOCK_STEP_MS) {
+        return;
+      }
+    }
+    serverClockOffsetMs = serverMs - nowMs;
+    serverClockSynced = true;
   }
 
   function serverNow() {
@@ -800,7 +814,7 @@ export function createStagingE2eClient(
       if (!upgradedRes.ok) {
         throw new Error(`Upgraded HTTPS health endpoint returned HTTP ${upgradedRes.status}`);
       }
-      updateServerClockOffset(upgradedRes.headers);
+      updateServerClockOffset(upgradedRes.headers, { force: true });
       resolvedBaseUrl = upgradedOrigin;
       return resolvedBaseUrl;
     }
@@ -815,9 +829,21 @@ export function createStagingE2eClient(
       throw new Error(`Health endpoint returned HTTP ${res.status} at ${probeUrl}`);
     }
 
-    updateServerClockOffset(res.headers);
+    updateServerClockOffset(res.headers, { force: true });
     resolvedBaseUrl = configured.origin;
     return resolvedBaseUrl;
+  }
+
+  async function resyncClockFromHealth() {
+    const base = await resolveEffectiveBaseUrl();
+    const res = await fetch(`${base}/health`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(fetchTimeoutMs),
+    });
+    if (res.ok) {
+      updateServerClockOffset(res.headers, { force: true });
+    }
   }
 
   function issueToken(userId, options = {}) {
@@ -922,13 +948,23 @@ export function createStagingE2eClient(
 
   async function resetTenant({ maxAttempts = 4, baseDelayMs = 500 } = {}) {
     let lastError;
+    let resyncedAfter401 = false;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         const res = await apiFetch('/_e2e/reset', {
           method: 'POST',
           userId: config.staffUserId,
-          expectStatus: 200,
+          expectStatus: [200, 401],
         });
+        if (res.status === 401) {
+          if (!resyncedAfter401 && attempt < maxAttempts) {
+            resyncedAfter401 = true;
+            await resyncClockFromHealth();
+            continue;
+          }
+          const errCode = typeof res.json?.error === 'string' ? res.json.error : 'unknown';
+          throw new Error(`API POST /_e2e/reset expected status 200 but received 401 (error=${errCode})`);
+        }
         if (res.jsonParseError || !res.json || res.json.ok !== true) {
           throw new Error('POST /_e2e/reset returned invalid JSON or ok !== true');
         }

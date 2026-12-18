@@ -1056,9 +1056,9 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         ).toBe(true);
         const slot2EscalateEvaluatedJstDate = todayJst(new Date(slot2EscalateEvaluatedMs));
         expect(
-          slot2EscalateEvaluatedJstDate,
-          'same-day escalation unexpectedly enqueued batch 2 before JST midnight rollover (evaluatedAt JST date matched Slot 1)',
-        ).not.toBe(flexNotifiedJstDateB);
+          slot2EscalateEvaluatedJstDate > flexNotifiedJstDateB,
+          `Slot 2 escalation evaluatedAt JST date (${slot2EscalateEvaluatedJstDate}) must be strictly after Slot 1 (${flexNotifiedJstDateB}) when enqueued`,
+        ).toBe(true);
 
         expect(
           typeof slot2Escalate.responseDateHeader === 'string' && slot2Escalate.responseDateHeader.length > 0,
@@ -1070,9 +1070,9 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         ).toBe(true);
         const slot2EscalateResponseJstDate = todayJst(new Date(slot2Escalate.responseDateMs));
         expect(
-          slot2EscalateResponseJstDate,
-          'same-day escalation unexpectedly enqueued batch 2 before JST midnight rollover (HTTP response Date header JST date matched Slot 1)',
-        ).not.toBe(flexNotifiedJstDateB);
+          slot2EscalateResponseJstDate > flexNotifiedJstDateB,
+          `Slot 2 escalation HTTP response Date header JST date (${slot2EscalateResponseJstDate}) must be strictly after Slot 1 (${flexNotifiedJstDateB}) when enqueued`,
+        ).toBe(true);
       }
 
       // Either Slot 2 batch 1 ran on the new JST day, or JST midnight crossed before escalation
@@ -1092,9 +1092,9 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
       });
       const newJstDate = todayJst(new Date(slot2PushB.createdAt));
       expect(
-        newJstDate,
-        'Customer B Slot 2 push is only valid after JST midnight rollover (same-day duplicate detected)',
-      ).not.toBe(flexNotifiedJstDateB);
+        newJstDate > flexNotifiedJstDateB,
+        `Customer B Slot 2 push JST date (${newJstDate}) must be strictly after Slot 1 (${flexNotifiedJstDateB})`,
+      ).toBe(true);
 
       if (slot2Escalate.result.status === 'enqueued') {
         const slot2Batch2Done = await client.triggerE2eAction(
