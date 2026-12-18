@@ -772,10 +772,18 @@ describe_error_cases=(
   "other-project-number-auth-suffix|17|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/999999999999/secrets/e2e-auth-secret] not found. This command is authenticated as user@example.com which is the active account specified by the [core/account] property.|projects/999999999999/secrets/e2e-auth-secret"
   "unavail-embedded-not-found|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream returned NOT_FOUND: Secret [e2e-auth-secret] not found.|upstream returned NOT_FOUND"
   "word-boundary-foundry|1|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [e2e-auth-secret] not foundry.|not foundry."
+  $'multiline-unavail|17|ERROR: (gcloud.secrets.describe) UNAVAILABLE: upstream returned:\nNOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found. This command is authenticated with an access token from the CLOUDSDK_AUTH_ACCESS_TOKEN environment variable.|UNAVAILABLE: upstream returned:'
+  $'multiline-perm-denied|17|ERROR: (gcloud.secrets.describe) PERMISSION_DENIED: caller lacks permission:\nNOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found.|PERMISSION_DENIED: caller lacks permission:'
+  $'multiline-wrong-proj-num|17|ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/999999999999/secrets/e2e-auth-secret] not found.\nERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found.|projects/999999999999/secrets/e2e-auth-secret'
 )
 
 for case_spec in "${describe_error_cases[@]}"; do
-  IFS='|' read -r case_id expected_rc err_msg expected_snippet <<< "$case_spec"
+  case_id="${case_spec%%|*}"
+  rest="${case_spec#*|}"
+  expected_rc="${rest%%|*}"
+  rest="${rest#*|}"
+  err_msg="${rest%|*}"
+  expected_snippet="${rest##*|}"
   for mode in no-rotate rotate; do
     reset_state
     node --input-type=module -e '
@@ -811,11 +819,13 @@ writeFileSync(process.env.MOCK_STATE, JSON.stringify(state, null, 2));
       cat "$err_out" >&2
       exit 1
     fi
-    if ! grep -Fq "$err_msg" "$err_out"; then
-      echo "FAIL [describe ${case_id} (${mode})]: full original error message was not preserved:" >&2
-      cat "$err_out" >&2
-      exit 1
-    fi
+    while IFS= read -r expected_line; do
+      if ! grep -Fq -- "$expected_line" "$err_out"; then
+        echo "FAIL [describe ${case_id} (${mode})]: original error line was not preserved: ${expected_line}" >&2
+        cat "$err_out" >&2
+        exit 1
+      fi
+    done <<< "$err_msg"
     assert_zero_mutating_calls "describe ${case_id} (${mode})"
     node --input-type=module -e '
 import { readFileSync } from "node:fs";
@@ -863,6 +873,7 @@ positive_not_found_msgs=(
   "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found."
   "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found. This command is authenticated with an access token from the CLOUDSDK_AUTH_ACCESS_TOKEN environment variable."
   "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found. This command is authenticated as user@example.com which is the active account specified by the [core/account] property."
+  $'WARNING: Some unrelated gcloud warning before error.\nERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [projects/123456789012/secrets/e2e-auth-secret] not found. This command is authenticated with an access token from the CLOUDSDK_AUTH_ACCESS_TOKEN environment variable.'
   "ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [e2e-auth-secret] not found."
   "NOT_FOUND: Secret [e2e-auth-secret] was not found"
 )

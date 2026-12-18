@@ -488,31 +488,44 @@ resolve_project_number() {
 
 is_target_secret_not_found() {
   local stderr_text=$1
-  local line captured_proj captured_secret
+  local line primary_line='' first_non_empty='' captured_proj captured_secret
   local tail_re='(\.?|\.[[:space:]]+This command is authenticated[[:space:]].*)$'
   local full_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[projects/([^/]+)/secrets/([^]]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found'"${tail_re}"
   local short_re='^(ERROR:[[:space:]]+\(gcloud\.secrets\.describe\)[[:space:]]+)?NOT_FOUND:[[:space:]]+Secret[[:space:]]+\[([^]/]+)\][[:space:]]+(was[[:space:]]+)?not[[:space:]]+found'"${tail_re}"
 
   while IFS= read -r line; do
     line="${line%$'\r'}"
-    if [[ "$line" =~ $full_re ]]; then
-      captured_proj="${BASH_REMATCH[2]}"
-      captured_secret="${BASH_REMATCH[3]}"
-      if [[ "$captured_secret" == "$SECRET_NAME" ]]; then
-        if [[ "$captured_proj" == "$GCP_PROJECT_ID" ]]; then
-          return 0
-        fi
-        if [[ "$captured_proj" =~ ^[0-9]+$ ]] && resolve_project_number && [[ "$captured_proj" == "$PROJECT_NUMBER" ]]; then
-          return 0
-        fi
+    if [[ -z "$first_non_empty" && -n "$(trim "$line")" ]]; then
+      first_non_empty="$line"
+    fi
+    if [[ "$line" == ERROR:* ]]; then
+      primary_line="$line"
+      break
+    fi
+  done <<< "$stderr_text"
+
+  if [[ -z "$primary_line" ]]; then
+    primary_line="$first_non_empty"
+  fi
+  [[ -n "$primary_line" ]] || return 1
+
+  if [[ "$primary_line" =~ $full_re ]]; then
+    captured_proj="${BASH_REMATCH[2]}"
+    captured_secret="${BASH_REMATCH[3]}"
+    if [[ "$captured_secret" == "$SECRET_NAME" ]]; then
+      if [[ "$captured_proj" == "$GCP_PROJECT_ID" ]]; then
+        return 0
       fi
-    elif [[ "$line" =~ $short_re ]]; then
-      captured_secret="${BASH_REMATCH[2]}"
-      if [[ "$captured_secret" == "$SECRET_NAME" ]]; then
+      if [[ "$captured_proj" =~ ^[0-9]+$ ]] && resolve_project_number && [[ "$captured_proj" == "$PROJECT_NUMBER" ]]; then
         return 0
       fi
     fi
-  done <<< "$stderr_text"
+  elif [[ "$primary_line" =~ $short_re ]]; then
+    captured_secret="${BASH_REMATCH[2]}"
+    if [[ "$captured_secret" == "$SECRET_NAME" ]]; then
+      return 0
+    fi
+  fi
   return 1
 }
 
