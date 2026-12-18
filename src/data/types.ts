@@ -761,6 +761,11 @@ export type SyncStripeBillingResult =
       subscriptionId: string;
     }
   | {
+      status: 'tenant_unresolved';
+      applied: false;
+      subscriptionId: string | null;
+    }
+  | {
       status: 'tenant_mismatch';
       applied: false;
       linkedTenantId: string;
@@ -775,4 +780,5 @@ export type LinkBillingSignupResult =
   | { status: 'already_linked_same_tenant'; signup: BillingSignup; billing: TenantBilling }
   | { status: 'already_linked_other_tenant'; linkedTenantId: string }
   | { status: 'tenant_already_has_other_subscription'; existingSubscriptionId: string }
+  | { status: 'stale_signup_for_tenant'; existingSubscriptionId: string }
   | { status: 'signup_not_found' };

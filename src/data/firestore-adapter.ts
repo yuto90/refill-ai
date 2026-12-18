@@ -381,6 +381,109 @@ function readStripeWebhookEvent(value: unknown): StripeWebhookEvent | undefined 
 
 const DEFAULT_STRIPE_EVENT_STALE_MS = 5 * 60 * 1000;
 
+export type BillingSignupLinkEligibility =
+  | { ok: true; isSameContract: boolean }
+  | { ok: false; status: 'already_linked_other_tenant'; linkedTenantId: string }
+  | { ok: false; status: 'tenant_already_has_other_subscription'; existingSubscriptionId: string }
+  | { ok: false; status: 'stale_signup_for_tenant'; existingSubscriptionId: string };
+
+export function evaluateBillingSignupLinkEligibility({
+  signup,
+  tenantId,
+  existingBilling,
+  existingCurrentSignup,
+}: {
+  signup: BillingSignup;
+  tenantId: string;
+  existingBilling: TenantBilling | undefined;
+  existingCurrentSignup?: BillingSignup;
+}): BillingSignupLinkEligibility {
+  if (signup.linkedTenantId !== null && signup.linkedTenantId !== tenantId) {
+    return {
+      ok: false,
+      status: 'already_linked_other_tenant',
+      linkedTenantId: signup.linkedTenantId,
+    };
+  }
+
+  if (!existingBilling) {
+    return { ok: true, isSameContract: false };
+  }
+
+  // Legacy free_monitor placeholder with no subscription or checkout can upgrade cleanly.
+  if (
+    existingBilling.status === 'free_monitor'
+    && existingBilling.stripeSubscriptionId === null
+    && existingBilling.checkoutSessionId === null
+  ) {
+    return { ok: true, isSameContract: false };
+  }
+
+  const sameCheckout =
+    existingBilling.checkoutSessionId !== null
+    && existingBilling.checkoutSessionId === signup.checkoutSessionId;
+  const sameSubscription =
+    existingBilling.stripeSubscriptionId !== null
+    && signup.stripeSubscriptionId !== null
+    && existingBilling.stripeSubscriptionId === signup.stripeSubscriptionId;
+  const isSameContract =
+    (sameCheckout && (
+      existingBilling.stripeSubscriptionId === signup.stripeSubscriptionId
+      || existingBilling.stripeSubscriptionId === null
+      || signup.stripeSubscriptionId === null
+    ))
+    || (sameSubscription && (existingBilling.checkoutSessionId === null || sameCheckout));
+
+  if (isSameContract) {
+    return { ok: true, isSameContract: true };
+  }
+
+  const existingRef = existingBilling.stripeSubscriptionId ?? existingBilling.checkoutSessionId ?? 'unknown';
+
+  // Current contract is non-canceled and different -> refuse overwrite.
+  if (existingBilling.status !== 'canceled') {
+    return {
+      ok: false,
+      status: 'tenant_already_has_other_subscription',
+      existingSubscriptionId: existingRef,
+    };
+  }
+
+  // Current contract is canceled and different -> only allow a strictly newer, unlinked, non-canceled signup.
+  if (signup.linkedTenantId === tenantId || signup.status === 'canceled') {
+    return {
+      ok: false,
+      status: 'stale_signup_for_tenant',
+      existingSubscriptionId: existingRef,
+    };
+  }
+
+  const existingSubCreated = normalizeStripeEventCreated(
+    existingBilling.subscriptionCreatedAt ?? existingCurrentSignup?.subscriptionCreatedAt,
+  );
+  const incomingSubCreated = normalizeStripeEventCreated(signup.subscriptionCreatedAt);
+  if (existingSubCreated > 0) {
+    if (incomingSubCreated <= 0 || incomingSubCreated <= existingSubCreated) {
+      return {
+        ok: false,
+        status: 'stale_signup_for_tenant',
+        existingSubscriptionId: existingRef,
+      };
+    }
+  } else if (
+    existingCurrentSignup
+    && signup.createdAt.getTime() < existingCurrentSignup.createdAt.getTime()
+  ) {
+    return {
+      ok: false,
+      status: 'stale_signup_for_tenant',
+      existingSubscriptionId: existingRef,
+    };
+  }
+
+  return { ok: true, isSameContract: false };
+}
+
 function asDate(value: Date | Timestamp): Date {
   return value instanceof Timestamp ? value.toDate() : value;
 }
@@ -4194,12 +4297,11 @@ class TenantAdapter implements AdminRepository {
         return { applied: false, billing: existing };
       }
 
-      const incomingSubCreatedAt = normalizeStripeEventCreated(input.subscriptionCreatedAt) || incomingCreated;
+      const incomingSubCreatedAt = normalizeStripeEventCreated(input.subscriptionCreatedAt);
       const existingSubCreatedAt = existing?.subscriptionCreatedAt ?? existingCreated;
       if (
         existing
         && isDifferentSubscription
-        && !(existing.status === 'canceled' && input.status !== 'canceled')
         && incomingSubCreatedAt > 0
         && existingSubCreatedAt > 0
         && incomingSubCreatedAt < existingSubCreatedAt
@@ -4209,7 +4311,7 @@ class TenantAdapter implements AdminRepository {
 
       const resolvedSubCreatedAt = isDifferentSubscription
         ? incomingSubCreatedAt
-        : (existing?.subscriptionCreatedAt ?? incomingSubCreatedAt);
+        : minPositiveTimestamp(existing?.subscriptionCreatedAt, incomingSubCreatedAt);
 
       const next: TenantBilling = {
         tenantId,
@@ -4420,6 +4522,16 @@ class TenantAdapter implements AdminRepository {
         ?? input.metadataTenantId
         ?? input.fallbackTenantId
         ?? null;
+
+      // Distinguish "no billingSignups and no tenant resolved" from known-record skips
+      // so transient Stripe lookup failures (502/network) can release claimToken and return HTTP 503.
+      if (!isCheckoutSwitch && !existingSignup && !effectiveTenantId) {
+        return {
+          status: 'tenant_unresolved',
+          applied: false,
+          subscriptionId: incomingSubId,
+        };
+      }
 
       let existingTenantBilling: TenantBilling | undefined;
       if (effectiveTenantId) {
@@ -4833,17 +4945,33 @@ class TenantAdapter implements AdminRepository {
       }
 
       const existingBilling = readTenantBilling(await transaction.get(billingPath), tenantId);
-      if (
+      const existingCurrentSignup =
         existingBilling
-        && existingBilling.stripeSubscriptionId
-        && signup.stripeSubscriptionId
-        && existingBilling.stripeSubscriptionId !== signup.stripeSubscriptionId
-        && existingBilling.status !== 'canceled'
+        && !existingBilling.subscriptionCreatedAt
+        && existingBilling.checkoutSessionId
         && existingBilling.checkoutSessionId !== checkoutSessionId
-      ) {
+          ? readBillingSignup(await transaction.get(billingSignupPath(existingBilling.checkoutSessionId)))
+          : undefined;
+
+      const eligibility = evaluateBillingSignupLinkEligibility({
+        signup,
+        tenantId,
+        existingBilling,
+        existingCurrentSignup,
+      });
+      if (!eligibility.ok) {
+        if (eligibility.status === 'already_linked_other_tenant') {
+          return { status: 'already_linked_other_tenant', linkedTenantId: eligibility.linkedTenantId };
+        }
+        if (eligibility.status === 'tenant_already_has_other_subscription') {
+          return {
+            status: 'tenant_already_has_other_subscription',
+            existingSubscriptionId: eligibility.existingSubscriptionId,
+          };
+        }
         return {
-          status: 'tenant_already_has_other_subscription',
-          existingSubscriptionId: existingBilling.stripeSubscriptionId,
+          status: 'stale_signup_for_tenant',
+          existingSubscriptionId: eligibility.existingSubscriptionId,
         };
       }
 

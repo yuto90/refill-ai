@@ -4,7 +4,10 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Firestore } from '@google-cloud/firestore';
-import { createFirestoreAdapter } from '../dist/data/firestore-adapter.js';
+import {
+  createFirestoreAdapter,
+  evaluateBillingSignupLinkEligibility,
+} from '../dist/data/firestore-adapter.js';
 import { isStripeCheckoutSessionId, isTenantId } from '../dist/data/types.js';
 import {
   createFetchStripeBillingClient,
@@ -188,28 +191,41 @@ export async function linkBillingToTenant({
     };
   }
 
-  if (signup.linkedTenantId !== null && signup.linkedTenantId !== tenantId) {
-    return {
-      ok: false,
-      code: 'already_linked_other_tenant',
-      linkedTenantId: signup.linkedTenantId,
-      message: `この申込レコードはすでに別店舗（${signup.linkedTenantId}）へ紐付け済みのため上書きできません。`,
-    };
-  }
-
   const existingBilling = await store.getTenantBilling(tenantId);
-  if (
+  const existingCurrentSignup =
     existingBilling
-    && existingBilling.stripeSubscriptionId
-    && signup.stripeSubscriptionId
-    && existingBilling.stripeSubscriptionId !== signup.stripeSubscriptionId
-    && existingBilling.status !== 'canceled'
+    && !existingBilling.subscriptionCreatedAt
+    && existingBilling.checkoutSessionId
     && existingBilling.checkoutSessionId !== sessionId
-  ) {
+      ? await store.getBillingSignup(existingBilling.checkoutSessionId)
+      : undefined;
+
+  const eligibility = evaluateBillingSignupLinkEligibility({
+    signup,
+    tenantId,
+    existingBilling,
+    existingCurrentSignup,
+  });
+  if (!eligibility.ok) {
+    if (eligibility.status === 'already_linked_other_tenant') {
+      return {
+        ok: false,
+        code: 'already_linked_other_tenant',
+        linkedTenantId: eligibility.linkedTenantId,
+        message: `この申込レコードはすでに別店舗（${eligibility.linkedTenantId}）へ紐付け済みのため上書きできません。`,
+      };
+    }
+    if (eligibility.status === 'tenant_already_has_other_subscription') {
+      return {
+        ok: false,
+        code: 'tenant_already_has_other_subscription',
+        message: `対象店舗（${tenantId}）には別の有効なサブスクリプションがすでに紐付いているため上書きできません。`,
+      };
+    }
     return {
       ok: false,
-      code: 'tenant_already_has_other_subscription',
-      message: `対象店舗（${tenantId}）には別の有効なサブスクリプションがすでに紐付いているため上書きできません。`,
+      code: 'stale_signup_for_tenant',
+      message: `対象店舗（${tenantId}）はすでに新しい契約へ移行済みのため、過去または古い申込レコード（${formatThanksReferenceCode(sessionId)}）へ切り替えることはできません。`,
     };
   }
 
@@ -249,6 +265,13 @@ export async function linkBillingToTenant({
       ok: false,
       code: 'tenant_already_has_other_subscription',
       message: `対象店舗（${tenantId}）には別の有効なサブスクリプションがすでに紐付いているため上書きできません。`,
+    };
+  }
+  if (linkResult.status === 'stale_signup_for_tenant') {
+    return {
+      ok: false,
+      code: 'stale_signup_for_tenant',
+      message: `対象店舗（${tenantId}）はすでに新しい契約へ移行済みのため、過去または古い申込レコード（${referenceCode}）へ切り替えることはできません。`,
     };
   }
   if (linkResult.status === 'signup_not_found') {

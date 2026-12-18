@@ -952,7 +952,14 @@ export async function processStripeWebhookEvent({
         if (syncRes.status === 'stale_claim') {
           return { status: 'stale_claim', eventId, eventType };
         }
-        if (syncRes.status === 'tenant_mismatch') {
+        if (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved') {
+          logError(JSON.stringify({
+            event: 'stripe_webhook_skipped_unresolved',
+            stripeEventId: eventId,
+            stripeEventType: eventType,
+            reason: syncRes.status,
+          }));
+        } else if (syncRes.status === 'tenant_mismatch') {
           logError(JSON.stringify({
             event: 'stripe_webhook_tenant_mismatch',
             stripeEventId: eventId,
@@ -1046,9 +1053,11 @@ export async function processStripeWebhookEvent({
       if (syncRes.status === 'stale_claim') {
         return { status: 'stale_claim', eventId, eventType };
       }
-      if (syncRes.status === 'needs_subscription_created_at') {
-        logError(JSON.stringify({
-          event: 'stripe_webhook_skipped_unknown_subscription_created_at',
+      if (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved') {
+        logInfo(JSON.stringify({
+          event: syncRes.status === 'tenant_unresolved'
+            ? 'stripe_webhook_tenant_unresolved'
+            : 'stripe_webhook_skipped_unknown_subscription_created_at',
           stripeEventId: eventId,
           stripeEventType: eventType,
         }));
@@ -1137,8 +1146,12 @@ export async function processStripeWebhookEvent({
 
         let syncRes = await syncWithSameSecondResolution(buildPaymentFailedSyncInput(subSnapshot));
 
-        // If a concurrent switch occurred after initial check and we haven't queried Stripe yet, query now.
-        if (syncRes.status === 'needs_subscription_created_at' && stripeClient && !attemptedLookup) {
+        // If a concurrent change occurred after initial check and we haven't queried Stripe yet, query now.
+        if (
+          (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved')
+          && stripeClient
+          && !attemptedLookup
+        ) {
           attemptedLookup = true;
           try {
             subSnapshot = await stripeClient.getSubscription(subscriptionId);
@@ -1148,7 +1161,7 @@ export async function processStripeWebhookEvent({
               retryable: err instanceof StripeApiError ? err.retryable : true,
             };
           }
-          if (subSnapshot && typeof subSnapshot.createdAtSeconds === 'number' && subSnapshot.createdAtSeconds > 0) {
+          if (subSnapshot) {
             syncRes = await syncWithSameSecondResolution(buildPaymentFailedSyncInput(subSnapshot));
           }
         }
@@ -1156,12 +1169,14 @@ export async function processStripeWebhookEvent({
         if (syncRes.status === 'stale_claim') {
           return { status: 'stale_claim', eventId, eventType };
         }
-        if (syncRes.status === 'needs_subscription_created_at') {
+        if (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved') {
           if (lookupFailure?.retryable) {
             return releaseAndRetryLater();
           }
           logError(JSON.stringify({
-            event: 'stripe_webhook_skipped_unknown_subscription_created_at',
+            event: syncRes.status === 'tenant_unresolved'
+              ? 'stripe_webhook_tenant_unresolved'
+              : 'stripe_webhook_skipped_unknown_subscription_created_at',
             stripeEventId: eventId,
             stripeEventType: eventType,
           }));
@@ -1246,9 +1261,11 @@ export async function processStripeWebhookEvent({
         if (syncRes.status === 'stale_claim') {
           return { status: 'stale_claim', eventId, eventType };
         }
-        if (syncRes.status === 'needs_subscription_created_at') {
+        if (syncRes.status === 'needs_subscription_created_at' || syncRes.status === 'tenant_unresolved') {
           logError(JSON.stringify({
-            event: 'stripe_webhook_skipped_unknown_subscription_created_at',
+            event: syncRes.status === 'tenant_unresolved'
+              ? 'stripe_webhook_tenant_unresolved'
+              : 'stripe_webhook_skipped_unknown_subscription_created_at',
             stripeEventId: eventId,
             stripeEventType: eventType,
           }));
