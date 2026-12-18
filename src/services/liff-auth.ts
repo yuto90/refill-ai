@@ -1,4 +1,10 @@
 import type { Context, MiddlewareHandler } from 'hono';
+import {
+  isE2eAwareTokenVerifier,
+  isE2eTenantAllowed,
+  isE2eTokenFormat,
+  verifyE2eToken,
+} from './e2e-auth.js';
 import { tryResolveLiffConfig } from './liff-config.js';
 import { isStaffUser } from './staff-auth.js';
 
@@ -16,8 +22,10 @@ export type VerifyLiffIdTokenFailureReason =
   | 'timeout'
   | 'network_error';
 
+export type LiffAuthSource = 'liff' | 'e2e';
+
 export type VerifyLiffIdTokenResult =
-  | { readonly ok: true; readonly userId: string }
+  | { readonly ok: true; readonly userId: string; readonly authSource?: LiffAuthSource }
   | { readonly ok: false; readonly reason: VerifyLiffIdTokenFailureReason };
 
 export interface LiffVerifierOptions {
@@ -37,6 +45,8 @@ export interface LiffAuthContext {
   readonly liffId: string;
   readonly loginChannelId: string;
   readonly isStaff: boolean;
+  readonly isE2eAuth: boolean;
+  readonly authSource: LiffAuthSource;
 }
 
 export interface LiffAuthVariables {
@@ -53,7 +63,8 @@ export interface LiffAuthMiddlewareOptions extends LiffVerifierOptions {
   env?: NodeJS.ProcessEnv;
   tenantParam?: string;
   resolveTenantId?: (c: Context) => string | undefined;
-  verifyToken?: (params: { idToken: string; clientId: string }) => Promise<VerifyLiffIdTokenResult>;
+  verifyToken?: (params: { idToken: string; clientId: string; tenantId?: string }) => Promise<VerifyLiffIdTokenResult>;
+  now?: () => Date;
 }
 
 export interface StaffAuthMiddlewareOptions {
@@ -220,6 +231,7 @@ export function requireLiffAuth(
     fetch: fetchRequest,
     verifyUrl,
     timeoutMs,
+    now = () => new Date(),
   } = options;
 
   const verify = verifyToken ?? createLiffIdTokenVerifier({
@@ -230,6 +242,11 @@ export function requireLiffAuth(
 
   return async (c, next) => {
     const rawTenantId = resolveTenantId ? resolveTenantId(c) : c.req.param(tenantParam);
+    const idToken = parseBearerToken(c.req.header('authorization'));
+    if (isE2eTokenFormat(idToken) && !isE2eTenantAllowed(rawTenantId, env)) {
+      return authErrorResponse(c, 401, 'unauthorized');
+    }
+
     const configResult = tryResolveLiffConfig(rawTenantId, env);
     if (!configResult.ok) {
       if (configResult.kind === 'invalid_tenant') {
@@ -241,31 +258,63 @@ export function requireLiffAuth(
       return authErrorResponse(c, 503, 'liff_misconfigured');
     }
 
-    const idToken = parseBearerToken(c.req.header('authorization'));
     if (!idToken) {
       return authErrorResponse(c, 401, 'unauthorized');
     }
 
-    const verified = await verify({
-      idToken,
-      clientId: configResult.config.loginChannelId,
-    });
-    if (!verified.ok) {
-      return authErrorResponse(c, 401, 'unauthorized');
+    const tenantId = configResult.config.tenantId;
+    let verified: VerifyLiffIdTokenResult;
+    let authSource: LiffAuthSource = 'liff';
+
+    if (isE2eTokenFormat(idToken)) {
+      if (isE2eAwareTokenVerifier(verify)) {
+        verified = await verify({
+          idToken,
+          clientId: configResult.config.loginChannelId,
+          tenantId,
+        });
+      } else {
+        const e2eVerified = verifyE2eToken({
+          token: idToken,
+          expectedTenantId: tenantId,
+          env,
+          now,
+        });
+        verified = e2eVerified.ok
+          ? { ok: true, userId: e2eVerified.userId, authSource: 'e2e' }
+          : { ok: false, reason: 'invalid_token' };
+      }
+
+      if (!verified.ok || verified.authSource !== 'e2e' || !isE2eTenantAllowed(tenantId, env)) {
+        return authErrorResponse(c, 401, 'unauthorized');
+      }
+      authSource = 'e2e';
+    } else {
+      verified = await verify({
+        idToken,
+        clientId: configResult.config.loginChannelId,
+        tenantId,
+      });
+      if (!verified.ok) {
+        return authErrorResponse(c, 401, 'unauthorized');
+      }
+      authSource = 'liff';
     }
 
-    const isStaff = isAuthorizedStaff(configResult.config.tenantId, verified.userId, env);
+    const isStaff = isAuthorizedStaff(tenantId, verified.userId, env);
     const authContext: LiffAuthContext = {
-      tenantId: configResult.config.tenantId,
+      tenantId,
       userId: verified.userId,
       liffId: configResult.config.liffId,
       loginChannelId: configResult.config.loginChannelId,
       isStaff,
+      isE2eAuth: authSource === 'e2e',
+      authSource,
     };
 
     c.set('liffAuth', authContext);
     c.set('liffUserId', verified.userId);
-    c.set('tenantId', configResult.config.tenantId);
+    c.set('tenantId', tenantId);
 
     await next();
   };
