@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { type FirestoreAdapter } from '../data/firestore-adapter.js';
+import { isStaleE2eEpochError } from './e2e-auth.js';
 import {
   APPLICATION_REVIEW_TIMEOUT_ENV_KEY,
   assertTenantId,
@@ -517,6 +518,7 @@ export function createApplicationFlow({
       const retryKey = customerPushRetryKey(kind, tenantId, slotId, applicationId, userId);
       await push(tenantId, userId, messages, retryKey);
     } catch (error) {
+      if (isStaleE2eEpochError(error)) throw error;
       logError(JSON.stringify({
         event: 'application_customer_push_failed',
         tenantId,
@@ -601,6 +603,7 @@ export function createApplicationFlow({
         dedupeKey: `application_review:${slotId}:${application.id}`,
       });
     } catch (error) {
+      if (isStaleE2eEpochError(error)) throw error;
       logError(JSON.stringify({
         event: 'application_staff_notify_failed',
         tenantId,
@@ -1281,6 +1284,7 @@ export function createApplicationFlow({
         await push(tenantId, applicantUserId, [{ type: 'text', text: messageText }], retryKey);
         notified++;
       } catch (error) {
+        if (isStaleE2eEpochError(error)) throw error;
         failed++;
         logError(JSON.stringify({
           event: 'application_slot_cancel_applicant_push_failed',
@@ -1422,6 +1426,7 @@ export function createApplicationFlow({
             dedupeKey: `slot_auto_closed:${slotId}`,
           });
         } catch (error) {
+          if (isStaleE2eEpochError(error)) throw error;
           logError(JSON.stringify({
             event: 'application_auto_close_staff_notify_failed',
             tenantId,

@@ -13,6 +13,11 @@ import {
   LiffConfigError,
 } from './liff-config.js';
 import { LineMessagingError, pushMessage, type LineMessage } from './line-messaging.js';
+import {
+  getE2eExecutionScope,
+  isStaleE2eEpochError,
+  StaleE2eEpochError,
+} from './e2e-auth.js';
 import { getStaffUserIds } from './staff-auth.js';
 
 export const MAX_STAFF_RECIPIENTS = 5;
@@ -343,6 +348,7 @@ export function createLineStaffNotificationChannel({
           const retryKey = dedupeKey ? staffRetryKey(tenantId, dedupeKey, staffUserId) : undefined;
           await push(tenantId, staffUserId, payload, retryKey);
         } catch (error) {
+          if (isStaleE2eEpochError(error)) throw error;
           logError(JSON.stringify({
             event: 'staff_notify_push_failed',
             tenantId,
@@ -368,26 +374,54 @@ export function createStaffNotifier({
   ];
   const seenKeys = new Set<string>();
 
-  async function claimDedupeKey(tenantId: string, dedupeKey: string | undefined): Promise<boolean> {
-    if (!dedupeKey) return true;
-    let resetEpoch: string | null | undefined;
+  async function claimDedupeKey(
+    tenantId: string,
+    dedupeKey: string | undefined,
+  ): Promise<{ claimed: true; scopedKey?: string } | { claimed: false }> {
+    const scope = getE2eExecutionScope();
+    const scopedExpectedEpoch = scope && scope.tenantId === tenantId
+      ? scope.expectedResetEpoch
+      : undefined;
+
+    let currentResetEpoch: string | null | undefined;
     if (resolveResetEpoch) {
       try {
-        resetEpoch = await resolveResetEpoch(tenantId);
+        currentResetEpoch = await resolveResetEpoch(tenantId);
       } catch {
-        resetEpoch = undefined;
+        currentResetEpoch = undefined;
       }
     }
-    const scopedKey = resetEpoch
-      ? `${tenantId}\0${resetEpoch}\0${dedupeKey}`
+
+    // If running inside an E2E worker/cron execution scope, verify epoch BEFORE touching seenKeys
+    // so a stale task from E1 can NEVER register or pollute E2's dedupe key.
+    if (scopedExpectedEpoch !== undefined) {
+      if (resolveResetEpoch && currentResetEpoch !== undefined && currentResetEpoch !== scopedExpectedEpoch) {
+        throw new StaleE2eEpochError();
+      }
+      if (!dedupeKey) return { claimed: true };
+      const scopedKey = scopedExpectedEpoch
+        ? `${tenantId}\0${scopedExpectedEpoch}\0${dedupeKey}`
+        : `${tenantId}\0${dedupeKey}`;
+      if (seenKeys.has(scopedKey)) return { claimed: false };
+      seenKeys.add(scopedKey);
+      if (seenKeys.size > MAX_SEEN_DEDUPE_KEYS) {
+        const oldest = seenKeys.values().next().value;
+        if (oldest !== undefined) seenKeys.delete(oldest);
+      }
+      return { claimed: true, scopedKey };
+    }
+
+    if (!dedupeKey) return { claimed: true };
+    const scopedKey = currentResetEpoch
+      ? `${tenantId}\0${currentResetEpoch}\0${dedupeKey}`
       : `${tenantId}\0${dedupeKey}`;
-    if (seenKeys.has(scopedKey)) return false;
+    if (seenKeys.has(scopedKey)) return { claimed: false };
     seenKeys.add(scopedKey);
     if (seenKeys.size > MAX_SEEN_DEDUPE_KEYS) {
       const oldest = seenKeys.values().next().value;
       if (oldest !== undefined) seenKeys.delete(oldest);
     }
-    return true;
+    return { claimed: true, scopedKey };
   }
 
   return {
@@ -402,7 +436,8 @@ export function createStaffNotifier({
     },
 
     async notify(tenantId, event, { dedupeKey } = {}) {
-      if (!(await claimDedupeKey(tenantId, dedupeKey))) return;
+      const claim = await claimDedupeKey(tenantId, dedupeKey);
+      if (!claim.claimed) return;
 
       let text: string;
       let messages: LineMessage[];
@@ -423,10 +458,19 @@ export function createStaffNotifier({
         return;
       }
 
+      let staleError: unknown;
+      let anyChannelSucceeded = false;
+      let anyChannelFailed = false;
       await Promise.all(activeChannels.map(async (channel) => {
         try {
           await channel.send({ tenantId, text, messages, dedupeKey });
+          anyChannelSucceeded = true;
         } catch (error) {
+          anyChannelFailed = true;
+          if (isStaleE2eEpochError(error)) {
+            staleError ??= error;
+            return;
+          }
           logError(JSON.stringify({
             event: 'staff_notify_channel_failed',
             tenantId,
@@ -435,6 +479,16 @@ export function createStaffNotifier({
           }));
         }
       }));
+
+      if (staleError !== undefined) {
+        if (claim.scopedKey !== undefined) {
+          seenKeys.delete(claim.scopedKey);
+        }
+        throw staleError;
+      }
+      if (anyChannelFailed && !anyChannelSucceeded && claim.scopedKey !== undefined) {
+        seenKeys.delete(claim.scopedKey);
+      }
     },
   };
 }

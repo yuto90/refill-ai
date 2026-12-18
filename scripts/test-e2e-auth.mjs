@@ -2414,3 +2414,244 @@ test('Round 3 Regression #4: Multi-instance Public A close -> Public B /_e2e/res
     'Public A must record staff push on Run 2 even though /_e2e/reset ran on Public B',
   );
 });
+
+test('Round 4 Regression #1: E1 refill-notify pausing right before beginRefillPushAttempt unwinds StaleE2eEpochError to HTTP 204 (never 503) after E2 reset', async () => {
+  const clock = new Date('2026-04-01T00:00:00Z');
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+
+  const baseStore = createInMemoryFirestoreAdapter(now);
+  let pausedResolve;
+  let resumeGateResolve;
+  const paused = new Promise((r) => { pausedResolve = r; });
+  const resumeGate = new Promise((r) => { resumeGateResolve = r; });
+  let armed = false;
+
+  const instrumentedStore = new Proxy(baseStore, {
+    get(target, prop, receiver) {
+      if (prop === 'beginRefillPushAttempt') {
+        return async (...args) => {
+          if (armed) {
+            armed = false;
+            pausedResolve();
+            await resumeGate;
+          }
+          return target.beginRefillPushAttempt(...args);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  const publicApp = createPublicApp({
+    getStore: () => baseStore,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const worker = createLineWorker(WORKER_QUEUE, {
+    getStore: () => instrumentedStore,
+    enqueue: async () => {},
+    enqueueEscalation: async () => {},
+    enqueueTimeout: async () => {},
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const SAME_SLOT_ID = 'slot-begin-push-pause';
+
+  // Reset #1 -> E1, seed slot + waitlist
+  const reset1 = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  })).json();
+  const epoch1 = reset1.resetEpoch;
+
+  await baseStore.createMenu(TEST_TENANT, 'menu-cut', { name: 'カット', durationMinutes: 60, active: true });
+  await baseStore.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+  });
+  await baseStore.registerWaitlist(TEST_TENANT, {
+    waitlistId: 'wl-1',
+    targetDate: '2026-04-01',
+    userId: CUSTOMER_USER_1,
+    menuId: 'menu-cut',
+  });
+
+  // Start E1 refill-notify: passes entry check & acquireRefillDispatch, pauses right before beginRefillPushAttempt
+  armed = true;
+  const e1Task = {
+    tenantId: TEST_TENANT,
+    slotId: SAME_SLOT_ID,
+    batchNumber: 1,
+    resumeTriggerId: epoch1,
+    e2eResetEpoch: epoch1,
+  };
+  const e1Promise = worker.request('/internal/refill-notify', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': refillCloudTaskId(e1Task),
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': encodeURIComponent(SAME_SLOT_ID),
+      'X-Refill-Batch': '1',
+      'X-Refill-Resume-Trigger': encodeURIComponent(epoch1),
+      [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(epoch1),
+    },
+  });
+
+  await paused;
+
+  // Reset #2 -> E2 & re-register SAME_SLOT_ID + waitlist
+  const reset2 = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  })).json();
+  assert.notEqual(reset2.resetEpoch, epoch1);
+
+  await baseStore.createMenu(TEST_TENANT, 'menu-cut', { name: 'カット', durationMinutes: 60, active: true });
+  await baseStore.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+  });
+  await baseStore.registerWaitlist(TEST_TENANT, {
+    waitlistId: 'wl-2',
+    targetDate: '2026-04-01',
+    userId: CUSTOMER_USER_2,
+    menuId: 'menu-cut',
+  });
+
+  // Resume E1 -> MUST return HTTP 204 (NOT 503!) and leave E2 e2ePushLogs empty
+  resumeGateResolve();
+  const e1Res = await e1Promise;
+  assert.equal(e1Res.status, 204, 'StaleE2eEpochError in beginRefillPushAttempt must return 204, not 503');
+  assert.equal((await baseStore.listE2ePushLogs(TEST_TENANT)).length, 0);
+});
+
+test('Round 4 Regression #2: E1 slot-auto-close pausing right after closeSlot cannot poison E2 StaffNotifier dedupe key, so genuine E2 slot-auto-close still records 1 staff push', async () => {
+  const clock = new Date('2026-04-01T04:05:00Z'); // inside auto-close window for 14:00 JST (05:00Z)
+  const now = () => clock;
+  const env = baseStagingE2eEnv();
+
+  const baseStore = createInMemoryFirestoreAdapter(now);
+  let pausedResolve;
+  let resumeGateResolve;
+  const paused = new Promise((r) => { pausedResolve = r; });
+  const resumeGate = new Promise((r) => { resumeGateResolve = r; });
+  let armClosePause = false;
+
+  const instrumentedStore = new Proxy(baseStore, {
+    get(target, prop, receiver) {
+      if (prop === 'closeSlot') {
+        return async (...args) => {
+          const result = await target.closeSlot(...args);
+          if (armClosePause) {
+            armClosePause = false;
+            pausedResolve();
+            await resumeGate;
+          }
+          return result;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  const publicApp = createPublicApp({
+    getStore: () => baseStore,
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const worker = createLineWorker(WORKER_QUEUE, {
+    getStore: () => instrumentedStore,
+    enqueue: async () => {},
+    enqueueEscalation: async () => {},
+    enqueueTimeout: async () => {},
+    now,
+    env,
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const staffToken = issueE2eToken({ secret: TEST_SECRET, sub: STAFF_USER, tenantId: TEST_TENANT, now });
+  const SAME_SLOT_ID = 'slot-autoclose-dedupe-race';
+
+  // Reset #1 -> E1, seed slot inside auto-close window
+  const reset1 = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  })).json();
+  const epoch1 = reset1.resetEpoch;
+
+  await baseStore.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Fire E1 slot-auto-close -> completes closeSlot, then pauses right before StaffNotifier.notify!
+  armClosePause = true;
+  const e1Task = { tenantId: TEST_TENANT, slotId: SAME_SLOT_ID, e2eResetEpoch: epoch1 };
+  const e1Promise = worker.request('/internal/slot-auto-close', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': slotAutoCloseTaskId(e1Task),
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': encodeURIComponent(SAME_SLOT_ID),
+      [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(epoch1),
+    },
+  });
+
+  await paused;
+
+  // Reset #2 -> E2 & re-register SAME_SLOT_ID
+  const reset2 = await (await publicApp.request(`/api/liff/${TEST_TENANT}/_e2e/reset`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${staffToken}` },
+  })).json();
+  const epoch2 = reset2.resetEpoch;
+  assert.notEqual(epoch1, epoch2);
+
+  await baseStore.createSlot(TEST_TENANT, SAME_SLOT_ID, {
+    startAt: new Date('2026-04-01T05:00:00Z'),
+    durationMinutes: 60,
+  });
+
+  // Resume E1 -> StaffNotifier detects E1 !== E2 before touching dedupe set (or rolls back) -> HTTP 204, 0 pushes!
+  resumeGateResolve();
+  const e1Res = await e1Promise;
+  assert.equal(e1Res.status, 204);
+  assert.equal((await baseStore.listE2ePushLogs(TEST_TENANT)).length, 0);
+
+  // Now run the genuine E2 slot-auto-close on the SAME worker instance -> MUST record 1 staff push!
+  const e2Task = { tenantId: TEST_TENANT, slotId: SAME_SLOT_ID, e2eResetEpoch: epoch2 };
+  const e2Res = await worker.request('/internal/slot-auto-close', {
+    method: 'POST',
+    headers: {
+      'X-CloudTasks-QueueName': WORKER_QUEUE,
+      'X-CloudTasks-TaskName': slotAutoCloseTaskId(e2Task),
+      'X-Refill-Tenant': TEST_TENANT,
+      'X-Refill-Slot-Id': encodeURIComponent(SAME_SLOT_ID),
+      [E2E_RESET_EPOCH_HEADER]: encodeURIComponent(epoch2),
+    },
+  });
+  assert.equal(e2Res.status, 204);
+  assert.equal((await baseStore.getSlot(TEST_TENANT, SAME_SLOT_ID))?.status, 'closed');
+  const e2StaffLogs = await baseStore.listE2ePushLogs(TEST_TENANT, { toUserId: STAFF_USER });
+  assert.equal(
+    e2StaffLogs.length,
+    1,
+    'Genuine E2 slot-auto-close MUST record 1 staff push (E1 must not poison E2 dedupe key)',
+  );
+});

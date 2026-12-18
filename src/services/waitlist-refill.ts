@@ -495,6 +495,7 @@ export function createWaitlistRefill({
             ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
           });
         } catch (error) {
+          if (isStaleE2eEpochError(error)) throw error;
           if (!isLeaseExpiredError(error)) throw error;
         }
         return;
@@ -535,6 +536,7 @@ export function createWaitlistRefill({
           ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
         });
       } catch (error) {
+        if (isStaleE2eEpochError(error)) throw error;
         if (isLeaseExpiredError(error)) {
           const after = await store.getRefillDispatch(tenantId, dispatchId);
           if (!after || !after.escalationPending || after.superseded === true) return;
@@ -563,6 +565,7 @@ export function createWaitlistRefill({
           ...(freshAccepted && freshAccepted.length > 0 && { freshAccepted }),
         });
       } catch (error) {
+        if (isStaleE2eEpochError(error)) throw error;
         logError(JSON.stringify({
           event: 'waitlist_refill_escalation_schedule_failed',
           tenantId,
@@ -601,6 +604,7 @@ export function createWaitlistRefill({
           ...(dispatchLeaseId !== undefined && { leaseId: dispatchLeaseId }),
         });
       } catch (error) {
+        if (isStaleE2eEpochError(error)) throw error;
         if (!isLeaseExpiredError(error)) {
           logError(JSON.stringify({
             event: 'waitlist_refill_dispatch_update_failed',
@@ -1074,6 +1078,7 @@ export function createWaitlistRefill({
           });
           return 'settled';
         } catch (retryError) {
+          if (isStaleE2eEpochError(retryError)) throw retryError;
           logError(JSON.stringify({
             event: 'waitlist_refill_dispatch_update_failed',
             tenantId,
@@ -1096,6 +1101,7 @@ export function createWaitlistRefill({
         });
         notifiedRecorded = true;
       } catch (markErr) {
+        if (isStaleE2eEpochError(markErr)) throw markErr;
         logError(JSON.stringify({
           event: 'waitlist_refill_dispatch_update_failed',
           tenantId,
@@ -1148,6 +1154,7 @@ export function createWaitlistRefill({
         });
         return true;
       } catch (error) {
+        if (isStaleE2eEpochError(error)) throw error;
         logError(JSON.stringify({
           event: 'waitlist_refill_dispatch_update_failed',
           tenantId,
@@ -1440,6 +1447,7 @@ export function createWaitlistRefill({
               now,
             });
           } catch (error) {
+            if (isStaleE2eEpochError(error)) throw error;
             logError(JSON.stringify({
               event: 'waitlist_refill_begin_push_failed',
               tenantId,
@@ -1471,6 +1479,7 @@ export function createWaitlistRefill({
               now: now(),
             });
           } catch (error) {
+            if (isStaleE2eEpochError(error)) throw error;
             logError(JSON.stringify({
               event: 'waitlist_refill_claim_add_failed',
               tenantId,
@@ -1772,6 +1781,7 @@ export function createWaitlistRefill({
                 now,
               });
             } catch (error) {
+              if (isStaleE2eEpochError(error)) throw error;
               logError(JSON.stringify({
                 event: 'waitlist_refill_begin_push_failed',
                 tenantId,
@@ -1807,6 +1817,7 @@ export function createWaitlistRefill({
                 now: now(),
               });
             } catch (error) {
+              if (isStaleE2eEpochError(error)) throw error;
               logError(JSON.stringify({
                 event: 'waitlist_refill_claim_add_failed',
                 tenantId,
@@ -1966,6 +1977,7 @@ export function createWaitlistRefill({
               now,
             });
           } catch (error) {
+            if (isStaleE2eEpochError(error)) throw error;
             logError(JSON.stringify({
               event: 'waitlist_refill_begin_push_failed',
               tenantId,
