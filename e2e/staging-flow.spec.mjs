@@ -1027,30 +1027,22 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     expect(slot2Escalate.ok).toBe(true);
 
     const slot2InitialJstDate = todayJst(new Date(slot2PushA.createdAt));
-    const slot2EscalateJstDate = todayJst(client.serverNow());
-    const crossedJstMidnight =
-      slot2InitialJstDate !== flexNotifiedJstDateB
-      || slot2EscalateJstDate !== flexNotifiedJstDateB;
+    expect(
+      ['no_more_recipients', 'enqueued'].includes(slot2Escalate.result.status),
+      `Unexpected Slot 2 escalate status: ${slot2Escalate.result.status}`,
+    ).toBe(true);
 
-    if (!crossedJstMidnight) {
-      // Same JST date from Slot 1 through Slot 2 escalation -> B must be excluded (no_more_recipients, 0 pushes)
-      expect(
-        slot2Escalate.result.status,
-        'Slot 2 must have no remaining eligible recipients on the same JST date',
-      ).toBe('no_more_recipients');
+    if (slot2InitialJstDate === flexNotifiedJstDateB && slot2Escalate.result.status === 'no_more_recipients') {
+      // Both Slot 2 batch 1 and escalation evaluated on the same JST date and excluded Customer B
+      // (even if the HTTP response Date header crossed 00:00:00 JST after candidate selection).
       const slot2LogsB = await client.getPushLogs({ toUserId: CUSTOMER_B.userId, since: sinceSlot2 });
       expect(
         slot2LogsB.some((log) => logHasUriParam(log, 'slotId', slot2Id)),
         'Customer B must not receive a second flex push on the same JST date',
       ).toBe(false);
     } else {
-      // JST midnight crossed either before Slot 2 batch 1 (status: no_more_recipients with B already in batch 1)
-      // or between Slot 2 batch 1 and refill-escalate (status: enqueued for batch 2 to B on the new JST date).
-      expect(
-        ['no_more_recipients', 'enqueued'].includes(slot2Escalate.result.status),
-        `Unexpected Slot 2 escalate status after JST midnight crossing: ${slot2Escalate.result.status}`,
-      ).toBe(true);
-
+      // Either Slot 2 batch 1 ran on the new JST day, or JST midnight crossed before escalation
+      // causing batch 2 to be enqueued for Customer B on the new JST day.
       const slot2PushB = await client.waitForPushLog({
         toUserId: CUSTOMER_B.userId,
         since: sinceSlot2,
@@ -1065,7 +1057,10 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         label: 'Slot 2 new-JST-day flex push (Customer B)',
       });
       const newJstDate = todayJst(new Date(slot2PushB.createdAt));
-      expect(newJstDate, 'Customer B Slot 2 push must occur on the new JST date').not.toBe(flexNotifiedJstDateB);
+      expect(
+        newJstDate,
+        'Customer B Slot 2 push is only valid after JST midnight rollover (same-day duplicate detected)',
+      ).not.toBe(flexNotifiedJstDateB);
 
       if (slot2Escalate.result.status === 'enqueued') {
         const slot2Batch2Done = await client.triggerE2eAction(

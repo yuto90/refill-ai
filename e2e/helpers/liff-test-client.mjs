@@ -21,7 +21,7 @@ const JST_TIMEZONE = 'Asia/Tokyo';
 const DAY_MS = 86_400_000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
-const RAW_ORIGIN_PATTERN = /^https?:\/\/[^/?#@\s]+(?:\/)?(?![\s\S])/i;
+const RAW_ORIGIN_PATTERN = /^https?:\/\/[^/\\?#@\s]+(?:\/)?(?![\s\S])/i;
 
 // Same-day Slot 1 requires: 60m auto-close lead + 30m escalation delay + 45m setup buffer = 135m.
 const MIN_SAME_DAY_SLOT1_HEADROOM_MINUTES = 135;
@@ -43,7 +43,10 @@ export function normalizeBaseUrl(rawValue) {
   const candidate = trimmed.length > 0 ? trimmed : DEFAULT_BASE_URL;
 
   // Inspect raw string BEFORE new URL(...) so URL normalization cannot silently strip
-  // forbidden syntax such as "/a/..", "https://@host", "/?", "/#", or "//".
+  // forbidden syntax such as "/a/..", "\a\..", "https://@host", "/?", "/#", or "//".
+  if (candidate.includes('\\')) {
+    throw new Error('E2E_BASE_URL must not contain backslashes ("\\")');
+  }
   if (candidate.includes('@')) {
     throw new Error('E2E_BASE_URL must not contain credentials/userinfo ("@")');
   }
