@@ -119,6 +119,224 @@ function formatMenuPrice(priceYen) {
   return typeof priceYen === 'number' ? `${priceYen.toLocaleString('ja-JP')}円（税込）` : '未設定';
 }
 
+const jstBillingDateFmt = new Intl.DateTimeFormat('en-US', {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  timeZone: 'Asia/Tokyo',
+});
+
+function formatBillingDatePartsJst(isoValue) {
+  if (!isoValue) return null;
+  const dt = isoValue instanceof Date ? isoValue : new Date(isoValue);
+  if (!Number.isFinite(dt.getTime())) return null;
+  const map = Object.fromEntries(jstBillingDateFmt.formatToParts(dt).map((p) => [p.type, p.value]));
+  if (!map.year || !map.month || !map.day) return null;
+  return { year: map.year, month: map.month, day: map.day };
+}
+
+function formatBillingDateJa(isoValue) {
+  const parts = formatBillingDatePartsJst(isoValue);
+  if (!parts) return '';
+  return `${parts.year}年${parts.month}月${parts.day}日`;
+}
+
+function formatBillingShortDateJa(isoValue) {
+  const parts = formatBillingDatePartsJst(isoValue);
+  if (!parts) return '';
+  return `${parts.month}月${parts.day}日`;
+}
+
+function billingPlanLabel(planType) {
+  switch (planType) {
+    case 'free_monitor':
+      return 'モニタープラン（無料）';
+    case 'monthly':
+      return 'スタンダード（月額 2,980円）';
+    case 'yearly':
+      return 'スタンダード（年額 29,800円）';
+    case 'monitor':
+      return 'モニター継続（月額 1,980円）';
+    default:
+      return 'ご契約プラン';
+  }
+}
+
+function billingStatusMeta(billing) {
+  const status = billing?.status;
+  const isCancelScheduled = Boolean(billing?.cancelAtPeriodEnd || billing?.cancelAt);
+  if (status === 'free_monitor') {
+    return { label: 'ご利用中', badgeClass: 'badge-active' };
+  }
+  if (status === 'trialing') {
+    return {
+      label: isCancelScheduled ? '無料お試し中（解約予定）' : '無料お試し中',
+      badgeClass: isCancelScheduled ? 'badge-reviewing' : 'badge-active',
+    };
+  }
+  if (status === 'active') {
+    return {
+      label: isCancelScheduled ? '解約予定' : 'ご利用中',
+      badgeClass: isCancelScheduled ? 'badge-reviewing' : 'badge-active',
+    };
+  }
+  if (status === 'past_due') {
+    return { label: 'お支払い未確認', badgeClass: 'badge-danger' };
+  }
+  if (status === 'unpaid') {
+    return { label: 'お支払い未払い', badgeClass: 'badge-danger' };
+  }
+  if (status === 'canceled') {
+    return { label: '解約済み', badgeClass: 'badge-closed' };
+  }
+  return { label: '確認中', badgeClass: 'badge-inactive' };
+}
+
+async function openBillingPortal(api, errorBox) {
+  clearEl(errorBox);
+  try {
+    const res = await api.post('/admin/billing/portal', {});
+    const url = typeof res?.url === 'string' ? res.url.trim() : '';
+    if (!url || !url.startsWith('https://')) {
+      errorBox.appendChild(renderBanner('error', 'お支払い管理画面の URL を取得できませんでした。'));
+      return;
+    }
+    if (typeof window !== 'undefined' && window.location && typeof window.location.assign === 'function') {
+      window.location.assign(url);
+    }
+  } catch (err) {
+    errorBox.appendChild(
+      renderBanner('error', err instanceof Error ? err.message : 'お支払い管理画面を開けませんでした。'),
+    );
+  }
+}
+
+function renderBillingAlertBanner(main, { api, billingData }) {
+  if (!billingData) return;
+  const status = billingData.status;
+  if (status !== 'past_due' && status !== 'unpaid' && status !== 'canceled') {
+    return;
+  }
+
+  const portalError = el('div');
+  const isPaymentIssue = status === 'past_due' || status === 'unpaid';
+  const titleText = isPaymentIssue
+    ? 'お支払いが確認できていません'
+    : 'ご契約期間が終了しています';
+  const descText = isPaymentIssue
+    ? 'お支払いが確認できていないため、新規キャンセル枠の募集を停止しています。お支払い方法を更新すると再開されます（既存の待機者・募集中枠・過去レポートの閲覧は引き続きご利用いただけます）。'
+    : 'ご契約期間が終了しているため、新規キャンセル枠の募集を停止しています（既存の待機者・募集中枠・過去レポートの閲覧は引き続きご利用いただけます）。';
+
+  let portalBtn = null;
+  if (billingData.hasPortal) {
+    portalBtn = el('button', {
+      type: 'button',
+      className: `btn ${isPaymentIssue ? 'btn-danger' : 'btn-secondary'} btn-full`,
+      'data-billing-portal-btn': 'alert',
+      textContent: isPaymentIssue ? 'お支払い方法の更新' : 'お支払い履歴の確認',
+      onClick: () => {
+        void withSubmitLock(portalBtn, () => openBillingPortal(api, portalError));
+      },
+    });
+  }
+
+  main.appendChild(
+    el(
+      'section',
+      {
+        className: `card billing-alert-card ${isPaymentIssue ? 'billing-alert-danger' : 'billing-alert-muted'}`,
+        role: 'alert',
+        'data-billing-alert': status,
+      },
+      el('h2', { className: 'billing-alert-title', textContent: titleText }),
+      el('p', { className: 'billing-alert-desc', textContent: descText }),
+      portalBtn,
+      portalError,
+    ),
+  );
+}
+
+function renderBillingStatusCard(main, { api, billingData }) {
+  if (!billingData) return;
+  const meta = billingStatusMeta(billingData);
+  const portalError = el('div');
+
+  const dlItems = [
+    el('dt', { textContent: 'プラン' }),
+    el('dd', { textContent: billingPlanLabel(billingData.planType) }),
+  ];
+
+  const periodIso = billingData.currentPeriodEnd || billingData.trialEnd;
+  const fullDate = formatBillingDateJa(periodIso);
+  const cancelShortDate =
+    formatBillingShortDateJa(billingData.cancelAt)
+    || formatBillingShortDateJa(billingData.currentPeriodEnd)
+    || formatBillingShortDateJa(billingData.trialEnd);
+  const trialEndJa = formatBillingDateJa(billingData.trialEnd);
+  const isCancelScheduled = Boolean(billingData.cancelAtPeriodEnd === true || billingData.cancelAt);
+
+  if (billingData.status === 'trialing' && trialEndJa) {
+    dlItems.push(
+      el('dt', { textContent: '無料期間終了日' }),
+      el('dd', { textContent: trialEndJa }),
+    );
+  }
+
+  if (
+    isCancelScheduled
+    && (billingData.status === 'active' || billingData.status === 'trialing')
+  ) {
+    dlItems.push(
+      el('dt', { textContent: '解約予定' }),
+      el('dd', {
+        'data-billing-cancel-note': 'true',
+        textContent: cancelShortDate
+          ? `${cancelShortDate}までご利用可能・解約予定`
+          : '現在の契約期間終了までご利用可能・解約予定',
+      }),
+    );
+  } else if (billingData.status === 'active' && fullDate) {
+    dlItems.push(
+      el('dt', { textContent: '次回更新日' }),
+      el('dd', { textContent: fullDate }),
+    );
+  } else if (billingData.status === 'canceled' && fullDate) {
+    dlItems.push(
+      el('dt', { textContent: '契約終了日' }),
+      el('dd', { textContent: fullDate }),
+    );
+  }
+
+  let portalBtn = null;
+  if (billingData.hasPortal) {
+    portalBtn = el('button', {
+      type: 'button',
+      className: 'btn btn-secondary btn-full',
+      'data-billing-portal-btn': 'card',
+      textContent: 'お支払い・解約管理',
+      onClick: () => {
+        void withSubmitLock(portalBtn, () => openBillingPortal(api, portalError));
+      },
+    });
+  }
+
+  main.appendChild(
+    el(
+      'section',
+      { className: 'card billing-status-card', 'data-billing-status': billingData.status },
+      el(
+        'div',
+        { className: 'list-item-header' },
+        el('h2', { className: 'card-title', textContent: 'ご契約状況' }),
+        el('span', { className: `badge ${meta.badgeClass}`, textContent: meta.label }),
+      ),
+      el('dl', { className: 'summary-dl' }, ...dlItems),
+      portalBtn,
+      portalError,
+    ),
+  );
+}
+
 function renderAdminHeader(root, { title, subtitle, rightAction } = {}) {
   root.appendChild(
     el(
@@ -247,6 +465,7 @@ async function mountAdminDashboard(ctx) {
   let reportData = null;
   let recoveriesData = [];
   let reportSettings = { monthlyPushEnabled: true };
+  let billingData = null;
   let bannerState = null;
   let disposeCurrentSection = null;
 
@@ -261,6 +480,17 @@ async function mountAdminDashboard(ctx) {
     name: '',
     durationMinutes: 60,
     priceYen: '',
+  };
+
+  const loadBilling = async () => {
+    try {
+      const res = await api.get('/admin/billing');
+      if (res && typeof res === 'object' && typeof res.status === 'string') {
+        billingData = res;
+      }
+    } catch {
+      billingData = null;
+    }
   };
 
   const loadSummary = async (date) => {
@@ -352,6 +582,8 @@ async function mountAdminDashboard(ctx) {
     );
     main.appendChild(tabs);
 
+    renderBillingAlertBanner(main, { api, billingData });
+
     if (bannerState) {
       main.appendChild(renderBanner(bannerState.type, bannerState.message));
     }
@@ -360,6 +592,7 @@ async function mountAdminDashboard(ctx) {
       renderSlotRegisterSection(main, {
         api,
         slotFormState,
+        billingData,
         onDispose: (fn) => {
           disposeCurrentSection = fn;
         },
@@ -459,9 +692,12 @@ async function mountAdminDashboard(ctx) {
       });
     }
 
+    renderBillingStatusCard(main, { api, billingData });
+
     root.appendChild(main);
   };
 
+  await loadBilling();
   if (activeSection === 'summary') {
     await loadSummary(summaryDate);
   } else if (activeSection === 'menus') {
@@ -472,10 +708,11 @@ async function mountAdminDashboard(ctx) {
   render();
 }
 
-function renderSlotRegisterSection(main, { api, slotFormState, onRegistered, onDispose }) {
+function renderSlotRegisterSection(main, { api, slotFormState, billingData, onRegistered, onDispose }) {
   const minDate = todayJst();
   const maxDate = shiftScheduleDate(minDate, 365);
   const errorBox = el('div');
+  const isPostingSuspended = Boolean(billingData && billingData.canPostSlots === false);
 
   let previewSeq = 0;
   let previewTimer = null;
@@ -784,8 +1021,20 @@ function renderSlotRegisterSection(main, { api, slotFormState, onRegistered, onD
   const submitBtn = el('button', {
     type: 'submit',
     className: 'btn btn-primary btn-full',
-    textContent: 'キャンセル枠を登録して募集開始',
+    disabled: isPostingSuspended,
+    textContent: isPostingSuspended
+      ? '新規キャンセル枠の募集停止中'
+      : 'キャンセル枠を登録して募集開始',
   });
+
+  const suspendedNotice = isPostingSuspended
+    ? renderBanner(
+        'warning',
+        billingData?.status === 'canceled'
+          ? 'ご契約期間が終了しているため、新規キャンセル枠の募集は停止中です。'
+          : 'お支払いが確認できていないため、新規キャンセル枠の募集は停止中です。上部バナーからお支払い方法を更新してください。',
+      )
+    : null;
 
   main.appendChild(
     el(
@@ -795,6 +1044,13 @@ function renderSlotRegisterSection(main, { api, slotFormState, onRegistered, onD
         noValidate: true,
         onSubmit: (e) => {
           e.preventDefault();
+          if (isPostingSuspended) {
+            clearEl(errorBox);
+            errorBox.appendChild(
+              renderBanner('error', 'ご契約状態により新規キャンセル枠の募集が停止されています。'),
+            );
+            return;
+          }
           void withSubmitLock(submitBtn, async () => {
             clearEl(errorBox);
             if (!/^\d{4}-\d{2}-\d{2}$/.test(slotFormState.date)) {
@@ -830,6 +1086,7 @@ function renderSlotRegisterSection(main, { api, slotFormState, onRegistered, onD
         className: 'card-desc',
         textContent: '開始時刻の 1 時間以上先の枠を登録できます。登録すると条件に合う待機中のお客さまへ通知され、開始 1 時間前に自動締切されます。',
       }),
+      suspendedNotice,
       errorBox,
       el(
         'div',

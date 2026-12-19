@@ -550,6 +550,11 @@ body {
   color: #4b5563;
 }
 
+.badge-danger {
+  background: var(--danger-soft);
+  color: var(--danger-dark);
+}
+
 .metrics-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1417,6 +1422,49 @@ body {
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.45;
+}
+
+/* Billing status & suspended alert UI */
+.billing-alert-card {
+  gap: 10px;
+}
+
+.billing-alert-danger {
+  background: var(--danger-soft);
+  border-color: #f5c2be;
+}
+
+.billing-alert-muted {
+  background: var(--warning-soft);
+  border-color: #fde68a;
+}
+
+.billing-alert-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.billing-alert-danger .billing-alert-title {
+  color: var(--danger-dark);
+}
+
+.billing-alert-muted .billing-alert-title {
+  color: #92400e;
+}
+
+.billing-alert-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.billing-status-card {
+  gap: 12px;
 }
 
 @media (max-width: 360px) {

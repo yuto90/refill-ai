@@ -12,6 +12,7 @@ import {
   createLpPagesApp,
   resolvePublicLpDir,
 } from '../dist/routes/lp-pages.js';
+import { resolveSelfServeCheckoutReadiness } from '../dist/services/stripe-billing.js';
 import {
   OG_IMAGE_HEIGHT,
   OG_IMAGE_WIDTH,
@@ -381,6 +382,7 @@ test('GET / returns 200 HTML with WhatYa-style finalized copy (all 8 sections in
     '1分フォームで導入相談・デモを申し込む',
     '© 2026 sagaraka',
     'プライバシーポリシー',
+    '特定商取引法に基づく表記',
     'お問い合わせ',
   ];
 
@@ -413,7 +415,7 @@ test('src/lp/render.ts and src/lp/logo.ts keep all user-facing copy in src/lp/co
   }
 });
 
-test('Official Puzzle & Slot logo SVG renders in header and footer on / and /privacy with unique gradient IDs and footer tagline', async () => {
+test('Official Puzzle & Slot logo SVG renders in header and footer on /, /privacy, and /tokushoho with unique gradient IDs and footer tagline', async () => {
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
@@ -421,7 +423,7 @@ test('Official Puzzle & Slot logo SVG renders in header and footer on / and /pri
     },
   });
 
-  for (const route of ['/', '/privacy']) {
+  for (const route of ['/', '/privacy', '/tokushoho']) {
     const html = await (await app.request(`https://staging.example.com${route}`)).text();
 
     // Header and footer both render the official Puzzle & Slot vector SVG with distinct <defs> IDs
@@ -684,6 +686,9 @@ test('APP_ENV controls noindex meta tag and /robots.txt Allow/Disallow', async (
     const privacyHtml = await (await app.request('https://staging.example.com/privacy')).text();
     assert.ok(privacyHtml.includes('<meta name="robots" content="noindex, nofollow">'));
 
+    const tokushohoHtml = await (await app.request('https://staging.example.com/tokushoho')).text();
+    assert.ok(tokushohoHtml.includes('<meta name="robots" content="noindex, nofollow">'));
+
     const robotsRes = await app.request('https://staging.example.com/robots.txt');
     assert.equal(robotsRes.status, 200);
     assert.equal(robotsRes.headers.get('content-type'), 'text/plain; charset=utf-8');
@@ -700,6 +705,9 @@ test('APP_ENV controls noindex meta tag and /robots.txt Allow/Disallow', async (
 
   const prodPrivacyHtml = await (await prodApp.request('https://prod.example.com/privacy')).text();
   assert.equal(prodPrivacyHtml.includes('noindex'), false);
+
+  const prodTokushohoHtml = await (await prodApp.request('https://prod.example.com/tokushoho')).text();
+  assert.equal(prodTokushohoHtml.includes('noindex'), false);
 
   const prodRobotsRes = await prodApp.request('https://prod.example.com/robots.txt');
   assert.equal(prodRobotsRes.status, 200);
@@ -752,6 +760,322 @@ test('GET /privacy renders required privacy policy sections, akiume.sagaraka.jp,
   }
 });
 
+test('GET /tokushoho returns 200 HTML with security headers, SEO metadata, all mandatory Tokushoho fields, env disclosure resolution, XSS escaping, safe email fallback, and footer links across /, /privacy, and /tokushoho', async () => {
+  const FALLBACK_TEXT = 'ご請求をいただいた場合、遅滞なく開示いたします。';
+
+  // 1. Default (env unset): HTTP 200, security headers, SEO, all required Tokushoho rows, fallback text & default email
+  const defaultApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_SITE_URL: 'https://akiume.sagaraka.jp',
+      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume',
+    },
+  });
+
+  const res = await defaultApp.request('https://staging.example.com/tokushoho');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(res.headers.get('cache-control'), 'public, max-age=300');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(res.headers.get('x-frame-options'), 'DENY');
+  assert.equal(res.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+  assert.equal(res.headers.get('content-security-policy'), buildLpContentSecurityPolicy());
+
+  const html = await res.text();
+  assert.ok(html.includes('<!DOCTYPE html>'));
+  assert.ok(html.includes('<html lang="ja">'));
+  assert.ok(html.includes('<title>特定商取引法に基づく表記｜アキウメ</title>'));
+  assert.ok(html.includes('<meta name="robots" content="noindex, nofollow">'));
+  assert.ok(html.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/tokushoho">'));
+  assert.ok(html.includes('<meta property="og:url" content="https://akiume.sagaraka.jp/tokushoho">'));
+  assert.ok(html.includes('<meta property="og:title" content="特定商取引法に基づく表記｜アキウメ">'));
+  assert.ok(html.includes('<meta property="og:image" content="https://akiume.sagaraka.jp/lp/assets/og-image.png">'));
+  assert.ok(html.includes('<link rel="icon" type="image/svg+xml" href="/lp/assets/favicon.svg">'));
+  assert.ok(html.includes('<link rel="apple-touch-icon" sizes="180x180" href="/lp/assets/apple-touch-icon.png">'));
+  assert.equal(/<script\b/i.test(html), false, '/tokushoho must not emit script tags');
+  assert.equal(/<style\b/i.test(html), false, '/tokushoho must not emit inline style tags');
+  assert.equal(/refill-ai/i.test(html), false, '/tokushoho must not contain refill-ai');
+  assert.equal(/AkiUme/.test(html), false, '/tokushoho must not contain PascalCase AkiUme');
+  assert.ok(html.includes('href="/"'), '/tokushoho must link back to LP /');
+
+  for (const required of [
+    '特定商取引法に基づく表記',
+    '販売事業者名（屋号）',
+    'Sagaraka',
+    '運営統括責任者',
+    '所在地',
+    '電話番号',
+    'お問い合わせメールアドレス',
+    'sagaraka.office@gmail.com',
+    '販売価格',
+    '30日間無料お試し（クレジットカード登録あり）終了後、月額 2,980円（税込）または年額 29,800円（税込）',
+    '初期費用',
+    '0円',
+    '商品代金以外の必要料金',
+    'インターネット接続料金・通信料金等はお客様負担（公式LINEの配信通数は各店舗のLINE公式アカウントのプラン枠を使用）',
+    '支払方法',
+    'クレジットカード決済（Stripe）',
+    '支払時期',
+    '30日間無料お試し期間終了日の翌日に初回課金され、以降は月額プランは毎月、年額プランは毎年自動更新',
+    'サービス提供時期',
+    'お申し込み後、公式LINEにて店舗情報・メニュー表を受領し、初期設定完了次第ご利用開始（最短当日〜翌営業日目安）',
+    '解約・返金条件',
+    '解約金なし・いつでも解約可能（次回更新日前までの解約で次回以降の課金停止）。途中解約・日割りによる返金は原則不可（法令上必要な場合を除く）',
+    '動作環境',
+    'LINE公式アカウントおよびLINEアプリが動作するスマートフォン・主要Webブラウザ',
+  ]) {
+    assert.ok(html.includes(required), `/tokushoho must contain: ${required}`);
+  }
+
+  function extractRowDd(docHtml, fieldId) {
+    const match = docHtml.match(
+      new RegExp(`<div class="lp-tokushoho-row" data-tokushoho-field="${fieldId}">[\\s\\S]*?<dd>([\\s\\S]*?)<\\/dd>`),
+    );
+    assert.ok(match, `Row ${fieldId} must exist in /tokushoho HTML`);
+    return match[1];
+  }
+
+  assert.equal(extractRowDd(html, 'representative'), FALLBACK_TEXT);
+  assert.equal(extractRowDd(html, 'address'), FALLBACK_TEXT);
+  assert.equal(extractRowDd(html, 'phone'), FALLBACK_TEXT);
+  assert.match(
+    extractRowDd(html, 'contact-email'),
+    /^<a class="lp-inline-link lp-tokushoho-email" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a>$/,
+  );
+
+  // Footer link to /tokushoho exists on /, /privacy, and /tokushoho
+  for (const route of ['/', '/privacy', '/tokushoho']) {
+    const pageHtml = await (await defaultApp.request(`https://staging.example.com${route}`)).text();
+    const footerMatch = pageHtml.match(/<footer\b[\s\S]*?<\/footer>/);
+    assert.ok(footerMatch, `${route} must render footer`);
+    assert.match(
+      footerMatch[0],
+      /<nav class="lp-footer-links"[\s\S]*?<a class="lp-footer-link" href="\/tokushoho">特定商取引法に基づく表記<\/a>[\s\S]*?<\/nav>/,
+      `${route} footer lp-footer-links must include link to /tokushoho`,
+    );
+  }
+
+  // 2. LP_PUBLIC_BASE_URL fallback + APP_ENV=prod (no noindex)
+  const prodApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'prod',
+      LP_PUBLIC_BASE_URL: 'https://akiume.sagaraka.jp/',
+    },
+  });
+  const prodHtml = await (await prodApp.request('http://127.0.0.1:8080/tokushoho')).text();
+  assert.equal(prodHtml.includes('noindex'), false, 'prod /tokushoho must not emit noindex');
+  assert.ok(prodHtml.includes('<link rel="canonical" href="https://akiume.sagaraka.jp/tokushoho">'));
+
+  // 3. LP_TOKUSHOHO_* configured with dummy values (with surrounding spaces) -> trimmed & plain text (no tel: link)
+  const configuredApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'prod',
+      LP_TOKUSHOHO_REPRESENTATIVE: '  山田 太郎  ',
+      LP_TOKUSHOHO_ADDRESS: ' 東京都渋谷区テスト1-2-3 ',
+      LP_TOKUSHOHO_PHONE: '  03-0000-0000  ',
+      LP_CONTACT_EMAIL: '  support@example.com  ',
+    },
+  });
+  const configuredHtml = await (await configuredApp.request('https://akiume.sagaraka.jp/tokushoho')).text();
+  assert.equal(extractRowDd(configuredHtml, 'representative'), '山田 太郎');
+  assert.equal(extractRowDd(configuredHtml, 'address'), '東京都渋谷区テスト1-2-3');
+  assert.equal(extractRowDd(configuredHtml, 'phone'), '03-0000-0000');
+  assert.equal(configuredHtml.includes('href="tel:'), false, 'Phone number must never be rendered as a tel: link');
+  assert.match(
+    extractRowDd(configuredHtml, 'contact-email'),
+    /^<a class="lp-inline-link lp-tokushoho-email" href="mailto:support@example\.com" data-contact-link="email">support@example\.com<\/a>$/,
+  );
+
+  // 4. Empty string & whitespace-only values fall back cleanly
+  for (const blankEnv of [
+    {
+      LP_TOKUSHOHO_REPRESENTATIVE: '',
+      LP_TOKUSHOHO_ADDRESS: '',
+      LP_TOKUSHOHO_PHONE: '',
+      LP_CONTACT_EMAIL: '',
+    },
+    {
+      LP_TOKUSHOHO_REPRESENTATIVE: '   ',
+      LP_TOKUSHOHO_ADDRESS: '\t\n  ',
+      LP_TOKUSHOHO_PHONE: '\u3000 ',
+      LP_CONTACT_EMAIL: '   ',
+    },
+  ]) {
+    const blankApp = createLpPagesApp({ env: blankEnv });
+    const blankHtml = await (await blankApp.request('https://staging.example.com/tokushoho')).text();
+    assert.equal(extractRowDd(blankHtml, 'representative'), FALLBACK_TEXT);
+    assert.equal(extractRowDd(blankHtml, 'address'), FALLBACK_TEXT);
+    assert.equal(extractRowDd(blankHtml, 'phone'), FALLBACK_TEXT);
+    assert.match(
+      extractRowDd(blankHtml, 'contact-email'),
+      /href="mailto:sagaraka\.office@gmail\.com"/,
+    );
+  }
+
+  // 5. Partial env configuration resolves each field independently
+  const partialApp = createLpPagesApp({
+    env: {
+      LP_TOKUSHOHO_REPRESENTATIVE: '山田 太郎',
+      LP_TOKUSHOHO_ADDRESS: '   ',
+    },
+  });
+  const partialHtml = await (await partialApp.request('https://staging.example.com/tokushoho')).text();
+  assert.equal(extractRowDd(partialHtml, 'representative'), '山田 太郎');
+  assert.equal(extractRowDd(partialHtml, 'address'), FALLBACK_TEXT);
+  assert.equal(extractRowDd(partialHtml, 'phone'), FALLBACK_TEXT);
+
+  // 6. XSS payloads in LP_TOKUSHOHO_* are strictly HTML-escaped; unsafe LP_CONTACT_EMAIL falls back to default
+  const xssPayload = '<script>alert(1)</script>"\'&';
+  const expectedEscaped = '&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;&amp;';
+  const phonePayload = 'tel:03-0000-0000" onclick="alert(1)';
+  const expectedPhoneEscaped = 'tel:03-0000-0000&quot; onclick=&quot;alert(1)';
+
+  for (const badEmail of [
+    'invalid-email',
+    '<script>alert(1)</script>@example.com',
+    'javascript:alert(1)',
+    'evil@example.com?subject=phish',
+    'a@example.com,b@example.com',
+    'a@example.com#frag',
+    'bad"quote@example.com',
+  ]) {
+    const xssApp = createLpPagesApp({
+      env: {
+        LP_TOKUSHOHO_REPRESENTATIVE: xssPayload,
+        LP_TOKUSHOHO_ADDRESS: xssPayload,
+        LP_TOKUSHOHO_PHONE: phonePayload,
+        LP_CONTACT_EMAIL: badEmail,
+      },
+    });
+    const xssHtml = await (await xssApp.request('https://staging.example.com/tokushoho')).text();
+    assert.equal(xssHtml.includes('<script>alert(1)</script>'), false, 'Raw XSS payload must never appear');
+    assert.equal(xssHtml.includes('onclick="alert(1)'), false, 'Unescaped event handler must never appear');
+    assert.equal(xssHtml.includes('href="tel:'), false, 'tel: link must never be emitted');
+    assert.equal(extractRowDd(xssHtml, 'representative'), expectedEscaped);
+    assert.equal(extractRowDd(xssHtml, 'address'), expectedEscaped);
+    assert.equal(extractRowDd(xssHtml, 'phone'), expectedPhoneEscaped);
+    assert.equal(xssHtml.includes(badEmail), false, `Unsafe LP_CONTACT_EMAIL (${badEmail}) must not leak`);
+    assert.match(
+      extractRowDd(xssHtml, 'contact-email'),
+      /^<a class="lp-inline-link lp-tokushoho-email" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a>$/,
+      `Unsafe LP_CONTACT_EMAIL (${badEmail}) must safely fall back to default email`,
+    );
+  }
+});
+
+test('LP_CONTACT_EMAIL enforces strict RFC 5322 dot-atom/domain validation and RFC 6068 percent-encoded mailto: hrefs across /, /privacy, and /tokushoho', async () => {
+  const consultUrl = 'https://forms.example.com/consult-fallback';
+
+  // 1. Malformed dot-atom / domain addresses must be rejected and fall back safely on /, /privacy, and /tokushoho
+  const invalidEmails = [
+    'first..last@example.com',
+    '.lead@example.com',
+    'trail.@example.com',
+    'user@-example.com',
+    'user@example-.com',
+    'user@example..com',
+    'user@example.c',
+    `${'a'.repeat(65)}@example.com`,
+    `user@${'a'.repeat(64)}.com`,
+  ];
+
+  for (const invalidEmail of invalidEmails) {
+    const app = createLpPagesApp({
+      env: {
+        APP_ENV: 'staging',
+        LP_CONSULT_FORM_URL: consultUrl,
+        LP_CONTACT_EMAIL: invalidEmail,
+      },
+    });
+
+    const lpHtml = await (await app.request('https://staging.example.com/')).text();
+    const lpFooter = lpHtml.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.equal(lpFooter.includes('lp-footer-email'), false, `/ footer must omit email for ${invalidEmail}`);
+    assert.equal(lpHtml.includes(invalidEmail), false, `/ must not emit invalid email ${invalidEmail}`);
+
+    const privacyHtml = await (await app.request('https://staging.example.com/privacy')).text();
+    const privacyMain = privacyHtml.match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+    assert.equal(privacyHtml.includes(invalidEmail), false, `/privacy must not emit invalid email ${invalidEmail}`);
+    assert.match(
+      privacyMain,
+      new RegExp(`<a class="lp-inline-link" href="${consultUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-contact-link="form"`),
+      `/privacy must fall back to consult form when LP_CONTACT_EMAIL=${invalidEmail}`,
+    );
+
+    const tokushohoHtml = await (await app.request('https://staging.example.com/tokushoho')).text();
+    const tokushohoMain = tokushohoHtml.match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+    assert.equal(tokushohoHtml.includes(invalidEmail), false, `/tokushoho must not emit invalid email ${invalidEmail}`);
+    assert.match(
+      tokushohoMain,
+      /<a class="lp-inline-link lp-tokushoho-email" href="mailto:sagaraka\.office@gmail\.com" data-contact-link="email">sagaraka\.office@gmail\.com<\/a>/,
+      `/tokushoho must fall back to default email when LP_CONTACT_EMAIL=${invalidEmail}`,
+    );
+  }
+
+  // 2. Literal % in local part (sales%41@example.com) must be percent-encoded to %25 in RFC 6068 mailto: href while preserving escaped text
+  const pctEmail = 'sales%41@example.com';
+  const pctApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONTACT_EMAIL: pctEmail,
+    },
+  });
+
+  for (const route of ['/', '/privacy', '/tokushoho']) {
+    const html = await (await pctApp.request(`https://staging.example.com${route}`)).text();
+    const footer = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.match(
+      footer,
+      /<a class="lp-footer-domain lp-footer-email" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+      `${route} footer must emit RFC 6068 mailto:sales%2541@example.com`,
+    );
+    assert.equal(html.includes('href="mailto:sales%41@example.com"'), false, `${route} must not emit unencoded % in mailto: href`);
+  }
+  const pctPrivacyMain = (await (await pctApp.request('https://staging.example.com/privacy')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    pctPrivacyMain,
+    /<a class="lp-inline-link" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+    '/privacy body must emit RFC 6068 mailto:sales%2541@example.com',
+  );
+  const pctTokushohoMain = (await (await pctApp.request('https://staging.example.com/tokushoho')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    pctTokushohoMain,
+    /<a class="lp-inline-link lp-tokushoho-email" href="mailto:sales%2541@example\.com" data-contact-link="email">sales%41@example\.com<\/a>/,
+    '/tokushoho table must emit RFC 6068 mailto:sales%2541@example.com',
+  );
+
+  // 3. Common valid address with + tag (user+tag@example.com) remains accepted and emits valid RFC 6068 mailto: href
+  const plusEmail = 'user+tag@example.com';
+  const plusApp = createLpPagesApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONTACT_EMAIL: plusEmail,
+    },
+  });
+
+  for (const route of ['/', '/privacy', '/tokushoho']) {
+    const html = await (await plusApp.request(`https://staging.example.com${route}`)).text();
+    const footer = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.match(
+      footer,
+      /<a class="lp-footer-domain lp-footer-email" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+      `${route} footer must accept user+tag@example.com with valid RFC 6068 mailto: href`,
+    );
+  }
+  const plusPrivacyMain = (await (await plusApp.request('https://staging.example.com/privacy')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    plusPrivacyMain,
+    /<a class="lp-inline-link" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+    '/privacy body must accept user+tag@example.com',
+  );
+  const plusTokushohoMain = (await (await plusApp.request('https://staging.example.com/tokushoho')).text()).match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? '';
+  assert.match(
+    plusTokushohoMain,
+    /<a class="lp-inline-link lp-tokushoho-email" href="mailto:user%2Btag@example\.com" data-contact-link="email">user\+tag@example\.com<\/a>/,
+    '/tokushoho table must accept user+tag@example.com',
+  );
+});
+
 test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form (with LP_CONTACT_FORM_URL override & safe fallback), © 2026 sagaraka, while preserving LP_CONSULT_FORM_URL and /privacy body mailto:', async () => {
   const DEFAULT_CONTACT_FORM_URL =
     'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform';
@@ -767,7 +1091,7 @@ test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form
     },
   });
 
-  for (const route of ['/', '/privacy']) {
+  for (const route of ['/', '/privacy', '/tokushoho']) {
     const html = await (await standardApp.request(`https://staging.example.com${route}`)).text();
     const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
     assert.ok(footerMatch, `${route} must render footer`);
@@ -843,7 +1167,7 @@ test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form
       LP_CONTACT_FORM_URL: customContactUrl,
     },
   });
-  for (const route of ['/', '/privacy']) {
+  for (const route of ['/', '/privacy', '/tokushoho']) {
     const html = await (await customApp.request(`https://staging.example.com${route}`)).text();
     const footerHtml = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
     assert.match(
@@ -1152,7 +1476,7 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
   });
 
   // LP HTML and robots.txt must retain Cache-Control: public, max-age=300 (not overwritten by LIFF middleware)
-  for (const path of ['/', '/privacy', '/robots.txt']) {
+  for (const path of ['/', '/privacy', '/tokushoho', '/robots.txt']) {
     const res = await app.request(path);
     assert.equal(res.status, 200, `Expected 200 for GET ${path}`);
     assert.equal(
@@ -1235,5 +1559,399 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
     assert.equal(res.status, 404, `Expected 404 for ${path}`);
     assert.equal(res.headers.get('cache-control'), 'no-store');
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  }
+});
+
+test('Stripe self-serve mode renders monthly/yearly 30-day free trial Checkout CTAs, #pricing smooth scroll, consult sub-CTAs, LINE onboarding copy, connect-src self CSP, and zero forbidden terms', async () => {
+  const stripeEnv = {
+    APP_ENV: 'prod',
+    LP_SITE_URL: 'https://akiume.sagaraka.jp',
+    LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-consult',
+    STRIPE_SECRET_KEY: 'sk_test_dummy_lp_self_serve_key',
+    STRIPE_PRICE_ID_MONTHLY: 'price_test_monthly_2980',
+    STRIPE_PRICE_ID_YEARLY: 'price_test_yearly_29800',
+  };
+
+  assert.deepEqual(resolveSelfServeCheckoutReadiness(stripeEnv), {
+    enabled: true,
+    monthlyReady: true,
+    yearlyReady: true,
+    hasSecretKey: true,
+    publicOrigin: 'https://akiume.sagaraka.jp',
+  });
+
+  const app = createLpPagesApp({ env: stripeEnv });
+  const res = await app.request('https://akiume.sagaraka.jp/');
+  assert.equal(res.status, 200);
+
+  // Strict CSP with connect-src 'self' only on / when Stripe self-serve is enabled
+  const csp = res.headers.get('content-security-policy');
+  assert.equal(csp, buildLpContentSecurityPolicy(undefined, { allowSelfConnect: true }));
+  assert.ok(csp.includes("connect-src 'self'"));
+  assert.ok(csp.includes("script-src 'self'"));
+  assert.ok(csp.includes("object-src 'none'"));
+  assert.ok(csp.includes("form-action 'none'"));
+  assert.ok(csp.includes("frame-ancestors 'none'"));
+  assert.equal(csp.includes("'unsafe-inline'"), false);
+  assert.equal(csp.includes("'unsafe-eval'"), false);
+
+  const html = await res.text();
+
+  // Section count, single standard plan card, and 11 FAQ items remain intact
+  assert.equal([...html.matchAll(/<section\b/g)].length, 8, 'Stripe-enabled LP must render 8 sections');
+  assert.equal(
+    [...html.matchAll(/<article class="lp-plan-card\b/g)].length,
+    1,
+    'Stripe-enabled LP pricing must render 1 standard plan card',
+  );
+  assert.equal([...html.matchAll(/<details class="lp-faq-item">/g)].length, 11, 'Stripe-enabled LP must render 11 FAQs');
+
+  // Unique element IDs across entire HTML document
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(ids.length, new Set(ids).size, 'Stripe-enabled LP HTML must not have duplicate element IDs');
+
+  // Header, Hero, and Final main CTAs smooth-scroll to #pricing
+  for (const slot of ['header', 'hero', 'final']) {
+    assert.match(
+      html,
+      new RegExp(
+        `<a\\b[^>]*href="#pricing"[^>]*data-cta="${slot}"[^>]*data-cta-mode="checkout-scroll"[^>]*data-cta-state="active"[^>]*data-smooth-scroll="pricing"`,
+      ),
+      `CTA slot "${slot}" must point to #pricing with smooth scroll in Stripe self-serve mode`,
+    );
+  }
+  assert.ok(html.includes('30日間無料で始める'));
+  assert.ok(html.includes('料金プランを選んで30日間無料で始める'));
+
+  // Pricing section renders both monthly & yearly 30-day free trial checkout buttons + trial/LINE onboarding disclosures + alert container
+  const idxPricing = html.indexOf('<section class="lp-section lp-surface-white" id="pricing">');
+  const idxFaq = html.indexOf('<section class="lp-section lp-surface-gray" id="faq">');
+  assert.ok(idxPricing > 0 && idxFaq > idxPricing, '#pricing section must precede #faq');
+  const pricingHtml = html.slice(idxPricing, idxFaq);
+
+  assert.ok(pricingHtml.includes('data-billing-mode="self-serve"'));
+  assert.ok(pricingHtml.includes('data-billing-checkout-group'));
+  assert.match(
+    pricingHtml,
+    /<button\b[^>]*type="button"[^>]*data-billing-checkout="true"[^>]*data-billing-plan="monthly"[^>]*aria-busy="false"[^>]*>[\s\S]*?月額2,980円で30日間無料開始[\s\S]*?<\/button>/,
+    '#pricing must render monthly 30-day free trial checkout button',
+  );
+  assert.match(
+    pricingHtml,
+    /<button\b[^>]*type="button"[^>]*data-billing-checkout="true"[^>]*data-billing-plan="yearly"[^>]*aria-busy="false"[^>]*>[\s\S]*?年額29,800円で30日間無料開始[\s\S]*?<\/button>/,
+    '#pricing must render yearly 30-day free trial checkout button',
+  );
+  assert.ok(pricingHtml.includes('30日間無料お試し'));
+  assert.ok(pricingHtml.includes('クレジットカード登録が必要です'));
+  assert.ok(pricingHtml.includes('無料期間中に解約すれば料金は一切かかりません'));
+  assert.ok(pricingHtml.includes('決済完了後は公式LINEに店舗名とメニュー表を送るだけで、初期設定を運営が無料で代行します。'));
+  assert.match(
+    pricingHtml,
+    /<p\b[^>]*class="lp-checkout-error"[^>]*data-billing-error[^>]*role="alert"[^>]*aria-live="polite"[^>]*hidden><\/p>/,
+    '#pricing must render accessible alert region for checkout errors',
+  );
+
+  // Consult form remains as understated sub-CTAs in hero, pricing, and final CTA with safe rel/target
+  for (const subSlot of ['hero', 'pricing', 'final']) {
+    assert.match(
+      html,
+      new RegExp(
+        `<a\\b[^>]*class="lp-sub-cta-link"[^>]*href="https://forms\\.example\\.com/akiume-consult"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*data-sub-cta="${subSlot}"[^>]*>無料導入相談・デモフォーム</a>`,
+      ),
+      `Sub-CTA slot "${subSlot}" must preserve safe consult form link`,
+    );
+  }
+
+  // FAQ #5 and #11 reflect official LINE onboarding proxy and 30-day free trial
+  assert.ok(
+    html.includes('決済完了後、公式LINEに店舗名と普段お使いのメニュー表'),
+    'FAQ #5 must explain official LINE onboarding after checkout in self-serve mode',
+  );
+  assert.ok(
+    html.includes('30日間の無料お試し期間（クレジットカード登録あり）があり'),
+    'FAQ #11 must explain 30-day free trial in self-serve mode',
+  );
+
+  // Sub-pages (/privacy, /tokushoho, /signup/thanks) link header CTA to /#pricing and keep connect-src 'none'
+  for (const subRoute of ['/privacy', '/tokushoho', '/signup/thanks']) {
+    const subRes = await app.request(`https://akiume.sagaraka.jp${subRoute}`);
+    assert.equal(subRes.status, 200, `${subRoute} must return 200`);
+    assert.ok(
+      subRes.headers.get('content-security-policy')?.includes("connect-src 'none'"),
+      `${subRoute} must keep connect-src 'none'`,
+    );
+    const subHtml = await subRes.text();
+    assert.match(
+      subHtml,
+      /<a\b[^>]*class="lp-header-cta"[^>]*href="\/#pricing"[^>]*data-cta="header"[^>]*data-cta-mode="checkout-scroll"[^>]*data-cta-state="active"/,
+      `${subRoute} header CTA must link to /#pricing when Stripe self-serve is enabled`,
+    );
+  }
+
+  // Forbidden terms, brand discipline, UI discipline, and zero inline event handlers
+  assert.equal(/refill-ai/i.test(html), false, 'Stripe-enabled LP must not contain refill-ai');
+  assert.equal(/AkiUme/.test(html), false, 'Stripe-enabled LP must not contain PascalCase AkiUme');
+  assert.equal(/\bonclick\s*=/i.test(html), false, 'Stripe-enabled LP must not contain inline onclick handlers');
+  assert.equal(/\beyebrow\b|\bkicker\b|lp-eyebrow|lp-badge/i.test(html), false);
+  assert.equal(/—/.test(html), false);
+  assert.equal(/(?<![A-Za-z])AI(?![A-Za-z])/.test(html), false);
+
+  for (const forbidden of [
+    'モニター',
+    '先着3店舗',
+    '先着 3 店舗',
+    '3か月無料',
+    '2か月無料',
+    '2 か月無料',
+    '永年',
+    '1,980',
+    'Lステップ',
+    'エルメ',
+    'ホットペッパー',
+    'Hot Pepper Beauty',
+    'サロンボード',
+    'minimo',
+    'ビューティーメリット',
+    '予約魔人',
+    'Airリザーブ',
+    'STORES',
+    'AIが自動設定',
+    'AI自動設定',
+    '自動設定',
+  ]) {
+    assert.equal(
+      html.includes(forbidden),
+      false,
+      `Stripe-enabled LP HTML must not contain forbidden term: ${forbidden}`,
+    );
+  }
+
+  // With valid LP_CONSULT_FORM_URL, checkout error messages include consult form fallback guidance
+  assert.ok(
+    pricingHtml.includes('下の無料導入相談・デモフォームからお問い合わせください'),
+    'With valid LP_CONSULT_FORM_URL, checkout error guidance should reference the consult form',
+  );
+
+  // Without LP_CONSULT_FORM_URL (or with unsafe URL), Stripe mode still renders active checkout CTAs
+  // with no broken sub-CTA links and error messages that do NOT point to a non-existent consult form
+  for (const badConsultUrl of [undefined, '', 'javascript:alert(1)', 'http://insecure.example.com/form']) {
+    const noConsultApp = createLpPagesApp({
+      env: {
+        ...stripeEnv,
+        ...(badConsultUrl !== undefined ? { LP_CONSULT_FORM_URL: badConsultUrl } : { LP_CONSULT_FORM_URL: '' }),
+      },
+    });
+    const noConsultHtml = await (await noConsultApp.request('https://akiume.sagaraka.jp/')).text();
+    assert.ok(noConsultHtml.includes('data-billing-plan="monthly"'));
+    assert.ok(noConsultHtml.includes('data-billing-plan="yearly"'));
+    assert.equal(noConsultHtml.includes('data-sub-cta='), false, 'Unset/unsafe consult URL must omit sub-CTA links');
+    assert.equal(noConsultHtml.includes('data-cta-state="pending"'), false, 'Stripe mode must not render pending consult buttons');
+    assert.equal(
+      noConsultHtml.includes('下の無料導入相談・デモフォームからお問い合わせください'),
+      false,
+      'Without a rendered consult form, checkout error guidance must not reference a non-existent consult form',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-generic="決済画面の作成に失敗しました。時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, generic error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-network="通信エラーが発生しました。通信環境をご確認のうえ再度お試しください。"'),
+      'Without a rendered consult form, network error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-invalid-url="決済画面のURL確認に失敗しました。時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, invalid-url error must use standalone retry guidance',
+    );
+    assert.ok(
+      noConsultHtml.includes('data-error-unavailable="現在オンライン申込の準備中です。しばらく時間をおいて再度お試しください。"'),
+      'Without a rendered consult form, unavailable error must use standalone retry guidance',
+    );
+    if (badConsultUrl) {
+      assert.equal(noConsultHtml.includes(badConsultUrl), false);
+    }
+  }
+
+  // Initial transfer size stays <= 200KB in Stripe-enabled mode as well
+  const htmlBytes = Buffer.byteLength(html, 'utf8');
+  const cssBuf = Buffer.from(await (await app.request('/lp/assets/styles.css')).arrayBuffer());
+  const jsBuf = Buffer.from(await (await app.request('/lp/assets/lp.js')).arrayBuffer());
+  const faviconBuf = Buffer.from(await (await app.request('/lp/assets/favicon.svg')).arrayBuffer());
+  const totalBytes = htmlBytes + cssBuf.byteLength + jsBuf.byteLength + faviconBuf.byteLength;
+  assert.ok(
+    totalBytes <= 200 * 1024,
+    `Stripe-enabled initial payload must be <= 204800 bytes, got ${totalBytes}`,
+  );
+});
+
+test('Stripe partial or missing configuration safely falls back to consult CTA without broken checkout buttons and stays aligned with POST /api/billing/checkout', async () => {
+  const consultUrl = 'https://forms.example.com/akiume-fallback';
+  const baseValid = {
+    APP_ENV: 'staging',
+    LP_CONSULT_FORM_URL: consultUrl,
+    LP_SITE_URL: 'https://akiume.sagaraka.jp',
+    STRIPE_SECRET_KEY: 'sk_test_dummy_key',
+    STRIPE_PRICE_ID_MONTHLY: 'price_monthly_123',
+    STRIPE_PRICE_ID_YEARLY: 'price_yearly_123',
+  };
+
+  const incompleteCases = [
+    { name: 'all Stripe env vars unset', env: { APP_ENV: 'staging', LP_CONSULT_FORM_URL: consultUrl, LP_SITE_URL: 'https://akiume.sagaraka.jp' } },
+    { name: 'missing STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: '' } },
+    { name: 'whitespace STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: '   ' } },
+    { name: 'malformed STRIPE_SECRET_KEY (invalid_key)', env: { ...baseValid, STRIPE_SECRET_KEY: 'invalid_key' } },
+    { name: 'publishable key passed as STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'pk_live_1234567890' } },
+    { name: 'too short STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'sk_test_12345' } },
+    { name: 'whitespace inside STRIPE_SECRET_KEY', env: { ...baseValid, STRIPE_SECRET_KEY: 'sk_test_abc def' } },
+    { name: 'missing STRIPE_PRICE_ID_MONTHLY', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: '' } },
+    { name: 'malformed STRIPE_PRICE_ID_MONTHLY (garbage)', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: 'garbage' } },
+    { name: 'too short STRIPE_PRICE_ID_MONTHLY', env: { ...baseValid, STRIPE_PRICE_ID_MONTHLY: 'price_123' } },
+    { name: 'missing STRIPE_PRICE_ID_YEARLY', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: '' } },
+    { name: 'malformed STRIPE_PRICE_ID_YEARLY (garbage)', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'garbage' } },
+    { name: 'product ID passed as STRIPE_PRICE_ID_YEARLY (prod_123456)', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'prod_123456' } },
+    { name: 'slash inside STRIPE_PRICE_ID_YEARLY', env: { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'price_bad/slash' } },
+    { name: 'missing all public origin env vars', env: { APP_ENV: 'staging', LP_CONSULT_FORM_URL: consultUrl, STRIPE_SECRET_KEY: 'sk_test_dummy_key', STRIPE_PRICE_ID_MONTHLY: 'price_monthly_123', STRIPE_PRICE_ID_YEARLY: 'price_yearly_123' } },
+    { name: 'insecure http PUBLIC_BASE_URL overrides LP_SITE_URL', env: { ...baseValid, PUBLIC_BASE_URL: 'http://akiume.sagaraka.jp' } },
+    { name: 'non-bare-origin PUBLIC_BASE_URL with subpath', env: { ...baseValid, PUBLIC_BASE_URL: 'https://akiume.sagaraka.jp/app' } },
+    { name: 'malformed LP_SITE_URL', env: { ...baseValid, LP_SITE_URL: 'not-a-valid-origin' } },
+  ];
+
+  // Valid restricted key (rk_live_ / rk_test_) is also accepted
+  assert.equal(
+    resolveSelfServeCheckoutReadiness({ ...baseValid, STRIPE_SECRET_KEY: 'rk_live_valid_key_123456' }).enabled,
+    true,
+    'Valid rk_live_ restricted key must be accepted',
+  );
+
+  for (const tc of incompleteCases) {
+    assert.equal(
+      resolveSelfServeCheckoutReadiness(tc.env).enabled,
+      false,
+      `Expected self-serve readiness=false for: ${tc.name}`,
+    );
+
+    const app = createLpPagesApp({ env: tc.env });
+    const res = await app.request('https://staging.example.com/');
+    assert.equal(res.status, 200, `Expected 200 for fallback case: ${tc.name}`);
+    assert.ok(
+      res.headers.get('content-security-policy')?.includes("connect-src 'none'"),
+      `Fallback case (${tc.name}) must keep connect-src 'none'`,
+    );
+    const html = await res.text();
+    assert.equal(html.includes('data-billing-checkout'), false, `Fallback case (${tc.name}) must not render checkout buttons`);
+    assert.equal(html.includes('data-billing-mode="self-serve"'), false, `Fallback case (${tc.name}) must not render self-serve pricing mode`);
+    for (const slot of ['header', 'hero', 'final']) {
+      assert.match(
+        html,
+        new RegExp(`<a\\b[^>]*href="${consultUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-cta="${slot}"[^>]*data-cta-state="active"`),
+        `Fallback case (${tc.name}) must preserve consult CTA for slot "${slot}"`,
+      );
+    }
+  }
+
+  // Integration check via createPublicApp: same env drives both LP self-serve rendering and POST /api/billing/checkout
+  const createdSessions = [];
+  const mockStripeClient = {
+    async createCheckoutSession(params) {
+      createdSessions.push(params);
+      return {
+        id: `cs_test_${params.planType}_12345678`,
+        url: `https://checkout.stripe.com/c/pay/cs_test_${params.planType}_12345678`,
+      };
+    },
+    async createBillingPortalSession() {
+      return { url: 'https://billing.stripe.com/session/test' };
+    },
+    async getSubscription() {
+      throw new Error('not_used');
+    },
+    async updateSubscriptionMetadata() {
+      throw new Error('not_used');
+    },
+  };
+
+  const integratedApp = createPublicApp({
+    env: baseValid,
+    stripeClient: mockStripeClient,
+  });
+
+  const lpRes = await integratedApp.request('https://akiume.sagaraka.jp/');
+  assert.equal(lpRes.status, 200);
+  assert.ok(lpRes.headers.get('content-security-policy')?.includes("connect-src 'self'"));
+  const lpHtml = await lpRes.text();
+  assert.ok(lpHtml.includes('data-billing-plan="monthly"'));
+  assert.ok(lpHtml.includes('data-billing-plan="yearly"'));
+
+  for (const [plan, expectedPriceId] of [
+    ['monthly', 'price_monthly_123'],
+    ['yearly', 'price_yearly_123'],
+  ]) {
+    const checkoutRes = await integratedApp.request('https://akiume.sagaraka.jp/api/billing/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan }),
+    });
+    assert.equal(checkoutRes.status, 200, `Expected 200 for POST /api/billing/checkout (${plan})`);
+    const payload = await checkoutRes.json();
+    assert.equal(payload.url, `https://checkout.stripe.com/c/pay/cs_test_${plan}_12345678`);
+    assert.equal(payload.sessionId, `cs_test_${plan}_12345678`);
+
+    const lastCall = createdSessions[createdSessions.length - 1];
+    assert.equal(lastCall.priceId, expectedPriceId);
+    assert.equal(lastCall.planType, plan);
+    assert.equal(lastCall.trialPeriodDays, 30);
+    assert.equal(lastCall.cancelUrl, 'https://akiume.sagaraka.jp/#pricing');
+    assert.equal(lastCall.successUrl, 'https://akiume.sagaraka.jp/signup/thanks?session_id={CHECKOUT_SESSION_ID}');
+  }
+
+  // When public origin is missing, createPublicApp both falls back on GET / and returns 503 on POST /api/billing/checkout
+  const noOriginApp = createPublicApp({
+    env: {
+      APP_ENV: 'staging',
+      LP_CONSULT_FORM_URL: consultUrl,
+      STRIPE_SECRET_KEY: 'sk_test_dummy_key',
+      STRIPE_PRICE_ID_MONTHLY: 'price_monthly_123',
+      STRIPE_PRICE_ID_YEARLY: 'price_yearly_123',
+    },
+    stripeClient: mockStripeClient,
+  });
+  const noOriginLpHtml = await (await noOriginApp.request('https://staging.example.com/')).text();
+  assert.equal(noOriginLpHtml.includes('data-billing-checkout'), false);
+  const noOriginCheckoutRes = await noOriginApp.request('https://staging.example.com/api/billing/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ plan: 'monthly' }),
+  });
+  assert.equal(noOriginCheckoutRes.status, 503);
+  assert.equal((await noOriginCheckoutRes.json()).error, 'billing_not_configured');
+
+  // Malformed STRIPE_SECRET_KEY or STRIPE_PRICE_ID_YEARLY: LP falls back (0 checkout buttons, connect-src 'none')
+  // AND POST /api/billing/checkout returns 503 billing_not_configured
+  for (const [label, badEnv, planToCheck] of [
+    ['malformed STRIPE_SECRET_KEY', { ...baseValid, STRIPE_SECRET_KEY: 'invalid_key' }, 'monthly'],
+    ['malformed STRIPE_PRICE_ID_YEARLY (garbage)', { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'garbage' }, 'yearly'],
+    ['malformed STRIPE_PRICE_ID_YEARLY (prod_123456)', { ...baseValid, STRIPE_PRICE_ID_YEARLY: 'prod_123456' }, 'yearly'],
+  ]) {
+    const badApp = createPublicApp({
+      env: badEnv,
+      stripeClient: mockStripeClient,
+    });
+    const badLpRes = await badApp.request('https://akiume.sagaraka.jp/');
+    assert.equal(badLpRes.status, 200, `${label}: GET / must return 200`);
+    assert.ok(
+      badLpRes.headers.get('content-security-policy')?.includes("connect-src 'none'"),
+      `${label}: GET / must emit connect-src 'none'`,
+    );
+    const badLpHtml = await badLpRes.text();
+    assert.equal(badLpHtml.includes('data-billing-checkout'), false, `${label}: GET / must render 0 checkout buttons`);
+    assert.ok(badLpHtml.includes(consultUrl), `${label}: GET / must fall back to consult form CTA`);
+
+    const badCheckoutRes = await badApp.request('https://akiume.sagaraka.jp/api/billing/checkout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan: planToCheck }),
+    });
+    assert.equal(badCheckoutRes.status, 503, `${label}: POST /api/billing/checkout (${planToCheck}) must return 503`);
+    assert.equal((await badCheckoutRes.json()).error, 'billing_not_configured');
   }
 });

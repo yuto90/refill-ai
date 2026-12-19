@@ -34,12 +34,23 @@ import {
   type LiffAuthEnv,
   type LiffAuthMiddlewareOptions,
 } from '../services/liff-auth.js';
+import { buildLiffAdminUrl, tryResolveLiffConfig } from '../services/liff-config.js';
 import { LineMessagingError, pushMessage as defaultPushMessage } from '../services/line-messaging.js';
 import {
   createStaffNotifier,
   formatVisitTypeLabel,
   type StaffNotifier,
 } from '../services/staff-notifier.js';
+import {
+  buildPublicBillingSummary,
+  canTenantPostSlots,
+  createFetchStripeBillingClient,
+  parseSafeHttpsUrlString,
+  resolveBillingPublicOrigin,
+  resolveStripeBillingConfig,
+  StripeApiError,
+  type StripeBillingClient,
+} from '../services/stripe-billing.js';
 import {
   createStoreAdmin,
   formatSlotTimeRange,
@@ -62,6 +73,7 @@ export interface LiffAdminApiOptions {
   enqueueAutoClose?: (input: EnqueueSlotAutoCloseInput) => Promise<void>;
   staffNotifier?: StaffNotifier;
   applicationFlow?: ApplicationFlow;
+  stripeClient?: StripeBillingClient;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   logError?: (message: string) => void;
@@ -78,7 +90,7 @@ class TaskEnqueueError extends Error {
   }
 }
 
-type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 500 | 503;
+type ErrorStatus = 400 | 401 | 402 | 403 | 404 | 409 | 413 | 500 | 503;
 type JsonStatus = 200 | 201 | ErrorStatus;
 
 function applySecurityHeaders(c: Context): void {
@@ -211,6 +223,7 @@ export function createLiffAdminApi({
   enqueueAutoClose = enqueueSlotAutoClose,
   staffNotifier,
   applicationFlow,
+  stripeClient,
   now = () => new Date(),
   env = process.env,
   logError = console.error,
@@ -486,6 +499,23 @@ export function createLiffAdminApi({
   // 2. Register a cancellation slot -> triggers refill notify + auto-close tasks
   app.post('/api/liff/:tenantId/admin/slots', jsonBodyLimit, async (c) => {
     const auth = c.get('liffAuth');
+    const billing = await getStore().getTenantBilling(auth.tenantId);
+    if (!canTenantPostSlots(billing)) {
+      const suspendedStatus = billing?.status ?? 'canceled';
+      const suspendedMessage = suspendedStatus === 'canceled'
+        ? 'ご契約期間が終了しているため、新規キャンセル枠の募集を停止しています。再開をご希望の場合は運営までご連絡ください。'
+        : 'お支払いが確認できていないため、新規キャンセル枠の募集を停止しています。お支払い方法を更新してください。';
+      return jsonResponse(
+        c,
+        {
+          error: 'billing_suspended',
+          status: suspendedStatus,
+          message: suspendedMessage,
+        },
+        402,
+      );
+    }
+
     const parsed = await readJsonObject(c);
     if (!parsed.ok) {
       return jsonResponse(c, { error: 'invalid_json', message: 'JSON 形式で指定してください。' }, 400);
@@ -1226,6 +1256,109 @@ export function createLiffAdminApi({
       status: 'updated',
       settings: serializeReportSettings(updated),
     });
+  });
+
+  // 15. Get tenant billing summary (staff-only, no internal Stripe IDs or PII)
+  app.get('/api/liff/:tenantId/admin/billing', async (c) => {
+    const auth = c.get('liffAuth');
+    const billing = await getStore().getTenantBilling(auth.tenantId);
+    return jsonResponse(c, { ...buildPublicBillingSummary(billing) });
+  });
+
+  // 16. Create Stripe Customer Portal session URL for staff billing management
+  app.post('/api/liff/:tenantId/admin/billing/portal', async (c) => {
+    const auth = c.get('liffAuth');
+    const config = resolveStripeBillingConfig(env);
+    const client = stripeClient ?? (config.secretKey
+      ? createFetchStripeBillingClient({
+          secretKey: config.secretKey,
+          ...(fetchRequest !== undefined && { fetch: fetchRequest }),
+        })
+      : null);
+
+    if (!config.secretKey || !client) {
+      return jsonResponse(
+        c,
+        {
+          error: 'billing_not_configured',
+          message: 'お支払い管理画面は現在ご利用いただけません。運営までお問い合わせください。',
+        },
+        503,
+      );
+    }
+
+    const billing = await getStore().getTenantBilling(auth.tenantId);
+    if (!billing || !billing.stripeCustomerId) {
+      return jsonResponse(
+        c,
+        {
+          error: 'no_billing_customer',
+          message: 'この店舗にはお支払い管理画面の対象となる契約情報がありません。',
+        },
+        400,
+      );
+    }
+
+    const liffRes = tryResolveLiffConfig(auth.tenantId, env);
+    let returnUrl: string;
+    if (liffRes.ok) {
+      returnUrl = buildLiffAdminUrl(liffRes.config.liffId);
+    } else {
+      const publicOrigin = resolveBillingPublicOrigin(env);
+      if (!publicOrigin) {
+        return jsonResponse(
+          c,
+          {
+            error: 'billing_not_configured',
+            message: 'お支払い管理画面の戻り先 URL が未設定です。運営までお問い合わせください。',
+          },
+          503,
+        );
+      }
+      returnUrl = new URL(`/liff/${encodeURIComponent(auth.tenantId)}?view=admin`, publicOrigin).toString();
+    }
+
+    try {
+      const portal = await client.createBillingPortalSession({
+        customerId: billing.stripeCustomerId,
+        returnUrl,
+      });
+      const safeUrl = parseSafeHttpsUrlString(portal.url);
+      if (!safeUrl) {
+        logError(JSON.stringify({
+          event: 'liff_admin_billing_portal_invalid_url',
+          tenantId: auth.tenantId,
+        }));
+        return jsonResponse(
+          c,
+          {
+            error: 'billing_provider_unavailable',
+            message: 'お支払い管理画面の起動に失敗しました。時間をおいて再度お試しください。',
+          },
+          503,
+        );
+      }
+      return jsonResponse(c, { url: safeUrl });
+    } catch (error) {
+      const kind = error instanceof StripeApiError
+        ? error.kind
+        : (error instanceof Error ? error.name : 'unknown');
+      const httpStatus = error instanceof StripeApiError ? (error.status ?? null) : null;
+      logError(JSON.stringify({
+        event: 'liff_admin_billing_portal_failed',
+        tenantId: auth.tenantId,
+        kind,
+        ...(httpStatus !== null && { status: httpStatus }),
+      }));
+      return jsonResponse(
+        c,
+        {
+          error: 'billing_provider_unavailable',
+          message: 'お支払い管理画面の起動に失敗しました。時間をおいて再度お試しください。',
+        },
+        503,
+      );
+    }
   });
 
   app.notFound((c) => jsonResponse(c, { error: 'not_found' }, 404));

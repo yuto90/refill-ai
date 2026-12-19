@@ -10,6 +10,8 @@ import {
   renderLpHtml,
   renderPrivacyHtml,
   renderRobotsTxt,
+  renderSignupThanksHtml,
+  renderTokushohoHtml,
 } from '../lp/render.js';
 
 export { ALLOWED_LP_ASSETS, buildLpContentSecurityPolicy } from '../lp/render.js';
@@ -82,6 +84,41 @@ export function createLpPagesApp(options: LpPagesOptions = {}) {
       },
     });
     applyHtmlSecurityHeaders(c, rendered.csp);
+    return c.body(rendered.html, 200);
+  });
+
+  app.get('/tokushoho', (c) => {
+    const rendered = renderTokushohoHtml({
+      content,
+      env,
+      requestUrl: c.req.url,
+      headers: {
+        host: c.req.header('host'),
+        forwardedHost: c.req.header('x-forwarded-host'),
+        forwardedProto: c.req.header('x-forwarded-proto'),
+      },
+    });
+    applyHtmlSecurityHeaders(c, rendered.csp);
+    return c.body(rendered.html, 200);
+  });
+
+  app.get('/signup/thanks', (c) => {
+    const rendered = renderSignupThanksHtml({
+      content,
+      env,
+      requestUrl: c.req.url,
+      headers: {
+        host: c.req.header('host'),
+        forwardedHost: c.req.header('x-forwarded-host'),
+        forwardedProto: c.req.header('x-forwarded-proto'),
+      },
+      sessionId: c.req.query('session_id') ?? null,
+      plan: c.req.query('plan') ?? null,
+      trial: c.req.query('trial') ?? null,
+    });
+    applyHtmlSecurityHeaders(c, rendered.csp);
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Robots-Tag', 'noindex, nofollow');
     return c.body(rendered.html, 200);
   });
 
