@@ -8320,3 +8320,297 @@ test('Issue #189 R8-1: authoritative canceled GET after CAS mismatch skips alrea
   assert.equal(signupFinal2?.cancelAt, null);
   assert.equal(signupFinal2?.currentPeriodEnd?.toISOString(), periodEndYearly.toISOString());
 });
+
+test('Issue #189 R9-1: same-second invoice.paid initial GET returning canceled with fallback monthly/old date never overwrites already-canceled yearly/2027-02-20 records (0 writes, 1 GET, syncRevision unchanged)', async () => {
+  const sameT = BASE_NOW_SEC + 70;
+  const periodEndYearly = new Date('2027-02-20T00:00:00.000Z');
+  const periodEndYearlySec = Math.floor(periodEndYearly.getTime() / 1000);
+  const stalePeriodEnd = new Date('2027-01-10T00:00:00.000Z');
+
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  await store.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r9_1_inv_001',
+    stripeCustomerId: 'cus_r9_1_01',
+    stripeSubscriptionId: 'sub_r9_1_01',
+    metadataTenantId: 'salon-a',
+    planType: 'yearly',
+    planTypeResolved: true,
+    status: 'active',
+    trialEnd: null,
+    currentPeriodEnd: periodEndYearly,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: sameT,
+  });
+
+  let notifyGetStarted;
+  const getStarted = new Promise((resolve) => {
+    notifyGetStarted = resolve;
+  });
+  let releaseGet;
+  const getGate = new Promise((resolve) => {
+    releaseGet = resolve;
+  });
+
+  let getCount = 0;
+  const mockStripe = {
+    ...createMockStripeClient(),
+    async getSubscription(subId) {
+      getCount += 1;
+      notifyGetStarted();
+      await getGate;
+      return {
+        id: subId,
+        customerId: 'cus_r9_1_01',
+        status: 'canceled',
+        priceId: 'price_unmapped_unknown',
+        trialEnd: null,
+        currentPeriodEnd: stalePeriodEnd,
+        cancelAtPeriodEnd: false,
+        cancelAt: null,
+        createdAtSeconds: BASE_NOW_SEC,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: null,
+      };
+    },
+  };
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const sendSigned = async (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+  };
+
+  // Start same-second invoice.paid A (with old monthly price) -> pauses in initial GET
+  const eventAPromise = sendSigned({
+    id: 'evt_r9_1_inv_paid_a',
+    type: 'invoice.paid',
+    created: sameT,
+    data: {
+      object: {
+        id: 'in_r9_1_paid_a',
+        customer: 'cus_r9_1_01',
+        subscription: 'sub_r9_1_01',
+        amount_paid: 2980,
+        lines: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        subscription_details: { metadata: { tenantId: 'salon-a', planType: 'monthly' } },
+      },
+    },
+  });
+
+  await getStarted;
+  assert.equal(getCount, 1);
+
+  // While A's initial GET is in flight, same-second customer.subscription.deleted B commits canceled / yearly / 2027-02-20
+  const eventBRes = await sendSigned({
+    id: 'evt_r9_1_deleted_b',
+    type: 'customer.subscription.deleted',
+    created: sameT,
+    data: {
+      object: {
+        id: 'sub_r9_1_01',
+        customer: 'cus_r9_1_01',
+        status: 'canceled',
+        created: BASE_NOW_SEC,
+        current_period_end: periodEndYearlySec,
+        cancel_at_period_end: false,
+        cancel_at: null,
+        items: { data: [{ price: { id: TEST_PRICE_YEARLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'yearly' },
+      },
+    },
+  });
+  assert.equal(eventBRes.status, 200);
+
+  const tenantAfterB = await store.getTenantBilling('salon-a');
+  const signupAfterB = await store.getBillingSignup('cs_test_r9_1_inv_001');
+  assert.equal(tenantAfterB?.syncRevision, 2);
+  assert.equal(signupAfterB?.syncRevision, 2);
+
+  // Release A's initial GET -> must complete HTTP 200 with 1 GET and 0 billing writes
+  releaseGet();
+  const eventARes = await eventAPromise;
+  assert.equal(eventARes.status, 200);
+  assert.equal(getCount, 1);
+
+  const tenantFinal = await store.getTenantBilling('salon-a');
+  assert.equal(tenantFinal?.status, 'canceled');
+  assert.equal(tenantFinal?.planType, 'yearly');
+  assert.equal(tenantFinal?.currentPeriodEnd?.toISOString(), periodEndYearly.toISOString());
+  assert.equal(tenantFinal?.cancelAtPeriodEnd, false);
+  assert.equal(tenantFinal?.cancelAt, null);
+  assert.equal(tenantFinal?.syncRevision, 2, 'tenant syncRevision must stay 2 (0 writes)');
+
+  const signupFinal = await store.getBillingSignup('cs_test_r9_1_inv_001');
+  assert.equal(signupFinal?.status, 'canceled');
+  assert.equal(signupFinal?.planType, 'yearly');
+  assert.equal(signupFinal?.currentPeriodEnd?.toISOString(), periodEndYearly.toISOString());
+  assert.equal(signupFinal?.cancelAtPeriodEnd, false);
+  assert.equal(signupFinal?.cancelAt, null);
+  assert.equal(signupFinal?.syncRevision, 2, 'signup syncRevision must stay 2 (0 writes)');
+});
+
+test('Issue #189 R9-2: raw Firestore canceled doc with dirty cancelAtPeriodEnd/cancelAt is minimally cleaned while preserving yearly/periodEnd, and second identical call performs 0 writes with unchanged syncRevision', async () => {
+  const sameT = BASE_NOW_SEC + 80;
+  const periodEndYearly = new Date('2027-02-20T00:00:00.000Z');
+  const stalePeriodEnd = new Date('2027-01-10T00:00:00.000Z');
+  const dirtyCancelAt = new Date('2027-02-01T00:00:00.000Z');
+
+  for (const modeLabel of ['cas_mismatch', 'same_second_no_token']) {
+    const docs = new Map();
+    let setCount = 0;
+
+    docs.set('tenants/salon-a/billing/current', {
+      tenantId: 'salon-a',
+      stripeCustomerId: 'cus_r9_2_01',
+      stripeSubscriptionId: 'sub_r9_2_01',
+      planType: 'yearly',
+      status: 'canceled',
+      trialEnd: null,
+      currentPeriodEnd: periodEndYearly,
+      cancelAtPeriodEnd: true,
+      cancelAt: dirtyCancelAt,
+      checkoutSessionId: 'cs_test_r9_2_dirty_01',
+      subscriptionCreatedAt: BASE_NOW_SEC,
+      lastStripeEventCreated: sameT,
+      syncRevision: 2,
+      updatedAt: BASE_NOW,
+    });
+    docs.set('billingSignups/cs_test_r9_2_dirty_01', {
+      checkoutSessionId: 'cs_test_r9_2_dirty_01',
+      stripeCustomerId: 'cus_r9_2_01',
+      stripeSubscriptionId: 'sub_r9_2_01',
+      planType: 'yearly',
+      status: 'canceled',
+      trialEnd: null,
+      currentPeriodEnd: periodEndYearly,
+      cancelAtPeriodEnd: true,
+      cancelAt: dirtyCancelAt,
+      storeName: null,
+      customerEmail: null,
+      linkedTenantId: 'salon-a',
+      subscriptionCreatedAt: BASE_NOW_SEC,
+      lastStripeEventCreated: sameT,
+      syncRevision: 2,
+      createdAt: BASE_NOW,
+      updatedAt: BASE_NOW,
+    });
+
+    const makeDocRef = (path) => ({
+      path,
+      async get() {
+        const data = docs.get(path);
+        return { exists: data !== undefined, data: () => (data ? structuredClone(data) : undefined) };
+      },
+      async set(data) {
+        setCount += 1;
+        docs.set(path, structuredClone(data));
+      },
+      async delete() {
+        docs.delete(path);
+      },
+    });
+    const fakeFirestore = {
+      doc: makeDocRef,
+      collection: (colPath) => ({
+        where: (field, _op, val) => ({
+          async get() {
+            const matched = [];
+            for (const [k, v] of docs.entries()) {
+              if (k.startsWith(`${colPath}/`) && v && v[field] === val) {
+                matched.push({ id: k.slice(colPath.length + 1), data: () => structuredClone(v) });
+              }
+            }
+            return { docs: matched };
+          },
+        }),
+        async get() {
+          return { docs: [] };
+        },
+        async listDocuments() {
+          return [];
+        },
+      }),
+      async runTransaction(fn) {
+        const tx = {
+          async get(refOrQuery) {
+            return refOrQuery.get();
+          },
+          set(ref, data) {
+            setCount += 1;
+            docs.set(ref.path, structuredClone(data));
+          },
+          delete(ref) {
+            docs.delete(ref.path);
+          },
+        };
+        return fn(tx);
+      },
+    };
+
+    const store = createFirestoreAdapter(fakeFirestore, () => BASE_NOW);
+    const syncPayload = {
+      mode: 'subscription_sync',
+      stripeCustomerId: 'cus_r9_2_01',
+      stripeSubscriptionId: 'sub_r9_2_01',
+      metadataTenantId: 'salon-a',
+      planType: 'monthly',
+      planTypeResolved: true,
+      status: 'canceled',
+      trialEnd: null,
+      currentPeriodEnd: stalePeriodEnd,
+      cancelAtPeriodEnd: false,
+      cancelAt: null,
+      subscriptionCreatedAt: BASE_NOW_SEC,
+      stripeEventCreated: sameT,
+      authoritativeCanceledConfirmed: true,
+      ...(modeLabel === 'cas_mismatch'
+        ? { authoritativeSnapshot: true, expectedConflictToken: 'stale_mismatch_token' }
+        : {}),
+    };
+
+    // 1st call: cleans dirty raw cancelAtPeriodEnd/cancelAt while preserving yearly & 2027-02-20
+    const res1 = await store.syncStripeBillingAtomically(syncPayload);
+    assert.equal(res1.status, 'synced', `${modeLabel} 1st call status`);
+    assert.equal(res1.applied, true, `${modeLabel} 1st call must clean dirty raw fields`);
+    assert.equal(setCount, 2, `${modeLabel} 1st call writes both dirty raw docs`);
+
+    const rawTenant1 = docs.get('tenants/salon-a/billing/current');
+    assert.equal(rawTenant1.cancelAtPeriodEnd, false, `${modeLabel}: raw tenant cancelAtPeriodEnd cleared`);
+    assert.equal(rawTenant1.cancelAt, null, `${modeLabel}: raw tenant cancelAt cleared`);
+    assert.equal(rawTenant1.planType, 'yearly', `${modeLabel}: tenant planType preserved`);
+    assert.equal(rawTenant1.currentPeriodEnd.toISOString(), periodEndYearly.toISOString());
+    assert.equal(rawTenant1.syncRevision, 3);
+
+    const rawSignup1 = docs.get('billingSignups/cs_test_r9_2_dirty_01');
+    assert.equal(rawSignup1.cancelAtPeriodEnd, false, `${modeLabel}: raw signup cancelAtPeriodEnd cleared`);
+    assert.equal(rawSignup1.cancelAt, null, `${modeLabel}: raw signup cancelAt cleared`);
+    assert.equal(rawSignup1.planType, 'yearly', `${modeLabel}: signup planType preserved`);
+    assert.equal(rawSignup1.currentPeriodEnd.toISOString(), periodEndYearly.toISOString());
+    assert.equal(rawSignup1.syncRevision, 3);
+
+    // 2nd identical call: raw docs are now clean -> 0 writes and syncRevision stays 3
+    const res2 = await store.syncStripeBillingAtomically(syncPayload);
+    assert.equal(res2.status, 'synced', `${modeLabel} 2nd call status`);
+    assert.equal(res2.applied, false, `${modeLabel} 2nd call must skip cleanly`);
+    assert.equal(setCount, 2, `${modeLabel} 2nd call must perform 0 writes`);
+    assert.equal(docs.get('tenants/salon-a/billing/current').syncRevision, 3);
+    assert.equal(docs.get('billingSignups/cs_test_r9_2_dirty_01').syncRevision, 3);
+  }
+});

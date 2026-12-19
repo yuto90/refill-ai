@@ -239,6 +239,12 @@ function normalizeSyncRevision(value: unknown): number {
   return 0;
 }
 
+function hasDirtyCancelFields(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const rec = raw as Record<string, unknown>;
+  return rec.cancelAtPeriodEnd === true || (rec.cancelAt !== undefined && rec.cancelAt !== null);
+}
+
 function serializeConflictRecordState(
   rec: Pick<
     TenantBilling,
@@ -4613,10 +4619,12 @@ class TenantAdapter implements AdminRepository {
       }
 
       // 2. Read existing billingSignup atomically inside transaction.
+      let rawSignup: unknown;
       let existingSignup: BillingSignup | undefined;
       let targetSignupSessionId: string | null = input.checkoutSessionId ?? null;
       if (targetSignupSessionId) {
-        existingSignup = readBillingSignup(await transaction.get(billingSignupPath(targetSignupSessionId)));
+        rawSignup = await transaction.get(billingSignupPath(targetSignupSessionId));
+        existingSignup = readBillingSignup(rawSignup);
       } else if (incomingSubId) {
         const rows = await transaction.query<'billingSignups'>(
           'billingSignups',
@@ -4626,6 +4634,7 @@ class TenantAdapter implements AdminRepository {
         for (const row of rows) {
           const parsed = readBillingSignup(row.data);
           if (parsed && parsed.stripeSubscriptionId === incomingSubId) {
+            rawSignup = row.data;
             existingSignup = parsed;
             targetSignupSessionId = parsed.checkoutSessionId;
             break;
@@ -4668,12 +4677,11 @@ class TenantAdapter implements AdminRepository {
         };
       }
 
+      let rawTenant: unknown;
       let existingTenantBilling: TenantBilling | undefined;
       if (effectiveTenantId) {
-        existingTenantBilling = readTenantBilling(
-          await transaction.get(tenantBillingPath(effectiveTenantId)),
-          effectiveTenantId,
-        );
+        rawTenant = await transaction.get(tenantBillingPath(effectiveTenantId));
+        existingTenantBilling = readTenantBilling(rawTenant, effectiveTenantId);
       }
 
       // Defense in depth: NEVER clear or overwrite an existing subscription (on tenant OR unlinked signup)
@@ -4888,17 +4896,6 @@ class TenantAdapter implements AdminRepository {
         ? minPositiveTimestamp(existingTenantBilling!.subscriptionCreatedAt, incomingSubCreatedAt)
         : 0;
 
-      const isRecordCleanlyCanceled = (
-        rec: Pick<TenantBilling, 'stripeSubscriptionId' | 'status' | 'cancelAtPeriodEnd' | 'cancelAt'> | undefined,
-      ): boolean => Boolean(
-        rec
-        && incomingSubId
-        && rec.stripeSubscriptionId === incomingSubId
-        && rec.status === 'canceled'
-        && rec.cancelAtPeriodEnd === false
-        && rec.cancelAt === null,
-      );
-
       // 6. Write billingSignup inside the same transaction.
       if (targetSignupSessionId) {
         const signupCreated = existingSignup?.lastStripeEventCreated ?? 0;
@@ -4906,17 +4903,32 @@ class TenantAdapter implements AdminRepository {
           Boolean(existingSignup)
           && incomingCreated > 0
           && incomingCreated < signupCreated;
-        const signupAlreadyCleanlyCanceledOnCasMismatch = Boolean(
-          conflictTokenMismatch
-          && input.authoritativeCanceledConfirmed === true
+        const signupAlreadyCanceledNotNewer = Boolean(
+          existingSignup
+          && incomingSubId
+          && existingSignup.stripeSubscriptionId === incomingSubId
+          && existingSignup.status === 'canceled'
           && input.status === 'canceled'
-          && isRecordCleanlyCanceled(existingSignup),
+          && (incomingCreated <= signupCreated || conflictTokenMismatch),
         );
         const signupMinimalAuthCanceled =
           (signupStaleEvent || conflictTokenMismatch) && isAuthoritativeSameSubCanceledSignup;
         const signupOlder = signupStaleEvent && !isAuthoritativeSameSubCanceledSignup;
 
-        if (!signupOlder && !signupTerminalCanceled && !signupAlreadyCleanlyCanceledOnCasMismatch) {
+        if (signupAlreadyCanceledNotNewer) {
+          if (hasDirtyCancelFields(rawSignup)) {
+            const cleanedSignup: BillingSignup = {
+              ...existingSignup!,
+              cancelAtPeriodEnd: false,
+              cancelAt: null,
+              syncRevision: normalizeSyncRevision(existingSignup!.syncRevision) + 1,
+              updatedAt: now,
+            };
+            transaction.set(billingSignupPath(targetSignupSessionId), cleanedSignup);
+            nextSignup = cleanedSignup;
+            applied = true;
+          }
+        } else if (!signupOlder && !signupTerminalCanceled) {
           const resolvedCustomerId =
             signupMinimalAuthCanceled
               ? existingSignup!.stripeCustomerId
@@ -5058,12 +5070,14 @@ class TenantAdapter implements AdminRepository {
             && !tenantHasDifferentSub
             && incomingCreated > 0
             && incomingCreated < tenantCreated;
-          const tenantAlreadyCleanlyCanceledOnCasMismatch = Boolean(
-            conflictTokenMismatch
+          const tenantAlreadyCanceledNotNewer = Boolean(
+            existingTenantBilling
             && !tenantHasDifferentSub
-            && input.authoritativeCanceledConfirmed === true
+            && incomingSubId
+            && existingTenantBilling.stripeSubscriptionId === incomingSubId
+            && existingTenantBilling.status === 'canceled'
             && input.status === 'canceled'
-            && isRecordCleanlyCanceled(existingTenantBilling),
+            && (incomingCreated <= tenantCreated || conflictTokenMismatch),
           );
           const tenantMinimalAuthCanceled =
             (tenantStaleEvent || conflictTokenMismatch) && isAuthoritativeSameSubCanceledTenant;
@@ -5085,8 +5099,21 @@ class TenantAdapter implements AdminRepository {
             && existingTenantBilling!.status === 'canceled'
             && input.status !== 'canceled';
 
-          if (tenantAlreadyCleanlyCanceledOnCasMismatch) {
-            skippedTenantReason = 'terminal_canceled';
+          if (tenantAlreadyCanceledNotNewer) {
+            if (hasDirtyCancelFields(rawTenant)) {
+              const cleanedBilling: TenantBilling = {
+                ...existingTenantBilling!,
+                cancelAtPeriodEnd: false,
+                cancelAt: null,
+                syncRevision: normalizeSyncRevision(existingTenantBilling!.syncRevision) + 1,
+                updatedAt: now,
+              };
+              transaction.set(tenantBillingPath(effectiveTenantId), cleanedBilling);
+              nextBilling = cleanedBilling;
+              applied = true;
+            } else {
+              skippedTenantReason = 'terminal_canceled';
+            }
           } else if (tenantOlder || differentSubOlderThanCurrent || tenantTerminalCanceled) {
             skippedTenantReason = tenantTerminalCanceled && !tenantOlder && !differentSubOlderThanCurrent
               ? 'terminal_canceled'
