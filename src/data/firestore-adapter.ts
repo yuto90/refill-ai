@@ -5100,6 +5100,17 @@ class TenantAdapter implements AdminRepository {
                   ?? null
                 );
           if (resolvedCustomerId) {
+            const guardInvoiceSameSubMeta = isInvoiceSyncMode && input.authoritativeSnapshot !== true;
+            const signupSameSub = Boolean(
+              existingSignup
+              && incomingSubId
+              && existingSignup.stripeSubscriptionId === incomingSubId,
+            );
+            const guardInvoiceSignupPlan = Boolean(
+              guardInvoiceSameSubMeta
+              && signupSameSub
+              && existingSignup!.planTypeResolved !== false,
+            );
             const resolvedSignupSubCreatedAt = sameSubTenantIsAhead
               ? minPositiveTimestamp(existingSignup?.subscriptionCreatedAt, convergedAheadSubCreatedAt)
               : minPositiveTimestamp(existingSignup?.subscriptionCreatedAt, incomingSubCreatedAt);
@@ -5111,19 +5122,23 @@ class TenantAdapter implements AdminRepository {
                       ? input.planType!
                       : existingSignup!.planType
                   )
-                : (
-                    incomingHasExplicitPlan
-                      ? input.planType!
-                      : (existingSignup?.planType ?? input.planType ?? 'monthly')
-                  );
+                : guardInvoiceSignupPlan
+                  ? existingSignup!.planType
+                  : (
+                      incomingHasExplicitPlan
+                        ? input.planType!
+                        : (existingSignup?.planType ?? input.planType ?? 'monthly')
+                    );
             const resolvedSignupPlanResolved: boolean = sameSubTenantIsAhead
               ? convergedAheadPlanResolved
               : signupMinimalAuthCanceled
                 ? (existingSignup!.planTypeResolved !== false || incomingHasExplicitPlan)
-                : (
-                    incomingHasExplicitPlan
-                    || (existingSignup !== undefined && existingSignup.planTypeResolved !== false)
-                  );
+                : guardInvoiceSignupPlan
+                  ? true
+                  : (
+                      incomingHasExplicitPlan
+                      || (existingSignup !== undefined && existingSignup.planTypeResolved !== false)
+                    );
             const resolvedSignupStatus: BillingStatus = sameSubTenantIsAhead
               ? existingTenantBilling!.status
               : input.status;
@@ -5171,15 +5186,26 @@ class TenantAdapter implements AdminRepository {
                     : (existingSignup !== undefined
                       ? existingSignup.trialEnd
                       : (sameSubExistingTenant?.trialEnd ?? null))),
-              currentPeriodEnd: sameSubTenantIsAhead
-                ? convergedAheadPeriodEnd
-                : signupMinimalAuthCanceled
-                  ? existingSignup!.currentPeriodEnd
-                  : (input.currentPeriodEnd !== undefined
-                    ? asNullableDate(input.currentPeriodEnd)
-                    : (existingSignup !== undefined
-                      ? existingSignup.currentPeriodEnd
-                      : (sameSubExistingTenant?.currentPeriodEnd ?? null))),
+              currentPeriodEnd: (() => {
+                if (sameSubTenantIsAhead) return convergedAheadPeriodEnd;
+                if (signupMinimalAuthCanceled) return existingSignup!.currentPeriodEnd;
+                if (input.currentPeriodEnd !== undefined) {
+                  const incomingPeriodEnd = asNullableDate(input.currentPeriodEnd);
+                  if (
+                    guardInvoiceSameSubMeta
+                    && signupSameSub
+                    && existingSignup!.currentPeriodEnd !== null
+                    && incomingPeriodEnd !== null
+                    && incomingPeriodEnd.getTime() < existingSignup!.currentPeriodEnd.getTime()
+                  ) {
+                    return existingSignup!.currentPeriodEnd;
+                  }
+                  return incomingPeriodEnd;
+                }
+                return existingSignup !== undefined
+                  ? existingSignup.currentPeriodEnd
+                  : (sameSubExistingTenant?.currentPeriodEnd ?? null);
+              })(),
               cancelAtPeriodEnd: resolvedSignupCancellation.cancelAtPeriodEnd,
               cancelAt: resolvedSignupCancellation.cancelAt,
               storeName: signupMinimalAuthCanceled
@@ -5445,6 +5471,18 @@ class TenantAdapter implements AdminRepository {
               }
             }
           } else {
+            const guardInvoiceSameSubMeta = isInvoiceSyncMode && input.authoritativeSnapshot !== true;
+            const tenantSameSub = Boolean(
+              existingTenantBilling
+              && !tenantHasDifferentSub
+              && incomingSubId
+              && existingTenantBilling.stripeSubscriptionId === incomingSubId,
+            );
+            const guardInvoiceTenantPlan = Boolean(
+              guardInvoiceSameSubMeta
+              && tenantSameSub
+              && existingTenantBilling!.planTypeResolved !== false,
+            );
             const resolvedTenantSubCreatedAt = tenantHasDifferentSub
               ? incomingSubCreatedAt
               : minPositiveTimestamp(existingTenantBilling?.subscriptionCreatedAt, incomingSubCreatedAt);
@@ -5460,14 +5498,18 @@ class TenantAdapter implements AdminRepository {
                     ? input.planType!
                     : existingTenantBilling!.planType
                 )
-              : incomingHasExplicitPlan
-                ? input.planType!
-                : (fallbackSameSubPlanResolved ? fallbackSameSubPlan! : (
-                    fallbackSignupPlanResolved ? existingSignup!.planType : (input.planType ?? fallbackSameSubPlan ?? existingSignup?.planType ?? 'monthly')
-                  ));
+              : guardInvoiceTenantPlan
+                ? existingTenantBilling!.planType
+                : incomingHasExplicitPlan
+                  ? input.planType!
+                  : (fallbackSameSubPlanResolved ? fallbackSameSubPlan! : (
+                      fallbackSignupPlanResolved ? existingSignup!.planType : (input.planType ?? fallbackSameSubPlan ?? existingSignup?.planType ?? 'monthly')
+                    ));
             const resolvedTenantPlanResolved: boolean = tenantMinimalAuthCanceled
               ? (existingTenantBilling!.planTypeResolved !== false || incomingHasExplicitPlan)
-              : (incomingHasExplicitPlan || fallbackSameSubPlanResolved || fallbackSignupPlanResolved);
+              : guardInvoiceTenantPlan
+                ? true
+                : (incomingHasExplicitPlan || fallbackSameSubPlanResolved || fallbackSignupPlanResolved);
 
             const resolvedTenantCancellation = resolveCancellationState({
               status: input.status,
@@ -5506,15 +5548,27 @@ class TenantAdapter implements AdminRepository {
                     : (existingTenantBilling !== undefined
                       ? existingTenantBilling.trialEnd
                       : (existingSignup?.trialEnd ?? null)))),
-              currentPeriodEnd: tenantMinimalAuthCanceled
-                ? existingTenantBilling!.currentPeriodEnd
-                : (input.currentPeriodEnd !== undefined
-                  ? asNullableDate(input.currentPeriodEnd)
-                  : (tenantHasDifferentSub
-                    ? null
-                    : (existingTenantBilling !== undefined
-                      ? existingTenantBilling.currentPeriodEnd
-                      : (existingSignup?.currentPeriodEnd ?? null)))),
+              currentPeriodEnd: (() => {
+                if (tenantMinimalAuthCanceled) return existingTenantBilling!.currentPeriodEnd;
+                if (input.currentPeriodEnd !== undefined) {
+                  const incomingPeriodEnd = asNullableDate(input.currentPeriodEnd);
+                  if (
+                    guardInvoiceSameSubMeta
+                    && tenantSameSub
+                    && existingTenantBilling!.currentPeriodEnd !== null
+                    && incomingPeriodEnd !== null
+                    && incomingPeriodEnd.getTime() < existingTenantBilling!.currentPeriodEnd.getTime()
+                  ) {
+                    return existingTenantBilling!.currentPeriodEnd;
+                  }
+                  return incomingPeriodEnd;
+                }
+                return tenantHasDifferentSub
+                  ? null
+                  : (existingTenantBilling !== undefined
+                    ? existingTenantBilling.currentPeriodEnd
+                    : (existingSignup?.currentPeriodEnd ?? null));
+              })(),
               cancelAtPeriodEnd: resolvedTenantCancellation.cancelAtPeriodEnd,
               cancelAt: resolvedTenantCancellation.cancelAt,
               checkoutSessionId: tenantMinimalAuthCanceled

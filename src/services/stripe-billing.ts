@@ -1374,7 +1374,6 @@ export async function processStripeWebhookEvent({
         const fallbackBilling = invoiceTenantId ? undefined : existingForSub;
         const invoicePriceId = extractPriceIdFromInvoice(obj);
         const invoicePlanType = extractPlanTypeFromInvoice(obj);
-        const invoicePeriodEnd = extractPeriodEndFromInvoice(obj);
 
         const needsSubscriptionLookup = !existingForSub || existingForSub.planTypeResolved === false;
         let attemptedLookup = false;
@@ -1401,19 +1400,21 @@ export async function processStripeWebhookEvent({
         if (!subscriptionNotFound) {
           const buildPaymentFailedSyncInput = (snapshot: StripeSubscriptionSnapshot | null) => {
             const resolvedMetaTenant = invoiceTenantId ?? snapshot?.metadataTenantId ?? null;
-            const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
-              ? fallbackBilling.planType
+            const resolvedExistingPlan = existingForSub && existingForSub.planTypeResolved !== false
+              ? existingForSub.planType
               : null;
             const snapshotPlan = snapshot
               ? resolvePlanTypeWithConfidence(config, snapshot.priceId, snapshot.metadataPlanType)
               : null;
             const resolvedPlan = snapshotPlan?.resolved
               ? snapshotPlan
-              : resolvePlanTypeWithConfidence(
-                  config,
-                  invoicePriceId,
-                  invoicePlanType ?? resolvedFallbackPlan,
-                );
+              : (!snapshot && resolvedExistingPlan !== null
+                ? { planType: resolvedExistingPlan, resolved: true }
+                : resolvePlanTypeWithConfidence(
+                    config,
+                    invoicePriceId,
+                    invoicePlanType ?? resolvedExistingPlan,
+                  ));
             const authoritativeCanceledConfirmed = Boolean(
               snapshot && mapStripeSubscriptionStatus(snapshot.status) === 'canceled',
             );
@@ -1445,7 +1446,7 @@ export async function processStripeWebhookEvent({
                     trialEnd: snapshot.trialEnd,
                     currentPeriodEnd: snapshot.currentPeriodEnd,
                   }
-                : (invoicePeriodEnd !== null ? { currentPeriodEnd: invoicePeriodEnd } : {})),
+                : {}),
               ...(cancellation && {
                 cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
                 cancelAt: cancellation.cancelAt,
