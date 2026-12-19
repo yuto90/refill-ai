@@ -245,6 +245,24 @@ function hasDirtyCancelFields(raw: unknown): boolean {
   return rec.cancelAtPeriodEnd === true || (rec.cancelAt !== undefined && rec.cancelAt !== null);
 }
 
+function mergeWithExistingRawDoc<T extends BillingSignup | TenantBilling>(
+  raw: unknown,
+  nextModel: T,
+  deleteFields: readonly string[] = [],
+): T {
+  const baseRaw = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : undefined;
+  const merged: Record<string, unknown> = {
+    ...(baseRaw ?? {}),
+    ...(nextModel as unknown as Record<string, unknown>),
+  };
+  for (const field of deleteFields) {
+    delete merged[field];
+  }
+  return merged as unknown as T;
+}
+
 function buildDirtyCancelCleanupDoc<T extends BillingSignup | TenantBilling>(
   raw: unknown,
   normalized: T,
@@ -4936,25 +4954,29 @@ class TenantAdapter implements AdminRepository {
         : 0;
 
       // 6. Write billingSignup inside the same transaction.
+      const isInvoiceSyncMode = input.mode !== 'subscription_event' && input.mode !== 'checkout_completed';
       if (targetSignupSessionId) {
         const signupCreated = existingSignup?.lastStripeEventCreated ?? 0;
         const signupStaleEvent =
           Boolean(existingSignup)
           && incomingCreated > 0
           && incomingCreated < signupCreated;
-        const signupAlreadyCanceledNotNewer = Boolean(
+        const signupAlreadyCanceledProtected = Boolean(
           existingSignup
           && incomingSubId
           && existingSignup.stripeSubscriptionId === incomingSubId
           && existingSignup.status === 'canceled'
-          && input.status === 'canceled'
-          && (incomingCreated <= signupCreated || conflictTokenMismatch),
+          && (
+            isInvoiceSyncMode
+            || (input.status === 'canceled' && (incomingCreated <= signupCreated || conflictTokenMismatch))
+            || (input.mode === 'checkout_completed' && input.status !== 'canceled')
+          ),
         );
         const signupMinimalAuthCanceled =
           (signupStaleEvent || conflictTokenMismatch) && isAuthoritativeSameSubCanceledSignup;
         const signupOlder = signupStaleEvent && !isAuthoritativeSameSubCanceledSignup;
 
-        if (signupAlreadyCanceledNotNewer) {
+        if (signupAlreadyCanceledProtected) {
           const isSameSecondCanceledSubEvent =
             incomingCreated > 0
             && incomingCreated === signupCreated
@@ -5004,7 +5026,10 @@ class TenantAdapter implements AdminRepository {
               if (nextPlanResolved) {
                 delete updatedCanceledSignup.planTypeResolved;
               }
-              transaction.set(billingSignupPath(targetSignupSessionId), updatedCanceledSignup);
+              transaction.set(
+                billingSignupPath(targetSignupSessionId),
+                mergeWithExistingRawDoc(rawSignup, updatedCanceledSignup, nextPlanResolved ? ['planTypeResolved'] : []),
+              );
               nextSignup = updatedCanceledSignup;
               applied = true;
               signupUpdatedOnCanceled = true;
@@ -5042,7 +5067,10 @@ class TenantAdapter implements AdminRepository {
               if (nextPlanResolved) {
                 delete backfilledSignup.planTypeResolved;
               }
-              transaction.set(billingSignupPath(targetSignupSessionId), backfilledSignup);
+              transaction.set(
+                billingSignupPath(targetSignupSessionId),
+                mergeWithExistingRawDoc(rawSignup, backfilledSignup, nextPlanResolved ? ['planTypeResolved'] : []),
+              );
               nextSignup = backfilledSignup;
               applied = true;
               signupUpdatedOnCanceled = true;
@@ -5177,7 +5205,12 @@ class TenantAdapter implements AdminRepository {
               createdAt: existingSignup?.createdAt ?? now,
               updatedAt: now,
             };
-            transaction.set(billingSignupPath(targetSignupSessionId), updatedSignup);
+            transaction.set(
+              billingSignupPath(targetSignupSessionId),
+              existingSignup !== undefined
+                ? mergeWithExistingRawDoc(rawSignup, updatedSignup, resolvedSignupPlanResolved ? ['planTypeResolved'] : [])
+                : updatedSignup,
+            );
             nextSignup = updatedSignup;
             applied = true;
           }
@@ -5202,14 +5235,17 @@ class TenantAdapter implements AdminRepository {
             && !tenantHasDifferentSub
             && incomingCreated > 0
             && incomingCreated < tenantCreated;
-          const tenantAlreadyCanceledNotNewer = Boolean(
+          const tenantAlreadyCanceledProtected = Boolean(
             existingTenantBilling
             && !tenantHasDifferentSub
             && incomingSubId
             && existingTenantBilling.stripeSubscriptionId === incomingSubId
             && existingTenantBilling.status === 'canceled'
-            && input.status === 'canceled'
-            && (incomingCreated <= tenantCreated || conflictTokenMismatch),
+            && (
+              isInvoiceSyncMode
+              || (input.status === 'canceled' && (incomingCreated <= tenantCreated || conflictTokenMismatch))
+              || (input.mode === 'checkout_completed' && input.status !== 'canceled')
+            ),
           );
           const tenantMinimalAuthCanceled =
             (tenantStaleEvent || conflictTokenMismatch) && isAuthoritativeSameSubCanceledTenant;
@@ -5231,7 +5267,7 @@ class TenantAdapter implements AdminRepository {
             && existingTenantBilling!.status === 'canceled'
             && input.status !== 'canceled';
 
-          if (tenantAlreadyCanceledNotNewer) {
+          if (tenantAlreadyCanceledProtected) {
             const isSameSecondCanceledSubEvent =
               incomingCreated > 0
               && incomingCreated === tenantCreated
@@ -5280,7 +5316,10 @@ class TenantAdapter implements AdminRepository {
                 if (nextPlanResolved) {
                   delete updatedCanceledBilling.planTypeResolved;
                 }
-                transaction.set(tenantBillingPath(effectiveTenantId), updatedCanceledBilling);
+                transaction.set(
+                  tenantBillingPath(effectiveTenantId),
+                  mergeWithExistingRawDoc(rawTenant, updatedCanceledBilling, nextPlanResolved ? ['planTypeResolved'] : []),
+                );
                 nextBilling = updatedCanceledBilling;
                 applied = true;
                 tenantUpdatedOnCanceled = true;
@@ -5321,7 +5360,10 @@ class TenantAdapter implements AdminRepository {
                 if (nextPlanResolved) {
                   delete backfilledBilling.planTypeResolved;
                 }
-                transaction.set(tenantBillingPath(effectiveTenantId), backfilledBilling);
+                transaction.set(
+                  tenantBillingPath(effectiveTenantId),
+                  mergeWithExistingRawDoc(rawTenant, backfilledBilling, nextPlanResolved ? ['planTypeResolved'] : []),
+                );
                 nextBilling = backfilledBilling;
                 applied = true;
                 tenantUpdatedOnCanceled = true;
@@ -5379,7 +5421,10 @@ class TenantAdapter implements AdminRepository {
                 if (convergedAheadPlanResolved) {
                   delete backfilled.planTypeResolved;
                 }
-                transaction.set(tenantBillingPath(effectiveTenantId), backfilled);
+                transaction.set(
+                  tenantBillingPath(effectiveTenantId),
+                  mergeWithExistingRawDoc(rawTenant, backfilled, convergedAheadPlanResolved ? ['planTypeResolved'] : []),
+                );
                 nextBilling = backfilled;
                 applied = true;
               } else if (existingTenantBilling.status === 'canceled' && hasDirtyCancelFields(rawTenant)) {
@@ -5483,7 +5528,12 @@ class TenantAdapter implements AdminRepository {
               syncRevision: normalizeSyncRevision(existingTenantBilling?.syncRevision) + 1,
               updatedAt: now,
             };
-            transaction.set(tenantBillingPath(effectiveTenantId), updatedBilling);
+            transaction.set(
+              tenantBillingPath(effectiveTenantId),
+              existingTenantBilling !== undefined && !tenantHasDifferentSub
+                ? mergeWithExistingRawDoc(rawTenant, updatedBilling, resolvedTenantPlanResolved ? ['planTypeResolved'] : [])
+                : updatedBilling,
+            );
             nextBilling = updatedBilling;
             applied = true;
           }
