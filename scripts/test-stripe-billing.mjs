@@ -8322,9 +8322,9 @@ test('Issue #189 R8-1: authoritative canceled GET after CAS mismatch skips alrea
 
   await get2Started;
 
-  // B commits active / yearly / periodEndYearly at same second T (using upsert/sync to simulate concurrent update)
+  // B commits active / yearly / periodEndYearly at same second T (simulating concurrent subscription update)
   await store2.syncStripeBillingAtomically({
-    mode: 'subscription_sync',
+    mode: 'subscription_event',
     stripeCustomerId: 'cus_r8_1_02',
     stripeSubscriptionId: 'sub_r8_1_02',
     metadataTenantId: 'salon-a',
@@ -10718,5 +10718,239 @@ test('Issue #189 R15-1: live Stripe GET on invoice.paid applies confirmed plan c
     assert.equal(signup?.planType, 'yearly', 'signup resolved yearly must stay protected');
     assert.equal(tenant?.currentPeriodEnd?.toISOString(), periodDec.toISOString());
     assert.equal(signup?.currentPeriodEnd?.toISOString(), periodDec.toISOString());
+  }
+});
+
+test('Issue #189 R16-1: same-second invoice.paid with unmapped live GET never overwrites resolved yearly plan with invoice monthly fallback, both when no other field differs and when same_second_conflict re-GET runs', async () => {
+  const periodDec = new Date('2027-12-01T00:00:00.000Z');
+  const periodDecSec = Math.floor(periodDec.getTime() / 1000);
+  const periodNov = new Date('2027-11-01T00:00:00.000Z');
+  const cancelAtNov = new Date('2027-11-01T00:00:00.000Z');
+  const staffHeaders = {
+    Authorization: 'Bearer staff-token',
+    'Content-Type': 'application/json',
+  };
+
+  // Case 1: exact Round 16 repro — active / yearly / 2027-12-01 -> same-second T unmapped-price customer.subscription.updated -> same-second T invoice.paid (old monthly price, live GET returns unmapped price & 2027-12-01) -> no unnecessary re-GET, yearly preserved everywhere
+  {
+    const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+    const sameT = BASE_NOW_SEC + 260;
+
+    await store.syncStripeBillingAtomically({
+      mode: 'checkout_completed',
+      checkoutSessionId: 'cs_test_r16_1_case1',
+      stripeCustomerId: 'cus_r16_1_c1',
+      stripeSubscriptionId: 'sub_r16_1_c1',
+      metadataTenantId: 'salon-a',
+      planType: 'yearly',
+      planTypeResolved: true,
+      status: 'active',
+      trialEnd: null,
+      currentPeriodEnd: periodDec,
+      cancelAtPeriodEnd: false,
+      cancelAt: null,
+      subscriptionCreatedAt: BASE_NOW_SEC,
+      stripeEventCreated: sameT - 10,
+    });
+
+    let getCount = 0;
+    const mockStripe = {
+      ...createMockStripeClient(),
+      async getSubscription(subId) {
+        getCount += 1;
+        return {
+          id: subId,
+          customerId: 'cus_r16_1_c1',
+          status: 'active',
+          priceId: 'price_unmapped_unknown',
+          trialEnd: null,
+          currentPeriodEnd: periodDec,
+          cancelAtPeriodEnd: false,
+          cancelAt: null,
+          createdAtSeconds: BASE_NOW_SEC,
+          metadataTenantId: 'salon-a',
+          metadataPlanType: null,
+        };
+      },
+    };
+
+    const app = createPublicApp({
+      getStore: () => store,
+      stripeClient: mockStripe,
+      verifyToken: createTestVerifyToken(),
+      now: () => BASE_NOW,
+      env: baseEnv(),
+      logInfo: () => {},
+      logError: () => {},
+    });
+
+    const sendSigned = async (eventObj) => {
+      const raw = JSON.stringify(eventObj);
+      const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+      return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+        body: raw,
+      });
+    };
+
+    // Same-second T unmapped-price customer.subscription.updated (preserves yearly)
+    assert.equal((await sendSigned({
+      id: 'evt_r16_1_c1_upd',
+      type: 'customer.subscription.updated',
+      created: sameT,
+      data: {
+        object: {
+          id: 'sub_r16_1_c1',
+          customer: 'cus_r16_1_c1',
+          status: 'active',
+          created: BASE_NOW_SEC,
+          current_period_end: periodDecSec,
+          cancel_at_period_end: false,
+          cancel_at: null,
+          items: { data: [{ price: { id: 'price_unmapped_unknown' } }] },
+          metadata: { tenantId: 'salon-a' },
+        },
+      },
+    })).status, 200);
+
+    // Same-second T invoice.paid carrying old monthly price -> live GET returns unmapped price & same active/2027-12-01
+    assert.equal((await sendSigned({
+      id: 'evt_r16_1_c1_paid',
+      type: 'invoice.paid',
+      created: sameT,
+      data: {
+        object: {
+          id: 'in_r16_1_c1_paid',
+          customer: 'cus_r16_1_c1',
+          subscription: 'sub_r16_1_c1',
+          amount_paid: 2980,
+          lines: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+          subscription_details: { metadata: { tenantId: 'salon-a', planType: 'monthly' } },
+        },
+      },
+    })).status, 200);
+
+    assert.equal(getCount, 1, 'Case 1: only initial invoice.paid GET runs (no spurious same_second_conflict re-GET)');
+
+    const tenant = await store.getTenantBilling('salon-a');
+    assert.equal(tenant?.status, 'active');
+    assert.equal(tenant?.planType, 'yearly');
+    assert.equal(tenant?.currentPeriodEnd?.toISOString(), periodDec.toISOString());
+
+    const signup = await store.getBillingSignup('cs_test_r16_1_case1');
+    assert.equal(signup?.status, 'active');
+    assert.equal(signup?.planType, 'yearly');
+    assert.equal(signup?.currentPeriodEnd?.toISOString(), periodDec.toISOString());
+
+    const summary = await (
+      await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing', { headers: staffHeaders })
+    ).json();
+    assert.equal(summary.status, 'active');
+    assert.equal(summary.planType, 'yearly');
+    assert.equal(summary.currentPeriodEnd, periodDec.toISOString());
+  }
+
+  // Case 2: real same-second conflict on status + cancelAt + currentPeriodEnd triggers same_second_conflict re-GET (2 GETs total) returning unmapped price -> preserves resolved yearly while applying live GET's new status, currentPeriodEnd, and cancelAt
+  {
+    const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+    const sameT = BASE_NOW_SEC + 280;
+
+    await store.syncStripeBillingAtomically({
+      mode: 'checkout_completed',
+      checkoutSessionId: 'cs_test_r16_1_case2',
+      stripeCustomerId: 'cus_r16_1_c2',
+      stripeSubscriptionId: 'sub_r16_1_c2',
+      metadataTenantId: 'salon-a',
+      planType: 'yearly',
+      planTypeResolved: true,
+      status: 'past_due',
+      trialEnd: null,
+      currentPeriodEnd: periodDec,
+      cancelAtPeriodEnd: false,
+      cancelAt: null,
+      subscriptionCreatedAt: BASE_NOW_SEC,
+      stripeEventCreated: sameT,
+    });
+
+    let getCount = 0;
+    const mockStripe = {
+      ...createMockStripeClient(),
+      async getSubscription(subId) {
+        getCount += 1;
+        return {
+          id: subId,
+          customerId: 'cus_r16_1_c2',
+          status: 'active',
+          priceId: 'price_unmapped_unknown',
+          trialEnd: null,
+          currentPeriodEnd: periodNov,
+          cancelAtPeriodEnd: false,
+          cancelAt: cancelAtNov,
+          createdAtSeconds: BASE_NOW_SEC,
+          metadataTenantId: 'salon-a',
+          metadataPlanType: null,
+        };
+      },
+    };
+
+    const app = createPublicApp({
+      getStore: () => store,
+      stripeClient: mockStripe,
+      verifyToken: createTestVerifyToken(),
+      now: () => BASE_NOW,
+      env: baseEnv(),
+      logInfo: () => {},
+      logError: () => {},
+    });
+
+    const raw = JSON.stringify({
+      id: 'evt_r16_1_c2_paid',
+      type: 'invoice.paid',
+      created: sameT,
+      data: {
+        object: {
+          id: 'in_r16_1_c2_paid',
+          customer: 'cus_r16_1_c2',
+          subscription: 'sub_r16_1_c2',
+          amount_paid: 2980,
+          lines: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+          subscription_details: { metadata: { tenantId: 'salon-a', planType: 'monthly' } },
+        },
+      },
+    });
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    const res = await app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(getCount, 2, 'Case 2: initial GET + same_second_conflict re-GET both executed');
+
+    const tenant = await store.getTenantBilling('salon-a');
+    assert.equal(tenant?.status, 'active');
+    assert.equal(tenant?.planType, 'yearly', 'Case 2: resolved yearly preserved through same_second_conflict re-GET');
+    assert.equal(tenant?.planTypeResolved, undefined);
+    assert.equal(tenant?.currentPeriodEnd?.toISOString(), periodNov.toISOString(), 'Case 2: live GET periodEnd applied');
+    assert.equal(tenant?.cancelAtPeriodEnd, true);
+    assert.equal(tenant?.cancelAt?.toISOString(), cancelAtNov.toISOString());
+
+    const signup = await store.getBillingSignup('cs_test_r16_1_case2');
+    assert.equal(signup?.status, 'active');
+    assert.equal(signup?.planType, 'yearly');
+    assert.equal(signup?.planTypeResolved, undefined);
+    assert.equal(signup?.currentPeriodEnd?.toISOString(), periodNov.toISOString());
+    assert.equal(signup?.cancelAtPeriodEnd, true);
+    assert.equal(signup?.cancelAt?.toISOString(), cancelAtNov.toISOString());
+
+    const summary = await (
+      await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing', { headers: staffHeaders })
+    ).json();
+    assert.equal(summary.status, 'active');
+    assert.equal(summary.planType, 'yearly');
+    assert.equal(summary.currentPeriodEnd, periodNov.toISOString());
+    assert.equal(summary.cancelAtPeriodEnd, true);
+    assert.equal(summary.cancelAt, cancelAtNov.toISOString());
   }
 });

@@ -4758,6 +4758,7 @@ class TenantAdapter implements AdminRepository {
       const skipTenantForDifferentSub = tenantHasDifferentSub && !canPromoteDifferentSub;
 
       // 5. Same-second collision detection & CAS verification on authoritativeSnapshot.
+      const isInvoiceSyncMode = input.mode !== 'subscription_event' && input.mode !== 'checkout_completed';
       const currentConflictToken = buildSameSecondConflictToken(existingSignup, existingTenantBilling);
       const conflictTokenMismatch = Boolean(
         input.authoritativeSnapshot === true
@@ -4784,21 +4785,46 @@ class TenantAdapter implements AdminRepository {
         && incomingSubId
         && input.status !== 'canceled'
       ) {
-        const incomingCompare = {
+        const omitUnconfirmedInvoicePlan =
+          isInvoiceSyncMode && input.liveSubscriptionPlanConfirmed !== true;
+        const omitUnconfirmedInvoicePeriod =
+          isInvoiceSyncMode && input.liveSubscriptionPeriodConfirmed !== true;
+        const incomingComparePeriodEnd = input.currentPeriodEnd !== undefined
+          ? asNullableDate(input.currentPeriodEnd)
+          : undefined;
+        const baseIncomingCompare = {
           status: input.status,
           ...(input.cancelAtPeriodEnd !== undefined && { cancelAtPeriodEnd: input.cancelAtPeriodEnd }),
           ...(input.cancelAt !== undefined && { cancelAt: input.cancelAt }),
-          ...(input.currentPeriodEnd !== undefined && { currentPeriodEnd: input.currentPeriodEnd }),
           ...(input.trialEnd !== undefined && { trialEnd: input.trialEnd }),
-          ...(input.planType !== undefined && input.planTypeResolved !== false && { planType: input.planType }),
           ...(input.stripeCustomerId !== undefined && { stripeCustomerId: input.stripeCustomerId }),
+        };
+        const buildIncomingCompareFor = (
+          existing: { planTypeResolved?: boolean; currentPeriodEnd: Date | null } | undefined,
+        ) => {
+          const skipPeriodCompare = Boolean(
+            omitUnconfirmedInvoicePeriod
+            && existing?.currentPeriodEnd !== null
+            && existing?.currentPeriodEnd !== undefined
+            && incomingComparePeriodEnd !== undefined
+            && incomingComparePeriodEnd !== null
+            && incomingComparePeriodEnd.getTime() < existing.currentPeriodEnd.getTime(),
+          );
+          return {
+            ...baseIncomingCompare,
+            ...(!skipPeriodCompare && input.currentPeriodEnd !== undefined && { currentPeriodEnd: input.currentPeriodEnd }),
+            ...(input.planType !== undefined
+              && input.planTypeResolved !== false
+              && !(omitUnconfirmedInvoicePlan && existing !== undefined && existing.planTypeResolved !== false)
+              && { planType: input.planType }),
+          };
         };
         const signupSameSecondConflict = Boolean(
           existingSignup
           && existingSignup.stripeSubscriptionId === incomingSubId
           && existingSignup.status !== 'canceled'
           && existingSignup.lastStripeEventCreated === incomingCreated
-          && hasSameSecondFieldDiff(existingSignup, incomingCompare),
+          && hasSameSecondFieldDiff(existingSignup, buildIncomingCompareFor(existingSignup)),
         );
         const tenantSameSecondConflict = Boolean(
           existingTenantBilling
@@ -4806,7 +4832,7 @@ class TenantAdapter implements AdminRepository {
           && existingTenantBilling.stripeSubscriptionId === incomingSubId
           && existingTenantBilling.status !== 'canceled'
           && existingTenantBilling.lastStripeEventCreated === incomingCreated
-          && hasSameSecondFieldDiff(existingTenantBilling, incomingCompare),
+          && hasSameSecondFieldDiff(existingTenantBilling, buildIncomingCompareFor(existingTenantBilling)),
         );
         if (signupSameSecondConflict || tenantSameSecondConflict) {
           return {
@@ -4954,7 +4980,6 @@ class TenantAdapter implements AdminRepository {
         : 0;
 
       // 6. Write billingSignup inside the same transaction.
-      const isInvoiceSyncMode = input.mode !== 'subscription_event' && input.mode !== 'checkout_completed';
       if (targetSignupSessionId) {
         const signupCreated = existingSignup?.lastStripeEventCreated ?? 0;
         const signupStaleEvent =
@@ -5102,11 +5127,9 @@ class TenantAdapter implements AdminRepository {
           if (resolvedCustomerId) {
             const guardInvoiceSameSubPlan =
               isInvoiceSyncMode
-              && input.authoritativeSnapshot !== true
               && input.liveSubscriptionPlanConfirmed !== true;
             const guardInvoiceSameSubPeriod =
               isInvoiceSyncMode
-              && input.authoritativeSnapshot !== true
               && input.liveSubscriptionPeriodConfirmed !== true;
             const signupSameSub = Boolean(
               existingSignup
@@ -5480,11 +5503,9 @@ class TenantAdapter implements AdminRepository {
           } else {
             const guardInvoiceSameSubPlan =
               isInvoiceSyncMode
-              && input.authoritativeSnapshot !== true
               && input.liveSubscriptionPlanConfirmed !== true;
             const guardInvoiceSameSubPeriod =
               isInvoiceSyncMode
-              && input.authoritativeSnapshot !== true
               && input.liveSubscriptionPeriodConfirmed !== true;
             const tenantSameSub = Boolean(
               existingTenantBilling

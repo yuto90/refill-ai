@@ -1041,11 +1041,24 @@ export async function processStripeWebhookEvent({
         return { status: 'lookup_not_found' as const };
       }
       const authoritative = fetched.snapshot;
-      const resolvedPlan = resolvePlanTypeWithConfidence(
+      const liveOnlyPlan = resolvePlanTypeWithConfidence(
         config,
         authoritative.priceId,
-        authoritative.metadataPlanType ?? (syncInput.planTypeResolved !== false ? (syncInput.planType ?? null) : null),
+        authoritative.metadataPlanType,
       );
+      const isInvoiceSync = syncInput.mode !== 'subscription_event' && syncInput.mode !== 'checkout_completed';
+      const fallbackPlanFromInput =
+        !liveOnlyPlan.resolved
+        && syncInput.planType !== undefined
+        && syncInput.planTypeResolved !== false
+        && (!isInvoiceSync || syncInput.liveSubscriptionPlanConfirmed === true)
+          ? syncInput.planType
+          : null;
+      const resolvedPlan = liveOnlyPlan.resolved
+        ? liveOnlyPlan
+        : (fallbackPlanFromInput !== null
+          ? { planType: fallbackPlanFromInput, resolved: true }
+          : { planType: syncInput.planType ?? 'monthly', resolved: false });
       const resolvedStatus = mapStripeSubscriptionStatus(authoritative.status);
       const authoritativeCanceledConfirmed = resolvedStatus === 'canceled';
       const cancellation = normalizeSubscriptionCancellation({
@@ -1059,6 +1072,8 @@ export async function processStripeWebhookEvent({
         stripeSubscriptionId: authoritative.id,
         planType: resolvedPlan.planType,
         planTypeResolved: resolvedPlan.resolved,
+        liveSubscriptionPlanConfirmed: liveOnlyPlan.resolved,
+        liveSubscriptionPeriodConfirmed: true,
         status: resolvedStatus,
         trialEnd: authoritative.trialEnd,
         currentPeriodEnd: authoritative.currentPeriodEnd,
