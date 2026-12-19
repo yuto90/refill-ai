@@ -4779,11 +4779,27 @@ class TenantAdapter implements AdminRepository {
       const convergedAheadPlanResolved: boolean = sameSubTenantIsAhead
         ? (existingTenantBilling!.planTypeResolved !== false || incomingHasExplicitPlan)
         : true;
+      // Only allow delayed checkout.session.completed to backfill missing trialEnd / currentPeriodEnd
+      // onto a non-canceled ahead tenant record (e.g. leading minimal invoice.payment_failed);
+      // never resurrect cleared null dates on an already-canceled contract or from older subscription_sync events.
+      const allowAheadDateBackfill = Boolean(
+        sameSubTenantIsAhead
+        && input.mode === 'checkout_completed'
+        && existingTenantBilling!.status !== 'canceled',
+      );
       const convergedAheadTrialEnd: Date | null = sameSubTenantIsAhead
-        ? (existingTenantBilling!.trialEnd ?? (input.trialEnd !== undefined ? asNullableDate(input.trialEnd) : null))
+        ? (
+            allowAheadDateBackfill
+              ? (existingTenantBilling!.trialEnd ?? (input.trialEnd !== undefined ? asNullableDate(input.trialEnd) : null))
+              : existingTenantBilling!.trialEnd
+          )
         : null;
       const convergedAheadPeriodEnd: Date | null = sameSubTenantIsAhead
-        ? (existingTenantBilling!.currentPeriodEnd ?? (input.currentPeriodEnd !== undefined ? asNullableDate(input.currentPeriodEnd) : null))
+        ? (
+            allowAheadDateBackfill
+              ? (existingTenantBilling!.currentPeriodEnd ?? (input.currentPeriodEnd !== undefined ? asNullableDate(input.currentPeriodEnd) : null))
+              : existingTenantBilling!.currentPeriodEnd
+          )
         : null;
       const convergedAheadSubCreatedAt: number = sameSubTenantIsAhead
         ? minPositiveTimestamp(existingTenantBilling!.subscriptionCreatedAt, incomingSubCreatedAt)
