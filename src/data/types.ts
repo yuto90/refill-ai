@@ -739,6 +739,8 @@ export interface SyncStripeBillingInput {
   preserveCanceled?: boolean;
   authoritativeSnapshot?: boolean;
   authoritativeCanceledConfirmed?: boolean;
+  liveSubscriptionPlanConfirmed?: boolean;
+  liveSubscriptionPeriodConfirmed?: boolean;
   expectedConflictToken?: string;
   webhookClaim?: {
     eventId: string;

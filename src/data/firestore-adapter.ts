@@ -5100,14 +5100,21 @@ class TenantAdapter implements AdminRepository {
                   ?? null
                 );
           if (resolvedCustomerId) {
-            const guardInvoiceSameSubMeta = isInvoiceSyncMode && input.authoritativeSnapshot !== true;
+            const guardInvoiceSameSubPlan =
+              isInvoiceSyncMode
+              && input.authoritativeSnapshot !== true
+              && input.liveSubscriptionPlanConfirmed !== true;
+            const guardInvoiceSameSubPeriod =
+              isInvoiceSyncMode
+              && input.authoritativeSnapshot !== true
+              && input.liveSubscriptionPeriodConfirmed !== true;
             const signupSameSub = Boolean(
               existingSignup
               && incomingSubId
               && existingSignup.stripeSubscriptionId === incomingSubId,
             );
             const guardInvoiceSignupPlan = Boolean(
-              guardInvoiceSameSubMeta
+              guardInvoiceSameSubPlan
               && signupSameSub
               && existingSignup!.planTypeResolved !== false,
             );
@@ -5192,7 +5199,7 @@ class TenantAdapter implements AdminRepository {
                 if (input.currentPeriodEnd !== undefined) {
                   const incomingPeriodEnd = asNullableDate(input.currentPeriodEnd);
                   if (
-                    guardInvoiceSameSubMeta
+                    guardInvoiceSameSubPeriod
                     && signupSameSub
                     && existingSignup!.currentPeriodEnd !== null
                     && incomingPeriodEnd !== null
@@ -5471,7 +5478,14 @@ class TenantAdapter implements AdminRepository {
               }
             }
           } else {
-            const guardInvoiceSameSubMeta = isInvoiceSyncMode && input.authoritativeSnapshot !== true;
+            const guardInvoiceSameSubPlan =
+              isInvoiceSyncMode
+              && input.authoritativeSnapshot !== true
+              && input.liveSubscriptionPlanConfirmed !== true;
+            const guardInvoiceSameSubPeriod =
+              isInvoiceSyncMode
+              && input.authoritativeSnapshot !== true
+              && input.liveSubscriptionPeriodConfirmed !== true;
             const tenantSameSub = Boolean(
               existingTenantBilling
               && !tenantHasDifferentSub
@@ -5479,7 +5493,7 @@ class TenantAdapter implements AdminRepository {
               && existingTenantBilling.stripeSubscriptionId === incomingSubId,
             );
             const guardInvoiceTenantPlan = Boolean(
-              guardInvoiceSameSubMeta
+              guardInvoiceSameSubPlan
               && tenantSameSub
               && existingTenantBilling!.planTypeResolved !== false,
             );
@@ -5553,7 +5567,7 @@ class TenantAdapter implements AdminRepository {
                 if (input.currentPeriodEnd !== undefined) {
                   const incomingPeriodEnd = asNullableDate(input.currentPeriodEnd);
                   if (
-                    guardInvoiceSameSubMeta
+                    guardInvoiceSameSubPeriod
                     && tenantSameSub
                     && existingTenantBilling!.currentPeriodEnd !== null
                     && incomingPeriodEnd !== null

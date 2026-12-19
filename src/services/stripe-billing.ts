@@ -1443,6 +1443,8 @@ export async function processStripeWebhookEvent({
               ...(authoritativeCanceledConfirmed && { authoritativeCanceledConfirmed: true }),
               ...(snapshot
                 ? {
+                    liveSubscriptionPlanConfirmed: Boolean(snapshotPlan?.resolved),
+                    liveSubscriptionPeriodConfirmed: true,
                     trialEnd: snapshot.trialEnd,
                     currentPeriodEnd: snapshot.currentPeriodEnd,
                   }
@@ -1595,6 +1597,8 @@ export async function processStripeWebhookEvent({
             status: nextStatus,
             ...(authoritativeCanceledConfirmed && { authoritativeCanceledConfirmed: true }),
             ...(subSnapshot && cancellation && {
+              liveSubscriptionPlanConfirmed: Boolean(snapshotPlan?.resolved),
+              liveSubscriptionPeriodConfirmed: true,
               trialEnd: subSnapshot.trialEnd,
               currentPeriodEnd: subSnapshot.currentPeriodEnd,
               cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
