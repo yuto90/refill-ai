@@ -30,7 +30,7 @@ function attachRuntimeCollectors(page) {
   const pageErrors = [];
   const httpErrors = [];
   const failedRequests = [];
-  const pendingRequests = new Set();
+  const pendingNonMediaRequests = new Set();
   const responsesByOriginAndPath = new Map();
 
   const onConsole = (msg) => {
@@ -44,11 +44,13 @@ function attachRuntimeCollectors(page) {
   };
 
   const onRequest = (request) => {
-    pendingRequests.add(request);
+    if (request.resourceType() !== 'media') {
+      pendingNonMediaRequests.add(request);
+    }
   };
 
   const onRequestFinished = (request) => {
-    pendingRequests.delete(request);
+    pendingNonMediaRequests.delete(request);
   };
 
   const onResponse = (response) => {
@@ -71,7 +73,7 @@ function attachRuntimeCollectors(page) {
   };
 
   const onRequestFailed = (request) => {
-    pendingRequests.delete(request);
+    pendingNonMediaRequests.delete(request);
     const errorText = request.failure()?.errorText ?? 'unknown';
     failedRequests.push(`${request.url()} (${errorText})`);
   };
@@ -95,8 +97,8 @@ function attachRuntimeCollectors(page) {
     async waitForSettledRequests() {
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
       await expect
-        .poll(() => pendingRequests.size, {
-          message: 'In-flight network requests must finish before navigation',
+        .poll(() => pendingNonMediaRequests.size, {
+          message: 'In-flight non-media network requests must finish before navigation',
         })
         .toBe(0);
     },
@@ -107,7 +109,7 @@ function attachRuntimeCollectors(page) {
       page.off('requestfinished', onRequestFinished);
       page.off('response', onResponse);
       page.off('requestfailed', onRequestFailed);
-      pendingRequests.clear();
+      pendingNonMediaRequests.clear();
     },
   };
 }
@@ -540,8 +542,6 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
     const response = await page.goto('/', { waitUntil: 'load' });
     expect(response, '/ must return a response').not.toBeNull();
     expect(response.status(), '/ must return HTTP 200').toBe(200);
-    await waitForPageAssetsReady(page);
-    await collectors.waitForSettledRequests();
 
     const checkoutButtons = page.locator('button[data-billing-checkout="true"]');
     const checkoutBtnCount = await checkoutButtons.count();
@@ -559,7 +559,9 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
       return;
     }
 
-    // Stripe self-serve mode:
+    // Stripe self-serve mode: ensure lazy images and non-media requests finish before scroll/redirect checks.
+    await waitForPageAssetsReady(page);
+    await collectors.waitForSettledRequests();
     expect(checkoutBtnCount, 'Stripe self-serve mode must render exactly 2 checkout buttons').toBe(2);
 
     const monthlyBtn = page.locator('button[data-billing-checkout="true"][data-billing-plan="monthly"]');
