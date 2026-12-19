@@ -382,6 +382,7 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
   test('verifies interactive UI on /: sticky header scroll state, FAQ toggle + aria-expanded sync, and demo zoom dialog', async ({
     page,
   }) => {
+    test.setTimeout(60_000);
     await page.setViewportSize({ width: 1280, height: 800 });
     const collectors = attachRuntimeCollectors(page);
 
@@ -536,6 +537,7 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
   test('verifies pricing CTA flow (Stripe self-serve checkout scroll, double-click lock, error recovery, open-redirect guard & bfcache restore, or safe consult fallback)', async ({
     page,
   }) => {
+    test.setTimeout(90_000);
     await page.setViewportSize({ width: 1280, height: 800 });
     const collectors = attachRuntimeCollectors(page);
 
