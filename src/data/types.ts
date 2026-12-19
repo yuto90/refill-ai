@@ -633,6 +633,7 @@ export interface BillingSignup {
   trialEnd: Date | null;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
+  cancelAt: Date | null;
   storeName: string | null;
   customerEmail: string | null;
   linkedTenantId: string | null;
@@ -651,6 +652,7 @@ export interface UpsertBillingSignupInput {
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
+  cancelAt?: Date | null;
   storeName?: string | null;
   customerEmail?: string | null;
   linkedTenantId?: string | null;
@@ -670,6 +672,7 @@ export interface TenantBilling {
   trialEnd: Date | null;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
+  cancelAt: Date | null;
   checkoutSessionId: string | null;
   subscriptionCreatedAt?: number;
   lastStripeEventCreated: number;
@@ -685,6 +688,7 @@ export interface UpsertTenantBillingInput {
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
+  cancelAt?: Date | null;
   checkoutSessionId?: string | null;
   subscriptionCreatedAt?: number;
   stripeEventCreated?: number;
@@ -723,6 +727,7 @@ export interface SyncStripeBillingInput {
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
+  cancelAt?: Date | null;
   storeName?: string | null;
   customerEmail?: string | null;
   subscriptionCreatedAt?: number;

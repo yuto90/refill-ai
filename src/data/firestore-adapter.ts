@@ -237,14 +237,48 @@ function dateMsOrNull(value: Date | Timestamp | null | undefined): number | null
   return dt ? dt.getTime() : null;
 }
 
+function resolveCancellationState(params: {
+  status: BillingStatus;
+  inputCancelAtPeriodEnd: boolean | undefined;
+  inputCancelAt: Date | null | undefined;
+  fallbackCancelAtPeriodEnd: boolean;
+  fallbackCancelAt: Date | null;
+}): { cancelAtPeriodEnd: boolean; cancelAt: Date | null } {
+  if (params.status === 'canceled') {
+    return { cancelAtPeriodEnd: false, cancelAt: null };
+  }
+  if (params.inputCancelAt !== undefined) {
+    const cancelAt = asNullableDate(params.inputCancelAt);
+    const baseFlag = params.inputCancelAtPeriodEnd !== undefined
+      ? Boolean(params.inputCancelAtPeriodEnd)
+      : params.fallbackCancelAtPeriodEnd;
+    return {
+      cancelAt,
+      cancelAtPeriodEnd: baseFlag || cancelAt !== null,
+    };
+  }
+  if (params.inputCancelAtPeriodEnd === false) {
+    return { cancelAtPeriodEnd: false, cancelAt: null };
+  }
+  const cancelAt = asNullableDate(params.fallbackCancelAt);
+  const baseFlag = params.inputCancelAtPeriodEnd !== undefined
+    ? Boolean(params.inputCancelAtPeriodEnd)
+    : params.fallbackCancelAtPeriodEnd;
+  return {
+    cancelAt,
+    cancelAtPeriodEnd: baseFlag || cancelAt !== null,
+  };
+}
+
 function hasSameSecondFieldDiff(
   existing: Pick<
     TenantBilling,
-    'status' | 'cancelAtPeriodEnd' | 'currentPeriodEnd' | 'trialEnd' | 'planType' | 'stripeCustomerId'
+    'status' | 'cancelAtPeriodEnd' | 'cancelAt' | 'currentPeriodEnd' | 'trialEnd' | 'planType' | 'stripeCustomerId'
   >,
   incoming: {
     status: BillingStatus;
     cancelAtPeriodEnd?: boolean;
+    cancelAt?: Date | null;
     currentPeriodEnd?: Date | null;
     trialEnd?: Date | null;
     planType?: BillingPlanType;
@@ -253,6 +287,12 @@ function hasSameSecondFieldDiff(
 ): boolean {
   if (existing.status !== incoming.status) return true;
   if (incoming.cancelAtPeriodEnd !== undefined && existing.cancelAtPeriodEnd !== Boolean(incoming.cancelAtPeriodEnd)) {
+    return true;
+  }
+  if (
+    incoming.cancelAt !== undefined
+    && dateMsOrNull(existing.cancelAt) !== dateMsOrNull(incoming.cancelAt)
+  ) {
     return true;
   }
   if (
@@ -301,6 +341,10 @@ function readBillingSignup(value: unknown): BillingSignup | undefined {
   const updatedAt = asNullableDate(raw.updatedAt);
   if (!createdAt || !updatedAt) return undefined;
   const subscriptionCreatedAt = normalizeStripeEventCreated(raw.subscriptionCreatedAt);
+  const cancelAt = raw.status === 'canceled' ? null : asNullableDate(raw.cancelAt);
+  const cancelAtPeriodEnd = raw.status === 'canceled'
+    ? false
+    : (raw.cancelAtPeriodEnd === true || cancelAt !== null);
   return {
     checkoutSessionId: raw.checkoutSessionId,
     stripeCustomerId: raw.stripeCustomerId,
@@ -310,7 +354,8 @@ function readBillingSignup(value: unknown): BillingSignup | undefined {
     status: raw.status,
     trialEnd: asNullableDate(raw.trialEnd),
     currentPeriodEnd: asNullableDate(raw.currentPeriodEnd),
-    cancelAtPeriodEnd: raw.cancelAtPeriodEnd === true,
+    cancelAtPeriodEnd,
+    cancelAt,
     storeName: normalizeOptionalString(raw.storeName),
     customerEmail: normalizeOptionalString(raw.customerEmail),
     linkedTenantId: isTenantId(raw.linkedTenantId) ? raw.linkedTenantId : null,
@@ -337,6 +382,10 @@ function readTenantBilling(value: unknown, fallbackTenantId?: string): TenantBil
   const updatedAt = asNullableDate(raw.updatedAt);
   if (!updatedAt) return undefined;
   const subscriptionCreatedAt = normalizeStripeEventCreated(raw.subscriptionCreatedAt);
+  const cancelAt = raw.status === 'canceled' ? null : asNullableDate(raw.cancelAt);
+  const cancelAtPeriodEnd = raw.status === 'canceled'
+    ? false
+    : (raw.cancelAtPeriodEnd === true || cancelAt !== null);
   return {
     tenantId,
     stripeCustomerId: normalizeOptionalString(raw.stripeCustomerId),
@@ -346,7 +395,8 @@ function readTenantBilling(value: unknown, fallbackTenantId?: string): TenantBil
     status: raw.status,
     trialEnd: asNullableDate(raw.trialEnd),
     currentPeriodEnd: asNullableDate(raw.currentPeriodEnd),
-    cancelAtPeriodEnd: raw.cancelAtPeriodEnd === true,
+    cancelAtPeriodEnd,
+    cancelAt,
     checkoutSessionId: isStripeCheckoutSessionId(raw.checkoutSessionId) ? raw.checkoutSessionId : null,
     ...(subscriptionCreatedAt > 0 && { subscriptionCreatedAt }),
     lastStripeEventCreated: normalizeStripeEventCreated(raw.lastStripeEventCreated),
@@ -4319,6 +4369,14 @@ class TenantAdapter implements AdminRepository {
         ? incomingSubCreatedAt
         : minPositiveTimestamp(existing?.subscriptionCreatedAt, incomingSubCreatedAt);
 
+      const resolvedCancellation = resolveCancellationState({
+        status: input.status,
+        inputCancelAtPeriodEnd: input.cancelAtPeriodEnd,
+        inputCancelAt: input.cancelAt,
+        fallbackCancelAtPeriodEnd: isDifferentSubscription ? false : (existing?.cancelAtPeriodEnd ?? false),
+        fallbackCancelAt: isDifferentSubscription ? null : (existing?.cancelAt ?? null),
+      });
+
       const next: TenantBilling = {
         tenantId,
         stripeCustomerId: input.stripeCustomerId !== undefined
@@ -4333,9 +4391,8 @@ class TenantAdapter implements AdminRepository {
         currentPeriodEnd: input.currentPeriodEnd !== undefined
           ? asNullableDate(input.currentPeriodEnd)
           : (existing?.currentPeriodEnd ?? null),
-        cancelAtPeriodEnd: input.cancelAtPeriodEnd !== undefined
-          ? Boolean(input.cancelAtPeriodEnd)
-          : (existing?.cancelAtPeriodEnd ?? false),
+        cancelAtPeriodEnd: resolvedCancellation.cancelAtPeriodEnd,
+        cancelAt: resolvedCancellation.cancelAt,
         checkoutSessionId: input.checkoutSessionId !== undefined
           ? input.checkoutSessionId
           : (existing?.checkoutSessionId ?? null),
@@ -4417,6 +4474,13 @@ class TenantAdapter implements AdminRepository {
         existing?.subscriptionCreatedAt,
         normalizeStripeEventCreated(input.subscriptionCreatedAt),
       );
+      const resolvedCancellation = resolveCancellationState({
+        status: input.status,
+        inputCancelAtPeriodEnd: input.cancelAtPeriodEnd,
+        inputCancelAt: input.cancelAt,
+        fallbackCancelAtPeriodEnd: existing?.cancelAtPeriodEnd ?? false,
+        fallbackCancelAt: existing?.cancelAt ?? null,
+      });
       const next: BillingSignup = {
         checkoutSessionId,
         stripeCustomerId: resolvedCustomerId,
@@ -4432,9 +4496,8 @@ class TenantAdapter implements AdminRepository {
         currentPeriodEnd: input.currentPeriodEnd !== undefined
           ? asNullableDate(input.currentPeriodEnd)
           : (existing?.currentPeriodEnd ?? null),
-        cancelAtPeriodEnd: input.cancelAtPeriodEnd !== undefined
-          ? Boolean(input.cancelAtPeriodEnd)
-          : (existing?.cancelAtPeriodEnd ?? false),
+        cancelAtPeriodEnd: resolvedCancellation.cancelAtPeriodEnd,
+        cancelAt: resolvedCancellation.cancelAt,
         storeName: input.storeName !== undefined
           ? normalizeOptionalString(input.storeName)
           : (existing?.storeName ?? null),
@@ -4595,6 +4658,7 @@ class TenantAdapter implements AdminRepository {
         const incomingCompare = {
           status: input.status,
           ...(input.cancelAtPeriodEnd !== undefined && { cancelAtPeriodEnd: input.cancelAtPeriodEnd }),
+          ...(input.cancelAt !== undefined && { cancelAt: input.cancelAt }),
           ...(input.currentPeriodEnd !== undefined && { currentPeriodEnd: input.currentPeriodEnd }),
           ...(input.trialEnd !== undefined && { trialEnd: input.trialEnd }),
           ...(input.planType !== undefined && input.planTypeResolved !== false && { planType: input.planType }),
@@ -4734,6 +4798,24 @@ class TenantAdapter implements AdminRepository {
                   incomingHasExplicitPlan
                   || (existingSignup !== undefined && existingSignup.planTypeResolved !== false)
                 );
+            const resolvedSignupStatus: BillingStatus = sameSubTenantIsAhead
+              ? existingTenantBilling!.status
+              : input.status;
+            const resolvedSignupCancellation = sameSubTenantIsAhead
+              ? resolveCancellationState({
+                  status: resolvedSignupStatus,
+                  inputCancelAtPeriodEnd: existingTenantBilling!.cancelAtPeriodEnd,
+                  inputCancelAt: existingTenantBilling!.cancelAt,
+                  fallbackCancelAtPeriodEnd: false,
+                  fallbackCancelAt: null,
+                })
+              : resolveCancellationState({
+                  status: resolvedSignupStatus,
+                  inputCancelAtPeriodEnd: input.cancelAtPeriodEnd,
+                  inputCancelAt: input.cancelAt,
+                  fallbackCancelAtPeriodEnd: existingSignup?.cancelAtPeriodEnd ?? false,
+                  fallbackCancelAt: existingSignup?.cancelAt ?? null,
+                });
             const updatedSignup: BillingSignup = {
               checkoutSessionId: targetSignupSessionId,
               stripeCustomerId: resolvedCustomerId,
@@ -4742,9 +4824,7 @@ class TenantAdapter implements AdminRepository {
                 : (existingSignup?.stripeSubscriptionId ?? null),
               planType: resolvedSignupPlanType,
               ...(!resolvedSignupPlanResolved && { planTypeResolved: false }),
-              status: sameSubTenantIsAhead
-                ? existingTenantBilling!.status
-                : input.status,
+              status: resolvedSignupStatus,
               trialEnd: sameSubTenantIsAhead
                 ? convergedAheadTrialEnd
                 : (input.trialEnd !== undefined
@@ -4755,11 +4835,8 @@ class TenantAdapter implements AdminRepository {
                 : (input.currentPeriodEnd !== undefined
                   ? asNullableDate(input.currentPeriodEnd)
                   : (existingSignup?.currentPeriodEnd ?? null)),
-              cancelAtPeriodEnd: sameSubTenantIsAhead
-                ? existingTenantBilling!.cancelAtPeriodEnd
-                : (input.cancelAtPeriodEnd !== undefined
-                  ? Boolean(input.cancelAtPeriodEnd)
-                  : (existingSignup?.cancelAtPeriodEnd ?? false)),
+              cancelAtPeriodEnd: resolvedSignupCancellation.cancelAtPeriodEnd,
+              cancelAt: resolvedSignupCancellation.cancelAt,
               storeName: input.storeName !== undefined
                 ? normalizeOptionalString(input.storeName)
                 : (existingSignup?.storeName ?? null),
@@ -4873,6 +4950,22 @@ class TenantAdapter implements AdminRepository {
             const resolvedTenantPlanResolved: boolean =
               incomingHasExplicitPlan || fallbackSameSubPlanResolved || fallbackSignupPlanResolved;
 
+            const resolvedTenantCancellation = resolveCancellationState({
+              status: input.status,
+              inputCancelAtPeriodEnd: input.cancelAtPeriodEnd,
+              inputCancelAt: input.cancelAt,
+              fallbackCancelAtPeriodEnd: tenantHasDifferentSub
+                ? false
+                : (existingTenantBilling !== undefined
+                  ? existingTenantBilling.cancelAtPeriodEnd
+                  : (existingSignup?.cancelAtPeriodEnd ?? false)),
+              fallbackCancelAt: tenantHasDifferentSub
+                ? null
+                : (existingTenantBilling !== undefined
+                  ? existingTenantBilling.cancelAt
+                  : (existingSignup?.cancelAt ?? null)),
+            });
+
             const updatedBilling: TenantBilling = {
               tenantId: effectiveTenantId,
               stripeCustomerId: incomingCustomerId
@@ -4889,9 +4982,8 @@ class TenantAdapter implements AdminRepository {
               currentPeriodEnd: input.currentPeriodEnd !== undefined
                 ? asNullableDate(input.currentPeriodEnd)
                 : (tenantHasDifferentSub ? null : (existingTenantBilling?.currentPeriodEnd ?? existingSignup?.currentPeriodEnd ?? null)),
-              cancelAtPeriodEnd: input.cancelAtPeriodEnd !== undefined
-                ? Boolean(input.cancelAtPeriodEnd)
-                : (tenantHasDifferentSub ? false : (existingTenantBilling?.cancelAtPeriodEnd ?? existingSignup?.cancelAtPeriodEnd ?? false)),
+              cancelAtPeriodEnd: resolvedTenantCancellation.cancelAtPeriodEnd,
+              cancelAt: resolvedTenantCancellation.cancelAt,
               checkoutSessionId: targetSignupSessionId
                 ?? (tenantHasDifferentSub ? null : (existingTenantBilling?.checkoutSessionId ?? null)),
               ...(resolvedTenantSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedTenantSubCreatedAt }),
@@ -5027,9 +5119,17 @@ class TenantAdapter implements AdminRepository {
       const resolvedPeriodEnd = preferExisting
         ? (existingBilling!.currentPeriodEnd ?? signup.currentPeriodEnd)
         : signup.currentPeriodEnd;
-      const resolvedCancelAtPeriodEnd = preferExisting
-        ? existingBilling!.cancelAtPeriodEnd
-        : signup.cancelAtPeriodEnd;
+      const resolvedCancellation = resolveCancellationState({
+        status: resolvedStatus,
+        inputCancelAtPeriodEnd: preferExisting
+          ? existingBilling!.cancelAtPeriodEnd
+          : signup.cancelAtPeriodEnd,
+        inputCancelAt: preferExisting
+          ? existingBilling!.cancelAt
+          : signup.cancelAt,
+        fallbackCancelAtPeriodEnd: false,
+        fallbackCancelAt: null,
+      });
       const resolvedLastCreated = isSameSubscription
         ? Math.max(signup.lastStripeEventCreated, existingBilling!.lastStripeEventCreated)
         : signup.lastStripeEventCreated;
@@ -5047,7 +5147,8 @@ class TenantAdapter implements AdminRepository {
         status: resolvedStatus,
         trialEnd: resolvedTrialEnd,
         currentPeriodEnd: resolvedPeriodEnd,
-        cancelAtPeriodEnd: resolvedCancelAtPeriodEnd,
+        cancelAtPeriodEnd: resolvedCancellation.cancelAtPeriodEnd,
+        cancelAt: resolvedCancellation.cancelAt,
         linkedTenantId: tenantId,
         ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
         lastStripeEventCreated: resolvedLastCreated,
@@ -5066,7 +5167,8 @@ class TenantAdapter implements AdminRepository {
         status: resolvedStatus,
         trialEnd: resolvedTrialEnd,
         currentPeriodEnd: resolvedPeriodEnd,
-        cancelAtPeriodEnd: resolvedCancelAtPeriodEnd,
+        cancelAtPeriodEnd: resolvedCancellation.cancelAtPeriodEnd,
+        cancelAt: resolvedCancellation.cancelAt,
         checkoutSessionId: signup.checkoutSessionId,
         ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
         lastStripeEventCreated: resolvedLastCreated,

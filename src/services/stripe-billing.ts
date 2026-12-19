@@ -248,10 +248,29 @@ export function canTenantPostSlots(billing: Pick<TenantBilling, 'status'> | null
   }
 }
 
+export function normalizeSubscriptionCancellation(params: {
+  status: BillingStatus;
+  cancelAtPeriodEnd: boolean;
+  cancelAt: Date | null | undefined;
+}): { cancelAtPeriodEnd: boolean; cancelAt: Date | null } {
+  if (params.status === 'canceled') {
+    return { cancelAtPeriodEnd: false, cancelAt: null };
+  }
+  const validCancelAt =
+    params.cancelAt instanceof Date && Number.isFinite(params.cancelAt.getTime())
+      ? new Date(params.cancelAt.getTime())
+      : null;
+  return {
+    cancelAtPeriodEnd: params.cancelAtPeriodEnd === true || validCancelAt !== null,
+    cancelAt: validCancelAt,
+  };
+}
+
 export interface PublicTenantBillingSummary {
   planType: BillingPlanType;
   status: BillingStatus;
   cancelAtPeriodEnd: boolean;
+  cancelAt: string | null;
   trialEnd: string | null;
   currentPeriodEnd: string | null;
   canPostSlots: boolean;
@@ -266,16 +285,23 @@ export function buildPublicBillingSummary(
       planType: 'free_monitor',
       status: 'free_monitor',
       cancelAtPeriodEnd: false,
+      cancelAt: null,
       trialEnd: null,
       currentPeriodEnd: null,
       canPostSlots: true,
       hasPortal: false,
     };
   }
+  const cancellation = normalizeSubscriptionCancellation({
+    status: billing.status,
+    cancelAtPeriodEnd: billing.cancelAtPeriodEnd === true,
+    cancelAt: billing.cancelAt ?? null,
+  });
   return {
     planType: billing.planType,
     status: billing.status,
-    cancelAtPeriodEnd: billing.cancelAtPeriodEnd,
+    cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+    cancelAt: cancellation.cancelAt ? cancellation.cancelAt.toISOString() : null,
     trialEnd: billing.trialEnd ? billing.trialEnd.toISOString() : null,
     currentPeriodEnd: billing.currentPeriodEnd ? billing.currentPeriodEnd.toISOString() : null,
     canPostSlots: canTenantPostSlots(billing),
@@ -482,6 +508,7 @@ export interface StripeSubscriptionSnapshot {
   trialEnd: Date | null;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
+  cancelAt: Date | null;
   createdAtSeconds?: number | null;
   metadataTenantId: string | null;
   metadataPlanType: BillingPlanType | null;
@@ -498,10 +525,15 @@ export interface StripeBillingClient {
 }
 
 function unixSecondsToDate(value: unknown): Date | null {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
     return null;
   }
-  return new Date(Math.trunc(value) * 1000);
+  const seconds = Math.trunc(value);
+  if (seconds <= 0) {
+    return null;
+  }
+  const dt = new Date(seconds * 1000);
+  return Number.isFinite(dt.getTime()) ? dt : null;
 }
 
 function readStringId(value: unknown): string | null {
@@ -556,6 +588,13 @@ function parseSubscriptionObject(raw: unknown): StripeSubscriptionSnapshot {
       ? Math.trunc(obj.created)
       : null;
 
+  const mappedStatus = mapStripeSubscriptionStatus(status);
+  const cancellation = normalizeSubscriptionCancellation({
+    status: mappedStatus,
+    cancelAtPeriodEnd: obj.cancel_at_period_end === true,
+    cancelAt: unixSecondsToDate(obj.cancel_at),
+  });
+
   return {
     id,
     customerId: readStringId(obj.customer),
@@ -563,7 +602,8 @@ function parseSubscriptionObject(raw: unknown): StripeSubscriptionSnapshot {
     priceId,
     trialEnd: unixSecondsToDate(obj.trial_end),
     currentPeriodEnd: unixSecondsToDate(obj.current_period_end ?? itemPeriodEnd),
-    cancelAtPeriodEnd: obj.cancel_at_period_end === true,
+    cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+    cancelAt: cancellation.cancelAt,
     ...(createdAtSeconds !== null && { createdAtSeconds }),
     metadataTenantId: isTenantId(rawTenantId) ? rawTenantId : null,
     metadataPlanType: isBillingPlanType(rawPlanType) ? rawPlanType : null,
@@ -1000,6 +1040,11 @@ export async function processStripeWebhookEvent({
       authoritative.metadataPlanType ?? (syncInput.planTypeResolved !== false ? (syncInput.planType ?? null) : null),
     );
     const resolvedStatus = mapStripeSubscriptionStatus(authoritative.status);
+    const cancellation = normalizeSubscriptionCancellation({
+      status: resolvedStatus,
+      cancelAtPeriodEnd: authoritative.cancelAtPeriodEnd,
+      cancelAt: authoritative.cancelAt ?? null,
+    });
     return store.syncStripeBillingAtomically({
       ...syncInput,
       ...(authoritative.customerId && { stripeCustomerId: authoritative.customerId }),
@@ -1009,7 +1054,8 @@ export async function processStripeWebhookEvent({
       status: resolvedStatus,
       trialEnd: authoritative.trialEnd,
       currentPeriodEnd: authoritative.currentPeriodEnd,
-      cancelAtPeriodEnd: resolvedStatus === 'canceled' ? false : authoritative.cancelAtPeriodEnd,
+      cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+      cancelAt: cancellation.cancelAt,
       ...(typeof authoritative.createdAtSeconds === 'number' && authoritative.createdAtSeconds > 0
         && { subscriptionCreatedAt: authoritative.createdAtSeconds }),
       authoritativeSnapshot: true,
@@ -1081,7 +1127,13 @@ export async function processStripeWebhookEvent({
             : (obj.payment_status === 'paid' || obj.payment_status === 'no_payment_required' ? 'active' : 'trialing');
           const trialEnd = subSnapshot?.trialEnd ?? null;
           const currentPeriodEnd = subSnapshot?.currentPeriodEnd ?? null;
-          const cancelAtPeriodEnd = subSnapshot?.cancelAtPeriodEnd ?? false;
+          const cancellation = subSnapshot
+            ? normalizeSubscriptionCancellation({
+                status,
+                cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd,
+                cancelAt: subSnapshot.cancelAt ?? null,
+              })
+            : { cancelAtPeriodEnd: false, cancelAt: null };
 
           // ONLY use the Stripe Subscription's immutable created timestamp; NEVER substitute session.created or event.created.
           const subCreatedAt = subSnapshot?.createdAtSeconds ?? 0;
@@ -1097,7 +1149,8 @@ export async function processStripeWebhookEvent({
             status,
             trialEnd,
             currentPeriodEnd,
-            cancelAtPeriodEnd,
+            cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+            cancelAt: cancellation.cancelAt,
             storeName,
             customerEmail,
             ...(subCreatedAt > 0 && { subscriptionCreatedAt: subCreatedAt }),
@@ -1152,9 +1205,11 @@ export async function processStripeWebhookEvent({
       const status: BillingStatus = eventType === 'customer.subscription.deleted'
         ? 'canceled'
         : mapStripeSubscriptionStatus(snapshot.status);
-      const cancelAtPeriodEnd = eventType === 'customer.subscription.deleted'
-        ? false
-        : snapshot.cancelAtPeriodEnd;
+      const cancellation = normalizeSubscriptionCancellation({
+        status,
+        cancelAtPeriodEnd: snapshot.cancelAtPeriodEnd,
+        cancelAt: snapshot.cancelAt,
+      });
 
       const fallbackBilling = snapshot.metadataTenantId
         ? undefined
@@ -1180,7 +1235,8 @@ export async function processStripeWebhookEvent({
         status,
         trialEnd: snapshot.trialEnd,
         currentPeriodEnd: snapshot.currentPeriodEnd,
-        cancelAtPeriodEnd,
+        cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+        cancelAt: cancellation.cancelAt,
         ...(typeof snapshot.createdAtSeconds === 'number' && snapshot.createdAtSeconds > 0
           && { subscriptionCreatedAt: snapshot.createdAtSeconds }),
         stripeEventCreated: eventCreated,
@@ -1206,7 +1262,8 @@ export async function processStripeWebhookEvent({
             status,
             trialEnd: snapshot.trialEnd,
             currentPeriodEnd: snapshot.currentPeriodEnd,
-            cancelAtPeriodEnd,
+            cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+            cancelAt: cancellation.cancelAt,
             subscriptionCreatedAt: fetched.snapshot.createdAtSeconds,
             stripeEventCreated: eventCreated,
             webhookClaim,
@@ -1250,7 +1307,7 @@ export async function processStripeWebhookEvent({
           ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
           planType,
           billingStatus: status,
-          cancelAtPeriodEnd,
+          cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
           applied,
         }));
       }
@@ -1300,6 +1357,13 @@ export async function processStripeWebhookEvent({
             );
             const resolvedPeriodEnd = snapshot?.currentPeriodEnd ?? invoicePeriodEnd;
             const resolvedTrialEnd = snapshot?.trialEnd;
+            const cancellation = snapshot
+              ? normalizeSubscriptionCancellation({
+                  status: 'past_due',
+                  cancelAtPeriodEnd: snapshot.cancelAtPeriodEnd,
+                  cancelAt: snapshot.cancelAt ?? null,
+                })
+              : null;
             // NEVER fabricate eventCreated as subscriptionCreatedAt when Stripe subscription.created is unknown.
             const resolvedSubCreatedAt = snapshot?.createdAtSeconds ?? 0;
 
@@ -1314,7 +1378,10 @@ export async function processStripeWebhookEvent({
               status: 'past_due' as const,
               ...(resolvedTrialEnd !== undefined && { trialEnd: resolvedTrialEnd }),
               ...(resolvedPeriodEnd !== null && { currentPeriodEnd: resolvedPeriodEnd }),
-              ...(snapshot && { cancelAtPeriodEnd: snapshot.cancelAtPeriodEnd }),
+              ...(cancellation && {
+                cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+                cancelAt: cancellation.cancelAt,
+              }),
               ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
               stripeEventCreated: eventCreated,
               preserveCanceled: true,
@@ -1417,6 +1484,13 @@ export async function processStripeWebhookEvent({
           const nextStatus: BillingStatus = subSnapshot
             ? mapStripeSubscriptionStatus(subSnapshot.status)
             : (obj.amount_paid === 0 && fallbackBilling?.status === 'trialing' ? 'trialing' : 'active');
+          const cancellation = subSnapshot
+            ? normalizeSubscriptionCancellation({
+                status: nextStatus,
+                cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd,
+                cancelAt: subSnapshot.cancelAt ?? null,
+              })
+            : null;
           const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
             ? fallbackBilling.planType
             : null;
@@ -1437,9 +1511,10 @@ export async function processStripeWebhookEvent({
             planType: resolvedPlan.planType,
             planTypeResolved: resolvedPlan.resolved,
             status: nextStatus,
-            ...(subSnapshot && {
+            ...(subSnapshot && cancellation && {
               trialEnd: subSnapshot.trialEnd,
-              cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd,
+              cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+              cancelAt: cancellation.cancelAt,
             }),
             ...(periodEnd !== null && { currentPeriodEnd: periodEnd }),
             ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
