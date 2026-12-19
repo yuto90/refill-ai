@@ -633,11 +633,14 @@ export interface BillingSignup {
   trialEnd: Date | null;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
+  cancelAt: Date | null;
   storeName: string | null;
   customerEmail: string | null;
   linkedTenantId: string | null;
   subscriptionCreatedAt?: number;
   lastStripeEventCreated: number;
+  lastStripeEventId?: string;
+  syncRevision?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -651,6 +654,7 @@ export interface UpsertBillingSignupInput {
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
+  cancelAt?: Date | null;
   storeName?: string | null;
   customerEmail?: string | null;
   linkedTenantId?: string | null;
@@ -670,9 +674,12 @@ export interface TenantBilling {
   trialEnd: Date | null;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
+  cancelAt: Date | null;
   checkoutSessionId: string | null;
   subscriptionCreatedAt?: number;
   lastStripeEventCreated: number;
+  lastStripeEventId?: string;
+  syncRevision?: number;
   updatedAt: Date;
 }
 
@@ -685,6 +692,7 @@ export interface UpsertTenantBillingInput {
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
+  cancelAt?: Date | null;
   checkoutSessionId?: string | null;
   subscriptionCreatedAt?: number;
   stripeEventCreated?: number;
@@ -708,7 +716,7 @@ export type ClaimStripeWebhookEventResult =
   | { status: 'already_completed' }
   | { status: 'in_progress' };
 
-export type StripeBillingSyncMode = 'checkout_completed' | 'subscription_sync';
+export type StripeBillingSyncMode = 'checkout_completed' | 'subscription_sync' | 'subscription_event';
 
 export interface SyncStripeBillingInput {
   mode: StripeBillingSyncMode;
@@ -723,12 +731,17 @@ export interface SyncStripeBillingInput {
   trialEnd?: Date | null;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
+  cancelAt?: Date | null;
   storeName?: string | null;
   customerEmail?: string | null;
   subscriptionCreatedAt?: number;
   stripeEventCreated: number;
   preserveCanceled?: boolean;
   authoritativeSnapshot?: boolean;
+  authoritativeCanceledConfirmed?: boolean;
+  liveSubscriptionPlanConfirmed?: boolean;
+  liveSubscriptionPeriodConfirmed?: boolean;
+  expectedConflictToken?: string;
   webhookClaim?: {
     eventId: string;
     claimToken: string;
@@ -753,6 +766,7 @@ export type SyncStripeBillingResult =
       applied: false;
       tenantId: string | null;
       subscriptionId: string;
+      conflictToken: string;
     }
   | {
       status: 'needs_subscription_created_at';

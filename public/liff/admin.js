@@ -164,19 +164,20 @@ function billingPlanLabel(planType) {
 
 function billingStatusMeta(billing) {
   const status = billing?.status;
+  const isCancelScheduled = Boolean(billing?.cancelAtPeriodEnd || billing?.cancelAt);
   if (status === 'free_monitor') {
     return { label: 'ご利用中', badgeClass: 'badge-active' };
   }
   if (status === 'trialing') {
     return {
-      label: billing?.cancelAtPeriodEnd ? '無料お試し中（解約予定）' : '無料お試し中',
-      badgeClass: billing?.cancelAtPeriodEnd ? 'badge-reviewing' : 'badge-active',
+      label: isCancelScheduled ? '無料お試し中（解約予定）' : '無料お試し中',
+      badgeClass: isCancelScheduled ? 'badge-reviewing' : 'badge-active',
     };
   }
   if (status === 'active') {
     return {
-      label: billing?.cancelAtPeriodEnd ? '解約予定' : 'ご利用中',
-      badgeClass: billing?.cancelAtPeriodEnd ? 'badge-reviewing' : 'badge-active',
+      label: isCancelScheduled ? '解約予定' : 'ご利用中',
+      badgeClass: isCancelScheduled ? 'badge-reviewing' : 'badge-active',
     };
   }
   if (status === 'past_due') {
@@ -267,8 +268,12 @@ function renderBillingStatusCard(main, { api, billingData }) {
 
   const periodIso = billingData.currentPeriodEnd || billingData.trialEnd;
   const fullDate = formatBillingDateJa(periodIso);
-  const shortDate = formatBillingShortDateJa(periodIso);
+  const cancelShortDate =
+    formatBillingShortDateJa(billingData.cancelAt)
+    || formatBillingShortDateJa(billingData.currentPeriodEnd)
+    || formatBillingShortDateJa(billingData.trialEnd);
   const trialEndJa = formatBillingDateJa(billingData.trialEnd);
+  const isCancelScheduled = Boolean(billingData.cancelAtPeriodEnd === true || billingData.cancelAt);
 
   if (billingData.status === 'trialing' && trialEndJa) {
     dlItems.push(
@@ -278,15 +283,15 @@ function renderBillingStatusCard(main, { api, billingData }) {
   }
 
   if (
-    billingData.cancelAtPeriodEnd === true
+    isCancelScheduled
     && (billingData.status === 'active' || billingData.status === 'trialing')
   ) {
     dlItems.push(
       el('dt', { textContent: '解約予定' }),
       el('dd', {
         'data-billing-cancel-note': 'true',
-        textContent: shortDate
-          ? `${shortDate}までご利用可能・解約予定`
+        textContent: cancelShortDate
+          ? `${cancelShortDate}までご利用可能・解約予定`
           : '現在の契約期間終了までご利用可能・解約予定',
       }),
     );
