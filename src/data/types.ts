@@ -716,7 +716,7 @@ export type ClaimStripeWebhookEventResult =
   | { status: 'already_completed' }
   | { status: 'in_progress' };
 
-export type StripeBillingSyncMode = 'checkout_completed' | 'subscription_sync';
+export type StripeBillingSyncMode = 'checkout_completed' | 'subscription_sync' | 'subscription_event';
 
 export interface SyncStripeBillingInput {
   mode: StripeBillingSyncMode;

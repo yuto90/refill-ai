@@ -1250,7 +1250,7 @@ export async function processStripeWebhookEvent({
       const planType = resolvedPlan.planType;
 
       let syncRes = await syncWithSameSecondResolution({
-        mode: 'subscription_sync',
+        mode: 'subscription_event',
         ...(snapshot.customerId && { stripeCustomerId: snapshot.customerId }),
         stripeSubscriptionId: snapshot.id,
         metadataTenantId: snapshot.metadataTenantId,
@@ -1300,7 +1300,7 @@ export async function processStripeWebhookEvent({
           });
           const liveCustomerId = liveSub.customerId ?? snapshot.customerId;
           syncRes = await syncWithSameSecondResolution({
-            mode: 'subscription_sync',
+            mode: 'subscription_event',
             ...(liveCustomerId && { stripeCustomerId: liveCustomerId }),
             stripeSubscriptionId: snapshot.id,
             metadataTenantId: liveSub.metadataTenantId ?? snapshot.metadataTenantId,
