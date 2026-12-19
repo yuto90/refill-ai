@@ -1255,6 +1255,7 @@ export async function processStripeWebhookEvent({
         webhookClaim,
       });
 
+      let effectivePlanType: BillingPlanType = planType;
       let effectiveStatus: BillingStatus = status;
       let effectiveCancellation = cancellation;
 
@@ -1266,25 +1267,36 @@ export async function processStripeWebhookEvent({
         if (fetched.status === 'not_found') {
           syncRes = { status: 'lookup_not_found' as const };
         } else if (typeof fetched.snapshot.createdAtSeconds === 'number' && fetched.snapshot.createdAtSeconds > 0) {
-          const liveFetchedCanceled = mapStripeSubscriptionStatus(fetched.snapshot.status) === 'canceled';
-          effectiveStatus = liveFetchedCanceled ? 'canceled' : status;
+          const liveSub = fetched.snapshot;
+          const liveFetchedStatus = mapStripeSubscriptionStatus(liveSub.status);
+          const liveFetchedCanceled = liveFetchedStatus === 'canceled';
+          const livePlan = resolvePlanTypeWithConfidence(
+            config,
+            liveSub.priceId ?? snapshot.priceId,
+            liveSub.metadataPlanType ?? (resolvedPlan.resolved ? planType : null),
+          );
+          effectivePlanType = livePlan.planType;
+          effectiveStatus = liveFetchedCanceled
+            ? 'canceled'
+            : (eventType === 'customer.subscription.deleted' ? 'canceled' : liveFetchedStatus);
           effectiveCancellation = normalizeSubscriptionCancellation({
             status: effectiveStatus,
-            cancelAtPeriodEnd: liveFetchedCanceled ? false : cancellation.cancelAtPeriodEnd,
-            cancelAt: liveFetchedCanceled ? null : cancellation.cancelAt,
+            cancelAtPeriodEnd: liveSub.cancelAtPeriodEnd,
+            cancelAt: liveSub.cancelAt ?? null,
           });
+          const liveCustomerId = liveSub.customerId ?? snapshot.customerId;
           syncRes = await syncWithSameSecondResolution({
             mode: 'subscription_sync',
-            ...(snapshot.customerId && { stripeCustomerId: snapshot.customerId }),
+            ...(liveCustomerId && { stripeCustomerId: liveCustomerId }),
             stripeSubscriptionId: snapshot.id,
-            metadataTenantId: snapshot.metadataTenantId ?? fetched.snapshot.metadataTenantId,
+            metadataTenantId: liveSub.metadataTenantId ?? snapshot.metadataTenantId,
             fallbackTenantId: fallbackBilling?.tenantId ?? null,
-            planType,
-            planTypeResolved: resolvedPlan.resolved,
+            planType: livePlan.planType,
+            planTypeResolved: livePlan.resolved,
             status: effectiveStatus,
             ...(liveFetchedCanceled && { authoritativeCanceledConfirmed: true }),
-            trialEnd: snapshot.trialEnd,
-            currentPeriodEnd: snapshot.currentPeriodEnd,
+            trialEnd: liveSub.trialEnd,
+            currentPeriodEnd: liveSub.currentPeriodEnd,
             cancelAtPeriodEnd: effectiveCancellation.cancelAtPeriodEnd,
             cancelAt: effectiveCancellation.cancelAt,
             subscriptionCreatedAt: fetched.snapshot.createdAtSeconds,
@@ -1330,7 +1342,7 @@ export async function processStripeWebhookEvent({
               : 'stripe_webhook_subscription_updated'),
           stripeEventId: eventId,
           ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
-          planType,
+          planType: (syncRes.status === 'synced' ? syncRes.billing?.planType : undefined) ?? effectivePlanType,
           billingStatus: (syncRes.status === 'synced' ? syncRes.billing?.status : undefined) ?? effectiveStatus,
           cancelAtPeriodEnd:
             (syncRes.status === 'synced' ? syncRes.billing?.cancelAtPeriodEnd : undefined)
