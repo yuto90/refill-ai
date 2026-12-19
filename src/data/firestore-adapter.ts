@@ -4733,12 +4733,34 @@ class TenantAdapter implements AdminRepository {
         };
       }
 
+      // A live Stripe Subscription GET confirming terminal canceled for the SAME non-canceled subscription
+      // can safely transition to canceled even if the triggering invoice.* event.created is older,
+      // because canceled is monotonic/terminal in Stripe (while never rolling back lastStripeEventCreated).
+      const isAuthoritativeSameSubCanceledTenant = Boolean(
+        input.authoritativeCanceledConfirmed === true
+        && input.status === 'canceled'
+        && existingTenantBilling
+        && !tenantHasDifferentSub
+        && incomingSubId
+        && existingTenantBilling.stripeSubscriptionId === incomingSubId
+        && existingTenantBilling.status !== 'canceled',
+      );
+      const isAuthoritativeSameSubCanceledSignup = Boolean(
+        input.authoritativeCanceledConfirmed === true
+        && input.status === 'canceled'
+        && existingSignup
+        && incomingSubId
+        && existingSignup.stripeSubscriptionId === incomingSubId
+        && existingSignup.status !== 'canceled',
+      );
+
       // Determine if tenant billing ALREADY has a newer or terminal canceled state for the SAME subscription
       // (prevents split-brain and backfills missing/provisional metadata when payment_failed arrives before checkout.session.completed).
       const sameSubTenantIsAhead = Boolean(
         existingTenantBilling
         && incomingSubId
         && existingTenantBilling.stripeSubscriptionId === incomingSubId
+        && !isAuthoritativeSameSubCanceledTenant
         && (
           (incomingCreated > 0 && existingTenantBilling.lastStripeEventCreated > incomingCreated)
           || (existingTenantBilling.status === 'canceled' && input.status !== 'canceled')
@@ -4772,6 +4794,7 @@ class TenantAdapter implements AdminRepository {
         const signupCreated = existingSignup?.lastStripeEventCreated ?? 0;
         const signupOlder =
           Boolean(existingSignup)
+          && !isAuthoritativeSameSubCanceledSignup
           && incomingCreated > 0
           && incomingCreated < signupCreated;
 
@@ -4840,12 +4863,16 @@ class TenantAdapter implements AdminRepository {
                 ? convergedAheadTrialEnd
                 : (input.trialEnd !== undefined
                   ? asNullableDate(input.trialEnd)
-                  : (existingSignup?.trialEnd ?? null)),
+                  : (existingSignup !== undefined
+                    ? existingSignup.trialEnd
+                    : (sameSubExistingTenant?.trialEnd ?? null))),
               currentPeriodEnd: sameSubTenantIsAhead
                 ? convergedAheadPeriodEnd
                 : (input.currentPeriodEnd !== undefined
                   ? asNullableDate(input.currentPeriodEnd)
-                  : (existingSignup?.currentPeriodEnd ?? null)),
+                  : (existingSignup !== undefined
+                    ? existingSignup.currentPeriodEnd
+                    : (sameSubExistingTenant?.currentPeriodEnd ?? null))),
               cancelAtPeriodEnd: resolvedSignupCancellation.cancelAtPeriodEnd,
               cancelAt: resolvedSignupCancellation.cancelAt,
               storeName: input.storeName !== undefined
@@ -4880,10 +4907,12 @@ class TenantAdapter implements AdminRepository {
         } else {
           const tenantCreated = existingTenantBilling?.lastStripeEventCreated ?? 0;
           const existingSubCreatedAt = normalizeStripeEventCreated(existingTenantBilling?.subscriptionCreatedAt);
-          // NEVER bypass timestamp guard on same subscription even for authoritativeSnapshot.
+          // NEVER bypass timestamp guard on same subscription even for authoritativeSnapshot,
+          // EXCEPT when a live Stripe Subscription GET confirms terminal canceled for the same non-canceled subscription.
           const tenantOlder =
             Boolean(existingTenantBilling)
             && !tenantHasDifferentSub
+            && !isAuthoritativeSameSubCanceledTenant
             && incomingCreated > 0
             && incomingCreated < tenantCreated;
           // Unified cross-subscription rule (consistent with CLI):
@@ -4989,10 +5018,18 @@ class TenantAdapter implements AdminRepository {
               status: input.status,
               trialEnd: input.trialEnd !== undefined
                 ? asNullableDate(input.trialEnd)
-                : (tenantHasDifferentSub ? null : (existingTenantBilling?.trialEnd ?? existingSignup?.trialEnd ?? null)),
+                : (tenantHasDifferentSub
+                  ? null
+                  : (existingTenantBilling !== undefined
+                    ? existingTenantBilling.trialEnd
+                    : (existingSignup?.trialEnd ?? null))),
               currentPeriodEnd: input.currentPeriodEnd !== undefined
                 ? asNullableDate(input.currentPeriodEnd)
-                : (tenantHasDifferentSub ? null : (existingTenantBilling?.currentPeriodEnd ?? existingSignup?.currentPeriodEnd ?? null)),
+                : (tenantHasDifferentSub
+                  ? null
+                  : (existingTenantBilling !== undefined
+                    ? existingTenantBilling.currentPeriodEnd
+                    : (existingSignup?.currentPeriodEnd ?? null))),
               cancelAtPeriodEnd: resolvedTenantCancellation.cancelAtPeriodEnd,
               cancelAt: resolvedTenantCancellation.cancelAt,
               checkoutSessionId: targetSignupSessionId

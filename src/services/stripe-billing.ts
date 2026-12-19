@@ -1128,8 +1128,6 @@ export async function processStripeWebhookEvent({
           const status: BillingStatus = subSnapshot
             ? mapStripeSubscriptionStatus(subSnapshot.status)
             : (obj.payment_status === 'paid' || obj.payment_status === 'no_payment_required' ? 'active' : 'trialing');
-          const trialEnd = subSnapshot?.trialEnd ?? null;
-          const currentPeriodEnd = subSnapshot?.currentPeriodEnd ?? null;
           const cancellation = subSnapshot
             ? normalizeSubscriptionCancellation({
                 status,
@@ -1150,8 +1148,10 @@ export async function processStripeWebhookEvent({
             planType,
             planTypeResolved: resolvedPlan.resolved,
             status,
-            trialEnd,
-            currentPeriodEnd,
+            ...(subSnapshot && {
+              trialEnd: subSnapshot.trialEnd,
+              currentPeriodEnd: subSnapshot.currentPeriodEnd,
+            }),
             ...(cancellation && {
               cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
               cancelAt: cancellation.cancelAt,
@@ -1365,10 +1365,12 @@ export async function processStripeWebhookEvent({
             );
             const resolvedPeriodEnd = snapshot?.currentPeriodEnd ?? invoicePeriodEnd;
             const resolvedTrialEnd = snapshot?.trialEnd;
-            const nextStatus: BillingStatus =
-              snapshot && mapStripeSubscriptionStatus(snapshot.status) === 'canceled'
-                ? 'canceled'
-                : 'past_due';
+            const authoritativeCanceledConfirmed = Boolean(
+              snapshot && mapStripeSubscriptionStatus(snapshot.status) === 'canceled',
+            );
+            const nextStatus: BillingStatus = authoritativeCanceledConfirmed
+              ? 'canceled'
+              : 'past_due';
             const cancellation = snapshot
               ? normalizeSubscriptionCancellation({
                   status: nextStatus,
@@ -1388,6 +1390,7 @@ export async function processStripeWebhookEvent({
               planType: resolvedPlan.planType,
               planTypeResolved: resolvedPlan.resolved,
               status: nextStatus,
+              ...(authoritativeCanceledConfirmed && { authoritativeCanceledConfirmed: true }),
               ...(resolvedTrialEnd !== undefined && { trialEnd: resolvedTrialEnd }),
               ...(resolvedPeriodEnd !== null && { currentPeriodEnd: resolvedPeriodEnd }),
               ...(cancellation && {
@@ -1497,6 +1500,9 @@ export async function processStripeWebhookEvent({
         if (!subscriptionNotFound) {
           const resolvedMetaTenant = invoiceTenantId ?? subSnapshot?.metadataTenantId ?? null;
           const periodEnd = subSnapshot?.currentPeriodEnd ?? extractPeriodEndFromInvoice(obj);
+          const authoritativeCanceledConfirmed = Boolean(
+            subSnapshot && mapStripeSubscriptionStatus(subSnapshot.status) === 'canceled',
+          );
           const nextStatus: BillingStatus = subSnapshot
             ? mapStripeSubscriptionStatus(subSnapshot.status)
             : (obj.amount_paid === 0 && fallbackBilling?.status === 'trialing' ? 'trialing' : 'active');
@@ -1527,6 +1533,7 @@ export async function processStripeWebhookEvent({
             planType: resolvedPlan.planType,
             planTypeResolved: resolvedPlan.resolved,
             status: nextStatus,
+            ...(authoritativeCanceledConfirmed && { authoritativeCanceledConfirmed: true }),
             ...(subSnapshot && cancellation && {
               trialEnd: subSnapshot.trialEnd,
               cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,

@@ -6460,3 +6460,350 @@ test('Issue #189 R1-4: unixSecondsToDate rejects UNIX seconds exceeding Firestor
   assert.equal(exactMaxBilling?.cancelAtPeriodEnd, true);
   assert.equal(exactMaxBilling?.cancelAt?.toISOString(), '9999-12-31T23:59:59.000Z');
 });
+
+test('Issue #189 R2-1: older invoice.payment_failed and invoice.paid with live Stripe GET returning canceled transition same-sub tenant+signup to terminal canceled without rolling back lastStripeEventCreated, while preserving guards for non-authoritative and different-sub events', async () => {
+  const cancelAtSec = 1800245598;
+  const cancelAtDate = new Date(cancelAtSec * 1000);
+  const t20 = BASE_NOW_SEC + 20;
+  const t30 = BASE_NOW_SEC + 30;
+  const staffHeaders = {
+    Authorization: 'Bearer staff-token',
+    'Content-Type': 'application/json',
+  };
+
+  for (const eventType of ['invoice.payment_failed', 'invoice.paid']) {
+    const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+    const mockStripe = createMockStripeClient();
+    const subId = `sub_r2_1_${eventType.replace(/\./g, '_')}`;
+    const sessionId = `cs_test_r2_1_${eventType === 'invoice.paid' ? 'paid0001' : 'fail0001'}`;
+
+    // Both signup and tenant are active with cancelAt scheduled at T+30
+    await store.syncStripeBillingAtomically({
+      mode: 'checkout_completed',
+      checkoutSessionId: sessionId,
+      stripeCustomerId: 'cus_r2_1_01',
+      stripeSubscriptionId: subId,
+      metadataTenantId: 'salon-a',
+      planType: 'monthly',
+      planTypeResolved: eventType === 'invoice.payment_failed' ? false : true,
+      status: 'active',
+      cancelAtPeriodEnd: true,
+      cancelAt: cancelAtDate,
+      subscriptionCreatedAt: BASE_NOW_SEC,
+      stripeEventCreated: t30,
+    });
+    assert.equal((await store.getTenantBilling('salon-a'))?.lastStripeEventCreated, t30);
+    assert.equal((await store.getBillingSignup(sessionId))?.lastStripeEventCreated, t30);
+
+    // Live Stripe GET returns terminal canceled with residual cancel_at
+    mockStripe.subscriptions.set(subId, {
+      id: subId,
+      customerId: 'cus_r2_1_01',
+      status: 'canceled',
+      priceId: TEST_PRICE_MONTHLY,
+      trialEnd: null,
+      currentPeriodEnd: cancelAtDate,
+      cancelAtPeriodEnd: true,
+      cancelAt: cancelAtDate,
+      createdAtSeconds: BASE_NOW_SEC,
+      metadataTenantId: 'salon-a',
+      metadataPlanType: 'monthly',
+    });
+
+    const app = createPublicApp({
+      getStore: () => store,
+      stripeClient: mockStripe,
+      enqueueRefill: async () => {},
+      enqueueAutoClose: async () => {},
+      verifyToken: createTestVerifyToken(),
+      now: () => BASE_NOW,
+      env: baseEnv(),
+      logInfo: () => {},
+      logError: () => {},
+    });
+
+    // Delayed invoice.* webhook with event.created = T+20 (< T+30)
+    const raw = JSON.stringify({
+      id: `evt_r2_1_${eventType.replace(/\./g, '_')}_t20`,
+      type: eventType,
+      created: t20,
+      data: {
+        object: {
+          id: `in_r2_1_${eventType.replace(/\./g, '_')}_t20`,
+          customer: 'cus_r2_1_01',
+          subscription: subId,
+          amount_paid: eventType === 'invoice.paid' ? 2980 : 0,
+          subscription_details: { metadata: { tenantId: 'salon-a' } },
+        },
+      },
+    });
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    const res = await app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+    assert.equal(res.status, 200);
+
+    const tenantAfter = await store.getTenantBilling('salon-a');
+    assert.equal(tenantAfter?.status, 'canceled', `${eventType}: tenant must transition to canceled`);
+    assert.equal(tenantAfter?.cancelAtPeriodEnd, false);
+    assert.equal(tenantAfter?.cancelAt, null);
+    assert.equal(tenantAfter?.lastStripeEventCreated, t30, `${eventType}: tenant lastStripeEventCreated must NOT roll back`);
+
+    const signupAfter = await store.getBillingSignup(sessionId);
+    assert.equal(signupAfter?.status, 'canceled', `${eventType}: signup must transition to canceled`);
+    assert.equal(signupAfter?.cancelAtPeriodEnd, false);
+    assert.equal(signupAfter?.cancelAt, null);
+    assert.equal(signupAfter?.lastStripeEventCreated, t30, `${eventType}: signup lastStripeEventCreated must NOT roll back`);
+
+    const apiJson = await (
+      await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing', { headers: staffHeaders })
+    ).json();
+    assert.equal(apiJson.status, 'canceled');
+    assert.equal(apiJson.cancelAtPeriodEnd, false);
+    assert.equal(apiJson.cancelAt, null);
+    assert.equal(apiJson.canPostSlots, false);
+
+    const slotRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/slots', {
+      method: 'POST',
+      headers: staffHeaders,
+      body: JSON.stringify({ date: '2026-12-20', time: '14:00', durationMinutes: 60 }),
+    });
+    assert.equal(slotRes.status, 402);
+  }
+
+  // Negative controls: older non-authoritative event & older different subscription MUST remain rejected
+  const controlStore = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const controlStripe = createMockStripeClient();
+  await controlStore.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r2_1_ctrl_001',
+    stripeCustomerId: 'cus_r2_1_ctrl',
+    stripeSubscriptionId: 'sub_r2_1_curr',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'active',
+    cancelAtPeriodEnd: true,
+    cancelAt: cancelAtDate,
+    subscriptionCreatedAt: BASE_NOW_SEC + 10,
+    stripeEventCreated: t30,
+  });
+
+  // Live Stripe GET for OLD different sub_r2_1_old returns canceled
+  controlStripe.subscriptions.set('sub_r2_1_old', {
+    id: 'sub_r2_1_old',
+    customerId: 'cus_r2_1_ctrl',
+    status: 'canceled',
+    priceId: TEST_PRICE_MONTHLY,
+    trialEnd: null,
+    currentPeriodEnd: null,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    createdAtSeconds: BASE_NOW_SEC,
+    metadataTenantId: 'salon-a',
+    metadataPlanType: 'monthly',
+  });
+
+  const controlApp = createPublicApp({
+    getStore: () => controlStore,
+    stripeClient: controlStripe,
+    enqueueRefill: async () => {},
+    enqueueAutoClose: async () => {},
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const sendCtrl = async (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    return controlApp.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+  };
+
+  // Control 1: older non-authoritative customer.subscription.deleted (T+20 < T+30) on same sub -> rejected
+  await sendCtrl({
+    id: 'evt_r2_1_ctrl_nonauth_deleted',
+    type: 'customer.subscription.deleted',
+    created: t20,
+    data: {
+      object: {
+        id: 'sub_r2_1_curr',
+        customer: 'cus_r2_1_ctrl',
+        status: 'canceled',
+        created: BASE_NOW_SEC + 10,
+        cancel_at_period_end: false,
+        cancel_at: null,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal((await controlStore.getTenantBilling('salon-a'))?.status, 'active');
+  assert.equal((await controlStore.getTenantBilling('salon-a'))?.cancelAtPeriodEnd, true);
+
+  // Control 2: older invoice.paid for DIFFERENT subscription (sub_r2_1_old) whose live GET is canceled -> rejected
+  await sendCtrl({
+    id: 'evt_r2_1_ctrl_diff_sub_paid',
+    type: 'invoice.paid',
+    created: t20,
+    data: {
+      object: {
+        id: 'in_r2_1_ctrl_diff_sub',
+        customer: 'cus_r2_1_ctrl',
+        subscription: 'sub_r2_1_old',
+        amount_paid: 2980,
+        subscription_details: { metadata: { tenantId: 'salon-a' } },
+      },
+    },
+  });
+  const ctrlAfter = await controlStore.getTenantBilling('salon-a');
+  assert.equal(ctrlAfter?.stripeSubscriptionId, 'sub_r2_1_curr');
+  assert.equal(ctrlAfter?.status, 'active');
+  assert.equal(ctrlAfter?.cancelAtPeriodEnd, true);
+  assert.equal(ctrlAfter?.lastStripeEventCreated, t30);
+});
+
+test('Issue #189 R2-2: checkout.session.completed without subscription snapshot preserves existing currentPeriodEnd and trialEnd on same contract, while snapshot with explicit null clears them', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const existingTrialEnd = new Date('2027-01-20T00:00:00.000Z');
+  const existingPeriodEnd = new Date('2027-02-20T00:00:00.000Z');
+
+  // Seed same-contract tenant + signup with legacy cancelAtPeriodEnd: true, cancelAt: null, valid trialEnd & currentPeriodEnd
+  await store.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r2_2_same_001',
+    stripeCustomerId: 'cus_r2_2_01',
+    stripeSubscriptionId: 'sub_r2_2_01',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'trialing',
+    trialEnd: existingTrialEnd,
+    currentPeriodEnd: existingPeriodEnd,
+    cancelAtPeriodEnd: true,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: BASE_NOW_SEC + 10,
+  });
+
+  const appNoClient = createPublicApp({
+    getStore: () => store,
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv({ STRIPE_SECRET_KEY: '' }),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const sendSigned = async (targetApp, eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    return targetApp.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+  };
+
+  // 1) Newer checkout.session.completed with NO stripeClient and string subscription ID -> MUST preserve cancelAtPeriodEnd, trialEnd, currentPeriodEnd
+  const resNoClient = await sendSigned(appNoClient, {
+    id: 'evt_r2_2_checkout_noclient',
+    type: 'checkout.session.completed',
+    created: BASE_NOW_SEC + 20,
+    data: {
+      object: {
+        id: 'cs_test_r2_2_same_001',
+        mode: 'subscription',
+        customer: 'cus_r2_2_01',
+        subscription: 'sub_r2_2_01',
+        payment_status: 'no_payment_required',
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal(resNoClient.status, 200);
+
+  const tenantPreserved = await store.getTenantBilling('salon-a');
+  assert.equal(tenantPreserved?.cancelAtPeriodEnd, true);
+  assert.equal(tenantPreserved?.cancelAt, null);
+  assert.equal(tenantPreserved?.trialEnd?.toISOString(), existingTrialEnd.toISOString());
+  assert.equal(tenantPreserved?.currentPeriodEnd?.toISOString(), existingPeriodEnd.toISOString());
+
+  const signupPreserved = await store.getBillingSignup('cs_test_r2_2_same_001');
+  assert.equal(signupPreserved?.cancelAtPeriodEnd, true);
+  assert.equal(signupPreserved?.cancelAt, null);
+  assert.equal(signupPreserved?.trialEnd?.toISOString(), existingTrialEnd.toISOString());
+  assert.equal(signupPreserved?.currentPeriodEnd?.toISOString(), existingPeriodEnd.toISOString());
+
+  // 2) Control: checkout.session.completed WITH expanded subscription snapshot carrying explicit null trial_end/current_period_end clears them
+  const resWithSnapshotNulls = await sendSigned(appNoClient, {
+    id: 'evt_r2_2_checkout_snapshot_nulls',
+    type: 'checkout.session.completed',
+    created: BASE_NOW_SEC + 30,
+    data: {
+      object: {
+        id: 'cs_test_r2_2_same_001',
+        mode: 'subscription',
+        customer: 'cus_r2_2_01',
+        subscription: {
+          id: 'sub_r2_2_01',
+          customer: 'cus_r2_2_01',
+          status: 'active',
+          created: BASE_NOW_SEC,
+          trial_end: null,
+          current_period_end: null,
+          cancel_at_period_end: false,
+          cancel_at: null,
+          items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+          metadata: { tenantId: 'salon-a', planType: 'monthly' },
+        },
+        payment_status: 'paid',
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal(resWithSnapshotNulls.status, 200);
+
+  const tenantCleared = await store.getTenantBilling('salon-a');
+  assert.equal(tenantCleared?.cancelAtPeriodEnd, false);
+  assert.equal(tenantCleared?.cancelAt, null);
+  assert.equal(tenantCleared?.trialEnd, null);
+  assert.equal(tenantCleared?.currentPeriodEnd, null);
+
+  const signupCleared = await store.getBillingSignup('cs_test_r2_2_same_001');
+  assert.equal(signupCleared?.cancelAtPeriodEnd, false);
+  assert.equal(signupCleared?.cancelAt, null);
+  assert.equal(signupCleared?.trialEnd, null);
+  assert.equal(signupCleared?.currentPeriodEnd, null);
+
+  // 3) Brand-new contract without stripeClient initializes trialEnd/currentPeriodEnd/cancelAt to null and cancelAtPeriodEnd to false
+  const resNew = await sendSigned(appNoClient, {
+    id: 'evt_r2_2_checkout_brandnew',
+    type: 'checkout.session.completed',
+    created: BASE_NOW_SEC + 40,
+    data: {
+      object: {
+        id: 'cs_test_r2_2_new_002',
+        mode: 'subscription',
+        customer: 'cus_r2_2_02',
+        subscription: 'sub_r2_2_02',
+        payment_status: 'paid',
+        metadata: { tenantId: 'salon-b', planType: 'yearly' },
+      },
+    },
+  });
+  assert.equal(resNew.status, 200);
+  const newBilling = await store.getTenantBilling('salon-b');
+  assert.equal(newBilling?.trialEnd, null);
+  assert.equal(newBilling?.currentPeriodEnd, null);
+  assert.equal(newBilling?.cancelAtPeriodEnd, false);
+  assert.equal(newBilling?.cancelAt, null);
+});

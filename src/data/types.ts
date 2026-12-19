@@ -734,6 +734,7 @@ export interface SyncStripeBillingInput {
   stripeEventCreated: number;
   preserveCanceled?: boolean;
   authoritativeSnapshot?: boolean;
+  authoritativeCanceledConfirmed?: boolean;
   webhookClaim?: {
     eventId: string;
     claimToken: string;
