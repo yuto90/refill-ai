@@ -574,8 +574,9 @@ Checkout Session および管理 LIFF の Customer Portal を起動する前に�
 Stripe ダッシュボードで公開サービスの以下エンドポイントを登録し、発行された署名シークレットを `STRIPE_WEBHOOK_SECRET` へ設定します（LINE Webhook 用の `POST /webhook`・`POST /webhook/line` は引き続き 404 です）。
 
 - **エンドポイント URL**: `https://<PUBLIC_URL>/webhook/stripe`
-- **購読イベント（5 件）**:
+- **購読イベント（6 件）**:
   - `checkout.session.completed`
+  - `customer.subscription.created`
   - `customer.subscription.updated`
   - `customer.subscription.deleted`
   - `invoice.payment_failed`

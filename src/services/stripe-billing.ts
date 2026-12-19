@@ -524,12 +524,15 @@ export interface StripeBillingClient {
   ): Promise<StripeSubscriptionSnapshot>;
 }
 
+// Firestore Timestamp.fromDate maximum supported UTC second (9999-12-31T23:59:59Z).
+const MAX_FIRESTORE_TIMESTAMP_SECONDS = 253_402_300_799;
+
 function unixSecondsToDate(value: unknown): Date | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return null;
   }
   const seconds = Math.trunc(value);
-  if (seconds <= 0) {
+  if (seconds <= 0 || seconds > MAX_FIRESTORE_TIMESTAMP_SECONDS) {
     return null;
   }
   const dt = new Date(seconds * 1000);
@@ -1133,7 +1136,7 @@ export async function processStripeWebhookEvent({
                 cancelAtPeriodEnd: subSnapshot.cancelAtPeriodEnd,
                 cancelAt: subSnapshot.cancelAt ?? null,
               })
-            : { cancelAtPeriodEnd: false, cancelAt: null };
+            : null;
 
           // ONLY use the Stripe Subscription's immutable created timestamp; NEVER substitute session.created or event.created.
           const subCreatedAt = subSnapshot?.createdAtSeconds ?? 0;
@@ -1149,8 +1152,10 @@ export async function processStripeWebhookEvent({
             status,
             trialEnd,
             currentPeriodEnd,
-            cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
-            cancelAt: cancellation.cancelAt,
+            ...(cancellation && {
+              cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+              cancelAt: cancellation.cancelAt,
+            }),
             storeName,
             customerEmail,
             ...(subCreatedAt > 0 && { subscriptionCreatedAt: subCreatedAt }),
@@ -1198,7 +1203,8 @@ export async function processStripeWebhookEvent({
         }
       }
     } else if (
-      eventType === 'customer.subscription.updated'
+      eventType === 'customer.subscription.created'
+      || eventType === 'customer.subscription.updated'
       || eventType === 'customer.subscription.deleted'
     ) {
       const snapshot = parseSubscriptionObject(obj);
@@ -1302,7 +1308,9 @@ export async function processStripeWebhookEvent({
         logInfo(JSON.stringify({
           event: eventType === 'customer.subscription.deleted'
             ? 'stripe_webhook_subscription_deleted'
-            : 'stripe_webhook_subscription_updated',
+            : (eventType === 'customer.subscription.created'
+              ? 'stripe_webhook_subscription_created'
+              : 'stripe_webhook_subscription_updated'),
           stripeEventId: eventId,
           ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
           planType,
@@ -1357,9 +1365,13 @@ export async function processStripeWebhookEvent({
             );
             const resolvedPeriodEnd = snapshot?.currentPeriodEnd ?? invoicePeriodEnd;
             const resolvedTrialEnd = snapshot?.trialEnd;
+            const nextStatus: BillingStatus =
+              snapshot && mapStripeSubscriptionStatus(snapshot.status) === 'canceled'
+                ? 'canceled'
+                : 'past_due';
             const cancellation = snapshot
               ? normalizeSubscriptionCancellation({
-                  status: 'past_due',
+                  status: nextStatus,
                   cancelAtPeriodEnd: snapshot.cancelAtPeriodEnd,
                   cancelAt: snapshot.cancelAt ?? null,
                 })
@@ -1375,7 +1387,7 @@ export async function processStripeWebhookEvent({
               fallbackTenantId: fallbackBilling?.tenantId ?? null,
               planType: resolvedPlan.planType,
               planTypeResolved: resolvedPlan.resolved,
-              status: 'past_due' as const,
+              status: nextStatus,
               ...(resolvedTrialEnd !== undefined && { trialEnd: resolvedTrialEnd }),
               ...(resolvedPeriodEnd !== null && { currentPeriodEnd: resolvedPeriodEnd }),
               ...(cancellation && {
@@ -1438,11 +1450,15 @@ export async function processStripeWebhookEvent({
             }));
           } else {
             applied = syncRes.applied;
+            const loggedStatus: BillingStatus =
+              subSnapshot && mapStripeSubscriptionStatus(subSnapshot.status) === 'canceled'
+                ? 'canceled'
+                : 'past_due';
             logInfo(JSON.stringify({
               event: 'stripe_webhook_invoice_payment_failed',
               stripeEventId: eventId,
               ...(syncRes.tenantId && { tenantId: syncRes.tenantId }),
-              billingStatus: 'past_due',
+              billingStatus: loggedStatus,
               applied,
             }));
           }

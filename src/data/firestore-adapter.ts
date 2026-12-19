@@ -4801,6 +4801,13 @@ class TenantAdapter implements AdminRepository {
             const resolvedSignupStatus: BillingStatus = sameSubTenantIsAhead
               ? existingTenantBilling!.status
               : input.status;
+            const sameSubExistingTenant =
+              !tenantHasDifferentSub
+              && existingTenantBilling !== undefined
+              && incomingSubId !== null
+              && existingTenantBilling.stripeSubscriptionId === incomingSubId
+                ? existingTenantBilling
+                : undefined;
             const resolvedSignupCancellation = sameSubTenantIsAhead
               ? resolveCancellationState({
                   status: resolvedSignupStatus,
@@ -4813,8 +4820,12 @@ class TenantAdapter implements AdminRepository {
                   status: resolvedSignupStatus,
                   inputCancelAtPeriodEnd: input.cancelAtPeriodEnd,
                   inputCancelAt: input.cancelAt,
-                  fallbackCancelAtPeriodEnd: existingSignup?.cancelAtPeriodEnd ?? false,
-                  fallbackCancelAt: existingSignup?.cancelAt ?? null,
+                  fallbackCancelAtPeriodEnd: existingSignup !== undefined
+                    ? existingSignup.cancelAtPeriodEnd
+                    : (sameSubExistingTenant?.cancelAtPeriodEnd ?? false),
+                  fallbackCancelAt: existingSignup !== undefined
+                    ? existingSignup.cancelAt
+                    : (sameSubExistingTenant?.cancelAt ?? null),
                 });
             const updatedSignup: BillingSignup = {
               checkoutSessionId: targetSignupSessionId,
