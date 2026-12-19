@@ -1022,49 +1022,62 @@ export async function processStripeWebhookEvent({
     }
   };
 
+  const MAX_SAME_SECOND_CAS_ATTEMPTS = 3;
+
   const syncWithSameSecondResolution = async (
     syncInput: Parameters<FirestoreAdapter['syncStripeBillingAtomically']>[0],
   ) => {
-    const first = await store.syncStripeBillingAtomically(syncInput);
-    if (first.status !== 'same_second_conflict' || !stripeClient) {
-      return first;
+    let current = await store.syncStripeBillingAtomically(syncInput);
+    if (current.status !== 'same_second_conflict' || !stripeClient) {
+      return current;
     }
-    const fetched = await fetchSubscriptionWithClassification(first.subscriptionId);
-    if (fetched.status === 'retryable') {
-      return { status: 'lookup_retryable' as const };
+
+    for (let attempt = 1; attempt <= MAX_SAME_SECOND_CAS_ATTEMPTS; attempt += 1) {
+      const fetched = await fetchSubscriptionWithClassification(current.subscriptionId);
+      if (fetched.status === 'retryable') {
+        return { status: 'lookup_retryable' as const };
+      }
+      if (fetched.status === 'not_found') {
+        return { status: 'lookup_not_found' as const };
+      }
+      const authoritative = fetched.snapshot;
+      const resolvedPlan = resolvePlanTypeWithConfidence(
+        config,
+        authoritative.priceId,
+        authoritative.metadataPlanType ?? (syncInput.planTypeResolved !== false ? (syncInput.planType ?? null) : null),
+      );
+      const resolvedStatus = mapStripeSubscriptionStatus(authoritative.status);
+      const authoritativeCanceledConfirmed = resolvedStatus === 'canceled';
+      const cancellation = normalizeSubscriptionCancellation({
+        status: resolvedStatus,
+        cancelAtPeriodEnd: authoritative.cancelAtPeriodEnd,
+        cancelAt: authoritative.cancelAt ?? null,
+      });
+      current = await store.syncStripeBillingAtomically({
+        ...syncInput,
+        ...(authoritative.customerId && { stripeCustomerId: authoritative.customerId }),
+        stripeSubscriptionId: authoritative.id,
+        planType: resolvedPlan.planType,
+        planTypeResolved: resolvedPlan.resolved,
+        status: resolvedStatus,
+        trialEnd: authoritative.trialEnd,
+        currentPeriodEnd: authoritative.currentPeriodEnd,
+        cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
+        cancelAt: cancellation.cancelAt,
+        ...(typeof authoritative.createdAtSeconds === 'number' && authoritative.createdAtSeconds > 0
+          && { subscriptionCreatedAt: authoritative.createdAtSeconds }),
+        authoritativeSnapshot: true,
+        expectedConflictToken: current.conflictToken,
+        ...(authoritativeCanceledConfirmed && { authoritativeCanceledConfirmed: true }),
+      });
+      if (current.status !== 'same_second_conflict') {
+        return current;
+      }
     }
-    if (fetched.status === 'not_found') {
-      return { status: 'lookup_not_found' as const };
-    }
-    const authoritative = fetched.snapshot;
-    const resolvedPlan = resolvePlanTypeWithConfidence(
-      config,
-      authoritative.priceId,
-      authoritative.metadataPlanType ?? (syncInput.planTypeResolved !== false ? (syncInput.planType ?? null) : null),
-    );
-    const resolvedStatus = mapStripeSubscriptionStatus(authoritative.status);
-    const authoritativeCanceledConfirmed = resolvedStatus === 'canceled';
-    const cancellation = normalizeSubscriptionCancellation({
-      status: resolvedStatus,
-      cancelAtPeriodEnd: authoritative.cancelAtPeriodEnd,
-      cancelAt: authoritative.cancelAt ?? null,
-    });
-    return store.syncStripeBillingAtomically({
-      ...syncInput,
-      ...(authoritative.customerId && { stripeCustomerId: authoritative.customerId }),
-      stripeSubscriptionId: authoritative.id,
-      planType: resolvedPlan.planType,
-      planTypeResolved: resolvedPlan.resolved,
-      status: resolvedStatus,
-      trialEnd: authoritative.trialEnd,
-      currentPeriodEnd: authoritative.currentPeriodEnd,
-      cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
-      cancelAt: cancellation.cancelAt,
-      ...(typeof authoritative.createdAtSeconds === 'number' && authoritative.createdAtSeconds > 0
-        && { subscriptionCreatedAt: authoritative.createdAtSeconds }),
-      authoritativeSnapshot: true,
-      ...(authoritativeCanceledConfirmed && { authoritativeCanceledConfirmed: true }),
-    });
+
+    // Bounded CAS attempts exhausted under continuous concurrent same-second writes:
+    // release claimToken and return 503 so Stripe retries without applying a stale snapshot.
+    return { status: 'lookup_retryable' as const };
   };
 
   try {

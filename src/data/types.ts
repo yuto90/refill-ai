@@ -639,6 +639,8 @@ export interface BillingSignup {
   linkedTenantId: string | null;
   subscriptionCreatedAt?: number;
   lastStripeEventCreated: number;
+  lastStripeEventId?: string;
+  syncRevision?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -676,6 +678,8 @@ export interface TenantBilling {
   checkoutSessionId: string | null;
   subscriptionCreatedAt?: number;
   lastStripeEventCreated: number;
+  lastStripeEventId?: string;
+  syncRevision?: number;
   updatedAt: Date;
 }
 
@@ -735,6 +739,7 @@ export interface SyncStripeBillingInput {
   preserveCanceled?: boolean;
   authoritativeSnapshot?: boolean;
   authoritativeCanceledConfirmed?: boolean;
+  expectedConflictToken?: string;
   webhookClaim?: {
     eventId: string;
     claimToken: string;
@@ -759,6 +764,7 @@ export type SyncStripeBillingResult =
       applied: false;
       tenantId: string | null;
       subscriptionId: string;
+      conflictToken: string;
     }
   | {
       status: 'needs_subscription_created_at';

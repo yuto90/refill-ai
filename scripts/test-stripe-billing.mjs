@@ -7712,3 +7712,335 @@ test('Issue #189 R6-1: older events on an already-canceled contract never resurr
   assert.equal(signup2?.currentPeriodEnd, null);
   assert.equal(signup2?.lastStripeEventCreated, t30);
 });
+
+test('Issue #189 R7-1: same-second CAS conflictToken prevents stale GET #1 from resurrecting cancel_at after concurrent same-second undo Event B (with fixed now()), succeeds in 1 GET without interference, and returns 503 + releases claim after bounded CAS retries', async () => {
+  const cancelAtSec = 1800245598;
+  const cancelAtDate = new Date(cancelAtSec * 1000);
+  const cancelAtIso = cancelAtDate.toISOString();
+  const sameT = BASE_NOW_SEC + 50;
+  const staffHeaders = {
+    Authorization: 'Bearer staff-token',
+    'Content-Type': 'application/json',
+  };
+
+  // 1) Main scenario: Event 0 (T, active/false/null) -> Event A (T, cancel_at) launches GET #1 -> Event B (T, active/false/null) completes while GET #1 paused -> GET #1 returns stale cancel_at -> CAS rejects & triggers GET #2 (false/null)
+  const store1 = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  await store1.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r7_1_cas_001',
+    stripeCustomerId: 'cus_r7_1_01',
+    stripeSubscriptionId: 'sub_r7_1_01',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'active',
+    trialEnd: null,
+    currentPeriodEnd: cancelAtDate,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: sameT,
+  });
+
+  let notifyGet1Started;
+  const get1Started = new Promise((resolve) => {
+    notifyGet1Started = resolve;
+  });
+  let releaseGet1;
+  const get1Gate = new Promise((resolve) => {
+    releaseGet1 = resolve;
+  });
+
+  let getCount1 = 0;
+  const baseMock1 = createMockStripeClient();
+  const stagedStripe1 = {
+    ...baseMock1,
+    async getSubscription(subId) {
+      getCount1 += 1;
+      if (getCount1 === 1) {
+        notifyGet1Started();
+        await get1Gate;
+        // Stale GET #1 response still carrying cancel_at from before Event B
+        return {
+          id: subId,
+          customerId: 'cus_r7_1_01',
+          status: 'active',
+          priceId: TEST_PRICE_MONTHLY,
+          trialEnd: null,
+          currentPeriodEnd: cancelAtDate,
+          cancelAtPeriodEnd: false,
+          cancelAt: cancelAtDate,
+          createdAtSeconds: BASE_NOW_SEC,
+          metadataTenantId: 'salon-a',
+          metadataPlanType: 'monthly',
+        };
+      }
+      // Fresh GET #2 response reflecting Event B undo
+      return {
+        id: subId,
+        customerId: 'cus_r7_1_01',
+        status: 'active',
+        priceId: TEST_PRICE_MONTHLY,
+        trialEnd: null,
+        currentPeriodEnd: cancelAtDate,
+        cancelAtPeriodEnd: false,
+        cancelAt: null,
+        createdAtSeconds: BASE_NOW_SEC,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: 'monthly',
+      };
+    },
+  };
+
+  const app1 = createPublicApp({
+    getStore: () => store1,
+    stripeClient: stagedStripe1,
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW, // Fixed now() to verify syncRevision/lastStripeEventId CAS does not rely on clock tick
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const sendSigned = async (targetApp, eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    return targetApp.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+  };
+
+  // Start Event A (same second T, scheduled cancel_at) -> pauses in GET #1
+  const eventAPromise = sendSigned(app1, {
+    id: 'evt_r7_1_event_a_cancel',
+    type: 'customer.subscription.updated',
+    created: sameT,
+    data: {
+      object: {
+        id: 'sub_r7_1_01',
+        customer: 'cus_r7_1_01',
+        status: 'active',
+        created: BASE_NOW_SEC,
+        current_period_end: cancelAtSec,
+        cancel_at_period_end: false,
+        cancel_at: cancelAtSec,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+
+  await get1Started;
+  assert.equal(getCount1, 1);
+
+  // While GET #1 is in flight, Event B (same second T, identical fields to Event 0: undo false/null) commits
+  const eventBRes = await sendSigned(app1, {
+    id: 'evt_r7_1_event_b_undo',
+    type: 'customer.subscription.updated',
+    created: sameT,
+    data: {
+      object: {
+        id: 'sub_r7_1_01',
+        customer: 'cus_r7_1_01',
+        status: 'active',
+        created: BASE_NOW_SEC,
+        current_period_end: cancelAtSec,
+        cancel_at_period_end: false,
+        cancel_at: null,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal(eventBRes.status, 200);
+
+  // Release stale GET #1 -> CAS rejects stale write, triggers GET #2, and converges cleanly to undo state
+  releaseGet1();
+  const eventARes = await eventAPromise;
+  assert.equal(eventARes.status, 200);
+  assert.equal(getCount1, 2, 'CAS mismatch must trigger a second authoritative Stripe GET');
+
+  const tenant1 = await store1.getTenantBilling('salon-a');
+  assert.equal(tenant1?.status, 'active');
+  assert.equal(tenant1?.cancelAtPeriodEnd, false);
+  assert.equal(tenant1?.cancelAt, null);
+
+  const signup1 = await store1.getBillingSignup('cs_test_r7_1_cas_001');
+  assert.equal(signup1?.status, 'active');
+  assert.equal(signup1?.cancelAtPeriodEnd, false);
+  assert.equal(signup1?.cancelAt, null);
+
+  const api1 = await (
+    await app1.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing', { headers: staffHeaders })
+  ).json();
+  assert.equal(api1.status, 'active');
+  assert.equal(api1.cancelAtPeriodEnd, false);
+  assert.equal(api1.cancelAt, null);
+  assert.equal('syncRevision' in api1, false, 'Public billing summary must not expose internal syncRevision');
+  assert.equal('lastStripeEventId' in api1, false, 'Public billing summary must not expose internal lastStripeEventId');
+
+  // 2) Control 1: Normal same-second conflict WITHOUT concurrent Event B succeeds in 1 GET and applies cancel_at
+  const store2 = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  await store2.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r7_1_ctrl_002',
+    stripeCustomerId: 'cus_r7_1_02',
+    stripeSubscriptionId: 'sub_r7_1_02',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'active',
+    trialEnd: null,
+    currentPeriodEnd: cancelAtDate,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: sameT,
+  });
+  let getCount2 = 0;
+  const mockStripe2 = {
+    ...createMockStripeClient(),
+    async getSubscription(subId) {
+      getCount2 += 1;
+      return {
+        id: subId,
+        customerId: 'cus_r7_1_02',
+        status: 'active',
+        priceId: TEST_PRICE_MONTHLY,
+        trialEnd: null,
+        currentPeriodEnd: cancelAtDate,
+        cancelAtPeriodEnd: false,
+        cancelAt: cancelAtDate,
+        createdAtSeconds: BASE_NOW_SEC,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: 'monthly',
+      };
+    },
+  };
+  const app2 = createPublicApp({
+    getStore: () => store2,
+    stripeClient: mockStripe2,
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+  const res2 = await sendSigned(app2, {
+    id: 'evt_r7_1_ctrl_single_get',
+    type: 'customer.subscription.updated',
+    created: sameT,
+    data: {
+      object: {
+        id: 'sub_r7_1_02',
+        customer: 'cus_r7_1_02',
+        status: 'active',
+        created: BASE_NOW_SEC,
+        current_period_end: cancelAtSec,
+        cancel_at_period_end: false,
+        cancel_at: cancelAtSec,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal(res2.status, 200);
+  assert.equal(getCount2, 1);
+  assert.equal((await store2.getTenantBilling('salon-a'))?.cancelAtPeriodEnd, true);
+  assert.equal((await store2.getTenantBilling('salon-a'))?.cancelAt?.toISOString(), cancelAtIso);
+
+  // 3) Control 2: Continuous same-second contention exceeding bounded CAS retries (3) returns HTTP 503, releases claimToken, and writes 0 stale cancel_at
+  const store3 = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  await store3.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r7_1_exh_003',
+    stripeCustomerId: 'cus_r7_1_03',
+    stripeSubscriptionId: 'sub_r7_1_03',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'active',
+    trialEnd: null,
+    currentPeriodEnd: cancelAtDate,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: sameT,
+  });
+  let getCount3 = 0;
+  let app3;
+  const mockStripe3 = {
+    ...createMockStripeClient(),
+    async getSubscription(subId) {
+      getCount3 += 1;
+      // Simulate a concurrent same-second undo commit during every single GET attempt
+      await sendSigned(app3, {
+        id: `evt_r7_1_contend_${getCount3}`,
+        type: 'customer.subscription.updated',
+        created: sameT,
+        data: {
+          object: {
+            id: subId,
+            customer: 'cus_r7_1_03',
+            status: 'active',
+            created: BASE_NOW_SEC,
+            current_period_end: cancelAtSec,
+            cancel_at_period_end: false,
+            cancel_at: null,
+            items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+            metadata: { tenantId: 'salon-a', planType: 'monthly' },
+          },
+        },
+      });
+      return {
+        id: subId,
+        customerId: 'cus_r7_1_03',
+        status: 'active',
+        priceId: TEST_PRICE_MONTHLY,
+        trialEnd: null,
+        currentPeriodEnd: cancelAtDate,
+        cancelAtPeriodEnd: false,
+        cancelAt: cancelAtDate,
+        createdAtSeconds: BASE_NOW_SEC,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: 'monthly',
+      };
+    },
+  };
+  app3 = createPublicApp({
+    getStore: () => store3,
+    stripeClient: mockStripe3,
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+  const exhaustRes = await sendSigned(app3, {
+    id: 'evt_r7_1_exhaust_a',
+    type: 'customer.subscription.updated',
+    created: sameT,
+    data: {
+      object: {
+        id: 'sub_r7_1_03',
+        customer: 'cus_r7_1_03',
+        status: 'active',
+        created: BASE_NOW_SEC,
+        current_period_end: cancelAtSec,
+        cancel_at_period_end: false,
+        cancel_at: cancelAtSec,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal(exhaustRes.status, 503, 'Exhausted bounded CAS retries must return HTTP 503');
+  assert.equal(getCount3, 3, 'Bounded CAS loop must cap Stripe GET retries at 3');
+  assert.equal(await store3.getStripeWebhookEvent('evt_r7_1_exhaust_a'), undefined, 'Webhook claimToken must be released on 503');
+  assert.equal((await store3.getTenantBilling('salon-a'))?.cancelAtPeriodEnd, false, 'Stale cancel_at must NOT be written on CAS exhaustion');
+  assert.equal((await store3.getTenantBilling('salon-a'))?.cancelAt, null);
+  assert.equal((await store3.getBillingSignup('cs_test_r7_1_exh_003'))?.cancelAtPeriodEnd, false);
+  assert.equal((await store3.getBillingSignup('cs_test_r7_1_exh_003'))?.cancelAt, null);
+});

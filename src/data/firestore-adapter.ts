@@ -232,6 +232,50 @@ function normalizeStripeEventCreated(value: unknown): number {
   return 0;
 }
 
+function normalizeSyncRevision(value: unknown): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    return value;
+  }
+  return 0;
+}
+
+function serializeConflictRecordState(
+  rec: Pick<
+    TenantBilling,
+    | 'stripeSubscriptionId'
+    | 'lastStripeEventCreated'
+    | 'syncRevision'
+    | 'lastStripeEventId'
+    | 'status'
+    | 'cancelAtPeriodEnd'
+    | 'cancelAt'
+    | 'currentPeriodEnd'
+    | 'trialEnd'
+    | 'planType'
+  > | undefined,
+): string {
+  if (!rec) return 'none';
+  return [
+    rec.stripeSubscriptionId ?? '',
+    String(rec.lastStripeEventCreated),
+    String(normalizeSyncRevision(rec.syncRevision)),
+    rec.lastStripeEventId ?? '',
+    rec.status,
+    rec.cancelAtPeriodEnd ? '1' : '0',
+    String(dateMsOrNull(rec.cancelAt) ?? ''),
+    String(dateMsOrNull(rec.currentPeriodEnd) ?? ''),
+    String(dateMsOrNull(rec.trialEnd) ?? ''),
+    rec.planType,
+  ].join(':');
+}
+
+function buildSameSecondConflictToken(
+  signup: BillingSignup | undefined,
+  tenant: TenantBilling | undefined,
+): string {
+  return `s=${serializeConflictRecordState(signup)}|t=${serializeConflictRecordState(tenant)}`;
+}
+
 function dateMsOrNull(value: Date | Timestamp | null | undefined): number | null {
   const dt = asNullableDate(value);
   return dt ? dt.getTime() : null;
@@ -341,6 +385,8 @@ function readBillingSignup(value: unknown): BillingSignup | undefined {
   const updatedAt = asNullableDate(raw.updatedAt);
   if (!createdAt || !updatedAt) return undefined;
   const subscriptionCreatedAt = normalizeStripeEventCreated(raw.subscriptionCreatedAt);
+  const syncRevision = normalizeSyncRevision(raw.syncRevision);
+  const lastStripeEventId = isStripeEventId(raw.lastStripeEventId) ? raw.lastStripeEventId : undefined;
   const cancelAt = raw.status === 'canceled' ? null : asNullableDate(raw.cancelAt);
   const cancelAtPeriodEnd = raw.status === 'canceled'
     ? false
@@ -361,6 +407,8 @@ function readBillingSignup(value: unknown): BillingSignup | undefined {
     linkedTenantId: isTenantId(raw.linkedTenantId) ? raw.linkedTenantId : null,
     ...(subscriptionCreatedAt > 0 && { subscriptionCreatedAt }),
     lastStripeEventCreated: normalizeStripeEventCreated(raw.lastStripeEventCreated),
+    ...(lastStripeEventId !== undefined && { lastStripeEventId }),
+    ...(syncRevision > 0 && { syncRevision }),
     createdAt,
     updatedAt,
   };
@@ -382,6 +430,8 @@ function readTenantBilling(value: unknown, fallbackTenantId?: string): TenantBil
   const updatedAt = asNullableDate(raw.updatedAt);
   if (!updatedAt) return undefined;
   const subscriptionCreatedAt = normalizeStripeEventCreated(raw.subscriptionCreatedAt);
+  const syncRevision = normalizeSyncRevision(raw.syncRevision);
+  const lastStripeEventId = isStripeEventId(raw.lastStripeEventId) ? raw.lastStripeEventId : undefined;
   const cancelAt = raw.status === 'canceled' ? null : asNullableDate(raw.cancelAt);
   const cancelAtPeriodEnd = raw.status === 'canceled'
     ? false
@@ -400,6 +450,8 @@ function readTenantBilling(value: unknown, fallbackTenantId?: string): TenantBil
     checkoutSessionId: isStripeCheckoutSessionId(raw.checkoutSessionId) ? raw.checkoutSessionId : null,
     ...(subscriptionCreatedAt > 0 && { subscriptionCreatedAt }),
     lastStripeEventCreated: normalizeStripeEventCreated(raw.lastStripeEventCreated),
+    ...(lastStripeEventId !== undefined && { lastStripeEventId }),
+    ...(syncRevision > 0 && { syncRevision }),
     updatedAt,
   };
 }
@@ -4400,6 +4452,9 @@ class TenantAdapter implements AdminRepository {
         lastStripeEventCreated: isDifferentSubscription
           ? incomingCreated
           : Math.max(existingCreated, incomingCreated),
+        ...(!isDifferentSubscription && existing?.lastStripeEventId !== undefined
+          && { lastStripeEventId: existing.lastStripeEventId }),
+        syncRevision: normalizeSyncRevision(existing?.syncRevision) + 1,
         updatedAt: now,
       };
 
@@ -4507,6 +4562,8 @@ class TenantAdapter implements AdminRepository {
         linkedTenantId: existing?.linkedTenantId ?? input.linkedTenantId ?? null,
         ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
         lastStripeEventCreated: Math.max(existingCreated, incomingCreated),
+        ...(existing?.lastStripeEventId !== undefined && { lastStripeEventId: existing.lastStripeEventId }),
+        syncRevision: normalizeSyncRevision(existing?.syncRevision) + 1,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
@@ -4648,7 +4705,24 @@ class TenantAdapter implements AdminRepository {
       );
       const skipTenantForDifferentSub = tenantHasDifferentSub && !canPromoteDifferentSub;
 
-      // 5. Same-second collision detection for non-terminal events on the same subscription (all stored fields).
+      // 5. Same-second collision detection & CAS verification on authoritativeSnapshot.
+      const currentConflictToken = buildSameSecondConflictToken(existingSignup, existingTenantBilling);
+      if (
+        input.authoritativeSnapshot === true
+        && typeof input.expectedConflictToken === 'string'
+        && input.expectedConflictToken.length > 0
+        && incomingSubId
+        && !(input.authoritativeCanceledConfirmed === true && input.status === 'canceled')
+        && currentConflictToken !== input.expectedConflictToken
+      ) {
+        return {
+          status: 'same_second_conflict',
+          applied: false,
+          tenantId: effectiveTenantId,
+          subscriptionId: incomingSubId,
+          conflictToken: currentConflictToken,
+        };
+      }
       if (
         input.authoritativeSnapshot !== true
         && incomingCreated > 0
@@ -4685,9 +4759,15 @@ class TenantAdapter implements AdminRepository {
             applied: false,
             tenantId: effectiveTenantId,
             subscriptionId: incomingSubId,
+            conflictToken: currentConflictToken,
           };
         }
       }
+
+      const incomingEventId =
+        input.webhookClaim && isStripeEventId(input.webhookClaim.eventId)
+          ? input.webhookClaim.eventId
+          : undefined;
 
       const now = this.now();
       let applied = false;
@@ -4915,6 +4995,12 @@ class TenantAdapter implements AdminRepository {
               lastStripeEventCreated: sameSubTenantIsAhead
                 ? Math.max(signupCreated, existingTenantBilling!.lastStripeEventCreated, incomingCreated)
                 : Math.max(signupCreated, incomingCreated),
+              ...(incomingEventId !== undefined
+                ? { lastStripeEventId: incomingEventId }
+                : (existingSignup?.lastStripeEventId !== undefined
+                  ? { lastStripeEventId: existingSignup.lastStripeEventId }
+                  : {})),
+              syncRevision: normalizeSyncRevision(existingSignup?.syncRevision) + 1,
               createdAt: existingSignup?.createdAt ?? now,
               updatedAt: now,
             };
@@ -4992,6 +5078,7 @@ class TenantAdapter implements AdminRepository {
                   currentPeriodEnd: convergedAheadPeriodEnd,
                   checkoutSessionId: nextCheckoutId,
                   ...(convergedAheadSubCreatedAt > 0 && { subscriptionCreatedAt: convergedAheadSubCreatedAt }),
+                  syncRevision: normalizeSyncRevision(existingTenantBilling.syncRevision) + 1,
                   updatedAt: now,
                 };
                 if (convergedAheadPlanResolved) {
@@ -5079,6 +5166,12 @@ class TenantAdapter implements AdminRepository {
               lastStripeEventCreated: tenantHasDifferentSub
                 ? incomingCreated
                 : Math.max(tenantCreated, incomingCreated),
+              ...(incomingEventId !== undefined
+                ? { lastStripeEventId: incomingEventId }
+                : (!tenantHasDifferentSub && existingTenantBilling?.lastStripeEventId !== undefined
+                  ? { lastStripeEventId: existingTenantBilling.lastStripeEventId }
+                  : {})),
+              syncRevision: normalizeSyncRevision(existingTenantBilling?.syncRevision) + 1,
               updatedAt: now,
             };
             transaction.set(tenantBillingPath(effectiveTenantId), updatedBilling);
@@ -5241,6 +5334,7 @@ class TenantAdapter implements AdminRepository {
         linkedTenantId: tenantId,
         ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
         lastStripeEventCreated: resolvedLastCreated,
+        syncRevision: normalizeSyncRevision(signup.syncRevision) + 1,
         updatedAt: now,
       };
       if (resolvedPlanResolved) {
@@ -5261,6 +5355,7 @@ class TenantAdapter implements AdminRepository {
         checkoutSessionId: signup.checkoutSessionId,
         ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
         lastStripeEventCreated: resolvedLastCreated,
+        syncRevision: normalizeSyncRevision(existingBilling?.syncRevision) + 1,
         updatedAt: now,
       };
 
