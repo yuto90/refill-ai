@@ -4968,8 +4968,9 @@ class TenantAdapter implements AdminRepository {
           && existingSignup.status === 'canceled'
           && (
             isInvoiceSyncMode
-            || (input.status === 'canceled' && (incomingCreated <= signupCreated || conflictTokenMismatch))
-            || (input.mode === 'checkout_completed' && input.status !== 'canceled')
+            || input.status !== 'canceled'
+            || incomingCreated <= signupCreated
+            || conflictTokenMismatch
           ),
         );
         const signupMinimalAuthCanceled =
@@ -5219,7 +5220,14 @@ class TenantAdapter implements AdminRepository {
 
       // 7. Write tenants/{effectiveTenantId}/billing/current inside the same transaction.
       if (effectiveTenantId) {
-        if (signupTerminalCanceled) {
+        const tenantSameSubAlreadyCanceled = Boolean(
+          existingTenantBilling
+          && !tenantHasDifferentSub
+          && incomingSubId
+          && existingTenantBilling.stripeSubscriptionId === incomingSubId
+          && existingTenantBilling.status === 'canceled',
+        );
+        if (signupTerminalCanceled && !tenantSameSubAlreadyCanceled) {
           // A subscription already known to be terminal canceled in billingSignups MUST NEVER
           // be revived or promoted onto tenants/{tenantId}/billing/current by a non-terminal event.
           skippedTenantReason = 'terminal_canceled';
@@ -5236,15 +5244,12 @@ class TenantAdapter implements AdminRepository {
             && incomingCreated > 0
             && incomingCreated < tenantCreated;
           const tenantAlreadyCanceledProtected = Boolean(
-            existingTenantBilling
-            && !tenantHasDifferentSub
-            && incomingSubId
-            && existingTenantBilling.stripeSubscriptionId === incomingSubId
-            && existingTenantBilling.status === 'canceled'
+            tenantSameSubAlreadyCanceled
             && (
               isInvoiceSyncMode
-              || (input.status === 'canceled' && (incomingCreated <= tenantCreated || conflictTokenMismatch))
-              || (input.mode === 'checkout_completed' && input.status !== 'canceled')
+              || input.status !== 'canceled'
+              || incomingCreated <= tenantCreated
+              || conflictTokenMismatch
             ),
           );
           const tenantMinimalAuthCanceled =
