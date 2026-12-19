@@ -4871,7 +4871,7 @@ class TenantAdapter implements AdminRepository {
               trialEnd: sameSubTenantIsAhead
                 ? convergedAheadTrialEnd
                 : signupStaleAuthCanceled
-                  ? (existingSignup!.trialEnd ?? (input.trialEnd !== undefined ? asNullableDate(input.trialEnd) : null))
+                  ? existingSignup!.trialEnd
                   : (input.trialEnd !== undefined
                     ? asNullableDate(input.trialEnd)
                     : (existingSignup !== undefined
@@ -4880,7 +4880,7 @@ class TenantAdapter implements AdminRepository {
               currentPeriodEnd: sameSubTenantIsAhead
                 ? convergedAheadPeriodEnd
                 : signupStaleAuthCanceled
-                  ? (existingSignup!.currentPeriodEnd ?? (input.currentPeriodEnd !== undefined ? asNullableDate(input.currentPeriodEnd) : null))
+                  ? existingSignup!.currentPeriodEnd
                   : (input.currentPeriodEnd !== undefined
                     ? asNullableDate(input.currentPeriodEnd)
                     : (existingSignup !== undefined
@@ -5038,7 +5038,7 @@ class TenantAdapter implements AdminRepository {
               ...(!resolvedTenantPlanResolved && { planTypeResolved: false }),
               status: input.status,
               trialEnd: tenantStaleAuthCanceled
-                ? (existingTenantBilling!.trialEnd ?? (input.trialEnd !== undefined ? asNullableDate(input.trialEnd) : null))
+                ? existingTenantBilling!.trialEnd
                 : (input.trialEnd !== undefined
                   ? asNullableDate(input.trialEnd)
                   : (tenantHasDifferentSub
@@ -5047,7 +5047,7 @@ class TenantAdapter implements AdminRepository {
                       ? existingTenantBilling.trialEnd
                       : (existingSignup?.trialEnd ?? null)))),
               currentPeriodEnd: tenantStaleAuthCanceled
-                ? (existingTenantBilling!.currentPeriodEnd ?? (input.currentPeriodEnd !== undefined ? asNullableDate(input.currentPeriodEnd) : null))
+                ? existingTenantBilling!.currentPeriodEnd
                 : (input.currentPeriodEnd !== undefined
                   ? asNullableDate(input.currentPeriodEnd)
                   : (tenantHasDifferentSub

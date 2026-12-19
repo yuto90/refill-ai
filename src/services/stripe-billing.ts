@@ -1270,11 +1270,12 @@ export async function processStripeWebhookEvent({
           const liveSub = fetched.snapshot;
           const liveFetchedStatus = mapStripeSubscriptionStatus(liveSub.status);
           const liveFetchedCanceled = liveFetchedStatus === 'canceled';
-          const livePlan = resolvePlanTypeWithConfidence(
+          const liveOnlyPlan = resolvePlanTypeWithConfidence(
             config,
-            liveSub.priceId ?? snapshot.priceId,
-            liveSub.metadataPlanType ?? (resolvedPlan.resolved ? planType : null),
+            liveSub.priceId,
+            liveSub.metadataPlanType,
           );
+          const livePlan = liveOnlyPlan.resolved ? liveOnlyPlan : resolvedPlan;
           effectivePlanType = livePlan.planType;
           effectiveStatus = liveFetchedCanceled
             ? 'canceled'
@@ -1389,13 +1390,16 @@ export async function processStripeWebhookEvent({
             const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
               ? fallbackBilling.planType
               : null;
-            const resolvedPlan = resolvePlanTypeWithConfidence(
-              config,
-              snapshot?.priceId ?? invoicePriceId,
-              snapshot?.metadataPlanType ?? invoicePlanType ?? resolvedFallbackPlan,
-            );
-            const resolvedPeriodEnd = snapshot?.currentPeriodEnd ?? invoicePeriodEnd;
-            const resolvedTrialEnd = snapshot?.trialEnd;
+            const snapshotPlan = snapshot
+              ? resolvePlanTypeWithConfidence(config, snapshot.priceId, snapshot.metadataPlanType)
+              : null;
+            const resolvedPlan = snapshotPlan?.resolved
+              ? snapshotPlan
+              : resolvePlanTypeWithConfidence(
+                  config,
+                  invoicePriceId,
+                  invoicePlanType ?? resolvedFallbackPlan,
+                );
             const authoritativeCanceledConfirmed = Boolean(
               snapshot && mapStripeSubscriptionStatus(snapshot.status) === 'canceled',
             );
@@ -1422,8 +1426,12 @@ export async function processStripeWebhookEvent({
               planTypeResolved: resolvedPlan.resolved,
               status: nextStatus,
               ...(authoritativeCanceledConfirmed && { authoritativeCanceledConfirmed: true }),
-              ...(resolvedTrialEnd !== undefined && { trialEnd: resolvedTrialEnd }),
-              ...(resolvedPeriodEnd !== null && { currentPeriodEnd: resolvedPeriodEnd }),
+              ...(snapshot
+                ? {
+                    trialEnd: snapshot.trialEnd,
+                    currentPeriodEnd: snapshot.currentPeriodEnd,
+                  }
+                : (invoicePeriodEnd !== null ? { currentPeriodEnd: invoicePeriodEnd } : {})),
               ...(cancellation && {
                 cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
                 cancelAt: cancellation.cancelAt,
@@ -1531,7 +1539,7 @@ export async function processStripeWebhookEvent({
 
         if (!subscriptionNotFound) {
           const resolvedMetaTenant = invoiceTenantId ?? subSnapshot?.metadataTenantId ?? null;
-          const periodEnd = subSnapshot?.currentPeriodEnd ?? extractPeriodEndFromInvoice(obj);
+          const invoicePeriodEnd = extractPeriodEndFromInvoice(obj);
           const authoritativeCanceledConfirmed = Boolean(
             subSnapshot && mapStripeSubscriptionStatus(subSnapshot.status) === 'canceled',
           );
@@ -1548,11 +1556,16 @@ export async function processStripeWebhookEvent({
           const resolvedFallbackPlan = fallbackBilling && fallbackBilling.planTypeResolved !== false
             ? fallbackBilling.planType
             : null;
-          const resolvedPlan = resolvePlanTypeWithConfidence(
-            config,
-            subSnapshot?.priceId ?? invoicePriceId,
-            subSnapshot?.metadataPlanType ?? invoicePlanType ?? resolvedFallbackPlan,
-          );
+          const snapshotPlan = subSnapshot
+            ? resolvePlanTypeWithConfidence(config, subSnapshot.priceId, subSnapshot.metadataPlanType)
+            : null;
+          const resolvedPlan = snapshotPlan?.resolved
+            ? snapshotPlan
+            : resolvePlanTypeWithConfidence(
+                config,
+                invoicePriceId,
+                invoicePlanType ?? resolvedFallbackPlan,
+              );
           // NEVER fabricate eventCreated as subscriptionCreatedAt when Stripe subscription.created is unknown.
           const resolvedSubCreatedAt = subSnapshot?.createdAtSeconds ?? 0;
 
@@ -1568,10 +1581,11 @@ export async function processStripeWebhookEvent({
             ...(authoritativeCanceledConfirmed && { authoritativeCanceledConfirmed: true }),
             ...(subSnapshot && cancellation && {
               trialEnd: subSnapshot.trialEnd,
+              currentPeriodEnd: subSnapshot.currentPeriodEnd,
               cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
               cancelAt: cancellation.cancelAt,
             }),
-            ...(periodEnd !== null && { currentPeriodEnd: periodEnd }),
+            ...(!subSnapshot && invoicePeriodEnd !== null && { currentPeriodEnd: invoicePeriodEnd }),
             ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
             stripeEventCreated: eventCreated,
             preserveCanceled: true,
