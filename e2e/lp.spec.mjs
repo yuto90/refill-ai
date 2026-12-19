@@ -30,6 +30,7 @@ function attachRuntimeCollectors(page) {
   const pageErrors = [];
   const httpErrors = [];
   const failedRequests = [];
+  const pendingRequests = new Set();
   const responsesByOriginAndPath = new Map();
 
   const onConsole = (msg) => {
@@ -40,6 +41,14 @@ function attachRuntimeCollectors(page) {
 
   const onPageError = (error) => {
     pageErrors.push(error?.message ?? String(error));
+  };
+
+  const onRequest = (request) => {
+    pendingRequests.add(request);
+  };
+
+  const onRequestFinished = (request) => {
+    pendingRequests.delete(request);
   };
 
   const onResponse = (response) => {
@@ -62,12 +71,15 @@ function attachRuntimeCollectors(page) {
   };
 
   const onRequestFailed = (request) => {
+    pendingRequests.delete(request);
     const errorText = request.failure()?.errorText ?? 'unknown';
     failedRequests.push(`${request.url()} (${errorText})`);
   };
 
   page.on('console', onConsole);
   page.on('pageerror', onPageError);
+  page.on('request', onRequest);
+  page.on('requestfinished', onRequestFinished);
   page.on('response', onResponse);
   page.on('requestfailed', onRequestFailed);
 
@@ -80,11 +92,22 @@ function attachRuntimeCollectors(page) {
       const resolvedOrigin = new URL(pageUrl).origin;
       return responsesByOriginAndPath.get(resolvedOrigin)?.get(pathname);
     },
+    async waitForSettledRequests() {
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
+      await expect
+        .poll(() => pendingRequests.size, {
+          message: 'In-flight network requests must finish before navigation',
+        })
+        .toBe(0);
+    },
     dispose() {
       page.off('console', onConsole);
       page.off('pageerror', onPageError);
+      page.off('request', onRequest);
+      page.off('requestfinished', onRequestFinished);
       page.off('response', onResponse);
       page.off('requestfailed', onRequestFailed);
+      pendingRequests.clear();
     },
   };
 }
@@ -103,12 +126,15 @@ async function waitForPageAssetsReady(page) {
     }
   });
 
-  // Scroll lazy-loaded images into view so they finish decoding before assertions or screenshots.
+  // Scroll every lazy-loaded image into view first so they fetch in parallel,
+  // then wait for all of them to finish decoding before assertions, screenshots, or navigation.
   const images = page.locator('img');
   const count = await images.count();
   for (let i = 0; i < count; i += 1) {
+    await images.nth(i).scrollIntoViewIfNeeded();
+  }
+  for (let i = 0; i < count; i += 1) {
     const img = images.nth(i);
-    await img.scrollIntoViewIfNeeded();
     await expect
       .poll(
         async () =>
@@ -360,6 +386,8 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
     const response = await page.goto('/', { waitUntil: 'load' });
     expect(response, '/ must return a response').not.toBeNull();
     expect(response.status(), '/ must return HTTP 200').toBe(200);
+    await waitForPageAssetsReady(page);
+    await collectors.waitForSettledRequests();
 
     // 1. Sticky header scroll class toggle
     const header = page.locator('[data-lp-header]');
@@ -460,6 +488,8 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
       } finally {
         await page.unroute(rootDocumentMatcher, routeHandler);
       }
+      await waitForPageAssetsReady(page);
+      await collectors.waitForSettledRequests();
     }
 
     const zoomTrigger = page.locator('[data-demo-zoom]').first();
@@ -510,6 +540,8 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
     const response = await page.goto('/', { waitUntil: 'load' });
     expect(response, '/ must return a response').not.toBeNull();
     expect(response.status(), '/ must return HTTP 200').toBe(200);
+    await waitForPageAssetsReady(page);
+    await collectors.waitForSettledRequests();
 
     const checkoutButtons = page.locator('button[data-billing-checkout="true"]');
     const checkoutBtnCount = await checkoutButtons.count();
@@ -596,6 +628,7 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
     expect(mobileMetrics.headerCtaHeight).toBeGreaterThanOrEqual(48);
 
     await page.setViewportSize({ width: 1280, height: 800 });
+    await collectors.waitForSettledRequests();
     assertNoRuntimeErrors(collectors, '/ self-serve initial & scroll check');
     collectors.dispose();
 
@@ -709,7 +742,9 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
     await page.route('https://checkout.stripe.com/**', mockedCheckoutPages);
     try {
       await page.goto('/', { waitUntil: 'load' });
+      await waitForPageAssetsReady(page);
       await monthlyBtn.scrollIntoViewIfNeeded();
+      await initialPageshowCollectors.waitForSettledRequests();
 
       let releaseInitialMonthly;
       const initialMonthlyGate = new Promise((resolve) => {
@@ -771,7 +806,9 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
     const raceCollectors = attachRuntimeCollectors(page);
     try {
       await page.goto('/', { waitUntil: 'load' });
+      await waitForPageAssetsReady(page);
       await monthlyBtn.scrollIntoViewIfNeeded();
+      await raceCollectors.waitForSettledRequests();
 
       // Install a controlled in-page fetch stub so we can keep the stale monthly response
       // unresolved even after AbortController.abort() and resolve it AFTER yearly is clicked.
@@ -878,7 +915,9 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
     await page.route('**/api/billing/checkout', checkoutSuccessHandler);
     try {
       await page.goto('/', { waitUntil: 'load' });
+      await waitForPageAssetsReady(page);
       await monthlyBtn.scrollIntoViewIfNeeded();
+      await successCollectors.waitForSettledRequests();
 
       // Monthly checkout redirect
       await monthlyBtn.click();
@@ -887,6 +926,7 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
 
       // Return to / and verify bfcache pageshow event resets loading state cleanly
       await page.goto('/', { waitUntil: 'load' });
+      await waitForPageAssetsReady(page);
       await page.evaluate(() => {
         const monthly = document.querySelector('button[data-billing-plan="monthly"]');
         const label = monthly?.querySelector('[data-billing-btn-label]');
@@ -904,6 +944,7 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
 
       // Yearly checkout redirect
       await yearlyBtn.scrollIntoViewIfNeeded();
+      await successCollectors.waitForSettledRequests();
       await yearlyBtn.click();
       await page.waitForURL('https://checkout.stripe.com/c/pay/cs_test_yearly_e2e_1234');
       await expect(page.locator('h1')).toHaveText('Mock Stripe Checkout');
