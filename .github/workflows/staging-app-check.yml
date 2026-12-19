@@ -23,7 +23,7 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/test-firestore-adapter.mjs scripts/test-flex-waitlist-band.mjs scripts/test-store-admin.mjs scripts/test-line-messaging.mjs scripts/test-waitlist-refill.mjs scripts/test-application-flow.mjs scripts/test-staff-notifier.mjs scripts/test-richmenu.mjs scripts/test-liff-auth.mjs scripts/test-liff-customer-api.mjs scripts/test-liff-admin-api.mjs scripts/test-liff-pages.mjs scripts/test-lp-pages.mjs scripts/test-line-worker.mjs scripts/test-onboarding.mjs scripts/test-monthly-report.mjs scripts/test-import-menus.mjs scripts/test-e2e-auth.mjs
+      - run: node --test scripts/test-firestore-adapter.mjs scripts/test-flex-waitlist-band.mjs scripts/test-store-admin.mjs scripts/test-line-messaging.mjs scripts/test-waitlist-refill.mjs scripts/test-application-flow.mjs scripts/test-staff-notifier.mjs scripts/test-richmenu.mjs scripts/test-liff-auth.mjs scripts/test-liff-customer-api.mjs scripts/test-liff-admin-api.mjs scripts/test-liff-pages.mjs scripts/test-lp-pages.mjs scripts/test-stripe-billing.mjs scripts/test-line-worker.mjs scripts/test-onboarding.mjs scripts/test-monthly-report.mjs scripts/test-import-menus.mjs scripts/test-e2e-auth.mjs
 
       - name: Check health, LIFF endpoints, auth, and 404 routes over HTTP
         env:
@@ -47,10 +47,13 @@ jobs:
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/application-timeout")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/slot-auto-close")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/internal/monthly-report")" == 404 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/webhook")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/webhook/line")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/webhook/line/demo-salon")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/privacy")" == 200 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/tokushoho")" == 200 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/signup/thanks")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/robots.txt")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/styles.css")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/lp.js")" == 200 ]]

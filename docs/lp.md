@@ -1,6 +1,6 @@
-# アキウメ 紹介 LP・プライバシーポリシー運用ガイド
+# アキウメ 紹介 LP・プライバシーポリシー・特定商取引法に基づく表記 運用ガイド
 
-既存の公開 Cloud Run アプリ（Hono）に同居している、**アキウメ**（初期公開ドメイン：`https://akiume.sagaraka.jp`）の業種汎用 LP（WhatYa 風モダンチャット SaaS デザインベース）およびプライバシーポリシーの運用・差し替え手順です。
+既存の公開 Cloud Run アプリ（Hono）に同居している、**アキウメ**（初期公開ドメイン：`https://akiume.sagaraka.jp`）の業種汎用 LP（WhatYa 風モダンチャット SaaS デザインベース）、プライバシーポリシー（`/privacy`）、および特定商取引法に基づく表記（`/tokushoho`）の運用・差し替え手順です。
 
 ## デザインシステム・構成概要
 
@@ -13,7 +13,7 @@
 - **確定ブランドロゴ（Puzzle & Slot 案）**：
   - 「空き枠をぴったり埋める」を象徴する、角丸カレンダー（上部 2 本リング＋エメラルドヘッダー＋4×3 マス）の右下空き枠へチェック（`✓`）付きパズルピースがピタッとはまる純粋なベクター SVG（[`src/lp/logo.ts`](../src/lp/logo.ts)）
   - ブランドロゴ専用カラー：プライマリエメラルド `#00B884`・ブライトミント `#00C897`・深緑アウトライン `#1A3636`・ロゴタイプ濃紺 `#1E2D3D`・ゴールドスパークル `#F6C728`
-  - ヘッダー（`/`・`/privacy` 共通）はシンボル＋「アキウメ」＋`akiume` のすっきり横型ロックアップ（375px/390px スマホでもタグライン非表示で右ボタンと 1 行に収まる）、フッター（`/`・`/privacy` 共通）は `akiume | LINE自動予約補充システム` タグライン付き横型ロックアップを配置
+  - ヘッダー（`/`・`/privacy`・`/tokushoho` 共通）はシンボル＋「アキウメ」＋`akiume` のすっきり横型ロックアップ（375px/390px スマホでもタグライン非表示で右ボタンと 1 行に収まる）、フッター（`/`・`/privacy`・`/tokushoho` 共通）は `akiume | LINE自動予約補充システム` タグライン付き横型ロックアップを配置
 - **生きた HTML/CSS/SVG ＋ 文字なし黒インク線画イラスト**：
   - ヘッダー＆フッターの確定ブランドロゴ SVG・FV の多層エメラルド〜シアン有機ウェーブ背景（PC／スマホ双方専用設計＋下端白ウェーブトランジション）・2 段導入（斜線アクセント＋エメラルドピル）・緑強調＆イエロー蛍光マーカー付き 3 行 H1・エメラルド導入相談 CTA・ダークスレート筐体スマホ（LINE 通知／スタッフ承認／当日予約タイムライン＋周囲のグラスモーフィズム浮遊アクセント）・3 ステップ各スマホ UI（PC は 3 列横並び、モバイルは縦タイムライン）・曜日・時間帯ゆる登録セクション（白ベゼルスマホの 2×3 6 マスグリッドモック＋3 つのポイント）・毎月の回復売上 LINE レポート棒グラフ・4 つの安心アイコン・スタンダードプラン 1 カード中央配置の料金セクション・開閉式 FAQ 11 問はすべて生きた HTML/CSS/SVG で実装
   - クリーンな文字なし黒インク線画イラスト 2 点（`illust-worry.jpg`・`illust-happy.jpg`）を `public/lp/` に配置し、`ALLOWED_LP_ASSETS` 経由で配信
@@ -24,6 +24,8 @@
 | --- | --- | --- |
 | `GET /` | アキウメ紹介 LP（業種汎用・PC＋390px モバイル最適化） | サーバー側で HTML を生成（`text/html; charset=utf-8`、`Cache-Control: public, max-age=300`） |
 | `GET /privacy` | プライバシーポリシー | LP フッターと相互リンク（`Cache-Control: public, max-age=300`） |
+| `GET /tokushoho` | 特定商取引法に基づく表記 | LP フッターと相互リンク（`Cache-Control: public, max-age=300`）。運営統括責任者・所在地・電話番号は環境変数から安全に表示し、未設定時は「ご請求をいただいた場合、遅滞なく開示いたします。」へフォールバック |
+| `GET /signup/thanks` | 30 日間無料お試し申込完了サンクス画面 | 環境にかかわらず常に `noindex, nofollow`（`<meta name="robots">`＋`X-Robots-Tag`）・`Cache-Control: no-store`。アキウメ運営用公式 LINE（`https://lin.ee/vywUXpXy` / `@575jzzcj`）友だち追加ボタンと初期設定代行案内、妥当な `session_id` 時のみ短縮参照コード（PII 非表示）を表示 |
 | `GET /robots.txt` | クローラー制御 | `APP_ENV=prod` のみ `Allow: /`、それ以外は `Disallow: /` |
 | `GET /lp/assets/<ファイル名>` | LP 専用静的アセット | 許可リスト方式（`Cache-Control: no-cache`・`X-Content-Type-Options: nosniff`）。未登録名・サブディレクトリ・`..`・`%` はすべて 404 |
 
@@ -31,8 +33,8 @@
 
 | ファイル名 | Content-Type | 用途 |
 | --- | --- | --- |
-| `styles.css` | `text/css; charset=utf-8` | LP・プライバシーポリシー共通スタイルシート |
-| `lp.js` | `text/javascript; charset=utf-8` | ヘッダースクロール分離・FAQ 開閉 `aria-expanded` 同期・動画/GIF 拡大ダイアログ |
+| `styles.css` | `text/css; charset=utf-8` | LP・プライバシーポリシー・特定商取引法に基づく表記 共通スタイルシート |
+| `lp.js` | `text/javascript; charset=utf-8` | ヘッダースクロール分離・FAQ 開閉 `aria-expanded` 同期・動画/GIF 拡大ダイアログ・`#pricing` スムーズスクロール・Stripe Checkout 呼び出し（二重クリック防止・エラー表示・bfcache 復元） |
 | `favicon.svg` | `image/svg+xml` | 16px/32px ブラウザタブ視認性特化の簡略化 Puzzle & Slot ファビコン（ライト／ダーク背景両対応の緑グラデ角丸バッジ） |
 | `apple-touch-icon.png` | `image/png` | 180×180 iOS ホーム画面アイコン（全面 `#00C897` → `#008E76` グラデ背景＋確定シンボル中央配置・余白約 17% 確保） |
 | `og-image.png` | `image/png` | 1200×630 OGP シェア画像（確定 Puzzle & Slot 横型ロックアップ反映済み） |
@@ -41,16 +43,16 @@
 | `demo.mp4` / `demo.webm` / `demo.gif` / `demo.webp` / `demo-poster.png` | 各メディア MIME | 任意の動画・GIF デモ差し替え用 |
 
 > **検索インデックス制御について**
-> `APP_ENV=prod` 以外の環境（staging やローカル等）では、`/` と `/privacy` に `<meta name="robots" content="noindex, nofollow">` を出力し、`/robots.txt` も `Disallow: /` を返します。本番（`APP_ENV=prod`）では `noindex` を出力せず `/robots.txt` も `Allow: /` になります。
+> `APP_ENV=prod` 以外の環境（staging やローカル等）では、`/`・`/privacy`・`/tokushoho` に `<meta name="robots" content="noindex, nofollow">` を出力し、`/robots.txt` も `Disallow: /` を返します。本番（`APP_ENV=prod`）では `noindex` を出力せず `/robots.txt` も `Allow: /` になります。なお、`/signup/thanks` は環境にかかわらず常に `<meta name="robots" content="noindex, nofollow">` および `X-Robots-Tag: noindex, nofollow` を付与します。
 
 > **CSP について**
-> Google Fonts（`Noto Sans JP`）読み込みのため `style-src 'self' https://fonts.googleapis.com` と `font-src 'self' https://fonts.gstatic.com` のみを最小限許可しています。`script-src 'self'` は維持し、外部 JS や解析タグは一切読み込みません。
+> Google Fonts（`Noto Sans JP`）読み込みのため `style-src 'self' https://fonts.googleapis.com` と `font-src 'self' https://fonts.gstatic.com` のみを最小限許可しています。`script-src 'self'` は維持し、外部 JS や解析タグは一切読み込みません。`connect-src` は既定で `'none'` とし、Stripe セルフサーブ課金が有効な LP（`/`）のみ同一オリジン `POST /api/billing/checkout` 用に `connect-src 'self'` を許可します。
 
 ---
 
-## 1. 文言・料金・FAQ・プライバシーポリシーの差し替え
+## 1. 文言・料金・FAQ・法務ページの差し替え
 
-LP の全 8 セクション（FV・お悩み・3 ステップ・曜日・時間帯のゆる登録・月次レポート＆4 つの安心・スタンダードプラン料金・開閉式 FAQ 11 問・最終 CTA、および共通ヘッダー＆フッター）および `/privacy` の文言はすべて [`src/lp/content.ts`](../src/lp/content.ts) の `DEFAULT_LP_CONTENT` に集約されています（HTML テンプレート [`src/lp/render.ts`](../src/lp/render.ts) に日本語文言の直書きはありません）。
+LP の全 8 セクション（FV・お悩み・3 ステップ・曜日・時間帯のゆる登録・月次レポート＆4 つの安心・スタンダードプラン料金・開閉式 FAQ 11 問・最終 CTA、および共通ヘッダー＆フッター）ならびに `/privacy`・`/tokushoho` の文言はすべて [`src/lp/content.ts`](../src/lp/content.ts) の `DEFAULT_LP_CONTENT` に集約されています（HTML テンプレート [`src/lp/render.ts`](../src/lp/render.ts) に日本語文言の直書きはありません）。
 
 ### 初期設定・メニュー登録の運営代行訴求と表現ルール
 
@@ -79,20 +81,48 @@ LP 用の環境変数は `scripts/deploy-staging.sh` や `scripts/deploy-prod.sh
 
 | 環境変数 | 用途 | バリデーション・フォールバック |
 | --- | --- | --- |
-| `LP_CONSULT_FORM_URL` | 外部相談フォーム（Google フォーム／Tally 等）の URL。ヘッダー・FV・最終 CTA の 3 か所すべてに反映 | `https://` のみ有効。未設定または不正値のときは `src/lp/content.ts` の `cta.defaultConsultFormUrl` を使用。どちらも空なら「相談フォーム準備中」の無効ボタンを表示 |
-| `LP_CONTACT_FORM_URL` | `/`・`/privacy` 共通フッターの「お問い合わせ」リンク先 URL（新規タブ `target="_blank" rel="noopener noreferrer"`）。相談フォーム用 `LP_CONSULT_FORM_URL` とは独立 | `https://` のみ有効。未設定・空白・不正値のときは `src/lp/content.ts` の `footer.defaultContactFormUrl`（既定値：`https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform`）へフォールバック（Cloud Run 側の環境変数追加なしで動作） |
+| `LP_CONSULT_FORM_URL` | 外部相談フォーム（Google フォーム／Tally 等）の URL。Stripe セルフサーブ有効時は FV・料金・最終 CTA のサブ導線として表示し、Stripe 未設定（フォールバック）時はヘッダー・FV・最終 CTA のメイン導線に反映 | `https://` のみ有効。未設定または不正値のときは `src/lp/content.ts` の `cta.defaultConsultFormUrl` を使用。Stripe 未設定かつ両方空なら「相談フォーム準備中」の無効ボタンを表示 |
+| `LP_CONTACT_FORM_URL` | `/`・`/privacy`・`/tokushoho` 共通フッターの「お問い合わせ」リンク先 URL（新規タブ `target="_blank" rel="noopener noreferrer"`）。相談フォーム用 `LP_CONSULT_FORM_URL` とは独立 | `https://` のみ有効。未設定・空白・不正値のときは `src/lp/content.ts` の `footer.defaultContactFormUrl`（既定値：`https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform`）へフォールバック（Cloud Run 側の環境変数追加なしで動作） |
 | `LP_DEMO_MEDIA_URL` | 3 ステップセクションに表示する動画（`.mp4` / `.webm`）または画像（`.gif` / `.webp` / `.png` / `.jpg`）の URL | `/lp/assets/<許可ファイル名>` または `https://` URL のみ有効。未設定・不正値時は `src/lp/content.ts` の `hero.demoMedia` → 既定の生きた HTML/CSS スマホモック UI にフォールバック |
 | `LP_SITE_URL`（または `LP_PUBLIC_BASE_URL`） | `canonical`・`og:url`・`og:image` に使う公開オリジン URL（例：`https://akiume.sagaraka.jp`） | `https://` のみ有効。`LP_SITE_URL` を優先し、未設定時は `LP_PUBLIC_BASE_URL`、それも未設定時はリクエストのオリジンを使用 |
-| `LP_CONTACT_EMAIL` | 共通フッターのメールアドレス `mailto:` 表示（`/`・`/privacy`）および `/privacy` 本文「6. 開示・訂正・削除等の請求窓口」のお問い合わせ先メールアドレス | 有効なメールアドレスなら `mailto:` リンクを出力。未設定・不正値時はフッターのメールアドレス表記と区切り線を省略し、`/privacy` 本文は相談フォーム URL（空なら準備中表示）へフォールバック |
+| `LP_CONTACT_EMAIL` | 共通フッターのメールアドレス `mailto:` 表示（`/`・`/privacy`・`/tokushoho`）、`/privacy` 本文「6. 開示・訂正・削除等の請求窓口」、および `/tokushoho` の「お問い合わせメールアドレス」 | 有効なメールアドレスなら `mailto:` リンクを出力。未設定・空白・不正値時は、フッターではメールアドレス表記と区切り線を省略、`/privacy` 本文は相談フォーム URL（空なら準備中表示）へフォールバック、`/tokushoho` 本文は既定値 `sagaraka.office@gmail.com` の `mailto:` リンクへフォールバック |
+| `LP_TOKUSHOHO_REPRESENTATIVE` | `/tokushoho` の「運営統括責任者」欄に表示する責任者氏名 | 前後空白をトリムして非空なら HTML エスケープ済みテキストで直接表示。未設定・空文字・空白のみの場合は「`ご請求をいただいた場合、遅滞なく開示いたします。`」へフォールバック |
+| `LP_TOKUSHOHO_ADDRESS` | `/tokushoho` の「所在地」欄に表示する事業者所在地 | 前後空白をトリムして非空なら HTML エスケープ済みテキストで直接表示。未設定・空文字・空白のみの場合は「`ご請求をいただいた場合、遅滞なく開示いたします。`」へフォールバック |
+| `LP_TOKUSHOHO_PHONE` | `/tokushoho` の「電話番号」欄に表示する連絡先電話番号 | 前後空白をトリムして非空なら HTML エスケープ済みテキストで直接表示（プロトコル注入・表示崩れ防止のため `tel:` リンク化しない）。未設定・空文字・空白のみの場合は「`ご請求をいただいた場合、遅滞なく開示いたします。`」へフォールバック |
+| `LP_OFFICIAL_LINE_URL` | `/signup/thanks` に表示するアキウメ運営用公式 LINE 友だち追加ボタンの URL | `https://` のみ有効。未設定・空白・不正値のときは既定値 `https://lin.ee/vywUXpXy`（ベーシック ID `@575jzzcj`）へフォールバック |
+
+> Stripe セルフサーブ課金（`POST /api/billing/checkout`・`POST /webhook/stripe`・管理 LIFF Customer Portal）用の環境変数（`STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRICE_ID_*`）およびハイブリッド開通手順は [`docs/onboarding.md`](./onboarding.md) の「Stripe 課金・ハイブリッド開通運用」を参照してください。LP の 30 日間無料 Stripe Checkout メイン CTA は、`STRIPE_SECRET_KEY`・`STRIPE_PRICE_ID_MONTHLY`・`STRIPE_PRICE_ID_YEARLY`・公開オリジン（`PUBLIC_BASE_URL` / `LP_PUBLIC_BASE_URL` / `LP_SITE_URL`）のすべてが有効なときのみ自動有効化され、いずれかが未設定または不正な環境では壊れた決済ボタンを出さず既存の相談フォーム導線へ安全にフォールバックします。Cloud Run へ環境変数を追加・更新する際も、下記と同じ `--update-env-vars` とカスタム区切り文字（値に含まれない `^||^` 等）を使用し、`--env-vars-file` は使用しないでください。
+
+> **個人情報・シークレットの取り扱いルール（厳守）**
+> 実在の運営統括責任者氏名・所在地・電話番号などの個人情報は、ソースコード・テスト・ドキュメント・コメントを含め **Git リポジトリへ一切コミットしないこと**。必ず Cloud Run の環境変数（`LP_TOKUSHOHO_REPRESENTATIVE` / `LP_TOKUSHOHO_ADDRESS` / `LP_TOKUSHOHO_PHONE`）としてデプロイ環境へ直接設定してください。
 
 ### Cloud Run への設定コマンド例（prod / `akiume.sagaraka.jp`）
+
+既存の Cloud Run サービスの環境変数（`APP_ENV`、LINE / LIFF 設定、Cloud Tasks 設定等）を保持したまま `LP_TOKUSHOHO_*` や `LP_CONTACT_EMAIL` を追加・更新するには、必ず **`--update-env-vars`** を使用します。
+
+> **カスタム区切り文字の選択と `--env-vars-file` 禁止ルール（厳守）**
+> - 値にカンマ（`,`）が含まれる場合（住所等）や複数キーをまとめて更新する場合は、gcloud のカスタム区切り文字（例：`^||^`）を指定してください。区切り文字は **設定するどの環境変数の値にも含まれない文字列** を選ぶこと（`@` はメールアドレスに含まれ、`,` は住所等に含まれるため区切り文字には使用不可）。
+> - **`--env-vars-file` は既存サービスの環境変数をすべて削除して置き換えるため、LP 項目だけの部分更新には絶対に使わないこと。**
+
+#### 既存サービスへ特商法 4 項目（`LP_CONTACT_EMAIL` + `LP_TOKUSHOHO_*`）を追加・更新する例
 
 ```sh
 gcloud run services update <PROD_CLOUD_RUN_SERVICE> \
   --project="<PROD_GCP_PROJECT_ID>" \
   --region="asia-northeast1" \
-  --update-env-vars="LP_CONSULT_FORM_URL=https://docs.google.com/forms/d/e/EXAMPLE/viewform,LP_SITE_URL=https://akiume.sagaraka.jp,LP_CONTACT_EMAIL=support@akiume.sagaraka.jp"
+  --update-env-vars="^||^LP_CONTACT_EMAIL=sagaraka.office@gmail.com||LP_TOKUSHOHO_REPRESENTATIVE=<運営統括責任者氏名>||LP_TOKUSHOHO_ADDRESS=<所在地>||LP_TOKUSHOHO_PHONE=<電話番号>"
 ```
+
+#### 初回に `LP_CONSULT_FORM_URL`・`LP_SITE_URL` もまとめて設定する例
+
+```sh
+gcloud run services update <PROD_CLOUD_RUN_SERVICE> \
+  --project="<PROD_GCP_PROJECT_ID>" \
+  --region="asia-northeast1" \
+  --update-env-vars="^||^LP_CONSULT_FORM_URL=https://docs.google.com/forms/d/e/EXAMPLE/viewform||LP_SITE_URL=https://akiume.sagaraka.jp||LP_CONTACT_EMAIL=sagaraka.office@gmail.com||LP_TOKUSHOHO_REPRESENTATIVE=<運営統括責任者氏名>||LP_TOKUSHOHO_ADDRESS=<所在地>||LP_TOKUSHOHO_PHONE=<電話番号>"
+```
+
+設定後は、本番またはステージングの `GET /tokushoho` を開いて表記内容・表示崩れ・フォールバック解除を確認してください。なお、`scripts/deploy-staging.sh` および `scripts/deploy-prod.sh` は `--update-env-vars` を用いるため、一度 Cloud Run へ設定した `LP_TOKUSHOHO_*` や `LP_CONTACT_EMAIL` は以降の通常デプロイでも維持されます。
 
 ---
 

@@ -531,6 +531,115 @@ node scripts/monthly-report.mjs --project '<GCP_PROJECT_ID>' --month '2026-03'
 node scripts/monthly-report.mjs --project '<GCP_PROJECT_ID>' --month '2026-03' --csv
 ```
 
+### 8-5. Stripe 課金・ハイブリッド開通運用
+
+セルフサーブ申込（30 日間無料お試し付き Stripe Checkout）＋アキウメ運営用公式 LINE での初期設定代行ハイブリッド運用、および DM 限定モニター継続（永年月額 1,980 円・トライアルなし）の運用手順です。既存の公式 LINE 運用（LINE Webhook 不使用・`POST /webhook` は引き続き 404）は一切変更しません。
+
+#### 1. Stripe 環境変数一覧（公開 Cloud Run サービス）
+
+| 環境変数 | 用途 | 備考 |
+| --- | --- | --- |
+| `STRIPE_SECRET_KEY` | Stripe API 呼び出し用シークレットキー（Secret Manager 経由の `--update-secrets` 推奨） | 未設定時は `POST /api/billing/checkout` および管理 LIFF Customer Portal API が安全に `503` を返却 |
+| `STRIPE_WEBHOOK_SECRET` | Stripe Webhook 署名検証用シークレット（`whsec_...`、Secret Manager 経由の `--update-secrets` 推奨） | 未設定時は `POST /webhook/stripe` が `503` を返却 |
+| `STRIPE_PRICE_ID_MONTHLY` | 通常プラン月額（2,980 円税込）の Stripe Price ID | `POST /api/billing/checkout`（`plan: "monthly"`）で使用 |
+| `STRIPE_PRICE_ID_YEARLY` | 通常プラン年額（29,800 円税込）の Stripe Price ID | `POST /api/billing/checkout`（`plan: "yearly"`）で使用 |
+| `STRIPE_PRICE_ID_MONITOR` | DM 限定モニター継続（永年月額 1,980 円税込）の Stripe Price ID | `scripts/create-checkout-link.mjs --plan monitor` 専用（LP セルフサーブ API では拒否） |
+| `PUBLIC_BASE_URL`（または `LP_PUBLIC_BASE_URL` / `LP_SITE_URL`） | Checkout 完了後の `/signup/thanks`・`/#pricing` および Portal 戻り先（LIFF ID 未設定時）に使用する公開 HTTPS オリジン（例：`https://akiume.sagaraka.jp`） | 優先順 `PUBLIC_BASE_URL` → `LP_PUBLIC_BASE_URL` → `LP_SITE_URL`。パス・クエリ・フラグメント・userinfo を含まない厳密な `https://` ベアオリジンのみ有効。リクエスト `Host` ヘッダや平文 HTTP へはフォールバックせず、未設定・不正時は `POST /api/billing/checkout` が `503 billing_not_configured` を返却 |
+| `LP_OFFICIAL_LINE_URL` | `/signup/thanks` に表示するアキウメ運営用公式 LINE 友だち追加 URL | `https://` のみ有効。未設定・不正時は既定値 `https://lin.ee/vywUXpXy`（`@575jzzcj`）へフォールバック |
+
+> **Cloud Run への環境変数反映ルール（[`docs/lp.md`](./lp.md) と共通）**
+> 既存の店舗設定や LP 環境変数を保持するため、Price ID 等の非機密環境変数は必ず **`--update-env-vars`** に値へ含まれないカスタム区切り文字（例：`^||^`）を付けて更新し、`--env-vars-file` は絶対に使用しないでください。`STRIPE_SECRET_KEY` と `STRIPE_WEBHOOK_SECRET` は Secret Manager へ登録のうえ `--update-secrets` で注入し、ソースコードやドキュメントへ実値を記載しないでください。
+
+```sh
+# 例: 公開サービスへ Stripe Price ID 群を追加・更新する（既存環境変数は維持）
+gcloud run services update '<PUBLIC_SERVICE>' \
+  --project='<GCP_PROJECT_ID>' \
+  --region="$GCP_REGION" \
+  --update-env-vars='^||^STRIPE_PRICE_ID_MONTHLY=<PRICE_ID_MONTHLY>||STRIPE_PRICE_ID_YEARLY=<PRICE_ID_YEARLY>||STRIPE_PRICE_ID_MONITOR=<PRICE_ID_MONITOR>'
+```
+
+#### 2. Stripe 商品（`tax_code`）・Customer Portal の事前設定
+
+Checkout Session および管理 LIFF の Customer Portal を起動する前に、Stripe ダッシュボード（**テストモード・本番モードそれぞれ**）で以下 2 点を事前設定してください。
+
+1. **商品（Product）の `tax_code` 設定／Managed Payments 確認**
+   - Managed Payments が適用される Checkout Session では適格な商品税コード（`tax_code`）が必須となり、対象 Product に未設定のまま Checkout Session を作成すると、Stripe API が HTTP 400（`the product tax code is missing`）を返して失敗します。
+   - Stripe 公式の Checkout API 手順では、セッション単位で Managed Payments を適用する際に `managed_payments[enabled]=true` を指定する仕様です（本アプリの現行 Checkout 作成処理は `managed_payments[enabled]` を送信していませんが、アカウント／商品側の Managed Payments 設定や将来の有効化により適用される構成に備え、テスト・本番いずれの月額／年額／モニター商品（`STRIPE_PRICE_ID_MONTHLY` / `STRIPE_PRICE_ID_YEARLY` / `STRIPE_PRICE_ID_MONITOR` に対応する各 Product）にも事前に適格な税コード（例：`txcd_10103001`：事業者向け SaaS）を設定し、Stripe 管理画面の Managed Payments 設定もあわせて確認してください）。
+2. **Customer Portal の事前有効化・保存**
+   - Stripe 管理画面の「設定（Settings）」→「Billing」→「カスタマーポータル（Customer portal）」をテストモード・本番モードそれぞれで開き、設定を事前有効化・**保存**してください（未保存のまま管理 LIFF から Portal Session を作成するとエラーになります）。
+   - サブスクリプションのキャンセル動作は、現在の請求期間（または無料お試し期間）の終了まで利用を継続できる **期末解約（`at_period_end`）** を推奨します。
+
+#### 3. Stripe Webhook エンドポイント設定
+
+Stripe ダッシュボードで公開サービスの以下エンドポイントを登録し、発行された署名シークレットを `STRIPE_WEBHOOK_SECRET` へ設定します（LINE Webhook 用の `POST /webhook`・`POST /webhook/line` は引き続き 404 です）。
+
+- **エンドポイント URL**: `https://<PUBLIC_URL>/webhook/stripe`
+- **購読イベント（6 件）**:
+  - `checkout.session.completed`
+  - `customer.subscription.created`
+  - `customer.subscription.updated`
+  - `customer.subscription.deleted`
+  - `invoice.payment_failed`
+  - `invoice.paid`
+
+> 署名は raw body に対して `Stripe-Signature`（HMAC-SHA256 / 許容タイムスタンプ差 300 秒）で厳格検証し、不正署名は HTTP 400 で拒否します。処理済みイベントは Firestore `stripeWebhookEvents/{eventId}` で冪等管理され、一時障害で 5xx となった場合はクレームが解放されて Stripe リトライで自動回復します。
+
+#### 4. セルフサーブ申込後のハイブリッド開通フロー
+
+1. 店舗が 30 日間無料お試し Checkout を完了すると、`/signup/thanks?session_id=...` に遷移し、アキウメ運営用公式 LINE（`https://lin.ee/vywUXpXy` / `@575jzzcj`）友だち追加ボタンと初期設定代行案内、および問い合わせ用参照コード（`REF-XXXXXXXX`）が表示されます。
+2. 同時に `checkout.session.completed` Webhook が Firestore `billingSignups/{checkoutSessionId}` へ未紐付け（`linkedTenantId: null`）で記録します。
+3. 公式 LINE で店舗名とメニュー表のスクショ（および参照コード）を受領したら、手順 3〜4 の `scripts/onboard-tenant.sh`（および初回メニュー代行時は `scripts/import-menus.mjs`）で店舗を作成します。
+4. **完全な Checkout Session ID（`cs_test_...` / `cs_live_...`）を複数条件で確定する**:
+   - **重要**: サンクス画面に表示される短縮参照コード `REF-XXXXXXXX` は、Checkout Session ID の末尾 8 文字（英数字大文字）を抜粋したものであり、**一意の ID ではありません**。同名店舗や末尾一致による誤紐付けを防ぐため、必ず以下のいずれかで **複数条件（店舗名・申込日時・金額／プラン・Session ID 末尾 8 文字）を照合** して完全な `cs_...` ID を 1 件に確定してください。
+     - **Stripe Dashboard**: 「支払い（Payments）」→「Checkout Sessions」から、受領した **店舗名（`custom_fields: store_name`）・申込日時・金額／プラン** および **Session ID 末尾 8 文字（大文字小文字無視）** がすべて一致する 1 件を開き、完全な `cs_...` ID をコピーします。
+     - **Firestore コンソール（`billingSignups` コレクション）**: `linkedTenantId == null` の未紐付けドキュメントから、`storeName`・`createdAt`・`planType` およびドキュメント ID（`cs_...`）の末尾 8 文字がすべて一致する 1 件を特定します。
+5. 確定した完全な `<CHECKOUT_SESSION_ID>` を使い、`scripts/link-billing-tenant.mjs` を必ず `--dry-run` で確認してから本実行します（Firestore 側で排他的に `billingSignups/{sessionId}.linkedTenantId` と `tenants/{tenantId}/billing/current` を確定した後に、Stripe Subscription の `metadata.tenantId` を更新します）。
+
+```sh
+# まず --dry-run で紐付け対象（planType / billingStatus / 既存紐付け有無）を確認（副作用なし）
+node scripts/link-billing-tenant.mjs \
+  --session '<CHECKOUT_SESSION_ID>' \
+  --tenant '<店舗ID>' \
+  --project '<GCP_PROJECT_ID>' \
+  --dry-run
+
+# 本実行（STRIPE_SECRET_KEY を環境変数で供給）
+STRIPE_SECRET_KEY='<STRIPE_SECRET_KEY>' \
+node scripts/link-billing-tenant.mjs \
+  --session '<CHECKOUT_SESSION_ID>' \
+  --tenant '<店舗ID>' \
+  --project '<GCP_PROJECT_ID>'
+```
+
+#### 5. DM 限定モニター継続店舗向け Checkout URL 発行
+
+先着モニター店舗が継続を希望した場合、永年月額 1,980 円（税込・トライアルなし）の専用 Checkout URL を運営 CLI から発行して送付します。`metadata.tenantId` と `subscription_data.metadata.tenantId` が自動で付与されるため、決済完了時にそのまま `tenants/{tenantId}/billing/current` へ自動同期されます。
+
+```sh
+# 計画確認（--dry-run）
+STRIPE_PRICE_ID_MONITOR='<PRICE_ID_MONITOR>' \
+node scripts/create-checkout-link.mjs \
+  --tenant '<店舗ID>' \
+  --plan monitor \
+  --dry-run
+
+# Checkout URL 発行（monitor は常にトライアルなし。monthly / yearly は既定 30 日無料、--no-trial でトライアルなし可）
+STRIPE_SECRET_KEY='<STRIPE_SECRET_KEY>' \
+STRIPE_PRICE_ID_MONITOR='<PRICE_ID_MONITOR>' \
+node scripts/create-checkout-link.mjs \
+  --tenant '<店舗ID>' \
+  --plan monitor
+```
+
+#### 6. 未払い・解約時の動作と管理 LIFF での確認
+
+- **未作成／`free_monitor`（既存モニター店舗）**: カード登録なし・無停止で引き続き利用可能。
+- **`trialing` / `active`（`cancelAtPeriodEnd: true` を含む）**: 通常どおり新規キャンセル枠の募集が可能。Stripe Customer Portal の期末解約（`cancel_at` 返却形式を含む）または `cancel_at_period_end: true` により解約予約済みの場合は `cancelAtPeriodEnd: true`・`cancelAt` として同期され、管理 LIFF の契約状況カードに「○月○日までご利用可能・解約予定」と表示されて終了予定日（`cancelAt` / `currentPeriodEnd` / `trialEnd`）到達まで利用できます。解約予約を取り消した場合は通常表示へ復帰します。
+- **未払い（`past_due` / `unpaid`）**: 猶予期間なしで即座に新規キャンセル枠の募集 API（`POST /api/liff/:tenantId/admin/slots`）を HTTP `402 { error: 'billing_suspended' }` で停止します。管理 LIFF 上部に未払い警告バナーと「お支払い方法の更新」ボタン（Stripe Customer Portal）が表示されます。お支払い完了（`invoice.paid` / `customer.subscription.updated`）で自動回復します。
+- **契約終了（`canceled`）**: 契約期間終了による `customer.subscription.deleted` 到達時点で新規キャンセル枠の募集を HTTP `402 { error: 'billing_suspended' }` で停止します。
+- **既存データ閲覧の保護**: 未払い・解約状態であっても、既存の待機者・募集中枠・応募確認・過去レポート閲覧はそのまま利用できます。
+- **スタッフ限定アクセス**: 管理 LIFF の契約ステータス確認（`GET /api/liff/:tenantId/admin/billing`）および Stripe Customer Portal 起動（`POST /api/liff/:tenantId/admin/billing/portal`）は登録済みスタッフのみ利用可能で、非スタッフは HTTP 403 で拒否されます。
+
 ---
 
 ## 9. 利用終了時の後片付け
