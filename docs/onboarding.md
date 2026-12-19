@@ -563,8 +563,8 @@ gcloud run services update '<PUBLIC_SERVICE>' \
 Checkout Session および管理 LIFF の Customer Portal を起動する前に、Stripe ダッシュボード（**テストモード・本番モードそれぞれ**）で以下 2 点を事前設定してください。
 
 1. **商品（Product）の `tax_code` 設定／Managed Payments 確認**
-   - Managed Payments が有効な Stripe アカウントで商品（Product）に `tax_code` が未設定のまま Checkout Session を作成すると、Stripe API が HTTP 400（`the product tax code is missing`）を返して失敗します。
-   - テスト・本番いずれの月額／年額／モニター商品（`STRIPE_PRICE_ID_MONTHLY` / `STRIPE_PRICE_ID_YEARLY` / `STRIPE_PRICE_ID_MONITOR` に対応する各 Product）にも、適切な税コード（例：`txcd_10103001`：SaaS / Software as a Service）を設定してください（Managed Payments を利用しない構成の場合は、Stripe 管理画面の Managed Payments 設定もあわせて確認してください）。
+   - Managed Payments が適用される Checkout Session では適格な商品税コード（`tax_code`）が必須となり、対象 Product に未設定のまま Checkout Session を作成すると、Stripe API が HTTP 400（`the product tax code is missing`）を返して失敗します。
+   - Stripe 公式の Checkout API 手順では、セッション単位で Managed Payments を適用する際に `managed_payments[enabled]=true` を指定する仕様です（本アプリの現行 Checkout 作成処理は `managed_payments[enabled]` を送信していませんが、アカウント／商品側の Managed Payments 設定や将来の有効化により適用される構成に備え、テスト・本番いずれの月額／年額／モニター商品（`STRIPE_PRICE_ID_MONTHLY` / `STRIPE_PRICE_ID_YEARLY` / `STRIPE_PRICE_ID_MONITOR` に対応する各 Product）にも事前に適格な税コード（例：`txcd_10103001`：事業者向け SaaS）を設定し、Stripe 管理画面の Managed Payments 設定もあわせて確認してください）。
 2. **Customer Portal の事前有効化・保存**
    - Stripe 管理画面の「設定（Settings）」→「Billing」→「カスタマーポータル（Customer portal）」をテストモード・本番モードそれぞれで開き、設定を事前有効化・**保存**してください（未保存のまま管理 LIFF から Portal Session を作成するとエラーになります）。
    - サブスクリプションのキャンセル動作は、現在の請求期間（または無料お試し期間）の終了まで利用を継続できる **期末解約（`at_period_end`）** を推奨します。

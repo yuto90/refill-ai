@@ -6628,16 +6628,16 @@ test('Issue #189 R2-1: older invoice.payment_failed and invoice.paid with live S
     });
   };
 
-  // Control 1: older non-authoritative customer.subscription.deleted (T+20 < T+30) on same sub -> rejected
+  // Control 1a: older non-terminal customer.subscription.updated (T+20 < T+30, past_due) on same sub -> rejected
   await sendCtrl({
-    id: 'evt_r2_1_ctrl_nonauth_deleted',
-    type: 'customer.subscription.deleted',
+    id: 'evt_r2_1_ctrl_older_nonterminal',
+    type: 'customer.subscription.updated',
     created: t20,
     data: {
       object: {
         id: 'sub_r2_1_curr',
         customer: 'cus_r2_1_ctrl',
-        status: 'canceled',
+        status: 'past_due',
         created: BASE_NOW_SEC + 10,
         cancel_at_period_end: false,
         cancel_at: null,
@@ -6646,6 +6646,47 @@ test('Issue #189 R2-1: older invoice.payment_failed and invoice.paid with live S
       },
     },
   });
+  assert.equal((await controlStore.getTenantBilling('salon-a'))?.status, 'active');
+  assert.equal((await controlStore.getTenantBilling('salon-a'))?.cancelAtPeriodEnd, true);
+
+  // Control 1b: direct adapter call without authoritativeCanceledConfirmed (T+20 < T+30, canceled) on same sub -> rejected
+  const nonAuthRes = await controlStore.syncStripeBillingAtomically({
+    mode: 'subscription_sync',
+    stripeCustomerId: 'cus_r2_1_ctrl',
+    stripeSubscriptionId: 'sub_r2_1_curr',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'canceled',
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC + 10,
+    stripeEventCreated: t20,
+  });
+  assert.equal(nonAuthRes.status, 'synced');
+  assert.equal(nonAuthRes.applied, false);
+  assert.equal((await controlStore.getTenantBilling('salon-a'))?.status, 'active');
+  assert.equal((await controlStore.getTenantBilling('salon-a'))?.cancelAtPeriodEnd, true);
+
+  // Control 1c: older customer.subscription.deleted for DIFFERENT subscription (sub_r2_1_old) -> rejected
+  await sendCtrl({
+    id: 'evt_r2_1_ctrl_diff_sub_deleted',
+    type: 'customer.subscription.deleted',
+    created: t20,
+    data: {
+      object: {
+        id: 'sub_r2_1_old',
+        customer: 'cus_r2_1_ctrl',
+        status: 'canceled',
+        created: BASE_NOW_SEC,
+        cancel_at_period_end: false,
+        cancel_at: null,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal((await controlStore.getTenantBilling('salon-a'))?.stripeSubscriptionId, 'sub_r2_1_curr');
   assert.equal((await controlStore.getTenantBilling('salon-a'))?.status, 'active');
   assert.equal((await controlStore.getTenantBilling('salon-a'))?.cancelAtPeriodEnd, true);
 
@@ -9827,4 +9868,322 @@ test('Issue #189 R12-1: when both signup and tenant are already canceled for the
     assert.equal(docs.get('tenants/salon-a/billing/current').syncRevision, 3);
     assert.equal(docs.get('billingSignups/cs_test_r12_1b_01').syncRevision, 3);
   }
+});
+
+test('Issue #189 R13-1: out-of-order customer.subscription.deleted at T after GET-skipped invoice.payment_failed at T+1 converges same-sub signup+tenant+public summary to canceled/false/null without rolling back T+1, yearly plan, periodEnd, or non-model fields, while rejecting older non-terminal and different-sub events', async () => {
+  const tCancel = BASE_NOW_SEC + 180;
+  const cancelAtDate = new Date(tCancel * 1000);
+  const periodEndYearly = new Date('2027-02-20T00:00:00.000Z');
+  const stalePeriodEndSec = Math.floor(new Date('2027-01-10T00:00:00.000Z').getTime() / 1000);
+  const staffHeaders = {
+    Authorization: 'Bearer staff-token',
+    'Content-Type': 'application/json',
+  };
+
+  // Raw Firestore harness so we can verify legacyOperatorNote preservation end-to-end
+  const docs = new Map([
+    ['tenants/salon-a/billing/current', {
+      tenantId: 'salon-a',
+      stripeCustomerId: 'cus_r13_1_01',
+      stripeSubscriptionId: 'sub_r13_1_01',
+      planType: 'yearly',
+      status: 'active',
+      trialEnd: null,
+      currentPeriodEnd: periodEndYearly,
+      cancelAtPeriodEnd: true,
+      cancelAt: cancelAtDate,
+      checkoutSessionId: 'cs_test_r13_1_01',
+      subscriptionCreatedAt: BASE_NOW_SEC + 10,
+      lastStripeEventCreated: tCancel - 10,
+      syncRevision: 1,
+      updatedAt: BASE_NOW,
+      legacyOperatorNote: 'keep-me',
+    }],
+    ['billingSignups/cs_test_r13_1_01', {
+      checkoutSessionId: 'cs_test_r13_1_01',
+      stripeCustomerId: 'cus_r13_1_01',
+      stripeSubscriptionId: 'sub_r13_1_01',
+      planType: 'yearly',
+      status: 'active',
+      trialEnd: null,
+      currentPeriodEnd: periodEndYearly,
+      cancelAtPeriodEnd: true,
+      cancelAt: cancelAtDate,
+      storeName: null,
+      customerEmail: null,
+      linkedTenantId: 'salon-a',
+      subscriptionCreatedAt: BASE_NOW_SEC + 10,
+      lastStripeEventCreated: tCancel - 10,
+      syncRevision: 1,
+      createdAt: BASE_NOW,
+      updatedAt: BASE_NOW,
+      legacyOperatorNote: 'keep-me',
+    }],
+  ]);
+
+  const makeDocRef = (path) => ({
+    path,
+    async get() {
+      const data = docs.get(path);
+      return { exists: data !== undefined, data: () => (data ? structuredClone(data) : undefined) };
+    },
+    async set(data) {
+      docs.set(path, structuredClone(data));
+    },
+    async create(data) {
+      if (docs.has(path)) throw new Error('Document already exists');
+      docs.set(path, structuredClone(data));
+    },
+    async delete() {
+      docs.delete(path);
+    },
+  });
+  const fakeFirestore = {
+    doc: makeDocRef,
+    collection: (colPath) => ({
+      where: (field, _op, val) => ({
+        async get() {
+          const matched = [];
+          for (const [k, v] of docs.entries()) {
+            if (k.startsWith(`${colPath}/`) && v && v[field] === val) {
+              matched.push({ id: k.slice(colPath.length + 1), data: () => structuredClone(v) });
+            }
+          }
+          return { docs: matched };
+        },
+      }),
+      async get() {
+        return { docs: [] };
+      },
+      async listDocuments() {
+        return [];
+      },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        async get(refOrQuery) {
+          return refOrQuery.get();
+        },
+        set(ref, data) {
+          docs.set(ref.path, structuredClone(data));
+        },
+        create(ref, data) {
+          if (docs.has(ref.path)) throw new Error('Document already exists');
+          docs.set(ref.path, structuredClone(data));
+        },
+        delete(ref) {
+          docs.delete(ref.path);
+        },
+      };
+      return fn(tx);
+    },
+  };
+
+  const store = createFirestoreAdapter(fakeFirestore, () => BASE_NOW);
+  let getCount = 0;
+  const mockStripe = {
+    ...createMockStripeClient(),
+    async getSubscription() {
+      getCount += 1;
+      throw new Error('invoice.payment_failed should skip GET when tenant and plan are already resolved');
+    },
+  };
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: mockStripe,
+    enqueueRefill: async () => {},
+    enqueueAutoClose: async () => {},
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const sendSigned = async (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+  };
+
+  // 1. Out-of-order T+1 invoice.payment_failed arrives FIRST (0 GETs) -> past_due + residual cancelAt=T + lastStripeEventCreated=T+1
+  const failRes = await sendSigned({
+    id: 'evt_r13_1_inv_failed_t1',
+    type: 'invoice.payment_failed',
+    created: tCancel + 1,
+    data: {
+      object: {
+        id: 'in_r13_1_failed_1',
+        customer: 'cus_r13_1_01',
+        subscription: 'sub_r13_1_01',
+        lines: { data: [{ price: { id: TEST_PRICE_YEARLY } }] },
+        subscription_details: { metadata: { tenantId: 'salon-a', planType: 'yearly' } },
+      },
+    },
+  });
+  assert.equal(failRes.status, 200);
+  assert.equal(getCount, 0);
+
+  const rawTenantAfterFail = docs.get('tenants/salon-a/billing/current');
+  const rawSignupAfterFail = docs.get('billingSignups/cs_test_r13_1_01');
+  assert.equal(rawTenantAfterFail.status, 'past_due');
+  assert.equal(rawTenantAfterFail.cancelAtPeriodEnd, true);
+  assert.equal(rawTenantAfterFail.cancelAt.toISOString(), cancelAtDate.toISOString());
+  assert.equal(rawTenantAfterFail.lastStripeEventCreated, tCancel + 1);
+  assert.equal(rawTenantAfterFail.legacyOperatorNote, 'keep-me');
+  assert.equal(rawSignupAfterFail.status, 'past_due');
+  assert.equal(rawSignupAfterFail.cancelAtPeriodEnd, true);
+  assert.equal(rawSignupAfterFail.cancelAt.toISOString(), cancelAtDate.toISOString());
+  assert.equal(rawSignupAfterFail.lastStripeEventCreated, tCancel + 1);
+  assert.equal(rawSignupAfterFail.legacyOperatorNote, 'keep-me');
+
+  // 2. Older T customer.subscription.deleted (carrying older monthly plan & older 2027-01-10 date & residual cancel_at) arrives SECOND
+  const delRes = await sendSigned({
+    id: 'evt_r13_1_sub_deleted_t0',
+    type: 'customer.subscription.deleted',
+    created: tCancel,
+    data: {
+      object: {
+        id: 'sub_r13_1_01',
+        customer: 'cus_r13_1_01',
+        status: 'canceled',
+        created: BASE_NOW_SEC + 10,
+        current_period_end: stalePeriodEndSec,
+        cancel_at_period_end: false,
+        cancel_at: tCancel,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal(delRes.status, 200);
+
+  const rawTenantFinal = docs.get('tenants/salon-a/billing/current');
+  assert.equal(rawTenantFinal.status, 'canceled');
+  assert.equal(rawTenantFinal.cancelAtPeriodEnd, false);
+  assert.equal(rawTenantFinal.cancelAt, null);
+  assert.equal(rawTenantFinal.lastStripeEventCreated, tCancel + 1, 'tenant lastStripeEventCreated must stay T+1');
+  assert.equal(rawTenantFinal.planType, 'yearly', 'tenant resolved yearly plan must not roll back to monthly');
+  assert.equal(rawTenantFinal.currentPeriodEnd.toISOString(), periodEndYearly.toISOString(), 'tenant periodEnd must not roll back');
+  assert.equal(rawTenantFinal.trialEnd, null);
+  assert.equal(rawTenantFinal.legacyOperatorNote, 'keep-me', 'tenant non-model field preserved');
+
+  const rawSignupFinal = docs.get('billingSignups/cs_test_r13_1_01');
+  assert.equal(rawSignupFinal.status, 'canceled');
+  assert.equal(rawSignupFinal.cancelAtPeriodEnd, false);
+  assert.equal(rawSignupFinal.cancelAt, null);
+  assert.equal(rawSignupFinal.lastStripeEventCreated, tCancel + 1, 'signup lastStripeEventCreated must stay T+1');
+  assert.equal(rawSignupFinal.planType, 'yearly', 'signup resolved yearly plan must not roll back to monthly');
+  assert.equal(rawSignupFinal.currentPeriodEnd.toISOString(), periodEndYearly.toISOString(), 'signup periodEnd must not roll back');
+  assert.equal(rawSignupFinal.trialEnd, null);
+  assert.equal(rawSignupFinal.legacyOperatorNote, 'keep-me', 'signup non-model field preserved');
+
+  // Public billing summary & slot creation gate
+  const summaryRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing', {
+    headers: staffHeaders,
+  });
+  assert.equal(summaryRes.status, 200);
+  const summaryJson = await summaryRes.json();
+  assert.equal(summaryJson.status, 'canceled');
+  assert.equal(summaryJson.cancelAtPeriodEnd, false);
+  assert.equal(summaryJson.cancelAt, null);
+  assert.equal(summaryJson.canPostSlots, false);
+
+  const slotRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/slots', {
+    method: 'POST',
+    headers: staffHeaders,
+    body: JSON.stringify({ date: '2026-12-20', time: '14:00', durationMinutes: 60 }),
+  });
+  assert.equal(slotRes.status, 402);
+
+  // 3. Negative controls: older different-sub customer.subscription.deleted & older same-sub non-terminal customer.subscription.updated stay rejected
+  const ctrlStore = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  await ctrlStore.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r13_1_ctrl_01',
+    stripeCustomerId: 'cus_r13_1_ctrl',
+    stripeSubscriptionId: 'sub_r13_1_curr',
+    metadataTenantId: 'salon-a',
+    planType: 'yearly',
+    planTypeResolved: true,
+    status: 'active',
+    trialEnd: null,
+    currentPeriodEnd: periodEndYearly,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC + 20,
+    stripeEventCreated: tCancel + 1,
+  });
+
+  const ctrlApp = createPublicApp({
+    getStore: () => ctrlStore,
+    stripeClient: createMockStripeClient(),
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const sendCtrl = async (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    return ctrlApp.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+  };
+
+  // (a) Older customer.subscription.deleted for DIFFERENT subscription -> rejected
+  assert.equal((await sendCtrl({
+    id: 'evt_r13_1_ctrl_diff_del',
+    type: 'customer.subscription.deleted',
+    created: tCancel,
+    data: {
+      object: {
+        id: 'sub_r13_1_old',
+        customer: 'cus_r13_1_ctrl',
+        status: 'canceled',
+        created: BASE_NOW_SEC + 5,
+        cancel_at_period_end: false,
+        cancel_at: null,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  })).status, 200);
+
+  // (b) Older non-terminal customer.subscription.updated (past_due) for SAME subscription -> rejected
+  assert.equal((await sendCtrl({
+    id: 'evt_r13_1_ctrl_same_past_due',
+    type: 'customer.subscription.updated',
+    created: tCancel,
+    data: {
+      object: {
+        id: 'sub_r13_1_curr',
+        customer: 'cus_r13_1_ctrl',
+        status: 'past_due',
+        created: BASE_NOW_SEC + 20,
+        cancel_at_period_end: true,
+        cancel_at: tCancel,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  })).status, 200);
+
+  const ctrlAfter = await ctrlStore.getTenantBilling('salon-a');
+  assert.equal(ctrlAfter?.stripeSubscriptionId, 'sub_r13_1_curr');
+  assert.equal(ctrlAfter?.status, 'active');
+  assert.equal(ctrlAfter?.planType, 'yearly');
+  assert.equal(ctrlAfter?.cancelAtPeriodEnd, false);
+  assert.equal(ctrlAfter?.cancelAt, null);
+  assert.equal(ctrlAfter?.lastStripeEventCreated, tCancel + 1);
+  assert.equal(ctrlAfter?.syncRevision, 1);
 });
