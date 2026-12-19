@@ -6807,3 +6807,225 @@ test('Issue #189 R2-2: checkout.session.completed without subscription snapshot 
   assert.equal(newBilling?.cancelAtPeriodEnd, false);
   assert.equal(newBilling?.cancelAt, null);
 });
+
+test('Issue #189 R3-1: same_second_conflict live GET returning canceled applies terminal canceled even when a newer T+30 active update commits while GET is in flight (and checkout live GET does likewise)', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const cancelAtSec = 1800245598;
+  const cancelAtDate = new Date(cancelAtSec * 1000);
+  const t20 = BASE_NOW_SEC + 20;
+  const t30 = BASE_NOW_SEC + 30;
+  const staffHeaders = {
+    Authorization: 'Bearer staff-token',
+    'Content-Type': 'application/json',
+  };
+
+  // 1) Seed plan-resolved active contract with scheduled cancelAt at T+20
+  await store.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r3_1_conflict_01',
+    stripeCustomerId: 'cus_r3_1_01',
+    stripeSubscriptionId: 'sub_r3_1_01',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'active',
+    cancelAtPeriodEnd: true,
+    cancelAt: cancelAtDate,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: t20,
+  });
+
+  let releaseGetSub;
+  const getSubStarted = new Promise((resolve) => {
+    releaseGetSub = resolve;
+  });
+  let finishGetSub;
+  const getSubGate = new Promise((resolve) => {
+    finishGetSub = resolve;
+  });
+
+  const baseMockStripe = createMockStripeClient();
+  let getSubCalls = 0;
+  const controlledStripe = {
+    ...baseMockStripe,
+    async getSubscription(subId) {
+      getSubCalls += 1;
+      releaseGetSub();
+      await getSubGate;
+      return {
+        id: subId,
+        customerId: 'cus_r3_1_01',
+        status: 'canceled',
+        priceId: TEST_PRICE_MONTHLY,
+        trialEnd: null,
+        currentPeriodEnd: cancelAtDate,
+        cancelAtPeriodEnd: true,
+        cancelAt: cancelAtDate,
+        createdAtSeconds: BASE_NOW_SEC,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: 'monthly',
+      };
+    },
+  };
+
+  const app = createPublicApp({
+    getStore: () => store,
+    stripeClient: controlledStripe,
+    enqueueRefill: async () => {},
+    enqueueAutoClose: async () => {},
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const sendSigned = async (eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    return app.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+  };
+
+  // 2) Same-second (T+20) invoice.payment_failed hits same_second_conflict (status past_due != active) and launches live GET
+  const paymentFailedPromise = sendSigned({
+    id: 'evt_r3_1_payment_failed_t20',
+    type: 'invoice.payment_failed',
+    created: t20,
+    data: {
+      object: {
+        id: 'in_r3_1_fail_t20',
+        customer: 'cus_r3_1_01',
+        subscription: 'sub_r3_1_01',
+        subscription_details: { metadata: { tenantId: 'salon-a', planType: 'monthly' } },
+      },
+    },
+  });
+
+  await getSubStarted;
+  assert.equal(getSubCalls, 1, 'same_second_conflict must launch live getSubscription');
+
+  // 3) While live GET is in flight, a newer T+30 active update commits
+  const newerActiveRes = await sendSigned({
+    id: 'evt_r3_1_sub_updated_t30',
+    type: 'customer.subscription.updated',
+    created: t30,
+    data: {
+      object: {
+        id: 'sub_r3_1_01',
+        customer: 'cus_r3_1_01',
+        status: 'active',
+        created: BASE_NOW_SEC,
+        cancel_at_period_end: false,
+        cancel_at: cancelAtSec,
+        items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  assert.equal(newerActiveRes.status, 200);
+  assert.equal((await store.getTenantBilling('salon-a'))?.lastStripeEventCreated, t30);
+  assert.equal((await store.getTenantBilling('salon-a'))?.status, 'active');
+
+  // 4) Now let the in-flight live GET return terminal canceled with residual cancel_at
+  finishGetSub();
+  const paymentFailedRes = await paymentFailedPromise;
+  assert.equal(paymentFailedRes.status, 200);
+
+  const tenantAfter = await store.getTenantBilling('salon-a');
+  assert.equal(tenantAfter?.status, 'canceled');
+  assert.equal(tenantAfter?.cancelAtPeriodEnd, false);
+  assert.equal(tenantAfter?.cancelAt, null);
+  assert.equal(tenantAfter?.lastStripeEventCreated, t30, 'lastStripeEventCreated must NOT roll back from T+30');
+
+  const signupAfter = await store.getBillingSignup('cs_test_r3_1_conflict_01');
+  assert.equal(signupAfter?.status, 'canceled');
+  assert.equal(signupAfter?.cancelAtPeriodEnd, false);
+  assert.equal(signupAfter?.cancelAt, null);
+  assert.equal(signupAfter?.lastStripeEventCreated, t30, 'signup lastStripeEventCreated must NOT roll back from T+30');
+
+  const apiJson = await (
+    await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing', { headers: staffHeaders })
+  ).json();
+  assert.equal(apiJson.status, 'canceled');
+  assert.equal(apiJson.cancelAtPeriodEnd, false);
+  assert.equal(apiJson.cancelAt, null);
+  assert.equal(apiJson.canPostSlots, false);
+
+  const slotRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/slots', {
+    method: 'POST',
+    headers: staffHeaders,
+    body: JSON.stringify({ date: '2026-12-20', time: '14:00', durationMinutes: 60 }),
+  });
+  assert.equal(slotRes.status, 402);
+  assert.equal((await slotRes.json()).status, 'canceled');
+
+  // 5) Also verify checkout.session.completed live GET returning canceled applies monotonically over newer T+30 active
+  const checkoutStore = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  await checkoutStore.syncStripeBillingAtomically({
+    mode: 'subscription_sync',
+    stripeCustomerId: 'cus_r3_1_02',
+    stripeSubscriptionId: 'sub_r3_1_02',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'active',
+    cancelAtPeriodEnd: true,
+    cancelAt: cancelAtDate,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: t30,
+  });
+  const checkoutMockStripe = createMockStripeClient();
+  checkoutMockStripe.subscriptions.set('sub_r3_1_02', {
+    id: 'sub_r3_1_02',
+    customerId: 'cus_r3_1_02',
+    status: 'canceled',
+    priceId: TEST_PRICE_MONTHLY,
+    trialEnd: null,
+    currentPeriodEnd: cancelAtDate,
+    cancelAtPeriodEnd: true,
+    cancelAt: cancelAtDate,
+    createdAtSeconds: BASE_NOW_SEC,
+    metadataTenantId: 'salon-a',
+    metadataPlanType: 'monthly',
+  });
+  const checkoutApp = createPublicApp({
+    getStore: () => checkoutStore,
+    stripeClient: checkoutMockStripe,
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+  const checkoutRaw = JSON.stringify({
+    id: 'evt_r3_1_checkout_live_canceled',
+    type: 'checkout.session.completed',
+    created: t20,
+    data: {
+      object: {
+        id: 'cs_test_r3_1_live_cancel2',
+        mode: 'subscription',
+        customer: 'cus_r3_1_02',
+        subscription: 'sub_r3_1_02',
+        payment_status: 'paid',
+        metadata: { tenantId: 'salon-a', planType: 'monthly' },
+      },
+    },
+  });
+  const checkoutSig = signStripeWebhookPayload(checkoutRaw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+  const checkoutRes = await checkoutApp.request('https://akiume.sagaraka.jp/webhook/stripe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Stripe-Signature': checkoutSig },
+    body: checkoutRaw,
+  });
+  assert.equal(checkoutRes.status, 200);
+  const checkoutTenant = await checkoutStore.getTenantBilling('salon-a');
+  assert.equal(checkoutTenant?.status, 'canceled');
+  assert.equal(checkoutTenant?.cancelAtPeriodEnd, false);
+  assert.equal(checkoutTenant?.cancelAt, null);
+  assert.equal(checkoutTenant?.lastStripeEventCreated, t30);
+});
