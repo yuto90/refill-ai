@@ -4707,19 +4707,22 @@ class TenantAdapter implements AdminRepository {
 
       // 5. Same-second collision detection & CAS verification on authoritativeSnapshot.
       const currentConflictToken = buildSameSecondConflictToken(existingSignup, existingTenantBilling);
-      if (
+      const conflictTokenMismatch = Boolean(
         input.authoritativeSnapshot === true
         && typeof input.expectedConflictToken === 'string'
         && input.expectedConflictToken.length > 0
         && incomingSubId
+        && currentConflictToken !== input.expectedConflictToken,
+      );
+      if (
+        conflictTokenMismatch
         && !(input.authoritativeCanceledConfirmed === true && input.status === 'canceled')
-        && currentConflictToken !== input.expectedConflictToken
       ) {
         return {
           status: 'same_second_conflict',
           applied: false,
           tenantId: effectiveTenantId,
-          subscriptionId: incomingSubId,
+          subscriptionId: incomingSubId!,
           conflictToken: currentConflictToken,
         };
       }
@@ -4885,6 +4888,17 @@ class TenantAdapter implements AdminRepository {
         ? minPositiveTimestamp(existingTenantBilling!.subscriptionCreatedAt, incomingSubCreatedAt)
         : 0;
 
+      const isRecordCleanlyCanceled = (
+        rec: Pick<TenantBilling, 'stripeSubscriptionId' | 'status' | 'cancelAtPeriodEnd' | 'cancelAt'> | undefined,
+      ): boolean => Boolean(
+        rec
+        && incomingSubId
+        && rec.stripeSubscriptionId === incomingSubId
+        && rec.status === 'canceled'
+        && rec.cancelAtPeriodEnd === false
+        && rec.cancelAt === null,
+      );
+
       // 6. Write billingSignup inside the same transaction.
       if (targetSignupSessionId) {
         const signupCreated = existingSignup?.lastStripeEventCreated ?? 0;
@@ -4892,22 +4906,33 @@ class TenantAdapter implements AdminRepository {
           Boolean(existingSignup)
           && incomingCreated > 0
           && incomingCreated < signupCreated;
-        const signupStaleAuthCanceled = signupStaleEvent && isAuthoritativeSameSubCanceledSignup;
+        const signupAlreadyCleanlyCanceledOnCasMismatch = Boolean(
+          conflictTokenMismatch
+          && input.authoritativeCanceledConfirmed === true
+          && input.status === 'canceled'
+          && isRecordCleanlyCanceled(existingSignup),
+        );
+        const signupMinimalAuthCanceled =
+          (signupStaleEvent || conflictTokenMismatch) && isAuthoritativeSameSubCanceledSignup;
         const signupOlder = signupStaleEvent && !isAuthoritativeSameSubCanceledSignup;
 
-        if (!signupOlder && !signupTerminalCanceled) {
+        if (!signupOlder && !signupTerminalCanceled && !signupAlreadyCleanlyCanceledOnCasMismatch) {
           const resolvedCustomerId =
-            incomingCustomerId
-            ?? existingSignup?.stripeCustomerId
-            ?? (sameSubTenantIsAhead ? existingTenantBilling?.stripeCustomerId : null)
-            ?? null;
+            signupMinimalAuthCanceled
+              ? existingSignup!.stripeCustomerId
+              : (
+                  incomingCustomerId
+                  ?? existingSignup?.stripeCustomerId
+                  ?? (sameSubTenantIsAhead ? existingTenantBilling?.stripeCustomerId : null)
+                  ?? null
+                );
           if (resolvedCustomerId) {
             const resolvedSignupSubCreatedAt = sameSubTenantIsAhead
               ? minPositiveTimestamp(existingSignup?.subscriptionCreatedAt, convergedAheadSubCreatedAt)
               : minPositiveTimestamp(existingSignup?.subscriptionCreatedAt, incomingSubCreatedAt);
             const resolvedSignupPlanType: BillingPlanType = sameSubTenantIsAhead
               ? convergedAheadPlanType!
-              : signupStaleAuthCanceled
+              : signupMinimalAuthCanceled
                 ? (
                     existingSignup!.planTypeResolved === false && incomingHasExplicitPlan
                       ? input.planType!
@@ -4920,7 +4945,7 @@ class TenantAdapter implements AdminRepository {
                   );
             const resolvedSignupPlanResolved: boolean = sameSubTenantIsAhead
               ? convergedAheadPlanResolved
-              : signupStaleAuthCanceled
+              : signupMinimalAuthCanceled
                 ? (existingSignup!.planTypeResolved !== false || incomingHasExplicitPlan)
                 : (
                     incomingHasExplicitPlan
@@ -4966,7 +4991,7 @@ class TenantAdapter implements AdminRepository {
               status: resolvedSignupStatus,
               trialEnd: sameSubTenantIsAhead
                 ? convergedAheadTrialEnd
-                : signupStaleAuthCanceled
+                : signupMinimalAuthCanceled
                   ? existingSignup!.trialEnd
                   : (input.trialEnd !== undefined
                     ? asNullableDate(input.trialEnd)
@@ -4975,7 +5000,7 @@ class TenantAdapter implements AdminRepository {
                       : (sameSubExistingTenant?.trialEnd ?? null))),
               currentPeriodEnd: sameSubTenantIsAhead
                 ? convergedAheadPeriodEnd
-                : signupStaleAuthCanceled
+                : signupMinimalAuthCanceled
                   ? existingSignup!.currentPeriodEnd
                   : (input.currentPeriodEnd !== undefined
                     ? asNullableDate(input.currentPeriodEnd)
@@ -4984,12 +5009,16 @@ class TenantAdapter implements AdminRepository {
                       : (sameSubExistingTenant?.currentPeriodEnd ?? null))),
               cancelAtPeriodEnd: resolvedSignupCancellation.cancelAtPeriodEnd,
               cancelAt: resolvedSignupCancellation.cancelAt,
-              storeName: input.storeName !== undefined
-                ? normalizeOptionalString(input.storeName)
-                : (existingSignup?.storeName ?? null),
-              customerEmail: input.customerEmail !== undefined
-                ? normalizeOptionalString(input.customerEmail)
-                : (existingSignup?.customerEmail ?? null),
+              storeName: signupMinimalAuthCanceled
+                ? existingSignup!.storeName
+                : (input.storeName !== undefined
+                  ? normalizeOptionalString(input.storeName)
+                  : (existingSignup?.storeName ?? null)),
+              customerEmail: signupMinimalAuthCanceled
+                ? existingSignup!.customerEmail
+                : (input.customerEmail !== undefined
+                  ? normalizeOptionalString(input.customerEmail)
+                  : (existingSignup?.customerEmail ?? null)),
               linkedTenantId: existingSignup?.linkedTenantId ?? effectiveTenantId ?? null,
               ...(resolvedSignupSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSignupSubCreatedAt }),
               lastStripeEventCreated: sameSubTenantIsAhead
@@ -5029,7 +5058,15 @@ class TenantAdapter implements AdminRepository {
             && !tenantHasDifferentSub
             && incomingCreated > 0
             && incomingCreated < tenantCreated;
-          const tenantStaleAuthCanceled = tenantStaleEvent && isAuthoritativeSameSubCanceledTenant;
+          const tenantAlreadyCleanlyCanceledOnCasMismatch = Boolean(
+            conflictTokenMismatch
+            && !tenantHasDifferentSub
+            && input.authoritativeCanceledConfirmed === true
+            && input.status === 'canceled'
+            && isRecordCleanlyCanceled(existingTenantBilling),
+          );
+          const tenantMinimalAuthCanceled =
+            (tenantStaleEvent || conflictTokenMismatch) && isAuthoritativeSameSubCanceledTenant;
           const tenantOlder = tenantStaleEvent && !isAuthoritativeSameSubCanceledTenant;
           // Unified cross-subscription rule (consistent with CLI):
           // NEVER replace a different subscription unless BOTH subscriptionCreatedAt timestamps are known
@@ -5048,7 +5085,9 @@ class TenantAdapter implements AdminRepository {
             && existingTenantBilling!.status === 'canceled'
             && input.status !== 'canceled';
 
-          if (tenantOlder || differentSubOlderThanCurrent || tenantTerminalCanceled) {
+          if (tenantAlreadyCleanlyCanceledOnCasMismatch) {
+            skippedTenantReason = 'terminal_canceled';
+          } else if (tenantOlder || differentSubOlderThanCurrent || tenantTerminalCanceled) {
             skippedTenantReason = tenantTerminalCanceled && !tenantOlder && !differentSubOlderThanCurrent
               ? 'terminal_canceled'
               : 'older_event';
@@ -5099,7 +5138,7 @@ class TenantAdapter implements AdminRepository {
               : (existingTenantBilling !== undefined && existingTenantBilling.planTypeResolved !== false);
             const fallbackSignupPlanResolved =
               existingSignup !== undefined && existingSignup.planTypeResolved !== false;
-            const resolvedTenantPlanType: BillingPlanType = tenantStaleAuthCanceled
+            const resolvedTenantPlanType: BillingPlanType = tenantMinimalAuthCanceled
               ? (
                   existingTenantBilling!.planTypeResolved === false && incomingHasExplicitPlan
                     ? input.planType!
@@ -5110,7 +5149,7 @@ class TenantAdapter implements AdminRepository {
                 : (fallbackSameSubPlanResolved ? fallbackSameSubPlan! : (
                     fallbackSignupPlanResolved ? existingSignup!.planType : (input.planType ?? fallbackSameSubPlan ?? existingSignup?.planType ?? 'monthly')
                   ));
-            const resolvedTenantPlanResolved: boolean = tenantStaleAuthCanceled
+            const resolvedTenantPlanResolved: boolean = tenantMinimalAuthCanceled
               ? (existingTenantBilling!.planTypeResolved !== false || incomingHasExplicitPlan)
               : (incomingHasExplicitPlan || fallbackSameSubPlanResolved || fallbackSignupPlanResolved);
 
@@ -5132,15 +5171,17 @@ class TenantAdapter implements AdminRepository {
 
             const updatedBilling: TenantBilling = {
               tenantId: effectiveTenantId,
-              stripeCustomerId: incomingCustomerId
-                ?? (tenantHasDifferentSub ? null : (existingTenantBilling?.stripeCustomerId ?? existingSignup?.stripeCustomerId ?? null)),
+              stripeCustomerId: tenantMinimalAuthCanceled
+                ? (existingTenantBilling!.stripeCustomerId ?? incomingCustomerId ?? null)
+                : (incomingCustomerId
+                  ?? (tenantHasDifferentSub ? null : (existingTenantBilling?.stripeCustomerId ?? existingSignup?.stripeCustomerId ?? null))),
               stripeSubscriptionId: input.stripeSubscriptionId !== undefined
                 ? incomingSubId
                 : (existingTenantBilling?.stripeSubscriptionId ?? existingSignup?.stripeSubscriptionId ?? null),
               planType: resolvedTenantPlanType,
               ...(!resolvedTenantPlanResolved && { planTypeResolved: false }),
               status: input.status,
-              trialEnd: tenantStaleAuthCanceled
+              trialEnd: tenantMinimalAuthCanceled
                 ? existingTenantBilling!.trialEnd
                 : (input.trialEnd !== undefined
                   ? asNullableDate(input.trialEnd)
@@ -5149,7 +5190,7 @@ class TenantAdapter implements AdminRepository {
                     : (existingTenantBilling !== undefined
                       ? existingTenantBilling.trialEnd
                       : (existingSignup?.trialEnd ?? null)))),
-              currentPeriodEnd: tenantStaleAuthCanceled
+              currentPeriodEnd: tenantMinimalAuthCanceled
                 ? existingTenantBilling!.currentPeriodEnd
                 : (input.currentPeriodEnd !== undefined
                   ? asNullableDate(input.currentPeriodEnd)
@@ -5160,8 +5201,10 @@ class TenantAdapter implements AdminRepository {
                       : (existingSignup?.currentPeriodEnd ?? null)))),
               cancelAtPeriodEnd: resolvedTenantCancellation.cancelAtPeriodEnd,
               cancelAt: resolvedTenantCancellation.cancelAt,
-              checkoutSessionId: targetSignupSessionId
-                ?? (tenantHasDifferentSub ? null : (existingTenantBilling?.checkoutSessionId ?? null)),
+              checkoutSessionId: tenantMinimalAuthCanceled
+                ? (existingTenantBilling!.checkoutSessionId ?? targetSignupSessionId ?? null)
+                : (targetSignupSessionId
+                  ?? (tenantHasDifferentSub ? null : (existingTenantBilling?.checkoutSessionId ?? null))),
               ...(resolvedTenantSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedTenantSubCreatedAt }),
               lastStripeEventCreated: tenantHasDifferentSub
                 ? incomingCreated

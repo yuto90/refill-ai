@@ -8044,3 +8044,279 @@ test('Issue #189 R7-1: same-second CAS conflictToken prevents stale GET #1 from 
   assert.equal((await store3.getBillingSignup('cs_test_r7_1_exh_003'))?.cancelAtPeriodEnd, false);
   assert.equal((await store3.getBillingSignup('cs_test_r7_1_exh_003'))?.cancelAt, null);
 });
+
+test('Issue #189 R8-1: authoritative canceled GET after CAS mismatch skips already-canceled records (preserving yearly & syncRevision) and applies minimal terminal transition only on non-canceled records without overwriting resolved yearly/periodEnd', async () => {
+  const sameT = BASE_NOW_SEC + 60;
+  const periodEndYearly = new Date('2027-02-20T00:00:00.000Z');
+  const periodEndYearlySec = Math.floor(periodEndYearly.getTime() / 1000);
+  const stalePeriodEnd = new Date('2027-01-10T00:00:00.000Z');
+  const staffHeaders = {
+    Authorization: 'Bearer staff-token',
+    'Content-Type': 'application/json',
+  };
+
+  const sendSigned = async (targetApp, eventObj) => {
+    const raw = JSON.stringify(eventObj);
+    const sig = signStripeWebhookPayload(raw, TEST_WEBHOOK_SECRET, BASE_NOW_SEC);
+    return targetApp.request('https://akiume.sagaraka.jp/webhook/stripe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Stripe-Signature': sig },
+      body: raw,
+    });
+  };
+
+  // Scenario 1: Yearly contract -> same-second invoice.payment_failed A (old monthly price) pauses GET ->
+  // same-second customer.subscription.deleted B commits canceled/yearly (syncRevision: 2) ->
+  // A's GET returns canceled with unmapped price & null metadata (falling back to monthly) ->
+  // MUST NOT overwrite canceled/yearly or bump syncRevision!
+  const store1 = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  await store1.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r8_1_cas_001',
+    stripeCustomerId: 'cus_r8_1_01',
+    stripeSubscriptionId: 'sub_r8_1_01',
+    metadataTenantId: 'salon-a',
+    planType: 'yearly',
+    planTypeResolved: true,
+    status: 'active',
+    trialEnd: null,
+    currentPeriodEnd: periodEndYearly,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: sameT,
+  });
+
+  let notifyGet1;
+  const get1Started = new Promise((resolve) => {
+    notifyGet1 = resolve;
+  });
+  let releaseGet1;
+  const get1Gate = new Promise((resolve) => {
+    releaseGet1 = resolve;
+  });
+
+  const mockStripe1 = {
+    ...createMockStripeClient(),
+    async getSubscription(subId) {
+      notifyGet1();
+      await get1Gate;
+      return {
+        id: subId,
+        customerId: 'cus_r8_1_01',
+        status: 'canceled',
+        priceId: 'price_unmapped_legacy_unknown',
+        trialEnd: null,
+        currentPeriodEnd: stalePeriodEnd,
+        cancelAtPeriodEnd: true,
+        cancelAt: stalePeriodEnd,
+        createdAtSeconds: BASE_NOW_SEC,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: null,
+      };
+    },
+  };
+
+  const app1 = createPublicApp({
+    getStore: () => store1,
+    stripeClient: mockStripe1,
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const eventAPromise1 = sendSigned(app1, {
+    id: 'evt_r8_1_fail_a',
+    type: 'invoice.payment_failed',
+    created: sameT,
+    data: {
+      object: {
+        id: 'in_r8_1_fail_a',
+        customer: 'cus_r8_1_01',
+        subscription: 'sub_r8_1_01',
+        lines: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        subscription_details: { metadata: { tenantId: 'salon-a', planType: 'monthly' } },
+      },
+    },
+  });
+
+  await get1Started;
+
+  // Event B: same-second customer.subscription.deleted commits canceled / yearly
+  const eventBRes1 = await sendSigned(app1, {
+    id: 'evt_r8_1_deleted_b',
+    type: 'customer.subscription.deleted',
+    created: sameT,
+    data: {
+      object: {
+        id: 'sub_r8_1_01',
+        customer: 'cus_r8_1_01',
+        status: 'canceled',
+        created: BASE_NOW_SEC,
+        current_period_end: periodEndYearlySec,
+        cancel_at_period_end: false,
+        cancel_at: null,
+        items: { data: [{ price: { id: TEST_PRICE_YEARLY } }] },
+        metadata: { tenantId: 'salon-a', planType: 'yearly' },
+      },
+    },
+  });
+  assert.equal(eventBRes1.status, 200);
+
+  const tenantAfterB1 = await store1.getTenantBilling('salon-a');
+  const signupAfterB1 = await store1.getBillingSignup('cs_test_r8_1_cas_001');
+  assert.equal(tenantAfterB1?.status, 'canceled');
+  assert.equal(tenantAfterB1?.planType, 'yearly');
+  assert.equal(signupAfterB1?.status, 'canceled');
+  assert.equal(signupAfterB1?.planType, 'yearly');
+  const expectedTenantRev1 = tenantAfterB1?.syncRevision;
+  const expectedSignupRev1 = signupAfterB1?.syncRevision;
+
+  // Release A's GET -> must skip writes on already cleanly canceled records
+  releaseGet1();
+  const eventARes1 = await eventAPromise1;
+  assert.equal(eventARes1.status, 200);
+
+  const tenantFinal1 = await store1.getTenantBilling('salon-a');
+  assert.equal(tenantFinal1?.status, 'canceled');
+  assert.equal(tenantFinal1?.planType, 'yearly');
+  assert.equal(tenantFinal1?.cancelAtPeriodEnd, false);
+  assert.equal(tenantFinal1?.cancelAt, null);
+  assert.equal(tenantFinal1?.currentPeriodEnd?.toISOString(), periodEndYearly.toISOString());
+  assert.equal(tenantFinal1?.syncRevision, expectedTenantRev1, 'already-canceled tenant syncRevision must stay unchanged');
+
+  const signupFinal1 = await store1.getBillingSignup('cs_test_r8_1_cas_001');
+  assert.equal(signupFinal1?.status, 'canceled');
+  assert.equal(signupFinal1?.planType, 'yearly');
+  assert.equal(signupFinal1?.cancelAtPeriodEnd, false);
+  assert.equal(signupFinal1?.cancelAt, null);
+  assert.equal(signupFinal1?.currentPeriodEnd?.toISOString(), periodEndYearly.toISOString());
+  assert.equal(signupFinal1?.syncRevision, expectedSignupRev1, 'already-canceled signup syncRevision must stay unchanged');
+
+  const api1 = await (
+    await app1.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing', { headers: staffHeaders })
+  ).json();
+  assert.equal(api1.status, 'canceled');
+  assert.equal(api1.planType, 'yearly');
+  assert.equal(api1.cancelAtPeriodEnd, false);
+  assert.equal(api1.cancelAt, null);
+  assert.equal(api1.canPostSlots, false);
+
+  // Scenario 2: B is non-terminal same-second update (active / yearly / periodEndYearly), then A's late GET returns
+  // canceled + unmapped price (fallback monthly) + stalePeriodEnd -> MUST transition to canceled while preserving yearly & periodEndYearly!
+  const store2 = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  await store2.syncStripeBillingAtomically({
+    mode: 'checkout_completed',
+    checkoutSessionId: 'cs_test_r8_1_cas_002',
+    stripeCustomerId: 'cus_r8_1_02',
+    stripeSubscriptionId: 'sub_r8_1_02',
+    metadataTenantId: 'salon-a',
+    planType: 'monthly',
+    planTypeResolved: true,
+    status: 'trialing',
+    trialEnd: null,
+    currentPeriodEnd: stalePeriodEnd,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: sameT,
+  });
+
+  let notifyGet2;
+  const get2Started = new Promise((resolve) => {
+    notifyGet2 = resolve;
+  });
+  let releaseGet2;
+  const get2Gate = new Promise((resolve) => {
+    releaseGet2 = resolve;
+  });
+
+  const mockStripe2 = {
+    ...createMockStripeClient(),
+    async getSubscription(subId) {
+      notifyGet2();
+      await get2Gate;
+      return {
+        id: subId,
+        customerId: 'cus_r8_1_02',
+        status: 'canceled',
+        priceId: 'price_unmapped_legacy_unknown',
+        trialEnd: null,
+        currentPeriodEnd: stalePeriodEnd,
+        cancelAtPeriodEnd: true,
+        cancelAt: stalePeriodEnd,
+        createdAtSeconds: BASE_NOW_SEC,
+        metadataTenantId: 'salon-a',
+        metadataPlanType: null,
+      };
+    },
+  };
+
+  const app2 = createPublicApp({
+    getStore: () => store2,
+    stripeClient: mockStripe2,
+    verifyToken: createTestVerifyToken(),
+    now: () => BASE_NOW,
+    env: baseEnv(),
+    logInfo: () => {},
+    logError: () => {},
+  });
+
+  const eventAPromise2 = sendSigned(app2, {
+    id: 'evt_r8_1_fail_a2',
+    type: 'invoice.payment_failed',
+    created: sameT,
+    data: {
+      object: {
+        id: 'in_r8_1_fail_a2',
+        customer: 'cus_r8_1_02',
+        subscription: 'sub_r8_1_02',
+        lines: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        subscription_details: { metadata: { tenantId: 'salon-a', planType: 'monthly' } },
+      },
+    },
+  });
+
+  await get2Started;
+
+  // B commits active / yearly / periodEndYearly at same second T (using upsert/sync to simulate concurrent update)
+  await store2.syncStripeBillingAtomically({
+    mode: 'subscription_sync',
+    stripeCustomerId: 'cus_r8_1_02',
+    stripeSubscriptionId: 'sub_r8_1_02',
+    metadataTenantId: 'salon-a',
+    planType: 'yearly',
+    planTypeResolved: true,
+    status: 'active',
+    trialEnd: null,
+    currentPeriodEnd: periodEndYearly,
+    cancelAtPeriodEnd: false,
+    cancelAt: null,
+    subscriptionCreatedAt: BASE_NOW_SEC,
+    stripeEventCreated: sameT,
+    authoritativeSnapshot: true,
+  });
+  assert.equal((await store2.getTenantBilling('salon-a'))?.planType, 'yearly');
+  assert.equal((await store2.getBillingSignup('cs_test_r8_1_cas_002'))?.planType, 'yearly');
+
+  // Release A's late GET (canceled + fallback monthly + stalePeriodEnd) -> minimal terminal transition preserves yearly & periodEndYearly!
+  releaseGet2();
+  const eventARes2 = await eventAPromise2;
+  assert.equal(eventARes2.status, 200);
+
+  const tenantFinal2 = await store2.getTenantBilling('salon-a');
+  assert.equal(tenantFinal2?.status, 'canceled');
+  assert.equal(tenantFinal2?.planType, 'yearly');
+  assert.equal(tenantFinal2?.cancelAtPeriodEnd, false);
+  assert.equal(tenantFinal2?.cancelAt, null);
+  assert.equal(tenantFinal2?.currentPeriodEnd?.toISOString(), periodEndYearly.toISOString());
+
+  const signupFinal2 = await store2.getBillingSignup('cs_test_r8_1_cas_002');
+  assert.equal(signupFinal2?.status, 'canceled');
+  assert.equal(signupFinal2?.planType, 'yearly');
+  assert.equal(signupFinal2?.cancelAtPeriodEnd, false);
+  assert.equal(signupFinal2?.cancelAt, null);
+  assert.equal(signupFinal2?.currentPeriodEnd?.toISOString(), periodEndYearly.toISOString());
+});
