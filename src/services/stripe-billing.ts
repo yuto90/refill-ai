@@ -1317,6 +1317,7 @@ export async function processStripeWebhookEvent({
             fallbackTenantId: fallbackBilling?.tenantId ?? null,
             planType: livePlan.planType,
             planTypeResolved: livePlan.resolved,
+            liveSubscriptionPlanConfirmed: liveOnlyPlan.resolved,
             status: effectiveStatus,
             ...(effectiveStatus === 'canceled' && { authoritativeCanceledConfirmed: true }),
             trialEnd: liveSub.trialEnd,

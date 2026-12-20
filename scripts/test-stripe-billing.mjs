@@ -11278,7 +11278,8 @@ async function prepareRetiredSubscription({ canceled = false } = {}) {
     assert.equal(saved.syncRevision, 6);
     assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + (canceled ? 1 : 10));
   }
-  return { store, stripeClient, paths, docs, checkoutSessionId, records, billingWrites, update, invoice };
+  writeBatches.length = 0; // Exclude setup writes from direct adapter assertions.
+  return { store, stripeClient, paths, docs, checkoutSessionId, records, billingWrites, post, update, invoice };
 }
 
 function assertOnlyPlanBackfilled(fixture, before, planType) {
@@ -11291,36 +11292,41 @@ function assertOnlyPlanBackfilled(fixture, before, planType) {
   assert.deepEqual(fixture.records(), expected);
 }
 
+async function assertRetiredPriceIgnored(fixture, before) {
+  const { store, stripeClient, checkoutSessionId } = fixture;
+  assert.deepEqual(fixture.billingWrites(), []);
+  assert.deepEqual(fixture.records(), before);
+  const summary = await readAdminBilling(store);
+  assert.equal(summary.planType, 'unbilled');
+  assert.equal(summary.status, 'past_due');
+  assert.equal(summary.canPostSlots, false);
+  assert.equal(summary.hasPortal, true);
+  await fixture.update(11);
+  for (const saved of fixture.records()) {
+    assert.equal(saved.planType, 'unbilled');
+    assert.equal(saved.planTypeResolved, false);
+    assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + 11);
+  }
+  const lines = [];
+  const code = await runLinkCli(['--session', checkoutSessionId, '--tenant', 'salon-a'], {
+    store, stripeClient, env: baseEnv(), tenantExists: async () => true,
+    stdout: (line) => lines.push(line), stderr: (line) => lines.push(line),
+  });
+  assert.equal(code, 0);
+  assert.equal(JSON.parse(lines.join('\n')).planType, 'unbilled');
+  assert.deepEqual(stripeClient.calls.updateSubscriptionMetadata, [
+    { subscriptionId: 'sub_fixture', metadata: { tenantId: 'salon-a' } },
+  ]);
+}
+
 for (const type of ['invoice.paid', 'invoice.payment_failed']) {
   test(`${type}: delayed historical price cannot confirm a retired plan or reach Stripe metadata`, async () => {
     const fixture = await prepareRetiredSubscription();
-    const { store, stripeClient, checkoutSessionId } = fixture;
+    const { stripeClient } = fixture;
     const before = fixture.records();
     await fixture.invoice(type, 5, 'price_unmapped', TEST_PRICE_YEARLY);
     assert.equal(stripeClient.calls.getSubscription.length, 1);
-    assert.deepEqual(fixture.billingWrites(), []);
-    assert.deepEqual(fixture.records(), before);
-    const summary = await readAdminBilling(store);
-    assert.equal(summary.planType, 'unbilled');
-    assert.equal(summary.status, 'past_due');
-    assert.equal(summary.canPostSlots, false);
-    assert.equal(summary.hasPortal, true);
-    await fixture.update(11);
-    for (const saved of fixture.records()) {
-      assert.equal(saved.planType, 'unbilled');
-      assert.equal(saved.planTypeResolved, false);
-      assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + 11);
-    }
-    const lines = [];
-    const code = await runLinkCli(['--session', checkoutSessionId, '--tenant', 'salon-a'], {
-      store, stripeClient, env: baseEnv(), tenantExists: async () => true,
-      stdout: (line) => lines.push(line), stderr: (line) => lines.push(line),
-    });
-    assert.equal(code, 0);
-    assert.equal(JSON.parse(lines.join('\n')).planType, 'unbilled');
-    assert.deepEqual(stripeClient.calls.updateSubscriptionMetadata, [
-      { subscriptionId: 'sub_fixture', metadata: { tenantId: 'salon-a' } },
-    ]);
+    await assertRetiredPriceIgnored(fixture, before);
 
     // A newer invoice still cannot promote a line price when the live subscription is unmapped.
     await fixture.invoice(type, 12, 'price_unmapped', TEST_PRICE_YEARLY);
@@ -11367,9 +11373,7 @@ test('Delayed Checkout fills the unresolved plan on an existing signup as well a
     stripeSubscriptionId: 'sub_fixture', stripeCustomerId: 'cus_fixture', metadataTenantId: 'salon-a',
     planType: 'yearly', status: 'active', stripeEventCreated: BASE_NOW_SEC + 5,
   });
-  assert.deepEqual(fixture.records(), before.map(({ planTypeResolved, ...record }) => ({
-    ...record, planType: 'yearly', syncRevision: 7,
-  })));
+  assertOnlyPlanBackfilled(fixture, before, 'yearly');
 });
 
 test('Terminal price backfill cleans dirty cancellation fields and leaves the confirmed side untouched', async () => {
@@ -11388,4 +11392,65 @@ test('Terminal price backfill cleans dirty cancellation fields and leaves the co
   assert.deepEqual(fixture.records(), [{
     ...beforeSignup, planType: 'yearly', cancelAtPeriodEnd: false, cancelAt: null, syncRevision: 7,
   }, beforeTenant]);
+});
+
+for (const type of ['customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted']) {
+  test(`${type}: an older subscription price cannot resolve a retired plan`, async () => {
+    const fixture = await prepareRetiredSubscription();
+    const before = fixture.records();
+    const deleted = type === 'customer.subscription.deleted';
+    await fixture.post(type, 5, {
+      id: 'sub_fixture', customer: 'cus_fixture', status: deleted ? 'canceled' : 'active',
+      metadata: { tenantId: 'salon-a' },
+      items: { data: [{ price: { id: TEST_PRICE_YEARLY } }] },
+    });
+    assert.equal(fixture.stripeClient.calls.getSubscription.length, 0);
+    if (!deleted) {
+      await assertRetiredPriceIgnored(fixture, before);
+      return;
+    }
+    assert.deepEqual(fixture.billingWrites(), [fixture.paths]);
+    for (const saved of fixture.records()) {
+      assert.equal(saved.status, 'canceled');
+      assert.equal(saved.planType, 'unbilled');
+      assert.equal(saved.planTypeResolved, false);
+      assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + 10);
+      assert.equal(saved.syncRevision, 7);
+      assert.equal(saved.cancelAtPeriodEnd, false);
+      assert.equal(saved.cancelAt, null);
+      assert.deepEqual(saved.currentPeriodEnd, before[0].currentPeriodEnd);
+      assert.deepEqual(saved.trialEnd, before[0].trialEnd);
+    }
+    const summary = await readAdminBilling(fixture.store);
+    assert.equal(summary.status, 'canceled');
+    assert.equal(summary.planType, 'unbilled');
+    assert.equal(summary.canPostSlots, false);
+    assert.equal(summary.hasPortal, true);
+  });
+}
+
+test('A live subscription lookup can resolve both provisional plans on a delayed subscription event', async () => {
+  const fixture = await prepareRetiredSubscription();
+  const before = fixture.records();
+  await fixture.store.syncStripeBillingAtomically({
+    mode: 'subscription_event', stripeSubscriptionId: 'sub_fixture', metadataTenantId: 'salon-a',
+    planType: 'monthly', liveSubscriptionPlanConfirmed: true, status: 'active',
+    stripeEventCreated: BASE_NOW_SEC + 5,
+  });
+  assertOnlyPlanBackfilled(fixture, before, 'monthly');
+});
+
+test('A subscription price older than either linked record cannot resolve the other provisional plan', async () => {
+  for (const laggingIndex of [0, 1]) {
+    const fixture = await prepareRetiredSubscription();
+    fixture.docs.get(fixture.paths[laggingIndex]).lastStripeEventCreated = BASE_NOW_SEC + 2;
+    await fixture.post('customer.subscription.updated', 5, {
+      id: 'sub_fixture', customer: 'cus_fixture', status: 'past_due',
+      metadata: { tenantId: 'salon-a', planType: 'yearly' },
+    });
+    for (const saved of fixture.records()) {
+      assert.equal(saved.planType, 'unbilled');
+      assert.equal(saved.planTypeResolved, false);
+    }
+  }
 });
