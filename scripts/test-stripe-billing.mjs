@@ -15,6 +15,9 @@ import {
   mapStripeSubscriptionStatus,
   parseSafeHttpsOrigin,
   resolveBillingPublicOrigin,
+  resolveStripeBillingConfig,
+  resolvePlanTypeWithConfidence,
+  isSelfServeCheckoutEnabled,
   signStripeWebhookPayload,
   StripeApiError,
   verifyStripeWebhookSignature,
@@ -26,7 +29,6 @@ const TEST_SECRET_KEY = 'sk_test_mock_key_000001';
 const TEST_WEBHOOK_SECRET = 'whsec_test_mock_sig_000002';
 const TEST_PRICE_MONTHLY = 'price_test_monthly_2980';
 const TEST_PRICE_YEARLY = 'price_test_yearly_29800';
-const TEST_PRICE_MONITOR = 'price_test_monitor_1980';
 const TEST_EMAIL = 'owner-secret-pii@example.salon.jp';
 const TEST_STORE_NAME = '秘密の美容室テスト店舗';
 
@@ -41,7 +43,6 @@ function baseEnv(overrides = {}) {
     STRIPE_WEBHOOK_SECRET: TEST_WEBHOOK_SECRET,
     STRIPE_PRICE_ID_MONTHLY: TEST_PRICE_MONTHLY,
     STRIPE_PRICE_ID_YEARLY: TEST_PRICE_YEARLY,
-    STRIPE_PRICE_ID_MONITOR: TEST_PRICE_MONITOR,
     LINE_TENANT_LIFF_ID_SALON_A: '2000000000-SalonALiffId',
     LINE_TENANT_STAFF_USER_IDS_SALON_A: 'U_STAFF_A',
     ...overrides,
@@ -152,7 +153,7 @@ function assertNoSecretsOrPii(strings, extraForbidden = []) {
 test('canTenantPostSlots and mapStripeSubscriptionStatus follow finalized owner billing policy', () => {
   assert.equal(canTenantPostSlots(null), true);
   assert.equal(canTenantPostSlots(undefined), true);
-  assert.equal(canTenantPostSlots({ status: 'free_monitor' }), true);
+  assert.equal(canTenantPostSlots({ status: 'unbilled' }), true);
   assert.equal(canTenantPostSlots({ status: 'trialing' }), true);
   assert.equal(canTenantPostSlots({ status: 'active' }), true);
   assert.equal(canTenantPostSlots({ status: 'past_due' }), false);
@@ -770,7 +771,7 @@ test('POST /webhook/stripe verifies signatures, preserves LINE /webhook 404, enf
   assertNoSecretsOrPii(logs);
 });
 
-test('link-billing-tenant.mjs prevents cross-tenant overwrite and supports dry-run; create-checkout-link.mjs issues no-trial monitor links', async () => {
+test('link-billing-tenant.mjs prevents cross-tenant overwrite and supports dry-run', async () => {
   const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
   const mockStripe = createMockStripeClient();
   await store.createMenuIfAbsent('salon-a', 'm1', { name: 'カット', durationMinutes: 60 });
@@ -850,30 +851,53 @@ test('link-billing-tenant.mjs prevents cross-tenant overwrite and supports dry-r
   assert.ok(crossErr.join('\n').includes('already_linked_other_tenant'));
   assert.equal((await store.getBillingSignup('cs_test_clicheck0001'))?.linkedTenantId, 'salon-a');
   assert.equal(await store.getTenantBilling('salon-b'), undefined);
+});
 
-  // create-checkout-link.mjs --plan monitor -> no trial, monitor priceId, tenantId metadata
-  const monitorOut = [];
-  const monitorCode = await runCheckoutLinkCli(
-    ['--tenant', 'salon-b', '--plan', 'monitor'],
-    {
+test('Only monthly and yearly prices configure Checkout, even with a retired price in the environment', () => {
+  const env = baseEnv();
+  assert.equal(isSelfServeCheckoutEnabled(env), true);
+  const legacy = { ...env, STRIPE_PRICE_ID_MONITOR: 'price_unused' };
+  const config = resolveStripeBillingConfig(legacy);
+  assert.deepEqual(config, resolveStripeBillingConfig(env));
+  assert.equal(resolvePlanTypeWithConfidence(config, 'price_unused', 'monitor').resolved, false);
+  assert.equal(isSelfServeCheckoutEnabled({ ...legacy, STRIPE_PRICE_ID_YEARLY: '' }), false);
+});
+
+test('Checkout CLI rejects retired and invalid plans and supports 30-day trials or immediate billing', async () => {
+  const mockStripe = createMockStripeClient();
+  const run = async (plan, ...flags) => {
+    const out = [];
+    const code = await runCheckoutLinkCli(['--tenant', 'salon-b', '--plan', plan, ...flags], {
       env: baseEnv(),
       stripeClient: mockStripe,
-      stdout: (l) => monitorOut.push(l),
-      stderr: (l) => monitorOut.push(l),
-    },
-  );
-  assert.equal(monitorCode, 0);
-  const monitorPayload = JSON.parse(monitorOut.join('\n'));
-  assert.equal(monitorPayload.plan, 'monitor');
-  assert.equal(monitorPayload.trialPeriodDays, 0);
-  assert.match(monitorPayload.url, /^https:\/\/checkout\.stripe\.com\//);
-  assertNoSecretsOrPii(monitorOut);
-
-  const stripeReq = mockStripe.calls.createCheckoutSession[0];
-  assert.equal(stripeReq.priceId, TEST_PRICE_MONITOR);
-  assert.equal(stripeReq.planType, 'monitor');
-  assert.equal(stripeReq.trialPeriodDays, undefined);
-  assert.equal(stripeReq.tenantId, 'salon-b');
+      stdout: (l) => out.push(l),
+      stderr: (l) => out.push(l),
+    });
+    assertNoSecretsOrPii(out);
+    return { code, output: out.join('\n') };
+  };
+  for (const plan of ['monitor', 'unbilled', 'invalid']) {
+    const { code, output } = await run(plan);
+    assert.equal(code, 1);
+    assert.match(output, /--plan .*monthly \/ yearly/);
+  }
+  assert.equal(mockStripe.calls.createCheckoutSession.length, 0);
+  for (const [plan, priceId] of [['monthly', TEST_PRICE_MONTHLY], ['yearly', TEST_PRICE_YEARLY]]) {
+    for (const noTrial of [false, true]) {
+      const { code, output } = await run(plan, ...(noTrial ? ['--no-trial'] : []));
+      assert.equal(code, 0);
+      const payload = JSON.parse(output);
+      assert.equal(payload.plan, plan);
+      assert.equal(payload.trialPeriodDays, noTrial ? 0 : 30);
+      assert.match(payload.url, /^https:\/\/checkout\.stripe\.com\//);
+      const req = mockStripe.calls.createCheckoutSession.at(-1);
+      assert.equal(req.priceId, priceId);
+      assert.equal(req.planType, plan);
+      assert.equal(req.trialPeriodDays, noTrial ? undefined : 30);
+      assert.equal(req.tenantId, 'salon-b');
+      assert.equal(req.successUrl, 'https://akiume.sagaraka.jp/signup/thanks?session_id={CHECKOUT_SESSION_ID}' + (noTrial ? '&trial=0' : ''));
+    }
+  }
 
   // create-checkout-link.mjs --plan monthly --no-trial --dry-run
   const noTrialOut = [];
@@ -892,7 +916,7 @@ test('link-billing-tenant.mjs prevents cross-tenant overwrite and supports dry-r
   const noTrialPayload = JSON.parse(noTrialOut.join('\n'));
   assert.equal(noTrialPayload.status, 'dry_run');
   assert.equal(noTrialPayload.trialPeriodDays, 0);
-  assert.equal(mockStripe.calls.createCheckoutSession.length, 1);
+  assert.equal(mockStripe.calls.createCheckoutSession.length, 4);
 });
 
 test('Admin LIFF billing APIs enforce auth/staff-only access, hide internal Stripe IDs, and gate POST /admin/slots strictly by billing status while protecting reads', async () => {
@@ -923,13 +947,13 @@ test('Admin LIFF billing APIs enforce auth/staff-only access, hide internal Stri
     403,
   );
 
-  // 2) Unlinked existing store -> free_monitor, canPostSlots: true, hasPortal: false, portal returns 400
+  // 2) Unlinked existing store -> unbilled, canPostSlots: true, hasPortal: false, portal returns 400
   const freeRes = await app.request('https://akiume.sagaraka.jp/api/liff/salon-a/admin/billing', { headers: staffHeaders });
   assert.equal(freeRes.status, 200);
   const freeJson = await freeRes.json();
   assert.deepEqual(freeJson, {
-    planType: 'free_monitor',
-    status: 'free_monitor',
+    planType: 'unbilled',
+    status: 'unbilled',
     cancelAtPeriodEnd: false,
     cancelAt: null,
     trialEnd: null,
@@ -1828,7 +1852,7 @@ test('R1-7 [major]: POST /webhook/stripe verifies HMAC over raw request bytes in
   assert.equal(saved?.status, 'trialing');
 });
 
-test('R1-8 & R1-9 [minor]: create-checkout-link.mjs rejects non-bare-origin base URLs, appends plan=monitor/trial=0, and /signup/thanks hides 30-day free trial copy for monitor plan', async () => {
+test('R1-8 & R1-9 [minor]: create-checkout-link.mjs rejects non-bare-origin base URLs, and /signup/thanks ignores the plan query', async () => {
   const mockStripe = createMockStripeClient();
 
   for (const badBaseUrl of [
@@ -1839,7 +1863,7 @@ test('R1-8 & R1-9 [minor]: create-checkout-link.mjs rejects non-bare-origin base
   ]) {
     const errOut = [];
     const code = await runCheckoutLinkCli(
-      ['--tenant', 'salon-a', '--plan', 'monitor', '--base-url', badBaseUrl, '--dry-run'],
+      ['--tenant', 'salon-a', '--plan', 'yearly', '--base-url', badBaseUrl, '--dry-run'],
       {
         env: baseEnv(),
         stripeClient: mockStripe,
@@ -1853,7 +1877,7 @@ test('R1-8 & R1-9 [minor]: create-checkout-link.mjs rejects non-bare-origin base
   // Env var with query/fragment also rejected
   const badEnvOut = [];
   assert.equal(
-    await runCheckoutLinkCli(['--tenant', 'salon-a', '--plan', 'monitor', '--dry-run'], {
+    await runCheckoutLinkCli(['--tenant', 'salon-a', '--plan', 'yearly', '--dry-run'], {
       env: baseEnv({ PUBLIC_BASE_URL: 'https://example.invalid/?from=demo' }),
       stripeClient: mockStripe,
       stdout: (l) => badEnvOut.push(l),
@@ -1862,25 +1886,24 @@ test('R1-8 & R1-9 [minor]: create-checkout-link.mjs rejects non-bare-origin base
     1,
   );
 
-  // Valid monitor link includes &plan=monitor in successUrl
-  const monitorOut = [];
+  // Valid yearly link defaults to the standard trial page
+  const yearlyOut = [];
   assert.equal(
-    await runCheckoutLinkCli(['--tenant', 'salon-a', '--plan', 'monitor', '--dry-run'], {
+    await runCheckoutLinkCli(['--tenant', 'salon-a', '--plan', 'yearly', '--dry-run'], {
       env: baseEnv({ PUBLIC_BASE_URL: 'https://akiume.sagaraka.jp/' }),
       stripeClient: mockStripe,
-      stdout: (l) => monitorOut.push(l),
-      stderr: (l) => monitorOut.push(l),
+      stdout: (l) => yearlyOut.push(l),
+      stderr: (l) => yearlyOut.push(l),
     }),
     0,
   );
-  const monitorPlan = JSON.parse(monitorOut.join('\n'));
+  const yearlyPlan = JSON.parse(yearlyOut.join('\n'));
   assert.equal(
-    monitorPlan.successUrl,
-    'https://akiume.sagaraka.jp/signup/thanks?session_id={CHECKOUT_SESSION_ID}&plan=monitor',
+    yearlyPlan.successUrl,
+    'https://akiume.sagaraka.jp/signup/thanks?session_id={CHECKOUT_SESSION_ID}',
   );
-  assert.equal(monitorPlan.cancelUrl, 'https://akiume.sagaraka.jp/#pricing');
+  assert.equal(yearlyPlan.cancelUrl, 'https://akiume.sagaraka.jp/#pricing');
 
-  // /signup/thanks?plan=monitor omits 30-day free trial copy; standard page includes it; XSS plan value ignored
   const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
   const app = createPublicApp({
     getStore: () => store,
@@ -1892,14 +1915,12 @@ test('R1-8 & R1-9 [minor]: create-checkout-link.mjs rejects non-bare-origin base
   );
   assert.equal(monitorRes.status, 200);
   const monitorHtml = await monitorRes.text();
-  assert.ok(monitorHtml.includes('モニター継続プランのお申し込み・お支払い設定が完了しました'));
-  assert.equal(monitorHtml.includes('30日間の無料お試し'), false);
-  assert.equal(monitorHtml.includes('30日間無料お試し'), false);
   assert.ok(monitorHtml.includes('REF-90ABCDEF'));
 
   const standardHtml = await (
     await app.request('https://akiume.sagaraka.jp/signup/thanks?session_id=cs_live_1234567890abcdef')
   ).text();
+  assert.equal(monitorHtml, standardHtml);
   assert.ok(standardHtml.includes('30日間無料お試しのお申し込みを受け付けました'));
   assert.ok(standardHtml.includes('30日間の無料お試し期間中'));
 
@@ -2414,7 +2435,7 @@ test('R2-5 [P3]: pre-normalization URL syntax rejects /private/.., https:host, a
 
     const cliOut = [];
     const code = await runCheckoutLinkCli(
-      ['--tenant', 'salon-a', '--plan', 'monitor', '--base-url', badOrigin, '--dry-run'],
+      ['--tenant', 'salon-a', '--plan', 'yearly', '--base-url', badOrigin, '--dry-run'],
       {
         env: baseEnv(),
         stripeClient: mockStripe,
@@ -9124,73 +9145,73 @@ test('Issue #189 R10-3: raw Firestore dirty-cancel cleanup preserves unrelated n
   }
 });
 
+const createRawHarness = (initialDocs) => {
+  const docs = new Map(initialDocs);
+  let setCount = 0;
+  const makeDocRef = (path) => ({
+    path,
+    async get() {
+      const data = docs.get(path);
+      return { exists: data !== undefined, data: () => (data ? structuredClone(data) : undefined) };
+    },
+    async set(data) {
+      setCount += 1;
+      docs.set(path, structuredClone(data));
+    },
+    async delete() {
+      docs.delete(path);
+    },
+  });
+  const fakeFirestore = {
+    doc: makeDocRef,
+    collection: (colPath) => ({
+      where: (field, _op, val) => ({
+        async get() {
+          const matched = [];
+          for (const [k, v] of docs.entries()) {
+            if (k.startsWith(`${colPath}/`) && v && v[field] === val) {
+              matched.push({ id: k.slice(colPath.length + 1), data: () => structuredClone(v) });
+            }
+          }
+          return { docs: matched };
+        },
+      }),
+      async get() {
+        return { docs: [] };
+      },
+      async listDocuments() {
+        return [];
+      },
+    }),
+    async runTransaction(fn) {
+      const tx = {
+        async get(refOrQuery) {
+          return refOrQuery.get();
+        },
+        set(ref, data) {
+          setCount += 1;
+          docs.set(ref.path, structuredClone(data));
+        },
+        delete(ref) {
+          docs.delete(ref.path);
+        },
+      };
+      return fn(tx);
+    },
+  };
+  return {
+    docs,
+    getSetCount: () => setCount,
+    store: createFirestoreAdapter(fakeFirestore, () => BASE_NOW),
+  };
+};
+
 test('Issue #189 R11-1: raw Firestore non-model fields (legacyOperatorNote) are preserved during simultaneous dirty-cancel cleanup + (a) same-second subscription_event update and (b) delayed checkout_completed backfill, with 0 writes on repeat delivery', async () => {
   const periodEndYearly = new Date('2027-02-20T00:00:00.000Z');
   const stalePeriodEnd = new Date('2027-01-10T00:00:00.000Z');
   const otherPeriodEnd = new Date('2027-03-15T00:00:00.000Z');
   const otherTrialEnd = new Date('2027-01-25T00:00:00.000Z');
   const dirtyCancelAt = new Date('2027-02-01T00:00:00.000Z');
-
-  const createRawHarness = (initialDocs) => {
-    const docs = new Map(initialDocs);
-    let setCount = 0;
-    const makeDocRef = (path) => ({
-      path,
-      async get() {
-        const data = docs.get(path);
-        return { exists: data !== undefined, data: () => (data ? structuredClone(data) : undefined) };
-      },
-      async set(data) {
-        setCount += 1;
-        docs.set(path, structuredClone(data));
-      },
-      async delete() {
-        docs.delete(path);
-      },
-    });
-    const fakeFirestore = {
-      doc: makeDocRef,
-      collection: (colPath) => ({
-        where: (field, _op, val) => ({
-          async get() {
-            const matched = [];
-            for (const [k, v] of docs.entries()) {
-              if (k.startsWith(`${colPath}/`) && v && v[field] === val) {
-                matched.push({ id: k.slice(colPath.length + 1), data: () => structuredClone(v) });
-              }
-            }
-            return { docs: matched };
-          },
-        }),
-        async get() {
-          return { docs: [] };
-        },
-        async listDocuments() {
-          return [];
-        },
-      }),
-      async runTransaction(fn) {
-        const tx = {
-          async get(refOrQuery) {
-            return refOrQuery.get();
-          },
-          set(ref, data) {
-            setCount += 1;
-            docs.set(ref.path, structuredClone(data));
-          },
-          delete(ref) {
-            docs.delete(ref.path);
-          },
-        };
-        return fn(tx);
-      },
-    };
-    return {
-      docs,
-      getSetCount: () => setCount,
-      store: createFirestoreAdapter(fakeFirestore, () => BASE_NOW),
-    };
-  };
 
   // (a) Same-second subscription_event updating planType & currentPeriodEnd while cleaning dirty cancel fields
   {
@@ -10952,5 +10973,73 @@ test('Issue #189 R16-1: same-second invoice.paid with unmapped live GET never ov
     assert.equal(summary.currentPeriodEnd, periodNov.toISOString());
     assert.equal(summary.cancelAtPeriodEnd, true);
     assert.equal(summary.cancelAt, cancelAtNov.toISOString());
+  }
+});
+
+async function readAdminBilling(store) {
+  const app = createPublicApp({ getStore: () => store, verifyToken: createTestVerifyToken(), env: baseEnv() });
+  const res = await app.request('/api/liff/salon-a/admin/billing', { headers: { Authorization: 'Bearer staff-token' } });
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+test('Legacy unbilled records upgrade through Checkout sync and manual linking without losing revisions', async () => {
+  const path = 'tenants/salon-a/billing/current';
+  const checkoutSessionId = 'cs_test_upgrade001';
+  for (const manual of [false, true]) {
+    const { store, docs } = createRawHarness([[path, {
+      status: 'free_monitor', planType: 'free_monitor', syncRevision: 3, updatedAt: BASE_NOW,
+    }]]);
+    const legacy = await readAdminBilling(store);
+    assert.equal(legacy.canPostSlots, true);
+    assert.equal(legacy.hasPortal, false);
+    assert.equal(legacy.status, 'unbilled');
+    assert.equal(legacy.planType, 'unbilled');
+    const event = {
+      mode: 'checkout_completed', checkoutSessionId,
+      stripeCustomerId: 'cus_fixture', stripeSubscriptionId: 'sub_fixture',
+      planType: 'yearly', status: 'trialing', stripeEventCreated: BASE_NOW_SEC,
+      metadataTenantId: manual ? null : 'salon-a',
+    };
+    await store.syncStripeBillingAtomically(event);
+    if (manual) {
+      assert.equal((await store.linkBillingSignupToTenant(checkoutSessionId, 'salon-a')).status, 'linked');
+    }
+    const billing = docs.get(path);
+    assert.equal(billing.status, 'trialing');
+    assert.equal(billing.planType, 'yearly');
+    assert.equal(billing.planTypeResolved, undefined);
+    assert.equal(billing.syncRevision, 4);
+    await store.syncStripeBillingAtomically({ ...event, status: 'past_due', stripeEventCreated: BASE_NOW_SEC - 1 });
+    assert.deepEqual(docs.get(path), billing);
+  }
+});
+
+test('Retired and unknown plans preserve billing restrictions and can be resolved by Stripe', async () => {
+  for (const planType of ['monitor', 'unknown']) {
+    const record = {
+      planType, status: 'past_due', stripeCustomerId: 'cus_fixture', stripeSubscriptionId: 'sub_fixture',
+      checkoutSessionId: 'cs_test_upgrade001', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      lastStripeEventCreated: BASE_NOW_SEC, syncRevision: 2,
+    };
+    const { store } = createRawHarness([
+      ['tenants/salon-a/billing/current', record],
+      ['billingSignups/cs_test_upgrade001', { ...record, linkedTenantId: 'salon-a' }],
+    ]);
+    const summary = await readAdminBilling(store);
+    assert.equal(summary.status, 'past_due');
+    assert.equal(summary.planType, 'unbilled');
+    assert.equal(summary.canPostSlots, false);
+    assert.equal(summary.hasPortal, true);
+    const signup = await store.getBillingSignup(record.checkoutSessionId);
+    assert.equal(signup.planType, 'unbilled');
+    assert.equal(signup.planTypeResolved, false);
+    await store.syncStripeBillingAtomically({
+      mode: 'subscription_event', stripeCustomerId: record.stripeCustomerId,
+      stripeSubscriptionId: record.stripeSubscriptionId, stripeEventCreated: BASE_NOW_SEC + 1,
+      planType: 'monthly', status: 'active',
+    });
+    assert.equal((await store.getTenantBilling('salon-a')).planType, 'monthly');
+    assert.equal((await store.getBillingSignup(record.checkoutSessionId)).planType, 'monthly');
   }
 });

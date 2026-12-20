@@ -1,7 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { FirestoreAdapter } from '../data/firestore-adapter.js';
 import {
-  isBillingPlanType,
   isStripeCheckoutSessionId,
   isStripeEventId,
   isTenantId,
@@ -21,15 +20,8 @@ export const MAX_STORE_NAME_LENGTH = 80;
 export const SELF_SERVE_BILLING_PLANS = ['monthly', 'yearly'] as const;
 export type SelfServeBillingPlan = (typeof SELF_SERVE_BILLING_PLANS)[number];
 
-export const CLI_BILLING_PLANS = ['monitor', 'monthly', 'yearly'] as const;
-export type CliBillingPlan = (typeof CLI_BILLING_PLANS)[number];
-
 export function isSelfServeBillingPlan(value: unknown): value is SelfServeBillingPlan {
   return value === 'monthly' || value === 'yearly';
-}
-
-export function isCliBillingPlan(value: unknown): value is CliBillingPlan {
-  return value === 'monitor' || value === 'monthly' || value === 'yearly';
 }
 
 export interface StripeBillingConfig {
@@ -37,7 +29,6 @@ export interface StripeBillingConfig {
   webhookSecret: string | null;
   priceIdMonthly: string | null;
   priceIdYearly: string | null;
-  priceIdMonitor: string | null;
   officialLineUrl: string;
 }
 
@@ -130,7 +121,6 @@ export function resolveStripeBillingConfig(env: NodeJS.ProcessEnv = process.env)
     webhookSecret: readTrimmedEnv(env.STRIPE_WEBHOOK_SECRET),
     priceIdMonthly: parseValidStripePriceId(env.STRIPE_PRICE_ID_MONTHLY),
     priceIdYearly: parseValidStripePriceId(env.STRIPE_PRICE_ID_YEARLY),
-    priceIdMonitor: parseValidStripePriceId(env.STRIPE_PRICE_ID_MONITOR),
     officialLineUrl: resolveOfficialLineUrl(env),
   };
 }
@@ -166,15 +156,13 @@ export function isSelfServeCheckoutEnabled(env: NodeJS.ProcessEnv = process.env)
 
 export function resolvePriceIdForPlan(
   config: StripeBillingConfig,
-  plan: CliBillingPlan,
+  plan: SelfServeBillingPlan,
 ): string | null {
   switch (plan) {
     case 'monthly':
       return config.priceIdMonthly;
     case 'yearly':
       return config.priceIdYearly;
-    case 'monitor':
-      return config.priceIdMonitor;
   }
 }
 
@@ -191,11 +179,8 @@ export function resolvePlanTypeWithConfidence(
     if (config.priceIdYearly && trimmed === config.priceIdYearly) {
       return { planType: 'yearly', resolved: true };
     }
-    if (config.priceIdMonitor && trimmed === config.priceIdMonitor) {
-      return { planType: 'monitor', resolved: true };
-    }
   }
-  if (fallback && isBillingPlanType(fallback)) {
+  if (fallback && isSelfServeBillingPlan(fallback)) {
     return { planType: fallback, resolved: true };
   }
   return { planType: 'monthly', resolved: false };
@@ -235,7 +220,7 @@ export function mapStripeSubscriptionStatus(rawStatus: unknown): BillingStatus {
 export function canTenantPostSlots(billing: Pick<TenantBilling, 'status'> | null | undefined): boolean {
   if (!billing) return true;
   switch (billing.status) {
-    case 'free_monitor':
+    case 'unbilled':
     case 'trialing':
     case 'active':
       return true;
@@ -282,8 +267,8 @@ export function buildPublicBillingSummary(
 ): PublicTenantBillingSummary {
   if (!billing) {
     return {
-      planType: 'free_monitor',
-      status: 'free_monitor',
+      planType: 'unbilled',
+      status: 'unbilled',
       cancelAtPeriodEnd: false,
       cancelAt: null,
       trialEnd: null,
@@ -477,7 +462,7 @@ export class StripeApiError extends Error {
 
 export interface CreateStripeCheckoutSessionParams {
   priceId: string;
-  planType: CliBillingPlan;
+  planType: SelfServeBillingPlan;
   trialPeriodDays?: number;
   successUrl: string;
   cancelUrl: string;
@@ -609,7 +594,7 @@ function parseSubscriptionObject(raw: unknown): StripeSubscriptionSnapshot {
     cancelAt: cancellation.cancelAt,
     ...(createdAtSeconds !== null && { createdAtSeconds }),
     metadataTenantId: isTenantId(rawTenantId) ? rawTenantId : null,
-    metadataPlanType: isBillingPlanType(rawPlanType) ? rawPlanType : null,
+    metadataPlanType: isSelfServeBillingPlan(rawPlanType) ? rawPlanType : null,
   };
 }
 
@@ -864,7 +849,7 @@ function extractPlanTypeFromInvoice(obj: Record<string, unknown>): BillingPlanTy
     readMetadataField(obj, 'planType'),
   ];
   for (const candidate of candidates) {
-    if (isBillingPlanType(candidate)) return candidate;
+    if (isSelfServeBillingPlan(candidate)) return candidate;
   }
   return null;
 }
@@ -1113,7 +1098,7 @@ export async function processStripeWebhookEvent({
         ?? (typeof obj.client_reference_id === 'string' ? obj.client_reference_id.trim() : null);
       const metadataTenantId = isTenantId(rawTenantMeta) ? rawTenantMeta : null;
       const rawPlanMeta = readMetadataField(obj, 'planType');
-      const fallbackPlan = isBillingPlanType(rawPlanMeta) ? rawPlanMeta : null;
+      const fallbackPlan = isSelfServeBillingPlan(rawPlanMeta) ? rawPlanMeta : null;
       const storeName = extractStoreNameFromCheckoutSession(obj);
       const customerEmail = extractCustomerEmailFromCheckoutSession(obj);
 

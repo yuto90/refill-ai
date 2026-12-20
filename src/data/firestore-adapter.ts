@@ -420,14 +420,27 @@ function minPositiveTimestamp(a: number | undefined, b: number | undefined): num
   return va || vb;
 }
 
+// Preserve subscription identity, event ordering and access restrictions even when
+// a retired plan is no longer recognized. A later Stripe event can resolve it.
+function readBillingState(raw: Record<string, unknown>) {
+  const status = raw.status === 'free_monitor' ? 'unbilled' : raw.status;
+  if (!isBillingStatus(status)) return undefined;
+  const planType = isBillingPlanType(raw.planType) ? raw.planType : 'unbilled';
+  return {
+    status,
+    planType,
+    ...((planType === 'unbilled' || raw.planTypeResolved === false) && { planTypeResolved: false as const }),
+  };
+}
+
 function readBillingSignup(value: unknown): BillingSignup | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const raw = value as Record<string, unknown>;
+  const state = readBillingState(raw);
   if (
     !isStripeCheckoutSessionId(raw.checkoutSessionId)
     || typeof raw.stripeCustomerId !== 'string' || !raw.stripeCustomerId
-    || !isBillingPlanType(raw.planType)
-    || !isBillingStatus(raw.status)
+    || !state
   ) {
     return undefined;
   }
@@ -437,17 +450,15 @@ function readBillingSignup(value: unknown): BillingSignup | undefined {
   const subscriptionCreatedAt = normalizeStripeEventCreated(raw.subscriptionCreatedAt);
   const syncRevision = normalizeSyncRevision(raw.syncRevision);
   const lastStripeEventId = isStripeEventId(raw.lastStripeEventId) ? raw.lastStripeEventId : undefined;
-  const cancelAt = raw.status === 'canceled' ? null : asNullableDate(raw.cancelAt);
-  const cancelAtPeriodEnd = raw.status === 'canceled'
+  const cancelAt = state.status === 'canceled' ? null : asNullableDate(raw.cancelAt);
+  const cancelAtPeriodEnd = state.status === 'canceled'
     ? false
     : (raw.cancelAtPeriodEnd === true || cancelAt !== null);
   return {
     checkoutSessionId: raw.checkoutSessionId,
     stripeCustomerId: raw.stripeCustomerId,
     stripeSubscriptionId: normalizeOptionalString(raw.stripeSubscriptionId),
-    planType: raw.planType,
-    ...(raw.planTypeResolved === false && { planTypeResolved: false }),
-    status: raw.status,
+    ...state,
     trialEnd: asNullableDate(raw.trialEnd),
     currentPeriodEnd: asNullableDate(raw.currentPeriodEnd),
     cancelAtPeriodEnd,
@@ -467,14 +478,11 @@ function readBillingSignup(value: unknown): BillingSignup | undefined {
 function readTenantBilling(value: unknown, fallbackTenantId?: string): TenantBilling | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const raw = value as Record<string, unknown>;
+  const state = readBillingState(raw);
   const tenantId = isTenantId(raw.tenantId)
     ? raw.tenantId
     : (isTenantId(fallbackTenantId) ? fallbackTenantId : null);
-  if (
-    !tenantId
-    || !isBillingPlanType(raw.planType)
-    || !isBillingStatus(raw.status)
-  ) {
+  if (!tenantId || !state) {
     return undefined;
   }
   const updatedAt = asNullableDate(raw.updatedAt);
@@ -482,17 +490,15 @@ function readTenantBilling(value: unknown, fallbackTenantId?: string): TenantBil
   const subscriptionCreatedAt = normalizeStripeEventCreated(raw.subscriptionCreatedAt);
   const syncRevision = normalizeSyncRevision(raw.syncRevision);
   const lastStripeEventId = isStripeEventId(raw.lastStripeEventId) ? raw.lastStripeEventId : undefined;
-  const cancelAt = raw.status === 'canceled' ? null : asNullableDate(raw.cancelAt);
-  const cancelAtPeriodEnd = raw.status === 'canceled'
+  const cancelAt = state.status === 'canceled' ? null : asNullableDate(raw.cancelAt);
+  const cancelAtPeriodEnd = state.status === 'canceled'
     ? false
     : (raw.cancelAtPeriodEnd === true || cancelAt !== null);
   return {
     tenantId,
     stripeCustomerId: normalizeOptionalString(raw.stripeCustomerId),
     stripeSubscriptionId: normalizeOptionalString(raw.stripeSubscriptionId),
-    planType: raw.planType,
-    ...(raw.planTypeResolved === false && { planTypeResolved: false }),
-    status: raw.status,
+    ...state,
     trialEnd: asNullableDate(raw.trialEnd),
     currentPeriodEnd: asNullableDate(raw.currentPeriodEnd),
     cancelAtPeriodEnd,
@@ -563,9 +569,9 @@ export function evaluateBillingSignupLinkEligibility({
   const existingSubId = normalizeOptionalString(existingBilling.stripeSubscriptionId);
   const signupSubId = normalizeOptionalString(signup.stripeSubscriptionId);
 
-  // Legacy free_monitor placeholder with no subscription or checkout can upgrade cleanly.
+  // Unbilled placeholder with no subscription or checkout can upgrade cleanly.
   if (
-    existingBilling.status === 'free_monitor'
+    existingBilling.status === 'unbilled'
     && !existingSubId
     && existingBilling.checkoutSessionId === null
   ) {

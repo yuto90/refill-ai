@@ -891,6 +891,9 @@ test('Admin report tab supports ?view=admin&section=report, KPI & 6-month trend 
       if (path === '/me') {
         return { userId: 'U_STAFF_001', isStaff: true };
       }
+      if (path === '/admin/billing') {
+        return { status: 'unbilled', planType: 'unbilled', canPostSlots: true, hasPortal: false };
+      }
       if (path.startsWith('/admin/report?month=')) {
         const month = decodeURIComponent(path.split('month=')[1]);
         const amountTotalYen = 6600 + (typeof amountForSlot2 === 'number' ? amountForSlot2 : 0);
@@ -983,6 +986,10 @@ test('Admin report tab supports ?view=admin&section=report, KPI & 6-month trend 
   });
 
   const nodes = collectNodes(staffRoot);
+  assert.ok(nodes.some((n) => n.textContent === '検証・課金連携前'));
+  assert.ok(nodes.some((n) => n.textContent === 'ご利用中'));
+  const adminJs = await readFile(new URL('../public/liff/admin.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(adminJs, /モニター|1,?980/);
   const tabButtons = nodes.filter((n) => n.getAttribute?.('role') === 'tab');
   assert.deepEqual(tabButtons.map((b) => b.textContent), ['枠登録', '日別状況', 'メニュー管理', 'レポート']);
   const reportTab = tabButtons.find((b) => b.textContent === 'レポート');

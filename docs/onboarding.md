@@ -533,7 +533,7 @@ node scripts/monthly-report.mjs --project '<GCP_PROJECT_ID>' --month '2026-03' -
 
 ### 8-5. Stripe 課金・ハイブリッド開通運用
 
-セルフサーブ申込（30 日間無料お試し付き Stripe Checkout）＋アキウメ運営用公式 LINE での初期設定代行ハイブリッド運用、および DM 限定モニター継続（永年月額 1,980 円・トライアルなし）の運用手順です。既存の公式 LINE 運用（LINE Webhook 不使用・`POST /webhook` は引き続き 404）は一切変更しません。
+LP・個別 DM・広告のいずれも、Stripe Checkout でカードを登録し、30 日間無料でお試しいただけます。期間終了後は選択した月額 2,980 円または年額 29,800 円（いずれも税込）で自動更新されます。初期費用は 0 円で、いつでも解約できます。初期設定はアキウメ運営用公式 LINE で運営が代行します。既存の公式 LINE 運用（LINE Webhook 不使用・`POST /webhook` は引き続き 404）は一切変更しません。
 
 #### 1. Stripe 環境変数一覧（公開 Cloud Run サービス）
 
@@ -543,7 +543,6 @@ node scripts/monthly-report.mjs --project '<GCP_PROJECT_ID>' --month '2026-03' -
 | `STRIPE_WEBHOOK_SECRET` | Stripe Webhook 署名検証用シークレット（`whsec_...`、Secret Manager 経由の `--update-secrets` 推奨） | 未設定時は `POST /webhook/stripe` が `503` を返却 |
 | `STRIPE_PRICE_ID_MONTHLY` | 通常プラン月額（2,980 円税込）の Stripe Price ID | `POST /api/billing/checkout`（`plan: "monthly"`）で使用 |
 | `STRIPE_PRICE_ID_YEARLY` | 通常プラン年額（29,800 円税込）の Stripe Price ID | `POST /api/billing/checkout`（`plan: "yearly"`）で使用 |
-| `STRIPE_PRICE_ID_MONITOR` | DM 限定モニター継続（永年月額 1,980 円税込）の Stripe Price ID | `scripts/create-checkout-link.mjs --plan monitor` 専用（LP セルフサーブ API では拒否） |
 | `PUBLIC_BASE_URL`（または `LP_PUBLIC_BASE_URL` / `LP_SITE_URL`） | Checkout 完了後の `/signup/thanks`・`/#pricing` および Portal 戻り先（LIFF ID 未設定時）に使用する公開 HTTPS オリジン（例：`https://akiume.sagaraka.jp`） | 優先順 `PUBLIC_BASE_URL` → `LP_PUBLIC_BASE_URL` → `LP_SITE_URL`。パス・クエリ・フラグメント・userinfo を含まない厳密な `https://` ベアオリジンのみ有効。リクエスト `Host` ヘッダや平文 HTTP へはフォールバックせず、未設定・不正時は `POST /api/billing/checkout` が `503 billing_not_configured` を返却 |
 | `LP_OFFICIAL_LINE_URL` | `/signup/thanks` に表示するアキウメ運営用公式 LINE 友だち追加 URL | `https://` のみ有効。未設定・不正時は既定値 `https://lin.ee/vywUXpXy`（`@575jzzcj`）へフォールバック |
 
@@ -555,7 +554,7 @@ node scripts/monthly-report.mjs --project '<GCP_PROJECT_ID>' --month '2026-03' -
 gcloud run services update '<PUBLIC_SERVICE>' \
   --project='<GCP_PROJECT_ID>' \
   --region="$GCP_REGION" \
-  --update-env-vars='^||^STRIPE_PRICE_ID_MONTHLY=<PRICE_ID_MONTHLY>||STRIPE_PRICE_ID_YEARLY=<PRICE_ID_YEARLY>||STRIPE_PRICE_ID_MONITOR=<PRICE_ID_MONITOR>'
+  --update-env-vars='^||^STRIPE_PRICE_ID_MONTHLY=<PRICE_ID_MONTHLY>||STRIPE_PRICE_ID_YEARLY=<PRICE_ID_YEARLY>'
 ```
 
 #### 2. Stripe 商品（`tax_code`）・Customer Portal の事前設定
@@ -564,7 +563,7 @@ Checkout Session および管理 LIFF の Customer Portal を起動する前に�
 
 1. **商品（Product）の `tax_code` 設定／Managed Payments 確認**
    - Managed Payments が適用される Checkout Session では適格な商品税コード（`tax_code`）が必須となり、対象 Product に未設定のまま Checkout Session を作成すると、Stripe API が HTTP 400（`the product tax code is missing`）を返して失敗します。
-   - Stripe 公式の Checkout API 手順では、セッション単位で Managed Payments を適用する際に `managed_payments[enabled]=true` を指定する仕様です（本アプリの現行 Checkout 作成処理は `managed_payments[enabled]` を送信していませんが、アカウント／商品側の Managed Payments 設定や将来の有効化により適用される構成に備え、テスト・本番いずれの月額／年額／モニター商品（`STRIPE_PRICE_ID_MONTHLY` / `STRIPE_PRICE_ID_YEARLY` / `STRIPE_PRICE_ID_MONITOR` に対応する各 Product）にも事前に適格な税コード（例：`txcd_10103001`：事業者向け SaaS）を設定し、Stripe 管理画面の Managed Payments 設定もあわせて確認してください）。
+   - Stripe 公式の Checkout API 手順では、セッション単位で Managed Payments を適用する際に `managed_payments[enabled]=true` を指定する仕様です（本アプリの現行 Checkout 作成処理は `managed_payments[enabled]` を送信していませんが、アカウント／商品側の Managed Payments 設定や将来の有効化により適用される構成に備え、テスト・本番いずれの月額／年額商品（`STRIPE_PRICE_ID_MONTHLY` / `STRIPE_PRICE_ID_YEARLY` に対応する各 Product）にも事前に適格な税コード（例：`txcd_10103001`：事業者向け SaaS）を設定し、Stripe 管理画面の Managed Payments 設定もあわせて確認してください）。
 2. **Customer Portal の事前有効化・保存**
    - Stripe 管理画面の「設定（Settings）」→「Billing」→「カスタマーポータル（Customer portal）」をテストモード・本番モードそれぞれで開き、設定を事前有効化・**保存**してください（未保存のまま管理 LIFF から Portal Session を作成するとエラーになります）。
    - サブスクリプションのキャンセル動作は、現在の請求期間（または無料お試し期間）の終了まで利用を継続できる **期末解約（`at_period_end`）** を推奨します。
@@ -611,29 +610,21 @@ node scripts/link-billing-tenant.mjs \
   --project '<GCP_PROJECT_ID>'
 ```
 
-#### 5. DM 限定モニター継続店舗向け Checkout URL 発行
+#### 5. 個別案内・再課金用の Checkout URL 発行
 
-先着モニター店舗が継続を希望した場合、永年月額 1,980 円（税込・トライアルなし）の専用 Checkout URL を運営 CLI から発行して送付します。`metadata.tenantId` と `subscription_data.metadata.tenantId` が自動で付与されるため、決済完了時にそのまま `tenants/{tenantId}/billing/current` へ自動同期されます。
+既存店舗の個別案内には `--plan monthly` または `--plan yearly` を指定します。どちらも既定で 30 日間無料です。再課金で無料期間を付けない場合のみ `--no-trial` を追加してください。`metadata.tenantId` と `subscription_data.metadata.tenantId` が自動で付与されるため、決済完了時にそのまま `tenants/{tenantId}/billing/current` へ自動同期されます。
 
 ```sh
-# 計画確認（--dry-run）
-STRIPE_PRICE_ID_MONITOR='<PRICE_ID_MONITOR>' \
-node scripts/create-checkout-link.mjs \
-  --tenant '<店舗ID>' \
-  --plan monitor \
-  --dry-run
+# 選択したプランの Price ID を環境変数に設定して計画を確認
+node scripts/create-checkout-link.mjs --tenant '<店舗ID>' --plan monthly --dry-run
 
-# Checkout URL 発行（monitor は常にトライアルなし。monthly / yearly は既定 30 日無料、--no-trial でトライアルなし可）
-STRIPE_SECRET_KEY='<STRIPE_SECRET_KEY>' \
-STRIPE_PRICE_ID_MONITOR='<PRICE_ID_MONITOR>' \
-node scripts/create-checkout-link.mjs \
-  --tenant '<店舗ID>' \
-  --plan monitor
+# STRIPE_SECRET_KEY も安全に環境へ設定したうえで発行
+node scripts/create-checkout-link.mjs --tenant '<店舗ID>' --plan monthly
 ```
 
 #### 6. 未払い・解約時の動作と管理 LIFF での確認
 
-- **未作成／`free_monitor`（既存モニター店舗）**: カード登録なし・無停止で引き続き利用可能。
+- **社内検証・デモ店舗**（`demo-salon`、`e2e-test-salon` 等）では、`tenants/{tenantId}/billing/current` が未作成の場合、課金対象外の `unbilled`（検証・課金連携前）として扱います。新規募集は可能で、Customer Portal は表示されません。一般向けの無料お試し（`trialing`）とは区別してください。
 - **`trialing` / `active`（`cancelAtPeriodEnd: true` を含む）**: 通常どおり新規キャンセル枠の募集が可能。Stripe Customer Portal の期末解約（`cancel_at` 返却形式を含む）または `cancel_at_period_end: true` により解約予約済みの場合は `cancelAtPeriodEnd: true`・`cancelAt` として同期され、管理 LIFF の契約状況カードに「○月○日までご利用可能・解約予定」と表示されて終了予定日（`cancelAt` / `currentPeriodEnd` / `trialEnd`）到達まで利用できます。解約予約を取り消した場合は通常表示へ復帰します。
 - **未払い（`past_due` / `unpaid`）**: 猶予期間なしで即座に新規キャンセル枠の募集 API（`POST /api/liff/:tenantId/admin/slots`）を HTTP `402 { error: 'billing_suspended' }` で停止します。管理 LIFF 上部に未払い警告バナーと「お支払い方法の更新」ボタン（Stripe Customer Portal）が表示されます。お支払い完了（`invoice.paid` / `customer.subscription.updated`）で自動回復します。
 - **契約終了（`canceled`）**: 契約期間終了による `customer.subscription.deleted` 到達時点で新規キャンセル枠の募集を HTTP `402 { error: 'billing_suspended' }` で停止します。

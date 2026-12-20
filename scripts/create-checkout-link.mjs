@@ -6,7 +6,7 @@ import {
   createFetchStripeBillingClient,
   DEFAULT_TRIAL_PERIOD_DAYS,
   formatThanksReferenceCode,
-  isCliBillingPlan,
+  isSelfServeBillingPlan,
   parseSafeHttpsOrigin,
   parseSafeHttpsUrlString,
   resolvePriceIdForPlan,
@@ -18,29 +18,27 @@ export const DEFAULT_PUBLIC_BASE_URL = 'https://akiume.sagaraka.jp';
 export function formatUsage() {
   return [
     '使い方:',
-    '  node scripts/create-checkout-link.mjs --tenant <tenantId> --plan <monitor|monthly|yearly> [--no-trial] [--base-url <https://...>] [--dry-run]',
+    '  node scripts/create-checkout-link.mjs --tenant <tenantId> --plan <monthly|yearly> [--no-trial] [--base-url <https://...>] [--dry-run]',
     '  node scripts/create-checkout-link.mjs -h | --help',
     '',
     '説明:',
-    '  既存店舗（DM 限定モニター継続の永年月額 1,980 円や個別案内店舗）向けに、',
+    '  既存店舗の個別案内・再課金用に、',
     '  metadata.tenantId / subscription_data.metadata.tenantId 付きの Stripe Checkout URL を発行します。',
     '',
     '必須オプション:',
     '  --tenant <tenantId>           対象店舗 ID（小文字英字始まりの英小文字・数字・ハイフン、48文字以内）',
-    '  --plan <monitor|monthly|yearly>',
-    '                                monitor: DM 限定モニター継続（永年月額 1,980 円・トライアルなし）',
+    '  --plan <monthly|yearly>',
     '                                monthly: 月額 2,980 円（既定 30 日無料トライアル付き）',
     '                                yearly:  年額 29,800 円（既定 30 日無料トライアル付き）',
     '',
     '任意オプション:',
-    '  --no-trial                    monthly / yearly でもトライアルなしにする（monitor は常にトライアルなし）',
+    '  --no-trial                    無料お試しを付けずに再課金する',
     '  --base-url <https://...>      リダイレクト先ベース URL（既定: LP_SITE_URL / https://akiume.sagaraka.jp）',
     '  --dry-run                     Stripe API を呼ばずに発行計画のみ表示',
     '  -h, --help                    このヘルプを表示',
     '',
     '必要な環境変数:',
     '  STRIPE_SECRET_KEY             --dry-run 以外の実行時に必須',
-    '  STRIPE_PRICE_ID_MONITOR       --plan monitor 時に必須',
     '  STRIPE_PRICE_ID_MONTHLY       --plan monthly 時に必須',
     '  STRIPE_PRICE_ID_YEARLY        --plan yearly 時に必須',
   ].join('\n');
@@ -103,14 +101,14 @@ export function parseCliArgs(argv) {
     };
   }
 
+  const plan = typeof options.plan === 'string' ? options.plan.trim() : '';
+  if (!isSelfServeBillingPlan(plan)) {
+    throw new Error('--plan には monthly / yearly のいずれかを指定してください。');
+  }
+
   const tenantId = typeof options.tenant === 'string' ? options.tenant.trim() : '';
   if (!isTenantId(tenantId)) {
     throw new Error('--tenant には有効な店舗 ID（小文字英字始まりの英小文字・数字・ハイフン、48文字以内）を指定してください。');
-  }
-
-  const plan = typeof options.plan === 'string' ? options.plan.trim() : '';
-  if (!isCliBillingPlan(plan)) {
-    throw new Error('--plan には monitor / monthly / yearly のいずれかを指定してください。');
   }
 
   let baseUrl = '';
@@ -174,29 +172,20 @@ export async function createTenantCheckoutLink({
   if (!isTenantId(tenantId)) {
     throw new Error('店舗 ID の形式が不正です。');
   }
-  if (!isCliBillingPlan(plan)) {
-    throw new Error('プランは monitor / monthly / yearly のみ指定できます。');
+  if (!isSelfServeBillingPlan(plan)) {
+    throw new Error('プランは monthly / yearly のみ指定できます。');
   }
 
   const config = resolveStripeBillingConfig(env);
   const priceId = resolvePriceIdForPlan(config, plan);
   if (!priceId) {
-    const envVarName = plan === 'monitor'
-      ? 'STRIPE_PRICE_ID_MONITOR'
-      : plan === 'monthly'
-        ? 'STRIPE_PRICE_ID_MONTHLY'
-        : 'STRIPE_PRICE_ID_YEARLY';
+    const envVarName = plan === 'monthly' ? 'STRIPE_PRICE_ID_MONTHLY' : 'STRIPE_PRICE_ID_YEARLY';
     throw new Error(`${envVarName} が未設定です。`);
   }
 
-  // monitor plan is always no-trial (permanent ¥1,980/month).
-  const trialPeriodDays = plan === 'monitor' || noTrial ? 0 : DEFAULT_TRIAL_PERIOD_DAYS;
+  const trialPeriodDays = noTrial ? 0 : DEFAULT_TRIAL_PERIOD_DAYS;
   const resolvedOrigin = resolveCheckoutLinkBaseUrl(baseUrl, env);
-  const thanksSuffix = plan === 'monitor'
-    ? '&plan=monitor'
-    : trialPeriodDays === 0
-      ? '&trial=0'
-      : '';
+  const thanksSuffix = noTrial ? '&trial=0' : '';
   const successUrl = `${new URL('/signup/thanks', resolvedOrigin).toString()}?session_id={CHECKOUT_SESSION_ID}${thanksSuffix}`;
   const cancelUrl = new URL('/#pricing', resolvedOrigin).toString();
 
