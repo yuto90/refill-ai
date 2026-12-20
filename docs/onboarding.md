@@ -22,7 +22,9 @@ refill-ai は **Webhook を使わない純粋な「LIFF 駆動（LIFF Web 画面
 
 | 項目 | 命名規則 | `demo-salon` の例 |
 | --- | --- | --- |
-| LIFF Endpoint URL | `https://<PUBLIC_URL>/liff/<店舗ID>` | `https://<PUBLIC_URL>/liff/demo-salon` |
+| 本番公開ベース URL | `https://akiume.sagaraka.jp` | `https://akiume.sagaraka.jp` |
+| LIFF Endpoint URL（prod） | `https://akiume.sagaraka.jp/liff/<店舗ID>` | `https://akiume.sagaraka.jp/liff/demo-salon` |
+| LIFF Endpoint URL（staging） | `<staging の公開ベース URL>/liff/<店舗ID>` | `<staging の公開ベース URL>/liff/demo-salon` |
 | お客さま用 LIFF URL（登録／画面内タブで確認・解除可） | `https://liff.line.me/<LIFF_ID>?tab=register` | `https://liff.line.me/<LIFF_ID>?tab=register` |
 | お客さま用 LIFF URL（確認・解除タブ直接表示） | `https://liff.line.me/<LIFF_ID>?tab=manage` | `https://liff.line.me/<LIFF_ID>?tab=manage` |
 | スタッフ管理 LIFF URL（管理者限定エリアで共有） | `https://liff.line.me/<LIFF_ID>?view=admin` | `https://liff.line.me/<LIFF_ID>?view=admin` |
@@ -66,7 +68,7 @@ export STAGING_CLOUD_RUN_SERVICE='<STAGING_CLOUD_RUN_SERVICE>'
 export STAGING_WORKER_SERVICE='refill-staging-smoke'
 export TENANT_ID='demo-salon'
 
-# 4. 手順 2 の LIFF Endpoint URL に使う公開サービス URL を確認
+# 4. 手順 2 の LIFF Endpoint URL に使う staging の Cloud Run 公開 URL を確認
 gcloud run services describe "$STAGING_CLOUD_RUN_SERVICE" \
   --project="$STAGING_GCP_PROJECT_ID" \
   --region="$GCP_REGION" \
@@ -92,11 +94,8 @@ export PROD_CLOUD_RUN_SERVICE='<PROD_CLOUD_RUN_SERVICE>'
 export PROD_WORKER_SERVICE='<PROD_WORKER_SERVICE>'
 export TENANT_ID='<店舗ID>'
 
-# 4. 手順 2 の LIFF Endpoint URL に使う公開サービス URL を確認
-gcloud run services describe "$PROD_CLOUD_RUN_SERVICE" \
-  --project="$PROD_GCP_PROJECT_ID" \
-  --region="$GCP_REGION" \
-  --format='value(status.url)'
+# 4. 手順 2 の LIFF Endpoint URL と手順 6 の疎通確認に使う本番公開ベース URL を設定
+export PROD_BASE_URL='https://akiume.sagaraka.jp'
 ```
 
 > ヒント: GitHub リポジトリの `staging` / `prod` Environment へ参照権限がある場合は、`gh variable list --repo yuto90/refill-ai --env staging`（または `--env prod`）でプロジェクト ID・リージョン・サービス名の設定を確認できます。
@@ -148,10 +147,19 @@ staging や新規環境を初めて構築した直後に Firestore 読み書き�
 2. 以下のように設定して保存します。
    - **LIFF アプリ名**: 店舗で分かりやすい名前（例: `キャンセル待ち`）
    - **サイズ（Size）**: `Full`（推奨）または `Tall`
-   - **エンドポイント URL（Endpoint URL）**: `https://<PUBLIC_URL>/liff/<店舗ID>`（例: `https://<PUBLIC_URL>/liff/demo-salon`）
+   - **エンドポイント URL（Endpoint URL）**
+     - **prod の新規店舗**では、初回登録時から `https://akiume.sagaraka.jp/liff/<店舗ID>` を指定します。
+     - **staging** では、手順 1-2 で確認した staging の Cloud Run 公開 URL に `/liff/<店舗ID>` を付けて指定します。staging の既存 LIFF Endpoint URL とリッチメニューは独自ドメインへの切り替え対象外です。
    - **Scope**: **`openid`** に必ずチェックを入れる（`profile` は不要）
    - **ボットリンク機能（Add friend option）**: `On (Aggressive)` または `On (Normal)`（未友だちのお客さまにも公式アカウントの友だち追加を案内できます）
 3. 作成後に発行される **LIFF ID**（形式: `<数字>-<英数字>`、例: `2000000000-AbCdEfGh`）を控えます。
+
+#### 補足：既存の本番 LIFF を独自ドメインへ切り替える場合
+
+1. LINE Developers で対象の本番店舗に対応する LIFF アプリを特定し、LIFF ID と変更前の Endpoint URL を控えます。切り替え前に、対象店舗の ID で手順 6 の `prod` 用 `scripts/check-tenant.mjs` を実行します。`--project` に対象の本番 GCP プロジェクト、`--public-service` に本番の公開 Cloud Run サービス、`--base-url` に `https://akiume.sagaraka.jp` を指定します。
+   - チェック項目 2 と 6 がともに `PASS` であることを確認します。`https://akiume.sagaraka.jp/liff/<店舗ID>` が HTTP 200 を返し、項目 2 に表示される HTML 埋め込み LIFF ID が、項目 6 に表示される本番公開サービスの `LINE_TENANT_LIFF_ID_<ID>` と LINE Developers で控えた LIFF ID の両方に一致したら、切り替えに進みます。
+2. LINE Developers で対象 LIFF アプリの Endpoint URL を `https://akiume.sagaraka.jp/liff/<店舗ID>` に更新します。配布済みの `https://liff.line.me/<LIFF_ID>` リンクを引き続き使います。
+3. 既存のリッチメニューまたは配布済み LIFF リンクから LINE 内で開き、表示ホストが `akiume.sagaraka.jp` であることを確認します。管理されたテスト店舗・テストアカウントでログインとキャンセル待ち登録を確認し、異常時は控えておいた Endpoint URL に戻します。
 
 ---
 
@@ -206,6 +214,7 @@ bash scripts/onboard-tenant.sh --env prod \
      ```text
      https://liff.line.me/<LIFF_ID>?view=admin
      ```
+   - スタッフ管理画面もお客さま画面と共通の LIFF アプリを使います。本番の管理 LIFF URL は `https://akiume.sagaraka.jp/liff/<店舗ID>` を Endpoint URL に設定した LIFF ID を使って作成します。
    - スタッフ未登録の状態では管理操作はブロックされ、画面に **「スタッフ権限が未登録です」** と **「自分のスタッフ ID」** および **「スタッフ ID をコピー」** ボタンが表示されます。
    - スタッフに **「スタッフ ID をコピー」** を押してもらい、表示された ID を店舗管理者へ共有してもらいます（最大 5 名まで登録可）。
 2. **`--staff-ids-only` モードで公開サービス・非公開ワーカー双方へ登録する**
@@ -321,12 +330,15 @@ node scripts/check-tenant.mjs --env staging "$TENANT_ID"
 
 #### prod の場合
 
+手順 1-2 で設定した `PROD_BASE_URL`（`https://akiume.sagaraka.jp`）を使い、公開画面と API を独自ドメイン経由で確認します。
+
 ```sh
 node scripts/check-tenant.mjs --env prod \
   --project "$PROD_GCP_PROJECT_ID" \
   --region "$GCP_REGION" \
   --public-service "$PROD_CLOUD_RUN_SERVICE" \
   --worker-service "$PROD_WORKER_SERVICE" \
+  --base-url "$PROD_BASE_URL" \
   "$TENANT_ID"
 ```
 
@@ -335,8 +347,8 @@ node scripts/check-tenant.mjs --env prod \
 | # | チェック項目 | FAIL / SKIP 時の主な確認先 |
 | --- | --- | --- |
 | 1 | 公開 `/health` (HTTP 200) | 公開サービス名・プロジェクト ID・公開サービスの稼働状況 |
-| 2 | 公開 `GET /liff/<店舗ID>` (HTTP 200・HTML／LIFF ID 埋込) | 手順 3 の公開サービス `LINE_TENANT_LIFF_ID_<ID>` 反映状況 |
-| 3 | 公開 `GET /api/liff/<店舗ID>/me` 無認証 (HTTP 401) | 公開サービスのルーティング・`--base-url` / `STAGING_BASE_URL` / `PROD_BASE_URL` |
+| 2 | 公開 `GET /liff/<店舗ID>` (HTTP 200・HTML／LIFF ID 埋込) | 対象環境の公開ベース URL と手順 3 の `LINE_TENANT_LIFF_ID_<ID>` 反映状況 |
+| 3 | 公開 `GET /api/liff/<店舗ID>/me` 無認証 (HTTP 401) | 公開サービスのルーティング・`--base-url` / `STAGING_BASE_URL`（staging の Cloud Run 公開 URL） / `PROD_BASE_URL`（`https://akiume.sagaraka.jp`） |
 | 4 | アクセストークン有効性 (`GET /v2/bot/info`) | 長期チャネルアクセストークンの発行漏れ・入力ミス・Secret Manager 権限 |
 | 5 | 既定リッチメニュー設定確認 (`GET /v2/bot/user/all/richmenu`・URI 型) | 手順 5-2 の実行結果。専用リッチメニューを使わない店舗では未設定 `[SKIP]` 警告で問題なし |
 | 6 | 公開＆ワーカー双方の `LINE_TENANT_LIFF_ID_<ID>` 一致 | 手順 3 の `onboard-tenant.sh --liff-id` 再実行（公開・ワーカー双方のズレ解消） |
@@ -345,7 +357,7 @@ node scripts/check-tenant.mjs --env prod \
 - **完了の目安**:
   - 専用リッチメニュー＋スタッフ ID まで登録済みの場合: **`結果: PASS 7 / FAIL 0 / SKIP 0`**（終了コード `0`）
   - 既存リッチメニュー運用（項目 5 が未設定で `[SKIP]`）の場合: **`FAIL 0`**（終了コード `0`）であれば接続完了です。
-- **補足**: プロジェクト ID とサービス名が指定されていれば、公開サービス URL・Secret 値・両サービスの環境変数は `gcloud` 経由で自動取得されます。アクセストークンやスタッフユーザー ID などの機密値は出力時に自動で `[REDACTED]` マスクされます。
+- **補足**: `--base-url` や環境変数で公開ベース URL を指定していない場合は、プロジェクト ID とサービス名を使って `gcloud` から Cloud Run の公開 URL を取得します。Secret 値・両サービスの環境変数も `gcloud` 経由で取得し、アクセストークンやスタッフユーザー ID などの機密値は出力時に自動で `[REDACTED]` マスクされます。
 
 ---
 
@@ -402,6 +414,7 @@ npm run menu:import -- --env prod --store '<店舗ID>' --file menu.json
 登録が確定すると、同じ希望日の条件に合うキャンセル待ち登録者（登録順の上位 3 名、既定 `REFILL_NOTIFY_LIMIT=3`）へ自動で空き枠案内（LIFF 応募 URL 付き Flex カード）が Push 送信され、開始 1 時間前の自動締切タスクも自動で予約されます。
 
 接続・初期設定が終わったら、[実機確認チェックリスト](./line-e2e-checklist.md) に沿って実機 LINE で一気通貫の動作確認を行ってください。
+本番の新規店舗では、配布用 LIFF URL から開いたキャンセル待ち画面の表示ホストが `akiume.sagaraka.jp` であることも確認します。
 
 ---
 
@@ -570,9 +583,11 @@ Checkout Session および管理 LIFF の Customer Portal を起動する前に�
 
 #### 3. Stripe Webhook エンドポイント設定
 
-Stripe ダッシュボードで公開サービスの以下エンドポイントを登録し、発行された署名シークレットを `STRIPE_WEBHOOK_SECRET` へ設定します（LINE Webhook 用の `POST /webhook`・`POST /webhook/line` は引き続き 404 です）。
+新規設定時は、Stripe ダッシュボードで対象環境の公開サービスに以下のエンドポイントを登録し、発行された署名シークレットを `STRIPE_WEBHOOK_SECRET` へ設定します（LINE Webhook 用の `POST /webhook`・`POST /webhook/line` は引き続き 404 です）。
 
-- **エンドポイント URL**: `https://<PUBLIC_URL>/webhook/stripe`
+- **エンドポイント URL** は対象環境の公開ベース URL に `/webhook/stripe` を付けたものです。
+  - **prod** では手順 1-2 の `PROD_BASE_URL`（`https://akiume.sagaraka.jp`）、または本番の公開 Cloud Run サービスの URL を使います。
+  - **staging** では `STAGING_BASE_URL`（手順 1-2 で確認する staging の Cloud Run 公開 URL）を使います。
 - **購読イベント（6 件）**:
   - `checkout.session.completed`
   - `customer.subscription.created`
@@ -581,13 +596,17 @@ Stripe ダッシュボードで公開サービスの以下エンドポイント�
   - `invoice.payment_failed`
   - `invoice.paid`
 
+すでに稼働中の場合は、Stripe ダッシュボードで既存の Webhook 登録を参照し、LIFF の独自ドメイン切り替え時もその登録を維持します。
+
 > 署名は raw body に対して `Stripe-Signature`（HMAC-SHA256 / 許容タイムスタンプ差 300 秒）で厳格検証し、不正署名は HTTP 400 で拒否します。処理済みイベントは Firestore `stripeWebhookEvents/{eventId}` で冪等管理され、一時障害で 5xx となった場合はクレームが解放されて Stripe リトライで自動回復します。
 
 #### 4. セルフサーブ申込後のハイブリッド開通フロー
 
 1. 店舗が 30 日間無料お試し Checkout を完了すると、`/signup/thanks?session_id=...` に遷移し、アキウメ運営用公式 LINE（`https://lin.ee/vywUXpXy` / `@575jzzcj`）友だち追加ボタンと初期設定代行案内、および問い合わせ用参照コード（`REF-XXXXXXXX`）が表示されます。
 2. 同時に `checkout.session.completed` Webhook が Firestore `billingSignups/{checkoutSessionId}` へ未紐付け（`linkedTenantId: null`）で記録します。
-3. 公式 LINE で店舗名とメニュー表のスクショ（および参照コード）を受領したら、手順 3〜4 の `scripts/onboard-tenant.sh`（および初回メニュー代行時は `scripts/import-menus.mjs`）で店舗を作成します。
+3. 公式 LINE で店舗名とメニュー表のスクショ（および参照コード）を受領したら、手順 2〜4 に沿って開通します。
+   - 手順 2 で本番 Endpoint URL `https://akiume.sagaraka.jp/liff/<店舗ID>` を登録し、LIFF ID を取得します。
+   - 取得した LIFF ID を手順 3 の `scripts/onboard-tenant.sh` に `--liff-id` で渡して店舗を登録し、手順 4 でスタッフを登録します。初回メニュー登録も代行する場合は `scripts/import-menus.mjs` を使います。
 4. **完全な Checkout Session ID（`cs_test_...` / `cs_live_...`）を複数条件で確定する**:
    - **重要**: サンクス画面に表示される短縮参照コード `REF-XXXXXXXX` は、Checkout Session ID の末尾 8 文字（英数字大文字）を抜粋したものであり、**一意の ID ではありません**。同名店舗や末尾一致による誤紐付けを防ぐため、必ず以下のいずれかで **複数条件（店舗名・申込日時・金額／プラン・Session ID 末尾 8 文字）を照合** して完全な `cs_...` ID を 1 件に確定してください。
      - **Stripe Dashboard**: 「支払い（Payments）」→「Checkout Sessions」から、受領した **店舗名（`custom_fields: store_name`）・申込日時・金額／プラン** および **Session ID 末尾 8 文字（大文字小文字無視）** がすべて一致する 1 件を開き、完全な `cs_...` ID をコピーします。
