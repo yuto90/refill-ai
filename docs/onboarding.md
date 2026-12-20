@@ -156,7 +156,8 @@ staging や新規環境を初めて構築した直後に Firestore 読み書き�
 
 #### 補足：既存の本番 LIFF を独自ドメインへ切り替える場合
 
-1. 対象の本番店舗と LIFF アプリを照合し、変更前の Endpoint URL を控えます。`https://akiume.sagaraka.jp/liff/<店舗ID>` で対象店舗の画面が正常に配信されることを確認します。
+1. LINE Developers で対象の本番店舗に対応する LIFF アプリを特定し、LIFF ID と変更前の Endpoint URL を控えます。切り替え前に、対象店舗の ID で手順 6 の `prod` 用 `scripts/check-tenant.mjs` を実行します。`--project` に対象の本番 GCP プロジェクト、`--public-service` に本番の公開 Cloud Run サービス、`--base-url` に `https://akiume.sagaraka.jp` を指定します。
+   - チェック項目 2 と 6 がともに `PASS` であることを確認します。`https://akiume.sagaraka.jp/liff/<店舗ID>` が HTTP 200 を返し、項目 2 に表示される HTML 埋め込み LIFF ID が、項目 6 に表示される本番公開サービスの `LINE_TENANT_LIFF_ID_<ID>` と LINE Developers で控えた LIFF ID の両方に一致したら、切り替えに進みます。
 2. LINE Developers で対象 LIFF アプリの Endpoint URL を `https://akiume.sagaraka.jp/liff/<店舗ID>` に更新します。配布済みの `https://liff.line.me/<LIFF_ID>` リンクを引き続き使います。
 3. 既存のリッチメニューまたは配布済み LIFF リンクから LINE 内で開き、表示ホストが `akiume.sagaraka.jp` であることを確認します。管理されたテスト店舗・テストアカウントでログインとキャンセル待ち登録を確認し、異常時は控えておいた Endpoint URL に戻します。
 
@@ -582,9 +583,11 @@ Checkout Session および管理 LIFF の Customer Portal を起動する前に�
 
 #### 3. Stripe Webhook エンドポイント設定
 
-Stripe ダッシュボードで公開サービスの以下エンドポイントを登録し、発行された署名シークレットを `STRIPE_WEBHOOK_SECRET` へ設定します（LINE Webhook 用の `POST /webhook`・`POST /webhook/line` は引き続き 404 です）。
+新規設定時は、Stripe ダッシュボードで対象環境の公開サービスに以下のエンドポイントを登録し、発行された署名シークレットを `STRIPE_WEBHOOK_SECRET` へ設定します（LINE Webhook 用の `POST /webhook`・`POST /webhook/line` は引き続き 404 です）。
 
-- **エンドポイント URL**: `https://<PUBLIC_URL>/webhook/stripe`
+- **エンドポイント URL** は対象環境の公開ベース URL に `/webhook/stripe` を付けたものです。
+  - **prod** では手順 1-2 の `PROD_BASE_URL`（`https://akiume.sagaraka.jp`）、または本番の公開 Cloud Run サービスの URL を使います。
+  - **staging** では `STAGING_BASE_URL`（手順 1-2 で確認する staging の Cloud Run 公開 URL）を使います。
 - **購読イベント（6 件）**:
   - `checkout.session.completed`
   - `customer.subscription.created`
@@ -593,13 +596,17 @@ Stripe ダッシュボードで公開サービスの以下エンドポイント�
   - `invoice.payment_failed`
   - `invoice.paid`
 
+すでに稼働中の場合は、Stripe ダッシュボードで既存の Webhook 登録を参照し、LIFF の独自ドメイン切り替え時もその登録を維持します。
+
 > 署名は raw body に対して `Stripe-Signature`（HMAC-SHA256 / 許容タイムスタンプ差 300 秒）で厳格検証し、不正署名は HTTP 400 で拒否します。処理済みイベントは Firestore `stripeWebhookEvents/{eventId}` で冪等管理され、一時障害で 5xx となった場合はクレームが解放されて Stripe リトライで自動回復します。
 
 #### 4. セルフサーブ申込後のハイブリッド開通フロー
 
 1. 店舗が 30 日間無料お試し Checkout を完了すると、`/signup/thanks?session_id=...` に遷移し、アキウメ運営用公式 LINE（`https://lin.ee/vywUXpXy` / `@575jzzcj`）友だち追加ボタンと初期設定代行案内、および問い合わせ用参照コード（`REF-XXXXXXXX`）が表示されます。
 2. 同時に `checkout.session.completed` Webhook が Firestore `billingSignups/{checkoutSessionId}` へ未紐付け（`linkedTenantId: null`）で記録します。
-3. 公式 LINE で店舗名とメニュー表のスクショ（および参照コード）を受領したら、手順 3〜4 の `scripts/onboard-tenant.sh`（および初回メニュー代行時は `scripts/import-menus.mjs`）で店舗を作成します。
+3. 公式 LINE で店舗名とメニュー表のスクショ（および参照コード）を受領したら、手順 2〜4 に沿って開通します。
+   - 手順 2 で本番 Endpoint URL `https://akiume.sagaraka.jp/liff/<店舗ID>` を登録し、LIFF ID を取得します。
+   - 取得した LIFF ID を手順 3 の `scripts/onboard-tenant.sh` に `--liff-id` で渡して店舗を登録し、手順 4 でスタッフを登録します。初回メニュー登録も代行する場合は `scripts/import-menus.mjs` を使います。
 4. **完全な Checkout Session ID（`cs_test_...` / `cs_live_...`）を複数条件で確定する**:
    - **重要**: サンクス画面に表示される短縮参照コード `REF-XXXXXXXX` は、Checkout Session ID の末尾 8 文字（英数字大文字）を抜粋したものであり、**一意の ID ではありません**。同名店舗や末尾一致による誤紐付けを防ぐため、必ず以下のいずれかで **複数条件（店舗名・申込日時・金額／プラン・Session ID 末尾 8 文字）を照合** して完全な `cs_...` ID を 1 件に確定してください。
      - **Stripe Dashboard**: 「支払い（Payments）」→「Checkout Sessions」から、受領した **店舗名（`custom_fields: store_name`）・申込日時・金額／プラン** および **Session ID 末尾 8 文字（大文字小文字無視）** がすべて一致する 1 件を開き、完全な `cs_...` ID をコピーします。
