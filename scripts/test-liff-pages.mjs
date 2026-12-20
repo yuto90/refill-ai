@@ -683,6 +683,7 @@ test('Customer register completion and manage tab render openSlots cards with ?v
   const waitlistsAfterReg = [];
   await mountCustomerView({
     root: registerRoot,
+    search: '?tab=register&mode=flex',
     api: {
       async get(path) {
         if (path === '/config') {
@@ -724,6 +725,16 @@ test('Customer register completion and manage tab render openSlots cards with ?v
     liff: { isInClient: () => true },
   });
 
+  const dateTab = collectNodes(registerRoot).find((n) => n.dataset?.registerMode === 'date');
+  assert.equal(dateTab.getAttribute('aria-selected'), 'false');
+  assert.deepEqual(dateTab.children.map((n) => n.textContent), ['日付で待つ']);
+  assert.ok(collectNodes(registerRoot).every((n) => !String(n.textContent || '').includes('今まで通り')));
+  dateTab._listeners.get('click')();
+  assert.equal(
+    collectNodes(registerRoot).find((n) => n.dataset?.registerMode === 'date').getAttribute('aria-selected'),
+    'true',
+  );
+
   // Before registering, no openSlots card is shown
   assert.equal(
     collectNodes(registerRoot).some((n) => n.textContent === 'この日に募集中の空き枠があります'),
@@ -733,9 +744,12 @@ test('Customer register completion and manage tab render openSlots cards with ?v
   // Submit registration when openSlots has 1 slot
   const registerForm = collectNodes(registerRoot).find((n) => n.tagName === 'FORM');
   assert.ok(registerForm);
+  const targetDate = collectNodes(registerForm).find((n) => n.getAttribute?.('id') === 'waitlist-target-date').value;
+  assert.match(targetDate, /^\d{4}-\d{2}-\d{2}$/);
   registerForm._listeners.get('submit')({ preventDefault() {} });
   // Wait for async submit handler microtasks to flush
   await new Promise((resolveFn) => setTimeout(resolveFn, 10));
+  assert.deepEqual(waitlistsAfterReg.map((entry) => entry.targetDate), [targetDate]);
 
   const afterRegNodes = collectNodes(registerRoot);
   assert.ok(afterRegNodes.some((n) => n.textContent === 'この日に募集中の空き枠があります'));

@@ -578,6 +578,16 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     await expect(page.locator('.banner-success')).toContainText('プロフィールを保存しました');
     await page.waitForLoadState('networkidle');
 
+    const modeSwitch = page.getByRole('tablist', { name: '待ち方の切替' });
+    const flexTab = modeSwitch.getByRole('tab', { name: '曜日・時間帯でゆるく待つ' });
+    const dateTab = modeSwitch.getByRole('tab', { name: '日付で待つ', exact: true });
+    await flexTab.click();
+    await expect(flexTab).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#waitlist-target-date')).toHaveCount(0);
+    await expect(modeSwitch).not.toContainText('今まで通り');
+    await dateTab.click();
+    await expect(dateTab).toHaveAttribute('aria-selected', 'true');
+
     await page.locator('#waitlist-target-date').fill(slotPlan.slot1Date);
     await page.getByRole('button', { name: 'この希望日でキャンセル待ちを登録' }).click();
     await expect(page.locator('.banner-success')).toContainText('キャンセル待ちを登録しました');
@@ -1342,7 +1352,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     });
   });
 
-  test('7. LIFF visual and UI checks (390x844 & 1280x800, 0px horizontal overflow, 0 errors, screenshots saved)', async ({
+  test('7. LIFF visual and UI checks (desktop & mobile, 0px horizontal overflow, 0 errors, screenshots saved)', async ({
     page,
   }) => {
     test.setTimeout(150_000);
@@ -1355,6 +1365,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         query: '?tab=register',
         userId: CUSTOMER_A.userId,
         expectedText: 'ご希望日を選択',
+        breakpoints: [...VISUAL_BREAKPOINTS, { label: '375x812', width: 375, height: 812 }],
       },
       {
         name: 'customer-flex',
@@ -1395,7 +1406,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     ];
 
     for (const view of views) {
-      for (const bp of VISUAL_BREAKPOINTS) {
+      for (const bp of view.breakpoints ?? VISUAL_BREAKPOINTS) {
         const label = `${view.name} @ ${bp.label}`;
         await page.setViewportSize({ width: bp.width, height: bp.height });
         const collectors = attachRuntimeCollectors(page);
@@ -1406,6 +1417,18 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         expect(response, `${label}: page.goto must return a response`).not.toBeNull();
         expect(response.status(), `${label}: must return HTTP 200`).toBe(200);
         await expect(page.getByText(view.expectedText).first(), `${label}: expected UI content visible`).toBeVisible();
+
+        if (view.name === 'customer-register') {
+          const modeSwitch = page.getByRole('tablist', { name: '待ち方の切替' });
+          const dateTab = modeSwitch.getByRole('tab', { name: '日付で待つ', exact: true });
+          const flexTab = modeSwitch.getByRole('tab', { name: '曜日・時間帯でゆるく待つ' });
+          await expect(dateTab).toBeVisible();
+          await expect(flexTab).toBeVisible();
+          await expect(dateTab.locator('.mode-switch-sub')).toHaveCount(0);
+          const [dateBox, flexBox] = await Promise.all([dateTab.boundingBox(), flexTab.boundingBox()]);
+          expect(dateBox.height, `${label}: tab heights`).toBe(flexBox.height);
+          expect(dateBox.y, `${label}: tab alignment`).toBe(flexBox.y);
+        }
 
         const metrics = await page.evaluate(() => ({
           scrollWidth: document.documentElement.scrollWidth,

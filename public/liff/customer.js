@@ -1229,7 +1229,6 @@ function buildRegisterModeSwitcher(registerMode, onSelectMode) {
         },
       },
       el('span', { className: 'mode-switch-title', textContent: '日付で待つ' }),
-      el('span', { className: 'mode-switch-sub', textContent: '（今まで通り）' }),
     ),
     el(
       'button',
