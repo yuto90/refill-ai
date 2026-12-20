@@ -1155,6 +1155,11 @@ function renderFooter(
   const separatorHtml = contactEmail
     ? `<span class="lp-footer-sep" aria-hidden="true">${escapeHtml(content.ui.footerDomainSeparator)}</span>`
     : '';
+  const operatorLabelText = `${content.footer.operatorPrefix}${content.footer.operatorName}`;
+  const operatorUrl = parseSafeHttpsUrl(content.footer.operatorUrl)?.toString() ?? null;
+  const operatorHtml = operatorUrl
+    ? `<p class="lp-footer-operator"><a class="lp-footer-operator-link" href="${escapeHtml(operatorUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(`${operatorLabelText}${content.cta.externalLinkAriaSuffix}`)}" data-operator-link="true"><span class="lp-footer-operator-prefix">${escapeHtml(content.footer.operatorPrefix)}</span><span class="lp-footer-operator-name">${escapeHtml(content.footer.operatorName)}</span></a></p>`
+    : '';
   const footerLogoSvg = renderBrandSymbolSvg({
     idPrefix: 'lp-footer-logo',
     className: 'lp-logo-mark lp-footer-logo-mark',
@@ -1184,9 +1189,12 @@ function renderFooter(
     `        ${contactHtml}`,
     '      </nav>',
     '      <div class="lp-footer-sub">',
-    emailHtml ? `        ${emailHtml}` : '',
-    separatorHtml ? `        ${separatorHtml}` : '',
-    `        <p class="lp-footer-copy">${escapeHtml(content.footer.copyright)}</p>`,
+    operatorHtml ? `        ${operatorHtml}` : '',
+    '        <div class="lp-footer-legal-line">',
+    emailHtml ? `          ${emailHtml}` : '',
+    separatorHtml ? `          ${separatorHtml}` : '',
+    `          <p class="lp-footer-copy">${escapeHtml(content.footer.copyright)}</p>`,
+    '        </div>',
     '      </div>',
     '    </div>',
     '  </div>',

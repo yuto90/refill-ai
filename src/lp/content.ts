@@ -283,6 +283,9 @@ export interface LpContent {
     publicDomain: string;
     publicUrl: string;
     defaultContactFormUrl: string;
+    operatorPrefix: string;
+    operatorName: string;
+    operatorUrl: string;
     copyright: string;
   };
   privacy: {
@@ -712,6 +715,9 @@ export const DEFAULT_LP_CONTENT: LpContent = {
     publicUrl: 'https://akiume.sagaraka.jp',
     defaultContactFormUrl:
       'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform',
+    operatorPrefix: '運営：',
+    operatorName: 'Sagaraka',
+    operatorUrl: 'https://sagaraka.jp/',
     copyright: '© 2026 sagaraka',
   },
   privacy: {
