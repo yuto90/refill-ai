@@ -370,8 +370,9 @@ export function mapErrorMessage(status, code, serverMessage) {
   }
 }
 
-export function createApiClient({ tenantId, getIdToken, fetchFn = globalThis.fetch }) {
+export function createApiClient({ tenantId, getIdToken, fetchFn = globalThis.fetch, checkActive = () => {} }) {
   async function request(method, subPath, options = {}) {
+    checkActive();
     const { body, auth = true } = options;
     const headers = { Accept: 'application/json' };
 
@@ -406,6 +407,7 @@ export function createApiClient({ tenantId, getIdToken, fetchFn = globalThis.fet
       }
     }
 
+    checkActive();
     if (!response.ok) {
       const code = typeof payload?.error === 'string'
         ? payload.error
@@ -612,12 +614,29 @@ export async function startLiffApp() {
     return;
   }
 
-  const api = createApiClient({ tenantId, getIdToken });
+  const loading = root.querySelector?.(':scope > main > .loading-card')?.parentElement;
+  let currentRouteKey;
+  let activeMount;
+  session.signal.addEventListener('abort', () => activeMount?.abort(), { once: true });
 
   const renderCurrentRoute = async (route, search) => {
+    if (session.signal.aborted) return;
+    activeMount?.abort();
+    const mount = new AbortController();
+    activeMount = mount;
+    const isActive = () => !mount.signal.aborted;
+    const mountEl = appDocument.createElement('div');
+    mountEl.style.display = 'contents';
+    if (loading) mountEl.appendChild(loading.cloneNode(true));
+    root.replaceChildren(mountEl);
+    currentRouteKey = getRouteKey(route, search);
+    appDocument.title = route.mode === 'admin'
+      ? 'キャンセル待ち | refill-ai'
+      : 'キャンセル待ち | アキウメ';
+
     const handler = viewRegistry.get(route.mode);
     if (!handler) {
-      renderFatalError(root, {
+      renderFatalError(mountEl, {
         title: '画面の読み込みに失敗しました',
         message: '画面モジュールの初期化が完了していません。再読み込みしてください。',
         onRetry: () => window.location.reload(),
@@ -625,26 +644,41 @@ export async function startLiffApp() {
       return;
     }
 
+    const replaceRouteUrl = (query, nextRoute = parseRoute(query)) => {
+      if (!isActive()) return false;
+      if (typeof appWindow.history?.replaceState === 'function') {
+        appWindow.history.replaceState(null, '', query);
+      }
+      currentRouteKey = getRouteKey(nextRoute, query);
+      return true;
+    };
+
     const context = {
-      root,
+      root: mountEl,
       tenantId,
       liffId,
       liff,
-      api,
+      api: createApiClient({
+        tenantId,
+        getIdToken,
+        checkActive: () => mount.signal.throwIfAborted(),
+      }),
       route,
       search,
+      isActive,
+      signal: mount.signal,
+      replaceRouteUrl,
       navigate(targetRoute) {
         const query = buildQueryForRoute(targetRoute);
-        if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-          history.replaceState(null, '', query);
+        if (replaceRouteUrl(query, targetRoute)) {
+          return renderCurrentRoute(targetRoute, query);
         }
-        return scheduleRoute(targetRoute, query);
       },
       relogin() {
-        liff.login({ redirectUri: window.location.href });
+        if (isActive()) liff.login({ redirectUri: appWindow.location.href });
       },
       closeWindow() {
-        if (typeof liff.isInClient === 'function' && liff.isInClient() && typeof liff.closeWindow === 'function') {
+        if (isActive() && typeof liff.isInClient === 'function' && liff.isInClient() && typeof liff.closeWindow === 'function') {
           liff.closeWindow();
         }
       },
@@ -653,67 +687,34 @@ export async function startLiffApp() {
     try {
       await handler(context);
     } catch (err) {
+      if (!isActive()) return;
       if (err instanceof ApiError && err.status === 401) {
-        renderFatalError(root, {
+        renderFatalError(mountEl, {
           title: '再ログインが必要です',
           message: err.message,
           showRelogin: true,
-          onRelogin: () => liff.login({ redirectUri: window.location.href }),
+          onRelogin: context.relogin,
         });
         return;
       }
-      renderFatalError(root, {
+      renderFatalError(mountEl, {
         title: '読み込みエラー',
         message: err instanceof Error ? err.message : '画面の表示中にエラーが発生しました。',
         onRetry: () => {
-          void scheduleRoute(route, search);
+          if (isActive()) void renderCurrentRoute(parseRoute(appWindow.location.search), appWindow.location.search);
         },
       });
     }
   };
 
-  let currentRouteKey;
-  let pendingRoute;
-  let renderQueue = Promise.resolve();
-  const scheduleRoute = (route, search) => {
-    currentRouteKey = getRouteKey(route, search);
-    appDocument.title = route.mode === 'admin'
-      ? 'キャンセル待ち | refill-ai'
-      : 'キャンセル待ち | アキウメ';
-    const request = Symbol();
-    pendingRoute = request;
-    const render = async () => {
-      if (session.signal.aborted || pendingRoute !== request) return;
-      try {
-        await renderCurrentRoute(route, search);
-      } finally {
-        if (pendingRoute === request) pendingRoute = null;
-      }
-    };
-    // Finish the active mount before rendering the latest route from a rapid traversal.
-    renderQueue = renderQueue.then(render, render);
-    return renderQueue;
-  };
-
-  // The customer and staff tabs also update the URL when rendering within an existing view.
-  if (typeof appWindow.MutationObserver === 'function') {
-    const observer = new appWindow.MutationObserver(() => {
-      if (pendingRoute) return;
-      const { search } = appWindow.location;
-      currentRouteKey = getRouteKey(parseRoute(search), search);
-    });
-    observer.observe(root, { childList: true });
-    session.signal.addEventListener('abort', () => observer.disconnect(), { once: true });
-  }
-
   appWindow.addEventListener('popstate', () => {
     const { search } = appWindow.location;
     const route = parseRoute(search);
-    if (getRouteKey(route, search) !== currentRouteKey) void scheduleRoute(route, search);
+    if (getRouteKey(route, search) !== currentRouteKey) void renderCurrentRoute(route, search);
   }, { signal: session.signal });
 
   const { search } = appWindow.location;
-  await scheduleRoute(parseRoute(search), search);
+  await renderCurrentRoute(parseRoute(search), search);
 }
 
 if (typeof document !== 'undefined') {

@@ -174,6 +174,36 @@ async function assertAdminToCustomerTitle(page, buttonName) {
   await adminDocument.dispose();
 }
 
+async function holdAdminMenusDuring(page, whilePending) {
+  const menuPath = /\/admin\/menus$/;
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let menuReads = 0;
+  const holdMenuResponse = async (route) => {
+    menuReads += 1;
+    const response = await route.fetch();
+    started.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  };
+  await page.route(menuPath, holdMenuResponse);
+  try {
+    await page.getByRole('tab', { name: 'メニュー管理' }).click();
+    await started.promise;
+    await whilePending();
+    const responsePromise = page.waitForResponse((res) => menuPath.test(res.url()) && res.request().method() === 'GET');
+    release.resolve();
+    const response = await responsePromise;
+    expect(response.ok()).toBe(true);
+    await response.finished();
+    await page.waitForLoadState('networkidle');
+    expect(menuReads).toBe(1);
+  } finally {
+    release.resolve();
+    await page.unroute(menuPath, holdMenuResponse);
+  }
+}
+
 function assertValidSixtyDayExpiry(flexWaitlist, label, serverReferenceMs = null) {
   expect(flexWaitlist, `${label}: flexWaitlist must exist`).toBeTruthy();
   const updatedMs = Date.parse(flexWaitlist.updatedAt);
@@ -568,22 +598,44 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const configAfterReenable = await client.apiFetch('/config', { expectStatus: 200 });
     expect(configAfterReenable.json.menus.map((m) => m.id).sort()).toEqual([menu1.id, menu2.id].sort());
 
-    const adminUrl = await client.buildLiffUrl('?view=admin&section=menus');
+    const adminUrl = await client.buildLiffUrl('?view=admin');
+    const menusUrl = await client.buildLiffUrl('?view=admin&section=menus');
     const customerUrl = await client.buildLiffUrl('?tab=register');
     const adminDocument = await page.evaluateHandle(() => document);
-    // Create same-document history entries without triggering a route change.
-    await page.evaluate(() => history.pushState(null, '', '#details'));
+
+    await page.getByRole('tab', { name: '枠登録' }).click();
+    await expect(page).toHaveURL(adminUrl);
+    await holdAdminMenusDuring(page, async () => {
+      await expect(page).toHaveURL(menusUrl);
+      await page.evaluate(() => history.pushState(null, '', '#review'));
+      await page.goBack();
+      await expect(page).toHaveURL(menusUrl);
+      await expect(page).toHaveTitle('キャンセル待ち | refill-ai');
+    });
+    await expect(page.getByRole('tab', { name: 'メニュー管理' })).toHaveAttribute('aria-selected', 'true');
+    await expect(menu2Card).toBeVisible();
+
+    await page.getByRole('tab', { name: '枠登録' }).click();
+    await expect(page).toHaveURL(adminUrl);
+    await page.evaluate(() => history.pushState(null, '', '#review'));
     await assertAdminToCustomerTitle(page, 'お客さま画面');
     await page.goBack();
     await expect(page).toHaveURL(adminUrl);
     await expect(page).toHaveTitle('キャンセル待ち | refill-ai');
     await expect(page.getByRole('heading', { name: 'スタッフ管理メニュー' })).toBeVisible();
-    await expect(page.getByRole('tab', { name: 'メニュー管理' })).toHaveAttribute('aria-selected', 'true');
-    await page.goForward();
+    await expect(page.getByRole('tab', { name: '枠登録' })).toHaveAttribute('aria-selected', 'true');
+    const customerHeading = page.getByRole('heading', { name: 'キャンセル待ち', exact: true });
+    await holdAdminMenusDuring(page, async () => {
+      await expect(page).toHaveURL(menusUrl);
+      await page.goForward();
+      await expect(page).toHaveURL(customerUrl);
+      await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
+      await expect(customerHeading).toBeVisible();
+    });
     await expect(page).toHaveURL(customerUrl);
     await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
-    const customerHeading = page.getByRole('heading', { name: 'キャンセル待ち', exact: true });
     await expect(customerHeading).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'スタッフ管理メニュー' })).toHaveCount(0);
     expect(await adminDocument.evaluate((original) => original === document)).toBe(true);
     await adminDocument.dispose();
 
