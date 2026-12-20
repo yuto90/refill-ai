@@ -14,6 +14,7 @@ const BREAKPOINTS = [
 const PAGES = [
   { name: 'lp', path: '/', expectedTitlePart: 'アキウメ' },
   { name: 'privacy', path: '/privacy', expectedTitlePart: 'プライバシーポリシー' },
+  { name: 'tokushoho', path: '/tokushoho', expectedTitlePart: '特定商取引法に基づく表記' },
 ];
 
 function resolveArtifactDir(testInfo) {
@@ -178,6 +179,111 @@ async function assertInlineBrandLogosVisible(page, pageLabel) {
   expect(footerBox.height, `${pageLabel}: footer brand SVG height > 0`).toBeGreaterThan(0);
 }
 
+async function assertFooterOperatorLinkAndLayout(page, pageLabel, viewportWidth) {
+  const footer = page.locator('footer.lp-footer');
+  await footer.scrollIntoViewIfNeeded();
+  await expect(footer, `${pageLabel}: footer must be visible`).toBeVisible();
+
+  const operatorLink = footer.locator('a[data-operator-link="true"]');
+  await expect(operatorLink, `${pageLabel}: footer must render exactly one operator link`).toHaveCount(1);
+  await expect(operatorLink, `${pageLabel}: footer operator link must be visible`).toBeVisible();
+  await expect(operatorLink, `${pageLabel}: operator link href must target https://sagaraka.jp/`).toHaveAttribute(
+    'href',
+    'https://sagaraka.jp/',
+  );
+  await expect(operatorLink, `${pageLabel}: operator link must open in new tab`).toHaveAttribute('target', '_blank');
+
+  const relAttr = (await operatorLink.getAttribute('rel')) ?? '';
+  const relTokens = relAttr.trim().split(/\s+/).filter(Boolean);
+  expect(relTokens, `${pageLabel}: operator link rel must include noopener`).toContain('noopener');
+  expect(relTokens, `${pageLabel}: operator link rel must include noreferrer`).toContain('noreferrer');
+  await expect(operatorLink, `${pageLabel}: operator link must display 運営：Sagaraka`).toContainText('運営：Sagaraka');
+
+  const layout = await page.evaluate(() => {
+    const footerEl = document.querySelector('footer.lp-footer');
+    const footerRect = footerEl?.getBoundingClientRect();
+    const operatorEl = footerEl?.querySelector('a[data-operator-link="true"]');
+    const operatorRect = operatorEl?.getBoundingClientRect();
+    const items = Array.from(
+      footerEl?.querySelectorAll('a, .lp-footer-copy') ?? [],
+    )
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          tag: el.tagName.toLowerCase(),
+          className: el.className,
+          text: (el.textContent ?? '').trim(),
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        };
+      })
+      .filter((item) => item.width > 0 && item.height > 0);
+
+    const overlaps = [];
+    for (let i = 0; i < items.length; i += 1) {
+      for (let j = i + 1; j < items.length; j += 1) {
+        const a = items[i];
+        const b = items[j];
+        const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (overlapX > 1 && overlapY > 1) {
+          overlaps.push(`${a.text} <-> ${b.text} (${Math.round(overlapX)}x${Math.round(overlapY)}px)`);
+        }
+      }
+    }
+
+    return {
+      footerRect: footerRect
+        ? {
+            left: footerRect.left,
+            right: footerRect.right,
+            width: footerRect.width,
+            height: footerRect.height,
+          }
+        : null,
+      operatorRect: operatorRect
+        ? {
+            left: operatorRect.left,
+            right: operatorRect.right,
+            width: operatorRect.width,
+            height: operatorRect.height,
+          }
+        : null,
+      items,
+      overlaps,
+    };
+  });
+
+  expect(layout.footerRect, `${pageLabel}: footer must have non-null bounding rect`).not.toBeNull();
+  expect(layout.operatorRect, `${pageLabel}: operator link must have non-null bounding rect`).not.toBeNull();
+  expect(layout.operatorRect.width, `${pageLabel}: operator link width > 0`).toBeGreaterThan(0);
+  expect(
+    layout.operatorRect.height,
+    `${pageLabel}: operator link tap height must be adequate`,
+  ).toBeGreaterThanOrEqual(viewportWidth < 768 ? 44 : 28);
+  expect(layout.operatorRect.left, `${pageLabel}: operator link must not clip left`).toBeGreaterThanOrEqual(0);
+  expect(
+    layout.operatorRect.right,
+    `${pageLabel}: operator link must fit within viewport width`,
+  ).toBeLessThanOrEqual(viewportWidth + 1);
+  expect(layout.overlaps, `${pageLabel}: footer links/items must not overlap`).toEqual([]);
+
+  for (const item of layout.items) {
+    expect(item.left, `${pageLabel}: footer item "${item.text}" must not clip left`).toBeGreaterThanOrEqual(-1);
+    expect(
+      item.right,
+      `${pageLabel}: footer item "${item.text}" must not overflow viewport`,
+    ).toBeLessThanOrEqual(viewportWidth + 1);
+  }
+
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
+}
+
 async function assertHeadImageAssetValid(page, assetPath, expectedContentType, label) {
   const assetUrl = new URL(assetPath, page.url()).toString();
   const res = await page.request.get(assetUrl);
@@ -255,7 +361,7 @@ async function assertHeadImageAssetValid(page, assetPath, expectedContentType, l
   ).toBeGreaterThan(0);
 }
 
-test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
+test.describe('LP (/, /privacy, and /tokushoho) visual, asset, and UI E2E suite', () => {
   for (const target of PAGES) {
     for (const bp of BREAKPOINTS) {
       test(`${target.path} renders cleanly with 0px horizontal overflow at ${bp.label}`, async ({
@@ -281,6 +387,8 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
           metrics.scrollWidth,
           `${target.path} @ ${bp.label}: horizontal overflow detected (scrollWidth=${metrics.scrollWidth}, clientWidth=${metrics.clientWidth})`,
         ).toBeLessThanOrEqual(metrics.clientWidth);
+
+        await assertFooterOperatorLinkAndLayout(page, `${target.path} @ ${bp.label}`, bp.width);
 
         const artifactDir = resolveArtifactDir(testInfo);
         fs.mkdirSync(artifactDir, { recursive: true });
@@ -377,6 +485,26 @@ test.describe('LP (/ and /privacy) visual, asset, and UI E2E suite', () => {
     expect(privacyFavicon, '/privacy must declare favicon').toBe('/lp/assets/favicon.svg');
     await assertHeadImageAssetValid(page, privacyFavicon, 'image/svg+xml', '/privacy favicon');
     assertNoRuntimeErrors(privacyCollectors, '/privacy asset check');
+    privacyCollectors.dispose();
+
+    // 3. Verify /tokushoho assets
+    const tokushohoCollectors = attachRuntimeCollectors(page);
+    const tokushohoResponse = await page.goto('/tokushoho', { waitUntil: 'load' });
+    expect(tokushohoResponse, '/tokushoho must return a response').not.toBeNull();
+    expect(tokushohoResponse.status(), '/tokushoho must return HTTP 200').toBe(200);
+
+    expect(
+      tokushohoCollectors.getStatusForPath('/lp/assets/styles.css', page.url()),
+      '/tokushoho must load /lp/assets/styles.css with HTTP 200',
+    ).toBe(200);
+    await waitForPageAssetsReady(page);
+    await assertInlineBrandLogosVisible(page, '/tokushoho');
+
+    const tokushohoFavicon = await page.locator('link[rel="icon"]').getAttribute('href');
+    expect(tokushohoFavicon, '/tokushoho must declare favicon').toBe('/lp/assets/favicon.svg');
+    await assertHeadImageAssetValid(page, tokushohoFavicon, 'image/svg+xml', '/tokushoho favicon');
+    assertNoRuntimeErrors(tokushohoCollectors, '/tokushoho asset check');
+    tokushohoCollectors.dispose();
   });
 
   test('verifies interactive UI on /: sticky header scroll state, FAQ toggle + aria-expanded sync, and demo zoom dialog', async ({

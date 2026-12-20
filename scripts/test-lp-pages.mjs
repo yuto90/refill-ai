@@ -1126,6 +1126,13 @@ test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form
     // Copyright updated
     assert.ok(footerHtml.includes('<p class="lp-footer-copy">© 2026 sagaraka</p>'));
     assert.equal(footerHtml.includes('© アキウメ運営事務局'), false);
+
+    // Operator attribution link to https://sagaraka.jp/ with target="_blank" rel="noopener noreferrer"
+    assert.match(
+      footerHtml,
+      /<a\b[^>]*class="lp-footer-operator-link"[^>]*href="https:\/\/sagaraka\.jp\/"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*aria-label="運営：Sagaraka（新しいタブで開く）"[^>]*data-operator-link="true"[^>]*><span class="lp-footer-operator-prefix">運営：<\/span><span class="lp-footer-operator-name">Sagaraka<\/span><\/a>/,
+      `${route} footer must render operator attribution link to https://sagaraka.jp/ in a new tab`,
+    );
   }
 
   // Consult CTAs on / remain unchanged (still pointing to LP_CONSULT_FORM_URL)
@@ -1237,6 +1244,73 @@ test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form
     pendingFooter,
     /<span\b[^>]*data-contact-link="pending"[^>]*>お問い合わせ（準備中）<\/span>/,
   );
+});
+
+test('Common footer renders operator link (運営：Sagaraka -> https://sagaraka.jp/) across all LP pages (/, /privacy, /tokushoho, /signup/thanks) with safe URL validation', async () => {
+  const operatorLinkPattern =
+    /<a\b[^>]*class="lp-footer-operator-link"[^>]*href="https:\/\/sagaraka\.jp\/"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*aria-label="運営：Sagaraka（新しいタブで開く）"[^>]*data-operator-link="true"[^>]*><span class="lp-footer-operator-prefix">運営：<\/span><span class="lp-footer-operator-name">Sagaraka<\/span><\/a>/;
+
+  const envs = [
+    { name: 'consult fallback without email', env: { APP_ENV: 'staging' } },
+    {
+      name: 'consult fallback with email',
+      env: {
+        APP_ENV: 'staging',
+        LP_CONTACT_EMAIL: 'sagaraka.office@gmail.com',
+        LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume',
+      },
+    },
+    {
+      name: 'stripe self-serve mode',
+      env: {
+        APP_ENV: 'prod',
+        LP_SITE_URL: 'https://akiume.sagaraka.jp',
+        LP_CONTACT_EMAIL: 'sagaraka.office@gmail.com',
+        STRIPE_SECRET_KEY: 'sk_test_dummy_lp_footer_key',
+        STRIPE_PRICE_ID_MONTHLY: 'price_test_monthly_footer',
+        STRIPE_PRICE_ID_YEARLY: 'price_test_yearly_footer',
+      },
+    },
+  ];
+
+  for (const mode of envs) {
+    const app = createLpPagesApp({ env: mode.env });
+    for (const route of ['/', '/privacy', '/tokushoho', '/signup/thanks']) {
+      const res = await app.request(`https://staging.example.com${route}`);
+      assert.equal(res.status, 200, `${mode.name} ${route} must return 200`);
+      const html = await res.text();
+      const footerMatch = html.match(/<footer\b[\s\S]*?<\/footer>/);
+      assert.ok(footerMatch, `${mode.name} ${route} must render footer`);
+      const footerHtml = footerMatch[0];
+      assert.match(
+        footerHtml,
+        operatorLinkPattern,
+        `${mode.name} ${route} footer must include operator link to https://sagaraka.jp/ with target=_blank and rel=noopener noreferrer`,
+      );
+      assert.equal(
+        footerHtml.includes('akiume.sagaraka.jp'),
+        false,
+        `${mode.name} ${route} footer must not display akiume.sagaraka.jp`,
+      );
+    }
+  }
+
+  // Unsafe / non-https operatorUrl values in custom content must be safely omitted
+  for (const badOperatorUrl of ['', 'http://sagaraka.jp/', 'javascript:alert(1)', 'not-a-url']) {
+    const unsafeContent = cloneContent();
+    unsafeContent.footer.operatorUrl = badOperatorUrl;
+    const unsafeApp = createLpPagesApp({ content: unsafeContent, env: {} });
+    const html = await (await unsafeApp.request('https://staging.example.com/')).text();
+    const footerHtml = html.match(/<footer\b[\s\S]*?<\/footer>/)?.[0] ?? '';
+    assert.equal(
+      footerHtml.includes('data-operator-link="true"'),
+      false,
+      `Unsafe operatorUrl (${badOperatorUrl}) must not emit operator link`,
+    );
+    if (badOperatorUrl) {
+      assert.equal(footerHtml.includes(badOperatorUrl), false);
+    }
+  }
 });
 
 test('GET /lp/assets/* serves allowlisted files (including line-art illustrations) and rejects legacy/traversal/unknown names with 404', async () => {
