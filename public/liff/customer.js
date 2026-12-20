@@ -8,12 +8,15 @@ import {
   generateRequestKey,
   getWaitlistDateBounds,
   normalizeInlineText,
+  parseFlexQueryOptions,
   registerView,
   renderBanner,
   shiftScheduleDate,
   visitTypeLabel,
   withSubmitLock,
 } from './common.js';
+
+export { parseFlexQueryOptions } from './common.js';
 
 const MAX_CUSTOMER_NAME_LENGTH = 100;
 const MAX_FREE_TEXT_MENU_LENGTH = 200;
@@ -62,42 +65,6 @@ const jstMonthDayFmt = new Intl.DateTimeFormat('en-US', {
   day: 'numeric',
   timeZone: 'Asia/Tokyo',
 });
-
-export function parseFlexQueryOptions(search = '', route = null) {
-  if (route?.flexStop === true || route?.flex === 'stop') {
-    return { flexStop: true, registerMode: 'flex' };
-  }
-  if (route?.flexStop === false) {
-    return {
-      flexStop: false,
-      registerMode: route?.registerMode === 'flex' || route?.modeParam === 'flex' ? 'flex' : 'date',
-    };
-  }
-  if (route?.registerMode === 'flex' || route?.modeParam === 'flex') {
-    return { flexStop: false, registerMode: 'flex' };
-  }
-  if (route?.registerMode === 'date') {
-    return { flexStop: false, registerMode: 'date' };
-  }
-
-  const params = new URLSearchParams(search || '');
-  let flex = params.get('flex') || '';
-  let modeParam = params.get('mode') || '';
-  if (!flex && !modeParam && params.has('liff.state')) {
-    const rawState = params.get('liff.state') || '';
-    const queryPart = rawState.includes('?')
-      ? rawState.slice(rawState.indexOf('?') + 1)
-      : rawState.replace(/^\/+/, '');
-    const stateParams = new URLSearchParams(queryPart);
-    flex = stateParams.get('flex') || '';
-    modeParam = stateParams.get('mode') || '';
-  }
-
-  return {
-    flexStop: flex === 'stop',
-    registerMode: modeParam === 'flex' ? 'flex' : 'date',
-  };
-}
 
 function normalizeSelectedBands(rawBands) {
   if (!Array.isArray(rawBands)) return [];

@@ -568,7 +568,35 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const configAfterReenable = await client.apiFetch('/config', { expectStatus: 200 });
     expect(configAfterReenable.json.menus.map((m) => m.id).sort()).toEqual([menu1.id, menu2.id].sort());
 
+    const adminUrl = await client.buildLiffUrl('?view=admin&section=menus');
+    const customerUrl = await client.buildLiffUrl('?tab=register');
+    const adminDocument = await page.evaluateHandle(() => document);
+    // Create same-document history entries without triggering a route change.
+    await page.evaluate(() => history.pushState(null, '', '#details'));
     await assertAdminToCustomerTitle(page, 'お客さま画面');
+    await page.goBack();
+    await expect(page).toHaveURL(adminUrl);
+    await expect(page).toHaveTitle('キャンセル待ち | refill-ai');
+    await expect(page.getByRole('heading', { name: 'スタッフ管理メニュー' })).toBeVisible();
+    await expect(page.getByRole('tab', { name: 'メニュー管理' })).toHaveAttribute('aria-selected', 'true');
+    await page.goForward();
+    await expect(page).toHaveURL(customerUrl);
+    await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
+    const customerHeading = page.getByRole('heading', { name: 'キャンセル待ち', exact: true });
+    await expect(customerHeading).toBeVisible();
+    expect(await adminDocument.evaluate((original) => original === document)).toBe(true);
+    await adminDocument.dispose();
+
+    await page.getByRole('tab', { name: '曜日・時間帯でゆるく待つ' }).click();
+    const flexUrl = await client.buildLiffUrl('?tab=register&mode=flex');
+    await expect(page).toHaveURL(flexUrl);
+    const originalHeading = await customerHeading.elementHandle();
+    await page.evaluate(() => history.pushState(null, '', '#details'));
+    await page.goBack();
+    await expect(page).toHaveURL(flexUrl);
+    await page.waitForLoadState('networkidle');
+    expect(await originalHeading.evaluate((heading) => heading.isConnected)).toBe(true);
+    await originalHeading.dispose();
     assertNoRuntimeErrors(adminCollectors, 'Staff menu management');
     adminCollectors.dispose();
   });

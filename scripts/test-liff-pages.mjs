@@ -119,16 +119,19 @@ test('LIFF titles follow customer and admin views, including LIFF redirect state
   }
 });
 
-test('LIFF updates the document title before rendering each in-page navigation', async (t) => {
+test('LIFF synchronizes the view and title on in-page navigation and history traversal', async (t) => {
   const root = { dataset: { tenantId: 'shop-a', liffId: SHOP_A_LIFF_ID } };
   const document = {
     title: 'キャンセル待ち | refill-ai',
     getElementById: (id) => id === 'liff-app' ? root : null,
   };
-  const location = { search: '?view=admin' };
+  const location = { search: '?view=admin', hash: '' };
   const liff = { init: async () => {}, isLoggedIn: () => true, getIDToken: () => 'test-token' };
-  const history = { replaceState: (_state, _unused, query) => { location.search = query; } };
-  for (const [name, value] of Object.entries({ document, window: { location, liff }, history })) {
+  const window = Object.assign(new EventTarget(), { location, liff });
+  const history = {
+    replaceState: t.mock.fn((_state, _unused, query) => { location.search = query; }),
+  };
+  for (const [name, value] of Object.entries({ document, window, history })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, name);
     Object.defineProperty(globalThis, name, { value, configurable: true });
     t.after(() => {
@@ -151,10 +154,10 @@ test('LIFF updates the document title before rendering each in-page navigation',
   });
 
   await startLiffApp();
-  navigate({ mode: 'customer', view: 'register', tab: 'register' });
-  navigate({ mode: 'admin', view: 'admin-review', slotId: 'slot-1', applicationId: 'app-1' });
-  navigate({ mode: 'customer', view: 'manage', tab: 'manage' });
-  navigate({ mode: 'admin', view: 'admin' });
+  await navigate({ mode: 'customer', view: 'register', tab: 'register' });
+  await navigate({ mode: 'admin', view: 'admin-review', slotId: 'slot-1', applicationId: 'app-1' });
+  await navigate({ mode: 'customer', view: 'manage', tab: 'manage' });
+  await navigate({ mode: 'admin', view: 'admin' });
 
   assert.deepEqual(rendered, [
     ['admin', '?view=admin', 'キャンセル待ち | refill-ai'],
@@ -163,6 +166,34 @@ test('LIFF updates the document title before rendering each in-page navigation',
     ['manage', '?tab=manage', 'キャンセル待ち | アキウメ'],
     ['admin', '?view=admin', 'キャンセル待ち | refill-ai'],
   ]);
+
+  // Restart on the same window, then replace the hash entry via the normal app navigation.
+  await startLiffApp();
+  location.hash = '#details';
+  await navigate({ mode: 'customer', view: 'register', tab: 'register' });
+  const replacements = history.replaceState.mock.callCount();
+  rendered.length = 0;
+
+  const traverse = async (search, hash = '') => {
+    Object.assign(location, { search, hash });
+    window.dispatchEvent(new Event('popstate'));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(location.search, search);
+  };
+  await traverse('?view=admin');
+  await traverse('?tab=register');
+  await traverse('?tab=register', '#details');
+  await traverse('?tab=register&mode=flex');
+  await traverse('?view=apply&slotId=slot-1');
+  await traverse('?view=apply&slotId=slot-2');
+  assert.deepEqual(rendered, [
+    ['admin', '?view=admin', 'キャンセル待ち | refill-ai'],
+    ['register', '?tab=register', 'キャンセル待ち | アキウメ'],
+    ['register', '?tab=register&mode=flex', 'キャンセル待ち | アキウメ'],
+    ['apply', '?view=apply&slotId=slot-1', 'キャンセル待ち | アキウメ'],
+    ['apply', '?view=apply&slotId=slot-2', 'キャンセル待ち | アキウメ'],
+  ]);
+  assert.equal(history.replaceState.mock.callCount(), replacements);
 });
 
 test('GET /liff/:tenantId returns 404 for unconfigured or invalid tenants and 503 for misconfigured LIFF ID without leaking secrets', async () => {
