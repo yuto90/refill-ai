@@ -419,7 +419,7 @@ test('Official Puzzle & Slot logo SVG renders in header and footer on /, /privac
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'staging',
-      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-monitor',
+      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-consult',
     },
   });
 
@@ -749,11 +749,12 @@ test('GET /privacy renders required privacy policy sections, akiume.sagaraka.jp,
     '取得する情報',
     'LINE ユーザー ID',
     '利用目的',
-    '無料モニター・導入相談への回答、ご案内、および初期設定サポートの提供のため',
+    'お申し込み・導入相談への回答、ご案内、および初期設定サポートの提供のため',
     '第三者提供',
     '外部サービスの利用',
     'Google Cloud',
-    '外部フォームサービス（Google フォーム／Tally 等：導入相談・無料モニター申込の受付）',
+    'Stripe（決済処理・課金管理に必要な情報の提供・連携）',
+    '外部フォームサービス（Google フォーム／Tally 等：導入相談・お問い合わせの受付）',
     '開示・訂正・削除等の請求窓口',
   ]) {
     assert.ok(html.includes(required), `/privacy must contain: ${required}`);
@@ -1079,7 +1080,7 @@ test('LP_CONTACT_EMAIL enforces strict RFC 5322 dot-atom/domain validation and R
 test('Common footer renders LP_CONTACT_EMAIL mailto link, dedicated contact form (with LP_CONTACT_FORM_URL override & safe fallback), © 2026 sagaraka, while preserving LP_CONSULT_FORM_URL and /privacy body mailto:', async () => {
   const DEFAULT_CONTACT_FORM_URL =
     'https://docs.google.com/forms/d/e/1FAIpQLSch5tzu2sH-UBcIrWm7A-jDTqfJlY3dRkxfcu_ulTUexb1N3Q/viewform';
-  const CONSULT_FORM_URL = 'https://forms.example.com/consult-monitor';
+  const CONSULT_FORM_URL = 'https://forms.example.com/consult';
 
   // 1. Standard staging/prod config: LP_CONTACT_EMAIL set, LP_CONTACT_FORM_URL unset -> default Google Form
   const standardApp = createLpPagesApp({
@@ -1448,7 +1449,7 @@ test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CS
   const app = createLpPagesApp({
     env: {
       APP_ENV: 'prod',
-      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-monitor',
+      LP_CONSULT_FORM_URL: 'https://forms.example.com/akiume-consult',
       LP_SITE_URL: 'https://akiume.sagaraka.jp',
     },
   });
@@ -2027,5 +2028,19 @@ test('Stripe partial or missing configuration safely falls back to consult CTA w
     });
     assert.equal(badCheckoutRes.status, 503, `${label}: POST /api/billing/checkout (${planToCheck}) must return 503`);
     assert.equal((await badCheckoutRes.json()).error, 'billing_not_configured');
+  }
+});
+
+test('Privacy and signup pages exclude retired offers and use only trial or no_trial copy', async () => {
+  const app = createLpPagesApp({ env: {} });
+  for (const path of ['/privacy', '/signup/thanks', '/signup/thanks?plan=monitor', '/signup/thanks?trial=0']) {
+    const res = await app.request(path);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.doesNotMatch(html, /モニター|1,?980|2[かヶ]月無料/);
+    if (path === '/privacy') continue;
+    const immediate = path.endsWith('trial=0');
+    assert.ok(html.includes(immediate ? 'data-thanks-variant="no_trial"' : 'data-thanks-variant="trial"'));
+    assert.equal(html.includes('30日間の無料お試し期間中'), !immediate);
   }
 });

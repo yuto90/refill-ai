@@ -2476,3 +2476,14 @@ test('Public API preview and private worker share resolveRefillNotifyLimit with 
     assert.deepEqual(workerPushes.map((p) => p.to), expectedUserIds);
   }
 });
+
+test('Admin billing allows posting before billing is linked', async () => {
+  const { app } = setupHarness();
+  const res = await app.request('/api/liff/shop-a/admin/billing', { headers: jsonHeaders(TOKENS.staffA) });
+  assert.equal(res.status, 200);
+  const billing = await res.json();
+  assert.equal(billing.status, 'unbilled');
+  assert.equal(billing.planType, 'unbilled');
+  assert.equal(billing.canPostSlots, true);
+  assert.equal(billing.hasPortal, false);
+});

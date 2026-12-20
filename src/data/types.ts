@@ -585,7 +585,7 @@ export interface E2eTenantResetSummary {
   resetEpoch: string;
 }
 
-export const BILLING_PLAN_TYPES = ['free_monitor', 'monthly', 'yearly', 'monitor'] as const;
+export const BILLING_PLAN_TYPES = ['unbilled', 'monthly', 'yearly'] as const;
 export type BillingPlanType = (typeof BILLING_PLAN_TYPES)[number];
 
 const BILLING_PLAN_TYPE_SET: ReadonlySet<string> = new Set(BILLING_PLAN_TYPES);
@@ -595,7 +595,7 @@ export function isBillingPlanType(value: unknown): value is BillingPlanType {
 }
 
 export const BILLING_STATUSES = [
-  'free_monitor',
+  'unbilled',
   'trialing',
   'active',
   'past_due',

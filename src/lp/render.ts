@@ -1756,7 +1756,6 @@ export function renderTokushohoHtml(ctx: RenderPageContext): {
 
 export interface RenderSignupThanksContext extends RenderPageContext {
   sessionId?: string | null;
-  plan?: string | null;
   trial?: string | null;
 }
 
@@ -1766,7 +1765,7 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
   officialLineUrl: string;
   referenceCode: string | null;
 } {
-  const { content, env, requestUrl, headers, sessionId, plan, trial } = ctx;
+  const { content, env, requestUrl, headers, sessionId, trial } = ctx;
   const isProd = isProdEnv(env);
   const siteBase = resolveSiteBaseUrl(env, requestUrl, headers);
   const canonicalUrl = `${siteBase}/signup/thanks`;
@@ -1779,28 +1778,12 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
   const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
   const csp = buildLpContentSecurityPolicy();
   const thanks = content.signupThanks;
-  const variant: 'monitor' | 'no_trial' | 'trial' =
-    plan === 'monitor' ? 'monitor' : trial === '0' ? 'no_trial' : 'trial';
-  const headingText = variant === 'monitor'
-    ? thanks.monitor.heading
-    : variant === 'no_trial'
-      ? thanks.noTrial.heading
-      : thanks.heading;
-  const leadText = variant === 'monitor'
-    ? thanks.monitor.lead
-    : variant === 'no_trial'
-      ? thanks.noTrial.lead
-      : thanks.lead;
-  const reminderText = variant === 'monitor'
-    ? thanks.monitor.trialReminder
-    : variant === 'no_trial'
-      ? thanks.noTrial.trialReminder
-      : thanks.trialReminder;
-  const descriptionText = variant === 'monitor'
-    ? thanks.monitor.description
-    : variant === 'no_trial'
-      ? thanks.noTrial.description
-      : content.seo.signupThanksDescription;
+  const variant = trial === '0' ? 'no_trial' : 'trial';
+  const copy = variant === 'no_trial' ? thanks.noTrial : thanks;
+  const headingText = copy.heading;
+  const leadText = copy.lead;
+  const reminderText = copy.trialReminder;
+  const descriptionText = variant === 'no_trial' ? thanks.noTrial.description : content.seo.signupThanksDescription;
 
   const stepsHtml = thanks.steps
     .map(

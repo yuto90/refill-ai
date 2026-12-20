@@ -1073,6 +1073,9 @@ test('Admin report tab supports ?view=admin&section=report, KPI & 6-month trend 
       if (path === '/me') {
         return { userId: 'U_STAFF_001', isStaff: true };
       }
+      if (path === '/admin/billing') {
+        return { status: 'unbilled', planType: 'unbilled', canPostSlots: true, hasPortal: false };
+      }
       if (path.startsWith('/admin/report?month=')) {
         const month = decodeURIComponent(path.split('month=')[1]);
         const amountTotalYen = 6600 + (typeof amountForSlot2 === 'number' ? amountForSlot2 : 0);
@@ -1165,6 +1168,30 @@ test('Admin report tab supports ?view=admin&section=report, KPI & 6-month trend 
   });
 
   const nodes = collectNodes(staffRoot);
+  assert.ok(nodes.some((n) => n.textContent === '検証・課金連携前'));
+  assert.ok(nodes.some((n) => n.textContent === 'ご利用中'));
+  const adminJs = await readFile(new URL('../public/liff/admin.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(adminJs, /モニター|1,?980/);
+
+  for (const status of ['active', 'trialing', 'past_due', 'canceled']) {
+    const root = createFakeNode('div');
+    await mountAdminView({
+      root,
+      api: {
+        ...staffApi,
+        async get(path) {
+          if (path !== '/admin/billing') return staffApi.get(path);
+          return { status, planType: 'unbilled', canPostSlots: ['active', 'trialing'].includes(status), hasPortal: true };
+        },
+      },
+      route: parseRoute('?view=admin&section=report'),
+      navigate: () => {},
+    });
+    const labels = collectNodes(root).map((node) => node.textContent);
+    assert.ok(labels.includes('ご契約プラン'));
+    assert.doesNotMatch(labels.join(' '), /検証・課金連携前|月額 2,980円|年額 29,800円/);
+  }
+
   const tabButtons = nodes.filter((n) => n.getAttribute?.('role') === 'tab');
   assert.deepEqual(tabButtons.map((b) => b.textContent), ['枠登録', '日別状況', 'メニュー管理', 'レポート']);
   const reportTab = tabButtons.find((b) => b.textContent === 'レポート');
