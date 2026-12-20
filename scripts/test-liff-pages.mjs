@@ -80,6 +80,7 @@ test('GET /liff/:tenantId returns mobile HTML shell with required security heade
     assert.ok(html.includes('<!DOCTYPE html>'));
     assert.ok(html.includes('<html lang="ja">'));
     assert.ok(html.includes('<meta name="viewport"'));
+    assert.ok(html.includes('<title>キャンセル待ち | アキウメ</title>'));
     assert.ok(html.includes(`src="${LIFF_SDK_URL}"`));
     assert.ok(html.includes('href="/liff/assets/styles.css"'));
     assert.ok(html.includes('<script type="module" src="/liff/assets/common.js"></script>'));
@@ -95,6 +96,24 @@ test('GET /liff/:tenantId returns mobile HTML shell with required security heade
       assert.ok(/\bsrc="/i.test(attrs), 'Every script tag must load an external src');
       assert.equal(body.trim(), '', 'Script tags must have empty inline body');
     }
+  }
+});
+
+test('LIFF titles follow customer and admin views, including LIFF redirect state', async () => {
+  const app = createLiffPagesApp({ env: createBaseEnv() });
+
+  for (const [query, brand] of [
+    ['?tab=manage', 'アキウメ'],
+    ['?view=apply&slotId=slot-1', 'アキウメ'],
+    ['?view=admin', 'refill-ai'],
+    ['?view=admin-review', 'refill-ai'],
+    ['?liff.state=%3Fview%3Dadmin', 'refill-ai'],
+    ['?liff.state=%2Fview%3Dadmin-review', 'refill-ai'],
+    ['?tab=register&liff.state=%3Fview%3Dadmin', 'アキウメ'],
+  ]) {
+    const response = await app.request(`/liff/shop-a${query}`);
+    assert.equal(response.status, 200);
+    assert.ok((await response.text()).includes(`<title>キャンセル待ち | ${brand}</title>`), query);
   }
 });
 

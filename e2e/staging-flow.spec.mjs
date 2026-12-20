@@ -1417,6 +1417,8 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         expect(response, `${label}: page.goto must return a response`).not.toBeNull();
         expect(response.status(), `${label}: must return HTTP 200`).toBe(200);
         await expect(page.getByText(view.expectedText).first(), `${label}: expected UI content visible`).toBeVisible();
+        const expectedBrand = view.name.startsWith('admin-') ? 'refill-ai' : 'アキウメ';
+        await expect(page).toHaveTitle(`キャンセル待ち | ${expectedBrand}`);
 
         if (view.name === 'customer-register') {
           const modeSwitch = page.getByRole('tablist', { name: '待ち方の切替' });
