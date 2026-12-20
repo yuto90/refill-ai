@@ -4781,6 +4781,11 @@ class TenantAdapter implements AdminRepository {
 
       // 5. Same-second collision detection & CAS verification on authoritativeSnapshot.
       const isInvoiceSyncMode = input.mode !== 'subscription_event' && input.mode !== 'checkout_completed';
+      // Invoice lines describe the billed period, not necessarily the current subscription.
+      const incomingHasExplicitPlan =
+        (input.planType === 'monthly' || input.planType === 'yearly')
+        && input.planTypeResolved !== false
+        && (!isInvoiceSyncMode || input.liveSubscriptionPlanConfirmed === true);
       const currentConflictToken = buildSameSecondConflictToken(existingSignup, existingTenantBilling);
       const conflictTokenMismatch = Boolean(
         input.authoritativeSnapshot === true
@@ -4807,8 +4812,6 @@ class TenantAdapter implements AdminRepository {
         && incomingSubId
         && input.status !== 'canceled'
       ) {
-        const omitUnconfirmedInvoicePlan =
-          isInvoiceSyncMode && input.liveSubscriptionPlanConfirmed !== true;
         const omitUnconfirmedInvoicePeriod =
           isInvoiceSyncMode && input.liveSubscriptionPeriodConfirmed !== true;
         const incomingComparePeriodEnd = input.currentPeriodEnd !== undefined
@@ -4822,7 +4825,7 @@ class TenantAdapter implements AdminRepository {
           ...(input.stripeCustomerId !== undefined && { stripeCustomerId: input.stripeCustomerId }),
         };
         const buildIncomingCompareFor = (
-          existing: { planTypeResolved?: boolean; currentPeriodEnd: Date | null } | undefined,
+          existing: { currentPeriodEnd: Date | null } | undefined,
         ) => {
           const skipPeriodCompare = Boolean(
             omitUnconfirmedInvoicePeriod
@@ -4835,10 +4838,7 @@ class TenantAdapter implements AdminRepository {
           return {
             ...baseIncomingCompare,
             ...(!skipPeriodCompare && input.currentPeriodEnd !== undefined && { currentPeriodEnd: input.currentPeriodEnd }),
-            ...(input.planType !== undefined
-              && input.planTypeResolved !== false
-              && !(omitUnconfirmedInvoicePlan && existing !== undefined && existing.planTypeResolved !== false)
-              && { planType: input.planType }),
+            ...(incomingHasExplicitPlan && { planType: input.planType }),
           };
         };
         const signupSameSecondConflict = Boolean(
@@ -4897,8 +4897,6 @@ class TenantAdapter implements AdminRepository {
         minPositiveTimestamp(inputSubCreatedAt, signupSubCreatedAt),
         sameTenantSubCreatedAt,
       );
-      const incomingHasExplicitPlan =
-        input.planType !== undefined && input.planType !== 'unbilled' && input.planTypeResolved !== false;
       // Both writes must agree on a provisional value. Keep retired plans neutral
       // even if an earlier delivery left only one side marked unbilled.
       const priorTenant = tenantHasDifferentSub ? undefined : existingTenantBilling;
@@ -5015,6 +5013,35 @@ class TenantAdapter implements AdminRepository {
           )
         : 0;
 
+      // A live price can resolve an older or terminal record without replaying
+      // any lifecycle fields. Patch the raw document to preserve unrelated data.
+      const backfillPlanOnly = <T extends BillingSignup | TenantBilling>(
+        path: string, raw: unknown, existing: T,
+      ): T | undefined => {
+        if (
+          !incomingHasExplicitPlan
+          || conflictTokenMismatch
+          || !incomingSubId
+          || existing.stripeSubscriptionId !== incomingSubId
+          || existing.planTypeResolved !== false
+        ) {
+          return undefined;
+        }
+        const patch = {
+          planType: input.planType!,
+          syncRevision: normalizeSyncRevision(existing.syncRevision) + 1,
+          updatedAt: now,
+          ...(existing.status === 'canceled' && { cancelAtPeriodEnd: false, cancelAt: null }),
+        };
+        const stored = { ...(raw as T), ...patch };
+        const model = { ...existing, ...patch };
+        delete stored.planTypeResolved;
+        delete model.planTypeResolved;
+        transaction.set(path, stored);
+        applied = true;
+        return model;
+      };
+
       // 6. Write billingSignup inside the same transaction.
       if (targetSignupSessionId) {
         const signupCreated = existingSignup?.lastStripeEventCreated ?? 0;
@@ -5038,7 +5065,14 @@ class TenantAdapter implements AdminRepository {
           (signupStaleEvent || conflictTokenMismatch) && isAuthoritativeSameSubCanceledSignup;
         const signupOlder = signupStaleEvent && !isAuthoritativeSameSubCanceledSignup;
 
-        if (signupAlreadyCanceledProtected) {
+        const planBackfill = existingSignup && (
+          (isInvoiceSyncMode && (signupAlreadyCanceledProtected || signupOlder))
+          || (isCheckoutSwitch && signupOlder && !signupAlreadyCanceledProtected)
+        ) ? backfillPlanOnly(billingSignupPath(targetSignupSessionId), rawSignup, existingSignup) : undefined;
+
+        if (planBackfill) {
+          nextSignup = planBackfill;
+        } else if (signupAlreadyCanceledProtected) {
           const isSameSecondCanceledSubEvent =
             incomingCreated > 0
             && incomingCreated === signupCreated
@@ -5357,7 +5391,13 @@ class TenantAdapter implements AdminRepository {
             && existingTenantBilling!.status === 'canceled'
             && input.status !== 'canceled';
 
-          if (tenantAlreadyCanceledProtected) {
+          const planBackfill = existingTenantBilling && isInvoiceSyncMode && (tenantAlreadyCanceledProtected || tenantOlder)
+            ? backfillPlanOnly(tenantBillingPath(effectiveTenantId), rawTenant, existingTenantBilling)
+            : undefined;
+
+          if (planBackfill) {
+            nextBilling = planBackfill;
+          } else if (tenantAlreadyCanceledProtected) {
             const isSameSecondCanceledSubEvent =
               incomingCreated > 0
               && incomingCreated === tenantCreated
@@ -5481,7 +5521,7 @@ class TenantAdapter implements AdminRepository {
               : 'older_event';
             // If an older or non-terminal event on the SAME subscription (e.g. delayed checkout.session.completed) arrives after
             // a newer or terminal event (e.g. payment_failed / subscription.deleted), preserve newer lifecycle state while backfilling missing/provisional metadata.
-            if (sameSubTenantIsAhead && !differentSubOlderThanCurrent && existingTenantBilling) {
+            if (!isInvoiceSyncMode && sameSubTenantIsAhead && !differentSubOlderThanCurrent && existingTenantBilling) {
               const nextCheckoutId = existingTenantBilling.checkoutSessionId ?? targetSignupSessionId ?? null;
               const nextCustomerId = existingTenantBilling.stripeCustomerId ?? incomingCustomerId ?? null;
               const metadataChanged =

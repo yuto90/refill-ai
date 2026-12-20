@@ -1415,15 +1415,10 @@ export async function processStripeWebhookEvent({
             const snapshotPlan = snapshot
               ? resolvePlanTypeWithConfidence(config, snapshot.priceId, snapshot.metadataPlanType)
               : null;
-            const resolvedPlan = snapshotPlan?.resolved
-              ? snapshotPlan
-              : (!snapshot && resolvedExistingPlan !== null
-                ? { planType: resolvedExistingPlan, resolved: true }
-                : resolvePlanTypeWithConfidence(
-                    config,
-                    invoicePriceId,
-                    invoicePlanType ?? resolvedExistingPlan,
-                  ));
+            // An invoice can describe a previous price. Never use it to fill a gap in a live snapshot.
+            const resolvedPlan = snapshotPlan ?? (resolvedExistingPlan !== null
+              ? { planType: resolvedExistingPlan, resolved: true }
+              : resolvePlanTypeWithConfidence(config, invoicePriceId, invoicePlanType));
             const authoritativeCanceledConfirmed = Boolean(
               snapshot && mapStripeSubscriptionStatus(snapshot.status) === 'canceled',
             );
@@ -1585,13 +1580,11 @@ export async function processStripeWebhookEvent({
           const snapshotPlan = subSnapshot
             ? resolvePlanTypeWithConfidence(config, subSnapshot.priceId, subSnapshot.metadataPlanType)
             : null;
-          const resolvedPlan = snapshotPlan?.resolved
-            ? snapshotPlan
-            : resolvePlanTypeWithConfidence(
-                config,
-                invoicePriceId,
-                invoicePlanType ?? resolvedFallbackPlan,
-              );
+          const resolvedPlan = snapshotPlan ?? resolvePlanTypeWithConfidence(
+            config,
+            invoicePriceId,
+            invoicePlanType ?? resolvedFallbackPlan,
+          );
           // NEVER fabricate eventCreated as subscriptionCreatedAt when Stripe subscription.created is unknown.
           const resolvedSubCreatedAt = subSnapshot?.createdAtSeconds ?? 0;
 

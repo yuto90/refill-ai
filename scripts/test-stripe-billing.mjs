@@ -9148,6 +9148,7 @@ test('Issue #189 R10-3: raw Firestore dirty-cancel cleanup preserves unrelated n
 const createRawHarness = (initialDocs) => {
   const docs = new Map(initialDocs);
   let setCount = 0;
+  const writeBatches = [];
   const makeDocRef = (path) => ({
     path,
     async get() {
@@ -9184,6 +9185,7 @@ const createRawHarness = (initialDocs) => {
       },
     }),
     async runTransaction(fn) {
+      const paths = [];
       const tx = {
         async get(refOrQuery) {
           return refOrQuery.get();
@@ -9193,6 +9195,7 @@ const createRawHarness = (initialDocs) => {
           this.set(ref, data);
         },
         set(ref, data) {
+          paths.push(ref.path);
           setCount += 1;
           docs.set(ref.path, structuredClone(data));
         },
@@ -9200,11 +9203,14 @@ const createRawHarness = (initialDocs) => {
           docs.delete(ref.path);
         },
       };
-      return fn(tx);
+      const result = await fn(tx);
+      if (paths.length) writeBatches.push(paths);
+      return result;
     },
   };
   return {
     docs,
+    writeBatches,
     getSetCount: () => setCount,
     store: createFirestoreAdapter(fakeFirestore, () => BASE_NOW),
   };
@@ -11206,4 +11212,180 @@ test('Standalone tenant and signup upserts retain provisional plans until confir
   await update({ planType: 'yearly' }, 'yearly', true);
   await update({ planType: 'yearly', planTypeResolved: false }, 'yearly', false);
   await update({ planType: 'yearly', planTypeResolved: true }, 'yearly', true);
+});
+
+async function prepareRetiredSubscription({ canceled = false } = {}) {
+  const checkoutSessionId = 'cs_test_retired02';
+  const tenantPath = 'tenants/salon-a/billing/current';
+  const signupPath = `billingSignups/${checkoutSessionId}`;
+  const paths = [signupPath, tenantPath];
+  const record = {
+    checkoutSessionId, stripeCustomerId: 'cus_fixture', stripeSubscriptionId: 'sub_fixture',
+    planType: 'monitor', status: 'active', lastStripeEventCreated: BASE_NOW_SEC,
+    syncRevision: 5, updatedAt: BASE_NOW, legacyOperatorNote: 'preserve',
+  };
+  const { docs, store, writeBatches } = createRawHarness([
+    [tenantPath, { ...record, tenantId: 'salon-a' }],
+    [signupPath, { ...record, linkedTenantId: 'salon-a', createdAt: BASE_NOW }],
+  ]);
+  const stripeClient = createMockStripeClient();
+  const app = createPublicApp({
+    getStore: () => store, stripeClient, now: () => BASE_NOW, env: baseEnv(),
+    logInfo: () => {}, logError: () => {},
+  });
+  const post = async (type, offset, object) => {
+    writeBatches.length = 0;
+    const body = JSON.stringify({
+      id: `evt_fixture_${offset}`, type, created: BASE_NOW_SEC + offset, data: { object },
+    });
+    const res = await app.request('/webhook/stripe', {
+      method: 'POST', body,
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeWebhookPayload(body, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+      },
+    });
+    assert.equal(res.status, 200);
+  };
+  const status = canceled ? 'canceled' : 'past_due';
+  const update = (offset) => post(canceled ? 'customer.subscription.deleted' : 'customer.subscription.updated', offset, {
+    id: record.stripeSubscriptionId, customer: record.stripeCustomerId, status,
+    metadata: { tenantId: 'salon-a', planType: 'monitor' },
+    items: { data: [{ price: { id: 'price_retired' } }] },
+    trial_end: BASE_NOW_SEC + 1000, current_period_end: BASE_NOW_SEC + 2000,
+    cancel_at_period_end: !canceled, cancel_at: canceled ? null : BASE_NOW_SEC + 2000,
+  });
+  const invoice = async (type, offset, livePrice, linePrice) => {
+    stripeClient.subscriptions.set(record.stripeSubscriptionId, {
+      id: record.stripeSubscriptionId, customerId: record.stripeCustomerId,
+      status, priceId: livePrice, metadataTenantId: 'salon-a', metadataPlanType: null,
+      trialEnd: null, currentPeriodEnd: BASE_NOW, cancelAtPeriodEnd: false, cancelAt: null,
+    });
+    await post(type, offset, {
+      id: 'in_fixture', subscription: record.stripeSubscriptionId, customer: record.stripeCustomerId,
+      subscription_details: { metadata: { tenantId: 'salon-a' } },
+      lines: { data: [{ price: { id: linePrice } }] },
+    });
+  };
+  const records = () => paths.map((path) => structuredClone(docs.get(path)));
+  const billingWrites = () => writeBatches.map((batch) => batch.filter((path) => paths.includes(path)))
+    .filter((batch) => batch.length);
+  await update(canceled ? 1 : 10);
+  for (const saved of records()) {
+    assert.equal(saved.status, status);
+    assert.equal(saved.planType, 'unbilled');
+    assert.equal(saved.planTypeResolved, false);
+    assert.equal(saved.syncRevision, 6);
+    assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + (canceled ? 1 : 10));
+  }
+  return { store, stripeClient, paths, docs, checkoutSessionId, records, billingWrites, update, invoice };
+}
+
+function assertOnlyPlanBackfilled(fixture, before, planType) {
+  assert.deepEqual(fixture.billingWrites(), [fixture.paths], 'one transaction updates both records');
+  const expected = before.map((record) => {
+    const next = { ...record, planType, syncRevision: record.syncRevision + 1 };
+    delete next.planTypeResolved;
+    return next;
+  });
+  assert.deepEqual(fixture.records(), expected);
+}
+
+for (const type of ['invoice.paid', 'invoice.payment_failed']) {
+  test(`${type}: delayed historical price cannot confirm a retired plan or reach Stripe metadata`, async () => {
+    const fixture = await prepareRetiredSubscription();
+    const { store, stripeClient, checkoutSessionId } = fixture;
+    const before = fixture.records();
+    await fixture.invoice(type, 5, 'price_unmapped', TEST_PRICE_YEARLY);
+    assert.equal(stripeClient.calls.getSubscription.length, 1);
+    assert.deepEqual(fixture.billingWrites(), []);
+    assert.deepEqual(fixture.records(), before);
+    const summary = await readAdminBilling(store);
+    assert.equal(summary.planType, 'unbilled');
+    assert.equal(summary.status, 'past_due');
+    assert.equal(summary.canPostSlots, false);
+    assert.equal(summary.hasPortal, true);
+    await fixture.update(11);
+    for (const saved of fixture.records()) {
+      assert.equal(saved.planType, 'unbilled');
+      assert.equal(saved.planTypeResolved, false);
+      assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + 11);
+    }
+    const lines = [];
+    const code = await runLinkCli(['--session', checkoutSessionId, '--tenant', 'salon-a'], {
+      store, stripeClient, env: baseEnv(), tenantExists: async () => true,
+      stdout: (line) => lines.push(line), stderr: (line) => lines.push(line),
+    });
+    assert.equal(code, 0);
+    assert.equal(JSON.parse(lines.join('\n')).planType, 'unbilled');
+    assert.deepEqual(stripeClient.calls.updateSubscriptionMetadata, [
+      { subscriptionId: 'sub_fixture', metadata: { tenantId: 'salon-a' } },
+    ]);
+
+    // A newer invoice still cannot promote a line price when the live subscription is unmapped.
+    await fixture.invoice(type, 12, 'price_unmapped', TEST_PRICE_YEARLY);
+    for (const saved of fixture.records()) {
+      assert.equal(saved.planType, 'unbilled');
+      assert.equal(saved.planTypeResolved, false);
+    }
+  });
+
+  test(`${type}: delayed live price resolves both records without replaying stale state`, async () => {
+    const fixture = await prepareRetiredSubscription();
+    const before = fixture.records();
+    await fixture.invoice(type, 5, TEST_PRICE_MONTHLY, 'price_unmapped');
+    assertOnlyPlanBackfilled(fixture, before, 'monthly');
+    assert.equal((await readAdminBilling(fixture.store)).planType, 'monthly');
+  });
+
+  test(`${type}: only a live price can fill a missing terminal plan, and only once`, async () => {
+    const fixture = await prepareRetiredSubscription({ canceled: true });
+    const before = fixture.records();
+    await fixture.invoice(type, 2, 'price_unmapped', TEST_PRICE_YEARLY);
+    assert.deepEqual(fixture.billingWrites(), []);
+    assert.deepEqual(fixture.records(), before);
+    await fixture.invoice(type, 3, TEST_PRICE_YEARLY, 'price_unmapped');
+    assertOnlyPlanBackfilled(fixture, before, 'yearly');
+    const summary = await readAdminBilling(fixture.store);
+    assert.equal(summary.status, 'canceled');
+    assert.equal(summary.planType, 'yearly');
+    assert.equal(summary.canPostSlots, false);
+    assert.equal(summary.cancelAtPeriodEnd, false);
+    assert.equal(summary.cancelAt, null);
+    const confirmed = fixture.records();
+    await fixture.invoice(type, 4, TEST_PRICE_MONTHLY, TEST_PRICE_MONTHLY);
+    assert.deepEqual(fixture.billingWrites(), []);
+    assert.deepEqual(fixture.records(), confirmed);
+  });
+}
+
+test('Delayed Checkout fills the unresolved plan on an existing signup as well as its tenant', async () => {
+  const fixture = await prepareRetiredSubscription();
+  const before = fixture.records();
+  await fixture.store.syncStripeBillingAtomically({
+    mode: 'checkout_completed', checkoutSessionId: fixture.checkoutSessionId,
+    stripeSubscriptionId: 'sub_fixture', stripeCustomerId: 'cus_fixture', metadataTenantId: 'salon-a',
+    planType: 'yearly', status: 'active', stripeEventCreated: BASE_NOW_SEC + 5,
+  });
+  assert.deepEqual(fixture.records(), before.map(({ planTypeResolved, ...record }) => ({
+    ...record, planType: 'yearly', syncRevision: 7,
+  })));
+});
+
+test('Terminal price backfill cleans dirty cancellation fields and leaves the confirmed side untouched', async () => {
+  const fixture = await prepareRetiredSubscription({ canceled: true });
+  const [signupPath, tenantPath] = fixture.paths;
+  const signup = fixture.docs.get(signupPath);
+  signup.cancelAtPeriodEnd = true;
+  signup.cancelAt = BASE_NOW;
+  const tenant = fixture.docs.get(tenantPath);
+  tenant.planType = 'yearly';
+  delete tenant.planTypeResolved;
+  const [beforeSignup, beforeTenant] = fixture.records();
+  await fixture.invoice('invoice.paid', 2, TEST_PRICE_YEARLY, 'price_unmapped');
+  assert.deepEqual(fixture.billingWrites(), [[signupPath]]);
+  delete beforeSignup.planTypeResolved;
+  assert.deepEqual(fixture.records(), [{
+    ...beforeSignup, planType: 'yearly', cancelAtPeriodEnd: false, cancelAt: null, syncRevision: 7,
+  }, beforeTenant]);
 });
