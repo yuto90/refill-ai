@@ -263,6 +263,28 @@ function mergeWithExistingRawDoc<T extends BillingSignup | TenantBilling>(
   return merged as unknown as T;
 }
 
+// Linking replaces every managed field, including optional values omitted by
+// the new contract. Keep each document's remaining fields local to that path.
+const sharedBillingFields = {
+  checkoutSessionId: true, stripeCustomerId: true, stripeSubscriptionId: true,
+  planType: true, planTypeResolved: true, status: true,
+  trialEnd: true, currentPeriodEnd: true, cancelAtPeriodEnd: true, cancelAt: true,
+  subscriptionCreatedAt: true, lastStripeEventCreated: true, lastStripeEventId: true,
+  syncRevision: true, updatedAt: true,
+} as const;
+const signupFields = {
+  ...sharedBillingFields, linkedTenantId: true, storeName: true, customerEmail: true, createdAt: true,
+} satisfies Record<keyof BillingSignup, true>;
+const tenantBillingFields = {
+  ...sharedBillingFields, tenantId: true,
+} satisfies Record<keyof TenantBilling, true>;
+
+function mergeLinkedBillingDoc<T extends BillingSignup | TenantBilling>(raw: unknown, model: T): T {
+  const managed = 'tenantId' in model ? tenantBillingFields : signupFields;
+  const omitted = Object.keys(managed).filter((key) => model[key as keyof T] === undefined);
+  return mergeWithExistingRawDoc(raw, model, omitted);
+}
+
 function buildDirtyCancelCleanupDoc<T extends BillingSignup | TenantBilling>(
   raw: unknown,
   normalized: T,
@@ -5666,7 +5688,8 @@ class TenantAdapter implements AdminRepository {
     const billingPath = tenantBillingPath(tenantId);
 
     return this.store.runTransaction(async (transaction) => {
-      const signup = readBillingSignup(await transaction.get(signupPath), checkoutSessionId);
+      const rawSignup = await transaction.get(signupPath);
+      const signup = readBillingSignup(rawSignup, checkoutSessionId);
       if (!signup) {
         return { status: 'signup_not_found' };
       }
@@ -5675,7 +5698,8 @@ class TenantAdapter implements AdminRepository {
         return { status: 'already_linked_other_tenant', linkedTenantId: signup.linkedTenantId };
       }
 
-      const existingBilling = readTenantBilling(await transaction.get(billingPath), tenantId);
+      const rawTenant = await transaction.get(billingPath);
+      const existingBilling = readTenantBilling(rawTenant, tenantId);
       const eligibility = evaluateBillingSignupLinkEligibility({
         signup,
         tenantId,
@@ -5722,8 +5746,8 @@ class TenantAdapter implements AdminRepository {
         updatedAt: now,
       };
 
-      transaction.set(signupPath, nextSignup);
-      transaction.set(billingPath, nextBilling);
+      transaction.set(signupPath, mergeLinkedBillingDoc(rawSignup, nextSignup));
+      transaction.set(billingPath, mergeLinkedBillingDoc(rawTenant, nextBilling));
 
       return alreadyLinkedSame
         ? { status: 'already_linked_same_tenant', signup: nextSignup, billing: nextBilling }

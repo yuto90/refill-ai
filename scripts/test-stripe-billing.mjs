@@ -11839,3 +11839,100 @@ for (const [tenantStatus, signupStatus, signupTime, expected, differentSub = fal
     await assertPostingStatus(store, expected === 'active' ? 201 : 402);
   });
 }
+
+function prepareRawLink(signupFields, tenantFields) {
+  const checkoutSessionId = 'cs_test_rawlink01';
+  const signupPath = `billingSignups/${checkoutSessionId}`;
+  const tenantPath = 'tenants/salon-a/billing/current';
+  const common = {
+    checkoutSessionId, stripeCustomerId: 'cus_fixture', stripeSubscriptionId: 'sub_fixture',
+    status: 'active', lastStripeEventCreated: BASE_NOW_SEC, updatedAt: BASE_NOW,
+  };
+  const signupExtras = { legacyOperatorNote: 'signup', signupOnly: { flags: [false, true] } };
+  const tenantExtras = { legacyOperatorNote: 'tenant', tenantOnly: { count: 0, note: null } };
+  const { docs, store, writeBatches } = createRawHarness([
+    [signupPath, { ...common, ...signupExtras, createdAt: BASE_NOW, syncRevision: 4, ...signupFields }],
+    [tenantPath, { ...common, ...tenantExtras, tenantId: 'salon-a', syncRevision: 8, ...tenantFields }],
+  ]);
+  const link = async (expectedStatus, attempt = 1) => {
+    const result = await store.linkBillingSignupToTenant(checkoutSessionId, 'salon-a');
+    assert.equal(result.status, expectedStatus);
+    assert.deepEqual(writeBatches[attempt - 1], [signupPath, tenantPath]);
+    const signup = docs.get(signupPath);
+    const tenant = docs.get(tenantPath);
+    assert.equal(signup.syncRevision, 4 + attempt);
+    assert.equal(tenant.syncRevision, 8 + attempt);
+    assert.deepEqual(signup, { ...result.signup, ...signupExtras });
+    assert.deepEqual(tenant, { ...result.billing, ...tenantExtras });
+    for (const model of [result.signup, result.billing]) {
+      for (const key of ['legacyOperatorNote', 'signupOnly', 'tenantOnly']) assert.equal(Object.hasOwn(model, key), false);
+    }
+    return [signup, tenant];
+  };
+  return { link, checkoutSessionId, rawSignup: docs.get(signupPath) };
+}
+
+test('Raw link preserves both documents when recovering a missing session ID and an unknown or absent plan', async () => {
+  for (const plan of [{}, { planType: 'retired' }]) {
+    const { link, checkoutSessionId, rawSignup } = prepareRawLink(
+      { ...plan, subscriptionCreatedAt: -1, lastStripeEventId: 'invalid' },
+      { checkoutSessionId: null, stripeSubscriptionId: null, status: 'unbilled', planType: 'unbilled',
+        subscriptionCreatedAt: BASE_NOW_SEC - 99, lastStripeEventId: 'evt_previous01' },
+    );
+    delete rawSignup.checkoutSessionId;
+    for (const raw of await link('linked')) {
+      assert.equal(raw.checkoutSessionId, checkoutSessionId);
+      assert.equal(raw.planType, 'unbilled');
+      assert.equal(raw.planTypeResolved, false);
+      assert.equal(Object.hasOwn(raw, 'lastStripeEventId'), false);
+      assert.equal(Object.hasOwn(raw, 'subscriptionCreatedAt'), false);
+    }
+  }
+});
+
+test('Raw link retains document-specific fields on repeat linking and fills missing period data', async () => {
+  const { link } = prepareRawLink(
+    { planType: 'monthly', currentPeriodEnd: null, lastStripeEventId: 'evt_signup001' },
+    { planType: 'monthly', currentPeriodEnd: BASE_NOW, lastStripeEventId: 'evt_tenant001' },
+  );
+  for (const [status, attempt] of [['linked', 1], ['already_linked_same_tenant', 2]]) {
+    const [signup, tenant] = await link(status, attempt);
+    assert.equal(signup.lastStripeEventId, 'evt_signup001');
+    assert.equal(Object.hasOwn(tenant, 'lastStripeEventId'), false);
+    assert.deepEqual(signup.currentPeriodEnd, BASE_NOW);
+    assert.deepEqual(tenant.currentPeriodEnd, BASE_NOW);
+  }
+});
+
+test('Raw link replaces the old canceled subscription without inheriting its managed fields', async () => {
+  const { link, checkoutSessionId } = prepareRawLink(
+    { planType: 'yearly', subscriptionCreatedAt: BASE_NOW_SEC },
+    { stripeSubscriptionId: 'sub_previous', checkoutSessionId: 'cs_test_previous01',
+      status: 'canceled', planType: 'monthly', planTypeResolved: false, subscriptionCreatedAt: BASE_NOW_SEC - 50,
+      lastStripeEventId: 'evt_previous01', lastStripeEventCreated: BASE_NOW_SEC + 10,
+      cancelAt: BASE_NOW, cancelAtPeriodEnd: true, trialEnd: BASE_NOW, currentPeriodEnd: BASE_NOW },
+  );
+  for (const raw of await link('linked')) {
+    assert.equal(raw.stripeSubscriptionId, 'sub_fixture');
+    assert.equal(raw.checkoutSessionId, checkoutSessionId);
+    assert.equal(raw.status, 'active');
+    assert.equal(raw.planType, 'yearly');
+    assert.equal(raw.subscriptionCreatedAt, BASE_NOW_SEC);
+    assert.equal(raw.lastStripeEventCreated, BASE_NOW_SEC);
+    assert.equal(raw.cancelAtPeriodEnd, false);
+    for (const key of ['cancelAt', 'trialEnd', 'currentPeriodEnd']) assert.equal(raw[key], null);
+    for (const key of ['lastStripeEventId', 'planTypeResolved']) assert.equal(Object.hasOwn(raw, key), false);
+  }
+});
+
+test('Raw link removes provisional flags from either side when the other document confirms the plan', async () => {
+  const known = { planType: 'monthly' };
+  const pending = { planType: 'unbilled', planTypeResolved: false };
+  for (const [signup, tenant] of [[known, pending], [pending, known]]) {
+    const { link } = prepareRawLink(signup, tenant);
+    for (const raw of await link('linked')) {
+      assert.equal(raw.planType, 'monthly');
+      assert.equal(Object.hasOwn(raw, 'planTypeResolved'), false);
+    }
+  }
+});
