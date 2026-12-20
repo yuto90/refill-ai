@@ -445,12 +445,39 @@ function confirmedStoredPlan(tenant?: TenantBilling, signup?: BillingSignup): Bi
     ? confirmedSignup.planType : confirmedTenant.planType;
 }
 
-// A preview and a committed link use the same price evidence. Never inherit
-// the price of a previous subscription, including a canceled one.
-export function resolveBillingSignupLinkPlan(signup: BillingSignup, existingBilling?: TenantBilling) {
-  const sameTenant = signup.stripeSubscriptionId && signup.stripeSubscriptionId === existingBilling?.stripeSubscriptionId
+// Preview and commit use the same fields. A previous subscription cannot
+// contribute its terminal status, dates or price to the new one.
+export function resolveBillingSignupLinkState(signup: BillingSignup, existingBilling?: TenantBilling) {
+  const tenant = signup.stripeSubscriptionId && signup.stripeSubscriptionId === existingBilling?.stripeSubscriptionId
     ? existingBilling : undefined;
-  return confirmedStoredPlan(sameTenant, signup);
+  // Cancellation is terminal regardless of event order. For equal clocks the
+  // signup supplies lifecycle fields, while confirmedStoredPlan favors the tenant.
+  const preferTenant = tenant && (
+    (tenant.status === 'canceled') !== (signup.status === 'canceled')
+      ? tenant.status === 'canceled'
+      : tenant.lastStripeEventCreated > signup.lastStripeEventCreated
+  );
+  const primary = preferTenant ? tenant : signup;
+  const secondary = preferTenant ? signup : tenant;
+  const canInheritDates = primary.status !== 'canceled' && secondary?.status !== 'canceled';
+  const confirmedPlan = confirmedStoredPlan(tenant, signup);
+  const subscriptionCreatedAt = minPositiveTimestamp(tenant?.subscriptionCreatedAt, signup.subscriptionCreatedAt);
+  return {
+    planType: confirmedPlan ?? 'unbilled',
+    ...(confirmedPlan === undefined && { planTypeResolved: false as const }),
+    status: primary.status,
+    trialEnd: primary.trialEnd ?? (canInheritDates ? secondary?.trialEnd ?? null : null),
+    currentPeriodEnd: primary.currentPeriodEnd ?? (canInheritDates ? secondary?.currentPeriodEnd ?? null : null),
+    ...resolveCancellationState({
+      status: primary.status,
+      inputCancelAtPeriodEnd: primary.cancelAtPeriodEnd,
+      inputCancelAt: primary.cancelAt,
+      fallbackCancelAtPeriodEnd: false,
+      fallbackCancelAt: null,
+    }),
+    lastStripeEventCreated: Math.max(signup.lastStripeEventCreated, tenant?.lastStripeEventCreated ?? 0),
+    ...(subscriptionCreatedAt > 0 && { subscriptionCreatedAt }),
+  };
 }
 
 function resolveUpsertPlan(
@@ -5673,70 +5700,15 @@ class TenantAdapter implements AdminRepository {
       const now = this.now();
       const alreadyLinkedSame = signup.linkedTenantId === tenantId;
 
-      // Only inherit existing tenant billing state if it belongs to the EXACT SAME subscription.
-      const isSameSubscription = Boolean(
-        existingBilling
-        && existingBilling.stripeSubscriptionId
-        && signup.stripeSubscriptionId
-        && existingBilling.stripeSubscriptionId === signup.stripeSubscriptionId,
-      );
-      const preferExisting = Boolean(
-        isSameSubscription
-        && (
-          existingBilling!.status === 'canceled' && signup.status !== 'canceled'
-          || (existingBilling!.lastStripeEventCreated > signup.lastStripeEventCreated
-            && (signup.status !== 'canceled' || existingBilling!.status === 'canceled'))
-        ),
-      );
-
-      const sameTenant = isSameSubscription ? existingBilling : undefined;
-      const confirmedPlan = resolveBillingSignupLinkPlan(signup, existingBilling);
-      // Match the preview even if both documents still contain provisional prices.
-      const resolvedPlanType = confirmedPlan ?? 'unbilled';
-      const resolvedPlanResolved = confirmedPlan !== undefined;
-      const primary = preferExisting ? existingBilling! : signup;
-      const secondary = preferExisting ? signup : sameTenant;
-      const resolvedStatus = primary.status;
-      const canInheritDates = resolvedStatus !== 'canceled' && secondary?.status !== 'canceled';
-      const resolvedTrialEnd = primary.trialEnd ?? (canInheritDates ? secondary?.trialEnd ?? null : null);
-      const resolvedPeriodEnd = primary.currentPeriodEnd ?? (canInheritDates ? secondary?.currentPeriodEnd ?? null : null);
-      const resolvedCancellation = resolveCancellationState({
-        status: resolvedStatus,
-        inputCancelAtPeriodEnd: preferExisting
-          ? existingBilling!.cancelAtPeriodEnd
-          : signup.cancelAtPeriodEnd,
-        inputCancelAt: preferExisting
-          ? existingBilling!.cancelAt
-          : signup.cancelAt,
-        fallbackCancelAtPeriodEnd: false,
-        fallbackCancelAt: null,
-      });
-      const resolvedLastCreated = isSameSubscription
-        ? Math.max(signup.lastStripeEventCreated, existingBilling!.lastStripeEventCreated)
-        : signup.lastStripeEventCreated;
-      const resolvedSubCreatedAt = isSameSubscription
-        ? minPositiveTimestamp(
-            existingBilling!.subscriptionCreatedAt,
-            signup.subscriptionCreatedAt,
-          )
-        : normalizeStripeEventCreated(signup.subscriptionCreatedAt);
-
+      const linked = resolveBillingSignupLinkState(signup, existingBilling);
       const nextSignup: BillingSignup = {
         ...signup,
-        planType: resolvedPlanType,
-        ...(!resolvedPlanResolved && { planTypeResolved: false }),
-        status: resolvedStatus,
-        trialEnd: resolvedTrialEnd,
-        currentPeriodEnd: resolvedPeriodEnd,
-        cancelAtPeriodEnd: resolvedCancellation.cancelAtPeriodEnd,
-        cancelAt: resolvedCancellation.cancelAt,
+        ...linked,
         linkedTenantId: tenantId,
-        ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
-        lastStripeEventCreated: resolvedLastCreated,
         syncRevision: normalizeSyncRevision(signup.syncRevision) + 1,
         updatedAt: now,
       };
-      if (resolvedPlanResolved) {
+      if (linked.planTypeResolved !== false) {
         delete nextSignup.planTypeResolved;
       }
 
@@ -5744,16 +5716,8 @@ class TenantAdapter implements AdminRepository {
         tenantId,
         stripeCustomerId: signup.stripeCustomerId,
         stripeSubscriptionId: signup.stripeSubscriptionId,
-        planType: resolvedPlanType,
-        ...(!resolvedPlanResolved && { planTypeResolved: false }),
-        status: resolvedStatus,
-        trialEnd: resolvedTrialEnd,
-        currentPeriodEnd: resolvedPeriodEnd,
-        cancelAtPeriodEnd: resolvedCancellation.cancelAtPeriodEnd,
-        cancelAt: resolvedCancellation.cancelAt,
         checkoutSessionId: signup.checkoutSessionId,
-        ...(resolvedSubCreatedAt > 0 && { subscriptionCreatedAt: resolvedSubCreatedAt }),
-        lastStripeEventCreated: resolvedLastCreated,
+        ...linked,
         syncRevision: normalizeSyncRevision(existingBilling?.syncRevision) + 1,
         updatedAt: now,
       };

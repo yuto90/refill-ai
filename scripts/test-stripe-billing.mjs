@@ -11778,3 +11778,64 @@ test('Link preview, committed plans and Stripe metadata agree across both billin
     }
   }
 });
+
+for (const [tenantStatus, signupStatus, signupTime, expected, differentSub = false] of [
+  ['past_due', 'active', 2, 'past_due'],
+  ['active', 'past_due', 2, 'active'],
+  ['canceled', 'active', 2, 'canceled'],
+  ['active', 'canceled', 2, 'canceled'],
+  ['canceled', 'active', 12, 'canceled'],
+  ['active', 'past_due', 12, 'past_due'],
+  ['past_due', 'active', 12, 'active'],
+  ['active', 'past_due', 10, 'past_due'],
+  ['canceled', 'active', 2, 'active', true],
+]) {
+  const contract = differentSub ? 'different subscriptions' : 'same subscription';
+  test(`Link status preview: ${tenantStatus} tenant at +10, ${signupStatus} signup at +${signupTime}, ${contract}`, async () => {
+    const { store, stripeClient, checkoutSessionId, records, billingWrites } =
+      await prepareRetiredSubscription({ empty: true });
+    await store.upsertTenantBilling('salon-a', {
+      checkoutSessionId: differentSub ? 'cs_test_previous01' : checkoutSessionId,
+      stripeSubscriptionId: differentSub ? 'sub_previous' : 'sub_fixture',
+      status: tenantStatus, planType: 'monthly',
+      stripeEventCreated: BASE_NOW_SEC + 10, subscriptionCreatedAt: BASE_NOW_SEC - 1,
+    });
+    await store.upsertBillingSignup(checkoutSessionId, {
+      stripeSubscriptionId: 'sub_fixture', stripeCustomerId: 'cus_fixture',
+      status: signupStatus, planType: 'unbilled',
+      stripeEventCreated: BASE_NOW_SEC + signupTime, subscriptionCreatedAt: BASE_NOW_SEC,
+    });
+    const before = records();
+    const writesBefore = billingWrites();
+    const expectedPlan = differentSub ? 'unbilled' : 'monthly';
+    for (const dryRun of [true, false]) {
+      const lines = [];
+      const code = await runLinkCli(
+        ['--session', checkoutSessionId, '--tenant', 'salon-a', ...(dryRun ? ['--dry-run'] : [])],
+        { store, stripeClient, env: baseEnv(), tenantExists: async () => true,
+          stdout: (line) => lines.push(line), stderr: (line) => lines.push(line) },
+      );
+      assert.equal(code, 0);
+      const result = JSON.parse(lines.join('\n'));
+      assert.equal(result.status, dryRun ? 'dry_run' : 'linked');
+      assert.equal(result.billingStatus, expected);
+      assert.equal(result.planType, expectedPlan);
+      if (dryRun) {
+        assert.deepEqual(billingWrites(), writesBefore);
+        assert.deepEqual(records(), before);
+        assert.deepEqual(stripeClient.calls.updateSubscriptionMetadata, []);
+      }
+    }
+    for (const saved of records()) {
+      assert.equal(saved.status, expected);
+      assert.equal(saved.planType, expectedPlan);
+      assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + (differentSub ? signupTime : Math.max(10, signupTime)));
+    }
+    assert.deepEqual(stripeClient.calls.updateSubscriptionMetadata, [{
+      subscriptionId: 'sub_fixture',
+      metadata: { tenantId: 'salon-a', ...(!differentSub && { planType: 'monthly' }) },
+    }]);
+    assert.equal((await readAdminBilling(store)).status, expected);
+    await assertPostingStatus(store, expected === 'active' ? 201 : 402);
+  });
+}
