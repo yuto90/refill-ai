@@ -9188,6 +9188,10 @@ const createRawHarness = (initialDocs) => {
         async get(refOrQuery) {
           return refOrQuery.get();
         },
+        create(ref, data) {
+          assert.equal(docs.has(ref.path), false);
+          this.set(ref, data);
+        },
         set(ref, data) {
           setCount += 1;
           docs.set(ref.path, structuredClone(data));
@@ -11042,4 +11046,164 @@ test('Retired and unknown plans preserve billing restrictions and can be resolve
     assert.equal((await store.getTenantBilling('salon-a')).planType, 'monthly');
     assert.equal((await store.getBillingSignup(record.checkoutSessionId)).planType, 'monthly');
   }
+});
+
+test('Unmapped subscription Webhooks keep retired plans neutral in both records and in the admin API', async () => {
+  const tenantPath = 'tenants/salon-a/billing/current';
+  const signupPath = 'billingSignups/cs_test_retired01';
+  for (const [status, sameSecond] of [
+    ['active', false], ['trialing', false], ['past_due', false], ['canceled', false], ['past_due', true],
+  ]) {
+    const record = {
+      planType: 'monitor', status: 'active', stripeCustomerId: 'cus_fixture', stripeSubscriptionId: 'sub_fixture',
+      checkoutSessionId: 'cs_test_retired01', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+      lastStripeEventCreated: sameSecond ? BASE_NOW_SEC : BASE_NOW_SEC - 1, syncRevision: 5,
+    };
+    const { store, docs } = createRawHarness([
+      [tenantPath, record],
+      [signupPath, { ...record, linkedTenantId: 'salon-a' }],
+    ]);
+    const stripeClient = createMockStripeClient();
+    stripeClient.subscriptions.set(record.stripeSubscriptionId, {
+      id: record.stripeSubscriptionId, customerId: record.stripeCustomerId,
+      status, priceId: 'price_retired', metadataPlanType: null, metadataTenantId: 'salon-a',
+      trialEnd: null, currentPeriodEnd: null, cancelAtPeriodEnd: false, cancelAt: null,
+    });
+    const app = createPublicApp({
+      getStore: () => store, stripeClient, now: () => BASE_NOW, env: baseEnv(),
+      logInfo: () => {}, logError: () => {},
+    });
+    const postUpdate = async (priceId, created) => {
+      const body = JSON.stringify({
+        id: `evt_update_${created}`, type: 'customer.subscription.updated', created,
+        data: { object: {
+          id: record.stripeSubscriptionId, customer: record.stripeCustomerId, status,
+          items: { data: [{ price: { id: priceId } }] },
+          metadata: { tenantId: 'salon-a', planType: 'monitor' },
+        } },
+      });
+      const res = await app.request('/webhook/stripe', {
+        method: 'POST', body,
+        headers: {
+          'content-type': 'application/json',
+          'stripe-signature': signStripeWebhookPayload(body, TEST_WEBHOOK_SECRET, BASE_NOW_SEC),
+        },
+      });
+      assert.equal(res.status, 200);
+    };
+    await postUpdate('price_retired', BASE_NOW_SEC);
+    assert.equal(stripeClient.calls.getSubscription.length, sameSecond ? 1 : 0);
+    for (const path of [tenantPath, signupPath]) {
+      const saved = docs.get(path);
+      assert.equal(saved.status, status);
+      assert.equal(saved.planType, 'unbilled');
+      assert.equal(saved.planTypeResolved, false);
+      assert.equal(saved.syncRevision, 6);
+      assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC);
+    }
+    const summary = await readAdminBilling(store);
+    assert.equal(summary.status, status);
+    assert.equal(summary.planType, 'unbilled');
+    assert.equal(summary.canPostSlots, status === 'active' || status === 'trialing');
+    assert.equal(summary.hasPortal, true);
+
+    const yearly = status === 'trialing' || sameSecond;
+    await postUpdate(yearly ? TEST_PRICE_YEARLY : TEST_PRICE_MONTHLY, BASE_NOW_SEC + 1);
+    for (const path of [tenantPath, signupPath]) {
+      assert.equal(docs.get(path).planType, yearly ? 'yearly' : 'monthly');
+      assert.equal(docs.get(path).planTypeResolved, undefined);
+    }
+    assert.equal((await readAdminBilling(store)).planType, yearly ? 'yearly' : 'monthly');
+  }
+});
+
+test('An unresolved event reconciles mismatched provisional plans without confirming either price', async () => {
+  const checkoutSessionId = 'cs_test_mismatch01';
+  const record = {
+    stripeCustomerId: 'cus_fixture', stripeSubscriptionId: 'sub_fixture', checkoutSessionId,
+    status: 'active', planTypeResolved: false, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+  };
+  for (const [tenantPlan, signupPlan] of [['monthly', 'unbilled'], ['unbilled', 'monthly']]) {
+    const { store } = createRawHarness([
+      ['tenants/salon-a/billing/current', { ...record, planType: tenantPlan }],
+      [`billingSignups/${checkoutSessionId}`, { ...record, planType: signupPlan, linkedTenantId: 'salon-a' }],
+    ]);
+    await store.syncStripeBillingAtomically({
+      mode: 'subscription_event', stripeCustomerId: record.stripeCustomerId, stripeSubscriptionId: record.stripeSubscriptionId,
+      planType: 'monthly', planTypeResolved: false, status: 'past_due', stripeEventCreated: BASE_NOW_SEC,
+    });
+    for (const saved of [await store.getTenantBilling('salon-a'), await store.getBillingSignup(checkoutSessionId)]) {
+      assert.equal(saved.status, 'past_due');
+      assert.equal(saved.planType, 'unbilled');
+      assert.equal(saved.planTypeResolved, false);
+    }
+  }
+});
+
+test('Manual linking reports and writes only confirmed Stripe plans (dry run and commit)', async () => {
+  const checkoutSessionId = 'cs_test_linkplan01';
+  for (const [fields, confirmed] of [
+    [{ planType: 'monitor' }, null],
+    [{ planType: 'monthly', planTypeResolved: false }, null],
+    [{ planType: 'unbilled' }, null],
+    [{ planType: 'monthly' }, 'monthly'],
+    [{ planType: 'yearly', planTypeResolved: true }, 'yearly'],
+  ]) {
+    const { store } = createRawHarness([[`billingSignups/${checkoutSessionId}`, {
+      ...fields, checkoutSessionId, stripeCustomerId: 'cus_fixture', stripeSubscriptionId: 'sub_fixture',
+      status: 'active', createdAt: BASE_NOW, updatedAt: BASE_NOW,
+    }]]);
+    const stripeClient = createMockStripeClient();
+    for (const dryRun of [true, false]) {
+      const lines = [];
+      const code = await runLinkCli(
+        ['--session', checkoutSessionId, '--tenant', 'salon-a', ...(dryRun ? ['--dry-run'] : [])],
+        {
+          store, stripeClient, env: baseEnv(), tenantExists: async () => true,
+          stdout: (line) => lines.push(line), stderr: (line) => lines.push(line),
+        },
+      );
+      assert.equal(code, 0);
+      assertNoSecretsOrPii(lines);
+      const result = JSON.parse(lines.join('\n'));
+      assert.equal(result.status, dryRun ? 'dry_run' : 'linked');
+      assert.equal(result.planType, confirmed ?? 'unbilled');
+      assert.deepEqual(stripeClient.calls.updateSubscriptionMetadata, dryRun ? [] : [{
+        subscriptionId: 'sub_fixture',
+        metadata: { tenantId: 'salon-a', ...(confirmed && { planType: confirmed }) },
+      }]);
+    }
+    const summary = await readAdminBilling(store);
+    assert.equal(summary.planType, confirmed ?? 'unbilled');
+    assert.equal(summary.status, 'active');
+    assert.equal(summary.canPostSlots, true);
+    assert.equal(summary.hasPortal, true);
+  }
+});
+
+test('Standalone tenant and signup upserts retain provisional plans until confirmation', async () => {
+  const store = createInMemoryFirestoreAdapter(() => BASE_NOW);
+  const checkoutSessionId = 'cs_test_upsert001';
+  const update = async (fields, expectedPlan, resolved) => {
+    const input = { stripeSubscriptionId: 'sub_fixture', stripeCustomerId: 'cus_fixture', status: 'active', ...fields };
+    const tenant = await store.upsertTenantBilling('salon-a', input);
+    const signup = await store.upsertBillingSignup(checkoutSessionId, input);
+    assert.equal(tenant.applied, true);
+    assert.equal(signup.applied, true);
+    for (const saved of [
+      tenant.billing, signup.signup, await store.getTenantBilling('salon-a'), await store.getBillingSignup(checkoutSessionId),
+    ]) {
+      assert.equal(saved.planType, expectedPlan);
+      assert.equal(saved.planTypeResolved !== false, resolved);
+    }
+    assert.equal((await readAdminBilling(store)).planType, resolved ? expectedPlan : 'unbilled');
+  };
+  await update({ planType: 'monthly', planTypeResolved: false }, 'monthly', false);
+  await update({ status: 'past_due' }, 'monthly', false);
+  await update({ planType: 'monthly' }, 'monthly', false);
+  await update({ planTypeResolved: true }, 'monthly', true);
+  await update({ planTypeResolved: false }, 'monthly', false);
+  await update({ planType: 'yearly' }, 'yearly', true);
+  await update({ planType: 'yearly', planTypeResolved: false }, 'yearly', false);
+  await update({ planType: 'yearly', planTypeResolved: true }, 'yearly', true);
 });

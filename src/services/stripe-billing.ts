@@ -24,6 +24,15 @@ export function isSelfServeBillingPlan(value: unknown): value is SelfServeBillin
   return value === 'monthly' || value === 'yearly';
 }
 
+// A provisional plan is a storage fallback, never a price to display or send to Stripe.
+export function confirmedBillingPlan(
+  billing: Pick<TenantBilling, 'planType' | 'planTypeResolved'>,
+): SelfServeBillingPlan | null {
+  return billing.planTypeResolved !== false && isSelfServeBillingPlan(billing.planType)
+    ? billing.planType
+    : null;
+}
+
 export interface StripeBillingConfig {
   secretKey: string | null;
   webhookSecret: string | null;
@@ -283,7 +292,7 @@ export function buildPublicBillingSummary(
     cancelAt: billing.cancelAt ?? null,
   });
   return {
-    planType: billing.planType,
+    planType: confirmedBillingPlan(billing) ?? 'unbilled',
     status: billing.status,
     cancelAtPeriodEnd: cancellation.cancelAtPeriodEnd,
     cancelAt: cancellation.cancelAt ? cancellation.cancelAt.toISOString() : null,

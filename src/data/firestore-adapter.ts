@@ -433,6 +433,23 @@ function readBillingState(raw: Record<string, unknown>) {
   };
 }
 
+function resolveUpsertPlan(
+  input: UpsertTenantBillingInput | UpsertBillingSignupInput,
+  existing: TenantBilling | BillingSignup | undefined,
+) {
+  const prior = existing?.stripeSubscriptionId && existing.stripeSubscriptionId !== normalizeOptionalString(input.stripeSubscriptionId)
+    ? undefined
+    : existing;
+  const planType = input.planType ?? prior?.planType ?? 'monthly';
+  // Replaying the same provisional value is not confirmation. A changed plan
+  // or explicit confirmation can clear the flag for a paid plan.
+  const confirmed = input.planTypeResolved ?? (planType === prior?.planType
+    ? prior.planTypeResolved !== false
+    : input.planType !== undefined);
+  const unresolved = planType === 'unbilled' || !confirmed;
+  return { planType, ...(unresolved && { planTypeResolved: false as const }) };
+}
+
 function readBillingSignup(value: unknown): BillingSignup | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const raw = value as Record<string, unknown>;
@@ -4491,7 +4508,7 @@ class TenantAdapter implements AdminRepository {
           ? normalizeOptionalString(input.stripeCustomerId)
           : (existing?.stripeCustomerId ?? null),
         stripeSubscriptionId: incomingSubId ?? (existing?.stripeSubscriptionId ?? null),
-        planType: input.planType ?? existing?.planType ?? 'monthly',
+        ...resolveUpsertPlan(input, existing),
         status: input.status,
         trialEnd: input.trialEnd !== undefined
           ? asNullableDate(input.trialEnd)
@@ -4598,8 +4615,7 @@ class TenantAdapter implements AdminRepository {
         stripeSubscriptionId: input.stripeSubscriptionId !== undefined
           ? normalizeOptionalString(input.stripeSubscriptionId)
           : (existing?.stripeSubscriptionId ?? null),
-        planType: input.planType ?? existing?.planType ?? 'monthly',
-        ...(input.planTypeResolved === false && { planTypeResolved: false }),
+        ...resolveUpsertPlan(input, existing),
         status: input.status,
         trialEnd: input.trialEnd !== undefined
           ? asNullableDate(input.trialEnd)
@@ -4881,7 +4897,21 @@ class TenantAdapter implements AdminRepository {
         minPositiveTimestamp(inputSubCreatedAt, signupSubCreatedAt),
         sameTenantSubCreatedAt,
       );
-      const incomingHasExplicitPlan = input.planType !== undefined && input.planTypeResolved !== false;
+      const incomingHasExplicitPlan =
+        input.planType !== undefined && input.planType !== 'unbilled' && input.planTypeResolved !== false;
+      // Both writes must agree on a provisional value. Keep retired plans neutral
+      // even if an earlier delivery left only one side marked unbilled.
+      const priorTenant = tenantHasDifferentSub ? undefined : existingTenantBilling;
+      const priorSignup = existingSignup?.stripeSubscriptionId && existingSignup.stripeSubscriptionId !== incomingSubId
+        ? undefined
+        : existingSignup;
+      const confirmedTenant = priorTenant?.planTypeResolved !== false ? priorTenant?.planType : undefined;
+      const confirmedSignup = priorSignup?.planTypeResolved !== false ? priorSignup?.planType : undefined;
+      const provisionalPlan = priorTenant?.planType === 'unbilled' || priorSignup?.planType === 'unbilled'
+        ? 'unbilled'
+        : priorTenant?.planType ?? priorSignup?.planType ?? input.planType ?? 'monthly';
+      const fallbackPlan = confirmedTenant ?? confirmedSignup ?? provisionalPlan;
+      const fallbackPlanResolved = confirmedTenant !== undefined || confirmedSignup !== undefined;
 
       // Never promote an unknown different subscription over an existing tenant subscription
       // without a verified subscriptionCreatedAt (prevents event.created fabrication during Stripe outages).
@@ -5160,21 +5190,14 @@ class TenantAdapter implements AdminRepository {
                   )
                 : guardInvoiceSignupPlan
                   ? existingSignup!.planType
-                  : (
-                      incomingHasExplicitPlan
-                        ? input.planType!
-                        : (existingSignup?.planType ?? input.planType ?? 'monthly')
-                    );
+                  : incomingHasExplicitPlan ? input.planType! : fallbackPlan;
             const resolvedSignupPlanResolved: boolean = sameSubTenantIsAhead
               ? convergedAheadPlanResolved
               : signupMinimalAuthCanceled
                 ? (existingSignup!.planTypeResolved !== false || incomingHasExplicitPlan)
                 : guardInvoiceSignupPlan
                   ? true
-                  : (
-                      incomingHasExplicitPlan
-                      || (existingSignup !== undefined && existingSignup.planTypeResolved !== false)
-                    );
+                  : incomingHasExplicitPlan || fallbackPlanResolved;
             const resolvedSignupStatus: BillingStatus = sameSubTenantIsAhead
               ? existingTenantBilling!.status
               : input.status;
@@ -5527,12 +5550,6 @@ class TenantAdapter implements AdminRepository {
             const resolvedTenantSubCreatedAt = tenantHasDifferentSub
               ? incomingSubCreatedAt
               : minPositiveTimestamp(existingTenantBilling?.subscriptionCreatedAt, incomingSubCreatedAt);
-            const fallbackSameSubPlan = tenantHasDifferentSub ? undefined : existingTenantBilling?.planType;
-            const fallbackSameSubPlanResolved = tenantHasDifferentSub
-              ? false
-              : (existingTenantBilling !== undefined && existingTenantBilling.planTypeResolved !== false);
-            const fallbackSignupPlanResolved =
-              existingSignup !== undefined && existingSignup.planTypeResolved !== false;
             const resolvedTenantPlanType: BillingPlanType = tenantMinimalAuthCanceled
               ? (
                   existingTenantBilling!.planTypeResolved === false && incomingHasExplicitPlan
@@ -5541,16 +5558,12 @@ class TenantAdapter implements AdminRepository {
                 )
               : guardInvoiceTenantPlan
                 ? existingTenantBilling!.planType
-                : incomingHasExplicitPlan
-                  ? input.planType!
-                  : (fallbackSameSubPlanResolved ? fallbackSameSubPlan! : (
-                      fallbackSignupPlanResolved ? existingSignup!.planType : (input.planType ?? fallbackSameSubPlan ?? existingSignup?.planType ?? 'monthly')
-                    ));
+                : incomingHasExplicitPlan ? input.planType! : fallbackPlan;
             const resolvedTenantPlanResolved: boolean = tenantMinimalAuthCanceled
               ? (existingTenantBilling!.planTypeResolved !== false || incomingHasExplicitPlan)
               : guardInvoiceTenantPlan
                 ? true
-                : (incomingHasExplicitPlan || fallbackSameSubPlanResolved || fallbackSignupPlanResolved);
+                : incomingHasExplicitPlan || fallbackPlanResolved;
 
             const resolvedTenantCancellation = resolveCancellationState({
               status: input.status,

@@ -10,6 +10,7 @@ import {
 } from '../dist/data/firestore-adapter.js';
 import { isStripeCheckoutSessionId, isTenantId } from '../dist/data/types.js';
 import {
+  confirmedBillingPlan,
   createFetchStripeBillingClient,
   formatThanksReferenceCode,
   resolveStripeBillingConfig,
@@ -228,7 +229,7 @@ export async function linkBillingToTenant({
       status: 'dry_run',
       tenantId,
       referenceCode,
-      planType: signup.planType,
+      planType: confirmedBillingPlan(signup) ?? 'unbilled',
       billingStatus: signup.status,
       alreadyLinkedSameTenant: signup.linkedTenantId === tenantId,
       willUpdateStripeMetadata: Boolean(signup.stripeSubscriptionId),
@@ -274,6 +275,7 @@ export async function linkBillingToTenant({
   }
 
   // 2. Only after Firestore ownership is confirmed for this tenantId, update Stripe Subscription metadata.
+  const planType = confirmedBillingPlan(linkResult.billing);
   let stripeMetadataUpdated = false;
   const subscriptionId = linkResult.billing.stripeSubscriptionId ?? linkResult.signup.stripeSubscriptionId;
   if (subscriptionId) {
@@ -282,7 +284,7 @@ export async function linkBillingToTenant({
     }
     await stripeClient.updateSubscriptionMetadata(subscriptionId, {
       tenantId,
-      planType: linkResult.billing.planType,
+      ...(planType && { planType }),
     });
     stripeMetadataUpdated = true;
   }
@@ -292,7 +294,7 @@ export async function linkBillingToTenant({
     status: linkResult.status,
     tenantId,
     referenceCode,
-    planType: linkResult.billing.planType,
+    planType: planType ?? 'unbilled',
     billingStatus: linkResult.billing.status,
     stripeMetadataUpdated,
   };
