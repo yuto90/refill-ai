@@ -7,10 +7,10 @@ import { Firestore } from '@google-cloud/firestore';
 import {
   createFirestoreAdapter,
   evaluateBillingSignupLinkEligibility,
+  resolveBillingSignupLinkPlan,
 } from '../dist/data/firestore-adapter.js';
 import { isStripeCheckoutSessionId, isTenantId } from '../dist/data/types.js';
 import {
-  confirmedBillingPlan,
   createFetchStripeBillingClient,
   formatThanksReferenceCode,
   resolveStripeBillingConfig,
@@ -229,7 +229,7 @@ export async function linkBillingToTenant({
       status: 'dry_run',
       tenantId,
       referenceCode,
-      planType: confirmedBillingPlan(signup) ?? 'unbilled',
+      planType: resolveBillingSignupLinkPlan(signup, existingBilling) ?? 'unbilled',
       billingStatus: signup.status,
       alreadyLinkedSameTenant: signup.linkedTenantId === tenantId,
       willUpdateStripeMetadata: Boolean(signup.stripeSubscriptionId),
@@ -275,7 +275,7 @@ export async function linkBillingToTenant({
   }
 
   // 2. Only after Firestore ownership is confirmed for this tenantId, update Stripe Subscription metadata.
-  const planType = confirmedBillingPlan(linkResult.billing);
+  const planType = resolveBillingSignupLinkPlan(linkResult.signup, linkResult.billing);
   let stripeMetadataUpdated = false;
   const subscriptionId = linkResult.billing.stripeSubscriptionId ?? linkResult.signup.stripeSubscriptionId;
   if (subscriptionId) {

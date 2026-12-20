@@ -11214,7 +11214,7 @@ test('Standalone tenant and signup upserts retain provisional plans until confir
   await update({ planType: 'yearly', planTypeResolved: true }, 'yearly', true);
 });
 
-async function prepareRetiredSubscription({ canceled = false } = {}) {
+async function prepareRetiredSubscription({ canceled = false, empty = false } = {}) {
   const checkoutSessionId = 'cs_test_retired02';
   const tenantPath = 'tenants/salon-a/billing/current';
   const signupPath = `billingSignups/${checkoutSessionId}`;
@@ -11224,7 +11224,7 @@ async function prepareRetiredSubscription({ canceled = false } = {}) {
     planType: 'monitor', status: 'active', lastStripeEventCreated: BASE_NOW_SEC,
     syncRevision: 5, updatedAt: BASE_NOW, legacyOperatorNote: 'preserve',
   };
-  const { docs, store, writeBatches } = createRawHarness([
+  const { docs, store, writeBatches } = createRawHarness(empty ? [] : [
     [tenantPath, { ...record, tenantId: 'salon-a' }],
     [signupPath, { ...record, linkedTenantId: 'salon-a', createdAt: BASE_NOW }],
   ]);
@@ -11270,6 +11270,8 @@ async function prepareRetiredSubscription({ canceled = false } = {}) {
   const records = () => paths.map((path) => structuredClone(docs.get(path)));
   const billingWrites = () => writeBatches.map((batch) => batch.filter((path) => paths.includes(path)))
     .filter((batch) => batch.length);
+  const fixture = { store, stripeClient, paths, docs, checkoutSessionId, records, billingWrites, post, update, invoice };
+  if (empty) return fixture;
   await update(canceled ? 1 : 10);
   for (const saved of records()) {
     assert.equal(saved.status, status);
@@ -11279,7 +11281,7 @@ async function prepareRetiredSubscription({ canceled = false } = {}) {
     assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + (canceled ? 1 : 10));
   }
   writeBatches.length = 0; // Exclude setup writes from direct adapter assertions.
-  return { store, stripeClient, paths, docs, checkoutSessionId, records, billingWrites, post, update, invoice };
+  return fixture;
 }
 
 function assertOnlyPlanBackfilled(fixture, before, planType) {
@@ -11455,7 +11457,7 @@ test('A subscription price older than either linked record cannot resolve the ot
   }
 });
 
-async function assertPostingSuspended(store) {
+async function assertPostingStatus(store, expected) {
   const app = createPublicApp({
     getStore: () => store, verifyToken: createTestVerifyToken(), env: baseEnv(), now: () => BASE_NOW,
     enqueueRefill: async () => {}, enqueueAutoClose: async () => {},
@@ -11465,9 +11467,9 @@ async function assertPostingSuspended(store) {
     headers: { Authorization: 'Bearer staff-token', 'Content-Type': 'application/json' },
     body: JSON.stringify({ date: '2026-12-20', time: '16:00', durationMinutes: 60 }),
   });
-  assert.equal(res.status, 402);
-  assert.equal((await res.json()).error, 'billing_suspended');
-  assert.equal((await readAdminBilling(store)).canPostSlots, false);
+  assert.equal(res.status, expected);
+  if (expected === 402) assert.equal((await res.json()).error, 'billing_suspended');
+  assert.equal((await readAdminBilling(store)).canPostSlots, expected === 201);
 }
 
 for (const laggingIndex of [0, 1]) {
@@ -11477,7 +11479,7 @@ for (const laggingIndex of [0, 1]) {
       const fixture = await prepareRetiredSubscription();
       fixture.docs.get(fixture.paths[laggingIndex]).lastStripeEventCreated = BASE_NOW_SEC + 2;
       const before = fixture.records();
-      await assertPostingSuspended(fixture.store);
+      await assertPostingStatus(fixture.store, 402);
       if (type.startsWith('invoice.')) {
         await fixture.invoice(type, 5, 'price_unmapped', TEST_PRICE_YEARLY, 'active');
       } else {
@@ -11486,7 +11488,7 @@ for (const laggingIndex of [0, 1]) {
           metadata: { tenantId: 'salon-a' }, items: { data: [{ price: { id: TEST_PRICE_YEARLY } }] },
         });
       }
-      await assertPostingSuspended(fixture.store);
+      await assertPostingStatus(fixture.store, 402);
       assert.deepEqual(fixture.billingWrites(), [], type);
       assert.deepEqual(fixture.records(), before, type);
     }
@@ -11498,7 +11500,7 @@ for (const laggingIndex of [0, 1]) {
     const before = fixture.records();
     await fixture.invoice('invoice.paid', 5, TEST_PRICE_MONTHLY, TEST_PRICE_YEARLY, 'active');
     assertOnlyPlanBackfilled(fixture, before, 'monthly');
-    await assertPostingSuspended(fixture.store);
+    await assertPostingStatus(fixture.store, 402);
     await fixture.post('customer.subscription.deleted', 6, {
       id: 'sub_fixture', customer: 'cus_fixture', status: 'canceled',
       metadata: { tenantId: 'salon-a' }, items: { data: [{ price: { id: TEST_PRICE_YEARLY } }] },
@@ -11521,7 +11523,7 @@ const checkoutDates = {
   createdAtSeconds: BASE_NOW_SEC,
 };
 
-async function sendDelayedCheckout(fixture, priceId, offset = 5) {
+async function sendDelayedCheckout(fixture, priceId, offset = 5, planType = 'yearly') {
   fixture.stripeClient.subscriptions.set('sub_fixture', {
     id: 'sub_fixture', customerId: 'cus_fixture', status: 'past_due', priceId,
     metadataTenantId: 'salon-a', metadataPlanType: null,
@@ -11529,7 +11531,7 @@ async function sendDelayedCheckout(fixture, priceId, offset = 5) {
   });
   await fixture.post('checkout.session.completed', offset, {
     id: fixture.checkoutSessionId, customer: 'cus_fixture', subscription: 'sub_fixture',
-    mode: 'subscription', metadata: { tenantId: 'salon-a', planType: 'yearly' },
+    mode: 'subscription', metadata: { tenantId: 'salon-a', planType },
   });
 }
 
@@ -11626,5 +11628,153 @@ test('Delayed Checkout preserves populated dates and never restores cleared term
     assertOnlyPlanBackfilled(fixture, before, 'yearly');
     await sendDelayedCheckout(fixture, TEST_PRICE_YEARLY, 4);
     assert.deepEqual(fixture.billingWrites(), []);
+  }
+});
+
+async function prepareDivergentBilling(laggingIndex, planType, latestStatus = 'past_due', laggingStatus = 'active') {
+  const fixture = await prepareRetiredSubscription({ empty: true });
+  const common = {
+    stripeCustomerId: 'cus_fixture', stripeSubscriptionId: 'sub_fixture',
+    planType, subscriptionCreatedAt: BASE_NOW_SEC,
+  };
+  const latest = {
+    ...common, status: latestStatus, stripeEventCreated: BASE_NOW_SEC + 10,
+    trialEnd: new Date(BASE_NOW.getTime() + 500000), currentPeriodEnd: new Date(BASE_NOW.getTime() + 900000),
+    cancelAtPeriodEnd: true, cancelAt: new Date(BASE_NOW.getTime() + 800000),
+  };
+  const lagging = {
+    ...common, status: laggingStatus, stripeEventCreated: BASE_NOW_SEC + 2,
+    trialEnd: null, currentPeriodEnd: BASE_NOW,
+  };
+  await fixture.store.upsertTenantBilling('salon-a', {
+    ...(laggingIndex === 1 ? lagging : latest), checkoutSessionId: fixture.checkoutSessionId,
+  });
+  await fixture.store.upsertBillingSignup(fixture.checkoutSessionId, {
+    ...(laggingIndex === 0 ? lagging : latest), linkedTenantId: 'salon-a',
+  });
+  return fixture;
+}
+
+for (const laggingIndex of [0, 1]) {
+  const lagging = laggingIndex === 0 ? 'signup' : 'tenant';
+  for (const kind of ['invoice.payment_failed', 'customer.subscription.updated', 'checkout.session.completed']) {
+    test(`Delayed ${kind} advances an active ${lagging} to the saved past_due state until a new payment`, async () => {
+      for (const plan of ['monthly', 'unbilled']) {
+        const fixture = await prepareDivergentBilling(laggingIndex, plan);
+        const latest = fixture.records()[1 - laggingIndex];
+        const price = plan === 'monthly' ? TEST_PRICE_MONTHLY : 'price_unmapped';
+        if (kind === 'invoice.payment_failed') {
+          await fixture.invoice(kind, 5, price, TEST_PRICE_YEARLY);
+        } else if (kind === 'customer.subscription.updated') {
+          await fixture.update(5);
+        } else {
+          await sendDelayedCheckout(fixture, price, 5, null);
+        }
+        await assertPostingStatus(fixture.store, 402);
+        assert.deepEqual(fixture.billingWrites(), [[fixture.paths[laggingIndex]]]);
+        for (const saved of fixture.records()) {
+          for (const key of ['status', 'trialEnd', 'currentPeriodEnd', 'cancelAtPeriodEnd', 'cancelAt',
+            'lastStripeEventCreated', 'planType', 'planTypeResolved']) {
+            assert.deepEqual(saved[key], latest[key], key);
+          }
+        }
+        await fixture.post('customer.subscription.updated', 12, {
+          id: 'sub_fixture', customer: 'cus_fixture', status: 'active',
+          metadata: { tenantId: 'salon-a' }, items: { data: [{ price: { id: TEST_PRICE_MONTHLY } }] },
+        });
+        for (const saved of fixture.records()) {
+          assert.equal(saved.status, 'active');
+          assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + 12);
+        }
+        await assertPostingStatus(fixture.store, 201);
+      }
+    });
+  }
+
+  test(`A late past_due notification uses the newer active state and confirmed plan for the ${lagging}`, async () => {
+    const fixture = await prepareDivergentBilling(laggingIndex, 'monthly', 'active', 'past_due');
+    fixture.docs.get(fixture.paths[laggingIndex]).planType = 'yearly';
+    await fixture.update(5);
+    for (const saved of fixture.records()) {
+      assert.equal(saved.status, 'active');
+      assert.equal(saved.planType, 'monthly');
+      assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + 10);
+    }
+    await assertPostingStatus(fixture.store, 201);
+    await fixture.update(6);
+    assert.deepEqual(fixture.billingWrites(), []);
+  });
+
+  test(`Delayed events cannot revive a canceled subscription when the ${lagging} lags`, async () => {
+    for (const statuses of [['canceled', 'active'], ['active', 'canceled']]) {
+      const fixture = await prepareDivergentBilling(laggingIndex, 'monthly', ...statuses);
+      await fixture.update(5);
+      await assertPostingStatus(fixture.store, 402);
+      for (const saved of fixture.records()) {
+        assert.equal(saved.status, 'canceled');
+        assert.equal(saved.cancelAtPeriodEnd, false);
+        assert.equal(saved.cancelAt, null);
+      }
+    }
+  });
+}
+
+test('Re-linking cannot revive a canceled signup from a newer active tenant on the same subscription', async () => {
+  const fixture = await prepareDivergentBilling(0, 'monthly', 'active', 'canceled');
+  await relinkAndCheckPlan(fixture, 'monthly');
+  for (const saved of fixture.records()) {
+    assert.equal(saved.status, 'canceled');
+    assert.equal(saved.lastStripeEventCreated, BASE_NOW_SEC + 10);
+  }
+  await assertPostingStatus(fixture.store, 402);
+});
+
+test('Link preview, committed plans and Stripe metadata agree across both billing records', async () => {
+  for (const [signupPlan, tenantPlan, signupTime, differentSub, expected, provisional = false] of [
+    ['unbilled', 'monthly', 10, false, 'monthly'],
+    ['unbilled', 'monthly', 11, false, 'monthly'],
+    ['yearly', 'monthly', 10, false, 'monthly'],
+    ['yearly', 'monthly', 11, false, 'yearly'],
+    ['yearly', 'monthly', 10, true, 'yearly'],
+    ['unbilled', 'monthly', 10, true, 'unbilled'],
+    ['unbilled', 'unbilled', 10, false, 'unbilled'],
+    ['monthly', 'monthly', 10, false, 'unbilled', true],
+  ]) {
+    const { store, stripeClient, checkoutSessionId, records } = await prepareRetiredSubscription({ empty: true });
+    await store.upsertTenantBilling('salon-a', {
+      stripeSubscriptionId: differentSub ? 'sub_previous' : 'sub_fixture',
+      status: differentSub ? 'canceled' : 'active', planType: tenantPlan, planTypeResolved: !provisional,
+      stripeEventCreated: BASE_NOW_SEC + 10, subscriptionCreatedAt: BASE_NOW_SEC - 1,
+    });
+    await store.upsertBillingSignup(checkoutSessionId, {
+      stripeSubscriptionId: 'sub_fixture', stripeCustomerId: 'cus_fixture',
+      status: 'active', planType: signupPlan, planTypeResolved: !provisional, stripeEventCreated: BASE_NOW_SEC + signupTime,
+      subscriptionCreatedAt: BASE_NOW_SEC,
+    });
+    const before = records();
+    for (const dryRun of [true, false]) {
+      const lines = [];
+      const code = await runLinkCli(
+        ['--session', checkoutSessionId, '--tenant', 'salon-a', ...(dryRun ? ['--dry-run'] : [])],
+        { store, stripeClient, env: baseEnv(), tenantExists: async () => true,
+          stdout: (line) => lines.push(line), stderr: (line) => lines.push(line) },
+      );
+      assert.equal(code, 0);
+      const result = JSON.parse(lines.join('\n'));
+      assert.equal(result.planType, expected);
+      if (dryRun) {
+        assert.deepEqual(records(), before);
+        assert.deepEqual(stripeClient.calls.updateSubscriptionMetadata, []);
+      } else {
+        for (const saved of records()) {
+          assert.equal(saved.planType, expected);
+          assert.equal(saved.planTypeResolved === false, expected === 'unbilled');
+        }
+        assert.deepEqual(stripeClient.calls.updateSubscriptionMetadata, [{
+          subscriptionId: 'sub_fixture',
+          metadata: { tenantId: 'salon-a', ...(expected !== 'unbilled' && { planType: expected }) },
+        }]);
+      }
+    }
   }
 });
