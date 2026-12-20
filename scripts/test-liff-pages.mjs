@@ -19,6 +19,8 @@ import {
   createApiClient,
   getWaitlistDateBounds,
   parseRoute,
+  registerView,
+  startLiffApp,
 } from '../public/liff/common.js';
 import { mountCustomerView, parseFlexQueryOptions } from '../public/liff/customer.js';
 import { mountAdminView, resolveAdminSection } from '../public/liff/admin.js';
@@ -115,6 +117,52 @@ test('LIFF titles follow customer and admin views, including LIFF redirect state
     assert.equal(response.status, 200);
     assert.ok((await response.text()).includes(`<title>キャンセル待ち | ${brand}</title>`), query);
   }
+});
+
+test('LIFF updates the document title before rendering each in-page navigation', async (t) => {
+  const root = { dataset: { tenantId: 'shop-a', liffId: SHOP_A_LIFF_ID } };
+  const document = {
+    title: 'キャンセル待ち | refill-ai',
+    getElementById: (id) => id === 'liff-app' ? root : null,
+  };
+  const location = { search: '?view=admin' };
+  const liff = { init: async () => {}, isLoggedIn: () => true, getIDToken: () => 'test-token' };
+  const history = { replaceState: (_state, _unused, query) => { location.search = query; } };
+  for (const [name, value] of Object.entries({ document, window: { location, liff }, history })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else delete globalThis[name];
+    });
+  }
+
+  let navigate;
+  const rendered = [];
+  const recordRender = (context) => {
+    navigate = context.navigate;
+    rendered.push([context.route.view, location.search, document.title]);
+  };
+  registerView('admin', recordRender);
+  registerView('customer', recordRender);
+  t.after(() => {
+    registerView('admin', mountAdminView);
+    registerView('customer', mountCustomerView);
+  });
+
+  await startLiffApp();
+  navigate({ mode: 'customer', view: 'register', tab: 'register' });
+  navigate({ mode: 'admin', view: 'admin-review', slotId: 'slot-1', applicationId: 'app-1' });
+  navigate({ mode: 'customer', view: 'manage', tab: 'manage' });
+  navigate({ mode: 'admin', view: 'admin' });
+
+  assert.deepEqual(rendered, [
+    ['admin', '?view=admin', 'キャンセル待ち | refill-ai'],
+    ['register', '?tab=register', 'キャンセル待ち | アキウメ'],
+    ['admin-review', '?view=admin-review&slotId=slot-1&applicationId=app-1', 'キャンセル待ち | refill-ai'],
+    ['manage', '?tab=manage', 'キャンセル待ち | アキウメ'],
+    ['admin', '?view=admin', 'キャンセル待ち | refill-ai'],
+  ]);
 });
 
 test('GET /liff/:tenantId returns 404 for unconfigured or invalid tenants and 503 for misconfigured LIFF ID without leaking secrets', async () => {

@@ -163,6 +163,17 @@ async function gotoLiff(page, client, query, label) {
   return response;
 }
 
+async function assertAdminToCustomerTitle(page, buttonName) {
+  await expect(page).toHaveTitle('キャンセル待ち | refill-ai');
+  const adminDocument = await page.evaluateHandle(() => document);
+  await page.getByRole('button', { name: buttonName, exact: true }).click();
+  await expect(page).toHaveURL(/\?tab=register$/);
+  await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
+  await expect(page.getByRole('heading', { name: 'キャンセル待ち', exact: true })).toBeVisible();
+  expect(await adminDocument.evaluate((original) => original === document)).toBe(true);
+  await adminDocument.dispose();
+}
+
 function assertValidSixtyDayExpiry(flexWaitlist, label, serverReferenceMs = null) {
   expect(flexWaitlist, `${label}: flexWaitlist must exist`).toBeTruthy();
   const updatedMs = Date.parse(flexWaitlist.updatedAt);
@@ -447,8 +458,11 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const collectors = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: CUSTOMER_A.userId, displayName: 'Customer A' });
+    await gotoLiff(page, client, '?tab=register', 'Non-staff customer LIFF view');
+    await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
     await gotoLiff(page, client, '?view=admin', 'Non-staff admin LIFF view');
     await expect(page.getByRole('heading', { name: 'スタッフ権限が未登録です' })).toBeVisible();
+    await assertAdminToCustomerTitle(page, 'お客さま画面へ戻る');
     assertNoRuntimeErrors(collectors, 'Non-staff admin LIFF view');
     collectors.dispose();
   });
@@ -554,6 +568,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const configAfterReenable = await client.apiFetch('/config', { expectStatus: 200 });
     expect(configAfterReenable.json.menus.map((m) => m.id).sort()).toEqual([menu1.id, menu2.id].sort());
 
+    await assertAdminToCustomerTitle(page, 'お客さま画面');
     assertNoRuntimeErrors(adminCollectors, 'Staff menu management');
     adminCollectors.dispose();
   });

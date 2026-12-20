@@ -565,6 +565,9 @@ export async function startLiffApp() {
 
   const renderCurrentRoute = async (nextRoute = null, pushUrl = false) => {
     const route = nextRoute || parseRoute(window.location.search);
+    document.title = route.mode === 'admin'
+      ? 'キャンセル待ち | refill-ai'
+      : 'キャンセル待ち | アキウメ';
     if (pushUrl && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
       history.replaceState(null, '', buildQueryForRoute(route));
     }
