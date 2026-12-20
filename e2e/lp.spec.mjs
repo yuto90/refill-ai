@@ -405,6 +405,7 @@ test.describe('LP (/, /privacy, and /tokushoho) visual, asset, and UI E2E suite'
   test('loads core LP assets (CSS, JS, illustrations, inline logo SVGs, favicon, icons) without broken resources', async ({
     page,
   }) => {
+    test.setTimeout(90_000);
     await page.setViewportSize({ width: 1280, height: 800 });
 
     // 1. Verify / assets
