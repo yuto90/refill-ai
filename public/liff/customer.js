@@ -8,12 +8,15 @@ import {
   generateRequestKey,
   getWaitlistDateBounds,
   normalizeInlineText,
+  parseFlexQueryOptions,
   registerView,
   renderBanner,
   shiftScheduleDate,
   visitTypeLabel,
   withSubmitLock,
 } from './common.js';
+
+export { parseFlexQueryOptions } from './common.js';
 
 const MAX_CUSTOMER_NAME_LENGTH = 100;
 const MAX_FREE_TEXT_MENU_LENGTH = 200;
@@ -62,42 +65,6 @@ const jstMonthDayFmt = new Intl.DateTimeFormat('en-US', {
   day: 'numeric',
   timeZone: 'Asia/Tokyo',
 });
-
-export function parseFlexQueryOptions(search = '', route = null) {
-  if (route?.flexStop === true || route?.flex === 'stop') {
-    return { flexStop: true, registerMode: 'flex' };
-  }
-  if (route?.flexStop === false) {
-    return {
-      flexStop: false,
-      registerMode: route?.registerMode === 'flex' || route?.modeParam === 'flex' ? 'flex' : 'date',
-    };
-  }
-  if (route?.registerMode === 'flex' || route?.modeParam === 'flex') {
-    return { flexStop: false, registerMode: 'flex' };
-  }
-  if (route?.registerMode === 'date') {
-    return { flexStop: false, registerMode: 'date' };
-  }
-
-  const params = new URLSearchParams(search || '');
-  let flex = params.get('flex') || '';
-  let modeParam = params.get('mode') || '';
-  if (!flex && !modeParam && params.has('liff.state')) {
-    const rawState = params.get('liff.state') || '';
-    const queryPart = rawState.includes('?')
-      ? rawState.slice(rawState.indexOf('?') + 1)
-      : rawState.replace(/^\/+/, '');
-    const stateParams = new URLSearchParams(queryPart);
-    flex = stateParams.get('flex') || '';
-    modeParam = stateParams.get('mode') || '';
-  }
-
-  return {
-    flexStop: flex === 'stop',
-    registerMode: modeParam === 'flex' ? 'flex' : 'date',
-  };
-}
 
 function normalizeSelectedBands(rawBands) {
   if (!Array.isArray(rawBands)) return [];
@@ -617,11 +584,12 @@ function renderHeader(root, { title, subtitle }) {
 }
 
 async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
-  const { root, api, navigate } = ctx;
+  const { root, api, navigate, isActive = () => true, replaceRouteUrl: replaceUrl = () => {} } = ctx;
   const [config, me] = await Promise.all([
     api.get('/config', { auth: false }),
     api.get('/me'),
   ]);
+  if (!isActive()) return;
 
   const activeMenus = extractActiveMenus(config);
   const storeHasMenus = hasAnyRegisteredMenus(config, activeMenus);
@@ -649,12 +617,6 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
   let manageDynamicUpdater = null;
   let flexConflictPending = false;
   let conflictRefreshed = false;
-
-  const replaceUrl = (query) => {
-    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-      history.replaceState(null, '', query);
-    }
-  };
 
   const captureFlexCas = (flex) => {
     if (!flex) {
@@ -873,6 +835,7 @@ async function mountCustomerTabs(ctx, activeTab, initialRegisterMode = 'date') {
   };
 
   const render = () => {
+    if (!isActive()) return;
     activeFlexControls = null;
     manageTabBtnNode = null;
     manageDynamicUpdater = null;
@@ -1229,7 +1192,6 @@ function buildRegisterModeSwitcher(registerMode, onSelectMode) {
         },
       },
       el('span', { className: 'mode-switch-title', textContent: '日付で待つ' }),
-      el('span', { className: 'mode-switch-sub', textContent: '（今まで通り）' }),
     ),
     el(
       'button',
@@ -1998,14 +1960,16 @@ function renderManageTab(main, opts) {
 }
 
 async function mountFlexStopView(ctx) {
-  const { root, api, navigate, closeWindow, liff } = ctx;
+  const { root, api, navigate, closeWindow, liff, isActive = () => true } = ctx;
   const me = await api.get('/me');
+  if (!isActive()) return;
 
   let flexWaitlist = me?.flexWaitlist || null;
   let stopState = flexWaitlist ? 'confirm' : 'empty'; // 'confirm' | 'stopped' | 'empty'
   let errorMessage = '';
 
   const render = () => {
+    if (!isActive()) return;
     clearEl(root);
     renderHeader(root, {
       title: 'ゆる登録の停止',
@@ -2129,7 +2093,7 @@ async function mountFlexStopView(ctx) {
 }
 
 async function mountApplyView(ctx) {
-  const { root, api, route, navigate, closeWindow, liff } = ctx;
+  const { root, api, route, navigate, closeWindow, liff, isActive = () => true } = ctx;
   const slotId = route.slotId;
 
   if (!slotId) {
@@ -2159,6 +2123,7 @@ async function mountApplyView(ctx) {
     api.get('/config', { auth: false }),
     api.get(`/slots/${encodeURIComponent(slotId)}/apply`),
   ]);
+  if (!isActive()) return;
 
   const activeMenus = extractActiveMenus(config);
   const storeHasMenus = hasAnyRegisteredMenus(config, activeMenus);
@@ -2174,6 +2139,7 @@ async function mountApplyView(ctx) {
   };
 
   const render = () => {
+    if (!isActive()) return;
     clearEl(root);
     renderHeader(root, {
       title: '空き枠への応募確認',

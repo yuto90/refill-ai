@@ -3,6 +3,7 @@ const MAX_WAITLIST_OFFSET_DAYS = 30;
 const DAY_MS = 86_400_000;
 
 const viewRegistry = new Map();
+const appSessions = new WeakMap();
 
 export function registerView(name, handler) {
   viewRegistry.set(name, handler);
@@ -65,6 +66,12 @@ export function clearEl(node) {
   }
 }
 
+function parseLiffState(params) {
+  const rawState = params.get('liff.state') || '';
+  const queryPart = rawState.includes('?') ? rawState.slice(rawState.indexOf('?') + 1) : rawState.replace(/^\/+/, '');
+  return new URLSearchParams(queryPart);
+}
+
 export function parseRoute(search = '') {
   const params = new URLSearchParams(search || '');
   let view = params.get('view') || '';
@@ -75,9 +82,7 @@ export function parseRoute(search = '') {
 
   // Support LIFF redirect liff.state fallback when primary params are not yet unwrapped.
   if (!view && !tab && params.has('liff.state')) {
-    const rawState = params.get('liff.state') || '';
-    const queryPart = rawState.includes('?') ? rawState.slice(rawState.indexOf('?') + 1) : rawState.replace(/^\/+/, '');
-    const stateParams = new URLSearchParams(queryPart);
+    const stateParams = parseLiffState(params);
     view = stateParams.get('view') || '';
     tab = stateParams.get('tab') || '';
     slotId = slotId || stateParams.get('slotId') || '';
@@ -97,13 +102,51 @@ export function parseRoute(search = '') {
     };
   }
   if (view === 'admin') {
-    const normalizedSection = section === 'summary' || section === 'menus' ? section : 'register';
+    section ||= parseLiffState(params).get('section');
+    const normalizedSection = ['summary', 'menus', 'report'].includes(section) ? section : 'register';
     return { mode: 'admin', view: 'admin', section: normalizedSection };
   }
   if (tab === 'manage') {
     return { mode: 'customer', view: 'manage', tab: 'manage' };
   }
   return { mode: 'customer', view: 'register', tab: 'register' };
+}
+
+export function parseFlexQueryOptions(search = '', route = null) {
+  if (route?.flexStop === true || route?.flex === 'stop') {
+    return { flexStop: true, registerMode: 'flex' };
+  }
+  if (route?.flexStop === false) {
+    return {
+      flexStop: false,
+      registerMode: route?.registerMode === 'flex' || route?.modeParam === 'flex' ? 'flex' : 'date',
+    };
+  }
+  if (route?.registerMode === 'flex' || route?.modeParam === 'flex') {
+    return { flexStop: false, registerMode: 'flex' };
+  }
+  if (route?.registerMode === 'date') {
+    return { flexStop: false, registerMode: 'date' };
+  }
+
+  const params = new URLSearchParams(search || '');
+  let flex = params.get('flex') || '';
+  let modeParam = params.get('mode') || '';
+  if (!flex && !modeParam && params.has('liff.state')) {
+    const stateParams = parseLiffState(params);
+    flex = stateParams.get('flex') || '';
+    modeParam = stateParams.get('mode') || '';
+  }
+
+  return {
+    flexStop: flex === 'stop',
+    registerMode: modeParam === 'flex' ? 'flex' : 'date',
+  };
+}
+
+function getRouteKey(route, search) {
+  const flex = route.mode === 'customer' && route.view !== 'apply' ? parseFlexQueryOptions(search, route) : null;
+  return JSON.stringify([buildQueryForRoute(route), flex]);
 }
 
 export function buildQueryForRoute(route) {
@@ -327,8 +370,9 @@ export function mapErrorMessage(status, code, serverMessage) {
   }
 }
 
-export function createApiClient({ tenantId, getIdToken, fetchFn = globalThis.fetch }) {
+export function createApiClient({ tenantId, getIdToken, fetchFn = globalThis.fetch, checkActive = () => {} }) {
   async function request(method, subPath, options = {}) {
+    checkActive();
     const { body, auth = true } = options;
     const headers = { Accept: 'application/json' };
 
@@ -363,6 +407,7 @@ export function createApiClient({ tenantId, getIdToken, fetchFn = globalThis.fet
       }
     }
 
+    checkActive();
     if (!response.ok) {
       const code = typeof payload?.error === 'string'
         ? payload.error
@@ -504,8 +549,14 @@ export function generateRequestKey() {
 }
 
 export async function startLiffApp() {
-  const root = document.getElementById('liff-app');
+  const appWindow = window;
+  const appDocument = document;
+  const root = appDocument.getElementById('liff-app');
   if (!root) return;
+
+  appSessions.get(appWindow)?.abort();
+  const session = new AbortController();
+  appSessions.set(appWindow, session);
 
   const tenantId = (root.dataset.tenantId || '').trim();
   const liffId = (root.dataset.liffId || '').trim();
@@ -517,7 +568,7 @@ export async function startLiffApp() {
     return;
   }
 
-  const liff = window.liff;
+  const liff = appWindow.liff;
   if (!liff || typeof liff.init !== 'function') {
     renderFatalError(root, {
       title: 'LINE SDK 読み込みエラー',
@@ -530,6 +581,7 @@ export async function startLiffApp() {
   try {
     await liff.init({ liffId });
   } catch {
+    if (session.signal.aborted) return;
     renderFatalError(root, {
       title: '初期化エラー',
       message: 'LIFF の初期化に失敗しました。LINE アプリから開き直してください。',
@@ -537,6 +589,7 @@ export async function startLiffApp() {
     });
     return;
   }
+  if (session.signal.aborted) return;
 
   if (!liff.isLoggedIn()) {
     liff.login({ redirectUri: window.location.href });
@@ -561,17 +614,29 @@ export async function startLiffApp() {
     return;
   }
 
-  const api = createApiClient({ tenantId, getIdToken });
+  const loading = root.querySelector?.(':scope > main > .loading-card')?.parentElement;
+  let currentRouteKey;
+  let activeMount;
+  session.signal.addEventListener('abort', () => activeMount?.abort(), { once: true });
 
-  const renderCurrentRoute = async (nextRoute = null, pushUrl = false) => {
-    const route = nextRoute || parseRoute(window.location.search);
-    if (pushUrl && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-      history.replaceState(null, '', buildQueryForRoute(route));
-    }
+  const renderCurrentRoute = async (route, search) => {
+    if (session.signal.aborted) return;
+    activeMount?.abort();
+    const mount = new AbortController();
+    activeMount = mount;
+    const isActive = () => !mount.signal.aborted;
+    const mountEl = appDocument.createElement('div');
+    mountEl.style.display = 'contents';
+    if (loading) mountEl.appendChild(loading.cloneNode(true));
+    root.replaceChildren(mountEl);
+    currentRouteKey = getRouteKey(route, search);
+    appDocument.title = route.mode === 'admin'
+      ? 'キャンセル待ち | refill-ai'
+      : 'キャンセル待ち | アキウメ';
 
     const handler = viewRegistry.get(route.mode);
     if (!handler) {
-      renderFatalError(root, {
+      renderFatalError(mountEl, {
         title: '画面の読み込みに失敗しました',
         message: '画面モジュールの初期化が完了していません。再読み込みしてください。',
         onRetry: () => window.location.reload(),
@@ -579,21 +644,41 @@ export async function startLiffApp() {
       return;
     }
 
+    const replaceRouteUrl = (query, nextRoute = parseRoute(query)) => {
+      if (!isActive()) return false;
+      if (typeof appWindow.history?.replaceState === 'function') {
+        appWindow.history.replaceState(null, '', query);
+      }
+      currentRouteKey = getRouteKey(nextRoute, query);
+      return true;
+    };
+
     const context = {
-      root,
+      root: mountEl,
       tenantId,
       liffId,
       liff,
-      api,
+      api: createApiClient({
+        tenantId,
+        getIdToken,
+        checkActive: () => mount.signal.throwIfAborted(),
+      }),
       route,
+      search,
+      isActive,
+      signal: mount.signal,
+      replaceRouteUrl,
       navigate(targetRoute) {
-        void renderCurrentRoute(targetRoute, true);
+        const query = buildQueryForRoute(targetRoute);
+        if (replaceRouteUrl(query, targetRoute)) {
+          return renderCurrentRoute(targetRoute, query);
+        }
       },
       relogin() {
-        liff.login({ redirectUri: window.location.href });
+        if (isActive()) liff.login({ redirectUri: appWindow.location.href });
       },
       closeWindow() {
-        if (typeof liff.isInClient === 'function' && liff.isInClient() && typeof liff.closeWindow === 'function') {
+        if (isActive() && typeof liff.isInClient === 'function' && liff.isInClient() && typeof liff.closeWindow === 'function') {
           liff.closeWindow();
         }
       },
@@ -602,26 +687,34 @@ export async function startLiffApp() {
     try {
       await handler(context);
     } catch (err) {
+      if (!isActive()) return;
       if (err instanceof ApiError && err.status === 401) {
-        renderFatalError(root, {
+        renderFatalError(mountEl, {
           title: '再ログインが必要です',
           message: err.message,
           showRelogin: true,
-          onRelogin: () => liff.login({ redirectUri: window.location.href }),
+          onRelogin: context.relogin,
         });
         return;
       }
-      renderFatalError(root, {
+      renderFatalError(mountEl, {
         title: '読み込みエラー',
         message: err instanceof Error ? err.message : '画面の表示中にエラーが発生しました。',
         onRetry: () => {
-          void renderCurrentRoute(route, false);
+          if (isActive()) void renderCurrentRoute(parseRoute(appWindow.location.search), appWindow.location.search);
         },
       });
     }
   };
 
-  await renderCurrentRoute(parseRoute(window.location.search), false);
+  appWindow.addEventListener('popstate', () => {
+    const { search } = appWindow.location;
+    const route = parseRoute(search);
+    if (getRouteKey(route, search) !== currentRouteKey) void renderCurrentRoute(route, search);
+  }, { signal: session.signal });
+
+  const { search } = appWindow.location;
+  await renderCurrentRoute(parseRoute(search), search);
 }
 
 if (typeof document !== 'undefined') {

@@ -453,8 +453,8 @@ function normalizeMenusList(data) {
 }
 
 async function mountAdminDashboard(ctx) {
-  const { root, api, route, navigate } = ctx;
-  let activeSection = resolveAdminSection(route);
+  const { root, api, route, search, navigate, isActive = () => true, replaceRouteUrl = () => {}, signal } = ctx;
+  let activeSection = resolveAdminSection(route, search);
   const defaultTiming = defaultAdminTimeJst();
   const initialCurrentMonth = todayJst().slice(0, 7);
   let summaryDate = todayJst();
@@ -468,6 +468,7 @@ async function mountAdminDashboard(ctx) {
   let billingData = null;
   let bannerState = null;
   let disposeCurrentSection = null;
+  signal?.addEventListener('abort', () => disposeCurrentSection?.(), { once: true });
 
   const slotFormState = {
     date: defaultTiming.date,
@@ -520,12 +521,11 @@ async function mountAdminDashboard(ctx) {
   };
 
   const switchSection = async (nextSection, { preserveBanner = false } = {}) => {
+    if (!isActive()) return;
     activeSection = nextSection;
     if (!preserveBanner) bannerState = null;
-    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-      const qs = nextSection === 'register' ? '?view=admin' : `?view=admin&section=${encodeURIComponent(nextSection)}`;
-      history.replaceState(null, '', qs);
-    }
+    const qs = nextSection === 'register' ? '?view=admin' : `?view=admin&section=${encodeURIComponent(nextSection)}`;
+    replaceRouteUrl(qs);
     try {
       if (nextSection === 'summary') {
         await loadSummary(summaryDate);
@@ -535,12 +535,14 @@ async function mountAdminDashboard(ctx) {
         await loadReport(reportMonth);
       }
     } catch (err) {
+      if (!isActive()) return;
       bannerState = { type: 'error', message: err instanceof Error ? err.message : 'データの読み込みに失敗しました。' };
     }
     render();
   };
 
   const render = () => {
+    if (!isActive()) return;
     if (typeof disposeCurrentSection === 'function') {
       disposeCurrentSection();
       disposeCurrentSection = null;
@@ -698,6 +700,7 @@ async function mountAdminDashboard(ctx) {
   };
 
   await loadBilling();
+  if (!isActive()) return;
   if (activeSection === 'summary') {
     await loadSummary(summaryDate);
   } else if (activeSection === 'menus') {
@@ -2101,7 +2104,7 @@ function renderReportSection(main, opts) {
 }
 
 async function mountAdminReviewView(ctx) {
-  const { root, api, route, navigate } = ctx;
+  const { root, api, route, navigate, isActive = () => true } = ctx;
   const { slotId, applicationId } = route;
 
   if (!slotId || !applicationId) {
@@ -2139,6 +2142,7 @@ async function mountAdminReviewView(ctx) {
   };
 
   const render = () => {
+    if (!isActive()) return;
     if (typeof disposeCurrentSection === 'function') {
       disposeCurrentSection();
       disposeCurrentSection = null;
@@ -2289,7 +2293,9 @@ async function mountAdminReviewView(ctx) {
 }
 
 export async function mountAdminView(ctx) {
+  if (ctx.isActive?.() === false) return;
   const me = await ctx.api.get('/me');
+  if (ctx.isActive?.() === false) return;
   if (!me?.isStaff) {
     renderNonStaffIdView(ctx, me?.userId);
     return;

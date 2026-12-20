@@ -163,6 +163,47 @@ async function gotoLiff(page, client, query, label) {
   return response;
 }
 
+async function assertAdminToCustomerTitle(page, buttonName) {
+  await expect(page).toHaveTitle('キャンセル待ち | refill-ai');
+  const adminDocument = await page.evaluateHandle(() => document);
+  await page.getByRole('button', { name: buttonName, exact: true }).click();
+  await expect(page).toHaveURL(/\?tab=register$/);
+  await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
+  await expect(page.getByRole('heading', { name: 'キャンセル待ち', exact: true })).toBeVisible();
+  expect(await adminDocument.evaluate((original) => original === document)).toBe(true);
+  await adminDocument.dispose();
+}
+
+async function holdAdminMenusDuring(page, whilePending) {
+  const menuPath = /\/admin\/menus$/;
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let menuReads = 0;
+  const holdMenuResponse = async (route) => {
+    menuReads += 1;
+    const response = await route.fetch();
+    started.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  };
+  await page.route(menuPath, holdMenuResponse);
+  try {
+    await page.getByRole('tab', { name: 'メニュー管理' }).click();
+    await started.promise;
+    await whilePending();
+    const responsePromise = page.waitForResponse((res) => menuPath.test(res.url()) && res.request().method() === 'GET');
+    release.resolve();
+    const response = await responsePromise;
+    expect(response.ok()).toBe(true);
+    await response.finished();
+    await page.waitForLoadState('networkidle');
+    expect(menuReads).toBe(1);
+  } finally {
+    release.resolve();
+    await page.unroute(menuPath, holdMenuResponse);
+  }
+}
+
 function assertValidSixtyDayExpiry(flexWaitlist, label, serverReferenceMs = null) {
   expect(flexWaitlist, `${label}: flexWaitlist must exist`).toBeTruthy();
   const updatedMs = Date.parse(flexWaitlist.updatedAt);
@@ -447,8 +488,11 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const collectors = attachRuntimeCollectors(page);
     await syncBrowserClockIfSkewed(page, client);
     await client.installLiffMock(page, { userId: CUSTOMER_A.userId, displayName: 'Customer A' });
+    await gotoLiff(page, client, '?tab=register', 'Non-staff customer LIFF view');
+    await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
     await gotoLiff(page, client, '?view=admin', 'Non-staff admin LIFF view');
     await expect(page.getByRole('heading', { name: 'スタッフ権限が未登録です' })).toBeVisible();
+    await assertAdminToCustomerTitle(page, 'お客さま画面へ戻る');
     assertNoRuntimeErrors(collectors, 'Non-staff admin LIFF view');
     collectors.dispose();
   });
@@ -554,6 +598,57 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     const configAfterReenable = await client.apiFetch('/config', { expectStatus: 200 });
     expect(configAfterReenable.json.menus.map((m) => m.id).sort()).toEqual([menu1.id, menu2.id].sort());
 
+    const adminUrl = await client.buildLiffUrl('?view=admin');
+    const menusUrl = await client.buildLiffUrl('?view=admin&section=menus');
+    const customerUrl = await client.buildLiffUrl('?tab=register');
+    const adminDocument = await page.evaluateHandle(() => document);
+
+    await page.getByRole('tab', { name: '枠登録' }).click();
+    await expect(page).toHaveURL(adminUrl);
+    await holdAdminMenusDuring(page, async () => {
+      await expect(page).toHaveURL(menusUrl);
+      await page.evaluate(() => history.pushState(null, '', '#review'));
+      await page.goBack();
+      await expect(page).toHaveURL(menusUrl);
+      await expect(page).toHaveTitle('キャンセル待ち | refill-ai');
+    });
+    await expect(page.getByRole('tab', { name: 'メニュー管理' })).toHaveAttribute('aria-selected', 'true');
+    await expect(menu2Card).toBeVisible();
+
+    await page.getByRole('tab', { name: '枠登録' }).click();
+    await expect(page).toHaveURL(adminUrl);
+    await page.evaluate(() => history.pushState(null, '', '#review'));
+    await assertAdminToCustomerTitle(page, 'お客さま画面');
+    await page.goBack();
+    await expect(page).toHaveURL(adminUrl);
+    await expect(page).toHaveTitle('キャンセル待ち | refill-ai');
+    await expect(page.getByRole('heading', { name: 'スタッフ管理メニュー' })).toBeVisible();
+    await expect(page.getByRole('tab', { name: '枠登録' })).toHaveAttribute('aria-selected', 'true');
+    const customerHeading = page.getByRole('heading', { name: 'キャンセル待ち', exact: true });
+    await holdAdminMenusDuring(page, async () => {
+      await expect(page).toHaveURL(menusUrl);
+      await page.goForward();
+      await expect(page).toHaveURL(customerUrl);
+      await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
+      await expect(customerHeading).toBeVisible();
+    });
+    await expect(page).toHaveURL(customerUrl);
+    await expect(page).toHaveTitle('キャンセル待ち | アキウメ');
+    await expect(customerHeading).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'スタッフ管理メニュー' })).toHaveCount(0);
+    expect(await adminDocument.evaluate((original) => original === document)).toBe(true);
+    await adminDocument.dispose();
+
+    await page.getByRole('tab', { name: '曜日・時間帯でゆるく待つ' }).click();
+    const flexUrl = await client.buildLiffUrl('?tab=register&mode=flex');
+    await expect(page).toHaveURL(flexUrl);
+    const originalHeading = await customerHeading.elementHandle();
+    await page.evaluate(() => history.pushState(null, '', '#details'));
+    await page.goBack();
+    await expect(page).toHaveURL(flexUrl);
+    await page.waitForLoadState('networkidle');
+    expect(await originalHeading.evaluate((heading) => heading.isConnected)).toBe(true);
+    await originalHeading.dispose();
     assertNoRuntimeErrors(adminCollectors, 'Staff menu management');
     adminCollectors.dispose();
   });
@@ -577,6 +672,16 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     await page.getByRole('button', { name: 'プロフィールを保存する' }).click();
     await expect(page.locator('.banner-success')).toContainText('プロフィールを保存しました');
     await page.waitForLoadState('networkidle');
+
+    const modeSwitch = page.getByRole('tablist', { name: '待ち方の切替' });
+    const flexTab = modeSwitch.getByRole('tab', { name: '曜日・時間帯でゆるく待つ' });
+    const dateTab = modeSwitch.getByRole('tab', { name: '日付で待つ', exact: true });
+    await flexTab.click();
+    await expect(flexTab).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#waitlist-target-date')).toHaveCount(0);
+    await expect(modeSwitch).not.toContainText('今まで通り');
+    await dateTab.click();
+    await expect(dateTab).toHaveAttribute('aria-selected', 'true');
 
     await page.locator('#waitlist-target-date').fill(slotPlan.slot1Date);
     await page.getByRole('button', { name: 'この希望日でキャンセル待ちを登録' }).click();
@@ -1342,7 +1447,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     });
   });
 
-  test('7. LIFF visual and UI checks (390x844 & 1280x800, 0px horizontal overflow, 0 errors, screenshots saved)', async ({
+  test('7. LIFF visual and UI checks (desktop & mobile, 0px horizontal overflow, 0 errors, screenshots saved)', async ({
     page,
   }) => {
     test.setTimeout(150_000);
@@ -1355,6 +1460,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         query: '?tab=register',
         userId: CUSTOMER_A.userId,
         expectedText: 'ご希望日を選択',
+        breakpoints: [...VISUAL_BREAKPOINTS, { label: '375x812', width: 375, height: 812 }],
       },
       {
         name: 'customer-flex',
@@ -1395,7 +1501,7 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
     ];
 
     for (const view of views) {
-      for (const bp of VISUAL_BREAKPOINTS) {
+      for (const bp of view.breakpoints ?? VISUAL_BREAKPOINTS) {
         const label = `${view.name} @ ${bp.label}`;
         await page.setViewportSize({ width: bp.width, height: bp.height });
         const collectors = attachRuntimeCollectors(page);
@@ -1406,6 +1512,20 @@ test.describe.serial('Staging multi-actor E2E flow & LIFF visual verification', 
         expect(response, `${label}: page.goto must return a response`).not.toBeNull();
         expect(response.status(), `${label}: must return HTTP 200`).toBe(200);
         await expect(page.getByText(view.expectedText).first(), `${label}: expected UI content visible`).toBeVisible();
+        const expectedBrand = view.name.startsWith('admin-') ? 'refill-ai' : 'アキウメ';
+        await expect(page).toHaveTitle(`キャンセル待ち | ${expectedBrand}`);
+
+        if (view.name === 'customer-register') {
+          const modeSwitch = page.getByRole('tablist', { name: '待ち方の切替' });
+          const dateTab = modeSwitch.getByRole('tab', { name: '日付で待つ', exact: true });
+          const flexTab = modeSwitch.getByRole('tab', { name: '曜日・時間帯でゆるく待つ' });
+          await expect(dateTab).toBeVisible();
+          await expect(flexTab).toBeVisible();
+          await expect(dateTab.locator('.mode-switch-sub')).toHaveCount(0);
+          const [dateBox, flexBox] = await Promise.all([dateTab.boundingBox(), flexTab.boundingBox()]);
+          expect(dateBox.height, `${label}: tab heights`).toBe(flexBox.height);
+          expect(dateBox.y, `${label}: tab alignment`).toBe(flexBox.y);
+        }
 
         const metrics = await page.evaluate(() => ({
           scrollWidth: document.documentElement.scrollWidth,

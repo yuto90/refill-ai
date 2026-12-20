@@ -19,6 +19,8 @@ import {
   createApiClient,
   getWaitlistDateBounds,
   parseRoute,
+  registerView,
+  startLiffApp,
 } from '../public/liff/common.js';
 import { mountCustomerView, parseFlexQueryOptions } from '../public/liff/customer.js';
 import { mountAdminView, resolveAdminSection } from '../public/liff/admin.js';
@@ -80,6 +82,7 @@ test('GET /liff/:tenantId returns mobile HTML shell with required security heade
     assert.ok(html.includes('<!DOCTYPE html>'));
     assert.ok(html.includes('<html lang="ja">'));
     assert.ok(html.includes('<meta name="viewport"'));
+    assert.ok(html.includes('<title>キャンセル待ち | アキウメ</title>'));
     assert.ok(html.includes(`src="${LIFF_SDK_URL}"`));
     assert.ok(html.includes('href="/liff/assets/styles.css"'));
     assert.ok(html.includes('<script type="module" src="/liff/assets/common.js"></script>'));
@@ -96,6 +99,253 @@ test('GET /liff/:tenantId returns mobile HTML shell with required security heade
       assert.equal(body.trim(), '', 'Script tags must have empty inline body');
     }
   }
+});
+
+test('LIFF titles follow customer and admin views, including LIFF redirect state', async () => {
+  const app = createLiffPagesApp({ env: createBaseEnv() });
+
+  for (const [query, brand] of [
+    ['?tab=manage', 'アキウメ'],
+    ['?view=apply&slotId=slot-1', 'アキウメ'],
+    ['?view=admin', 'refill-ai'],
+    ['?view=admin-review', 'refill-ai'],
+    ['?liff.state=%3Fview%3Dadmin', 'refill-ai'],
+    ['?liff.state=%2Fview%3Dadmin-review', 'refill-ai'],
+    ['?tab=register&liff.state=%3Fview%3Dadmin', 'アキウメ'],
+  ]) {
+    const response = await app.request(`/liff/shop-a${query}`);
+    assert.equal(response.status, 200);
+    assert.ok((await response.text()).includes(`<title>キャンセル待ち | ${brand}</title>`), query);
+  }
+});
+
+function createFakeNode(tag) {
+  const attrs = new Map();
+  const listeners = new Map();
+  const dataset = {};
+  const classSet = new Set();
+  const node = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    style: {},
+    textContent: '',
+    value: '',
+    checked: false,
+    disabled: false,
+    readOnly: false,
+    required: false,
+    dataset,
+    classList: {
+      toggle(name, force) {
+        if (force) classSet.add(name);
+        else classSet.delete(name);
+      },
+      contains(name) {
+        return classSet.has(name);
+      },
+    },
+    get className() {
+      return [...classSet].join(' ');
+    },
+    set className(val) {
+      classSet.clear();
+      for (const token of String(val || '').split(/\s+/).filter(Boolean)) {
+        classSet.add(token);
+      }
+    },
+    get firstChild() {
+      return this.children[0] ?? null;
+    },
+    replaceChildren(...children) {
+      this.children = children;
+    },
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return child;
+    },
+    setAttribute(name, val) {
+      attrs.set(name, String(val));
+      if (name.startsWith('data-')) {
+        const camel = name
+          .slice(5)
+          .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        dataset[camel] = String(val);
+      }
+    },
+    getAttribute(name) {
+      return attrs.get(name) ?? null;
+    },
+    removeAttribute(name) {
+      attrs.delete(name);
+    },
+    addEventListener(event, fn) {
+      listeners.set(event, fn);
+    },
+    _attrs: attrs,
+    _listeners: listeners,
+  };
+  return node;
+}
+
+function collectNodes(rootNode) {
+  const out = [];
+  const visit = (n) => {
+    if (!n) return;
+    out.push(n);
+    if (Array.isArray(n.children)) {
+      for (const child of n.children) visit(child);
+    }
+  };
+  visit(rootNode);
+  return out;
+}
+
+function setupLiffRouter(t) {
+  const root = createFakeNode('div');
+  Object.assign(root.dataset, { tenantId: 'shop-a', liffId: SHOP_A_LIFF_ID });
+  const document = {
+    title: 'キャンセル待ち | refill-ai',
+    getElementById: (id) => id === 'liff-app' ? root : null,
+    createElement: createFakeNode,
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text), children: [] }),
+  };
+  const location = { search: '?view=admin', hash: '' };
+  const liff = { init: async () => {}, isLoggedIn: () => true, getIDToken: () => 'test-token' };
+  const history = {
+    replaceState: t.mock.fn((_state, _unused, query) => { location.search = query; }),
+  };
+  const window = Object.assign(new EventTarget(), { location, liff, history });
+  for (const [name, value] of Object.entries({ document, window, history })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else delete globalThis[name];
+    });
+  }
+  const traverse = async (search, hash = '') => {
+    Object.assign(location, { search, hash });
+    window.dispatchEvent(new Event('popstate'));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(location.search, search);
+  };
+  return { root, document, location, history, traverse };
+}
+
+test('LIFF synchronizes the view and title on in-page navigation and history traversal', async (t) => {
+  const { document, location, history, traverse } = setupLiffRouter(t);
+  let navigate;
+  const rendered = [];
+  const recordRender = (context) => {
+    navigate = context.navigate;
+    rendered.push([context.route.view, location.search, document.title]);
+  };
+  registerView('admin', recordRender);
+  registerView('customer', recordRender);
+  t.after(() => {
+    registerView('admin', mountAdminView);
+    registerView('customer', mountCustomerView);
+  });
+
+  await startLiffApp();
+  await navigate({ mode: 'customer', view: 'register', tab: 'register' });
+  await navigate({ mode: 'admin', view: 'admin-review', slotId: 'slot-1', applicationId: 'app-1' });
+  await navigate({ mode: 'customer', view: 'manage', tab: 'manage' });
+  await navigate({ mode: 'admin', view: 'admin' });
+
+  assert.deepEqual(rendered, [
+    ['admin', '?view=admin', 'キャンセル待ち | refill-ai'],
+    ['register', '?tab=register', 'キャンセル待ち | アキウメ'],
+    ['admin-review', '?view=admin-review&slotId=slot-1&applicationId=app-1', 'キャンセル待ち | refill-ai'],
+    ['manage', '?tab=manage', 'キャンセル待ち | アキウメ'],
+    ['admin', '?view=admin', 'キャンセル待ち | refill-ai'],
+  ]);
+
+  // Restart on the same window, then replace the hash entry via the normal app navigation.
+  await startLiffApp();
+  location.hash = '#details';
+  await navigate({ mode: 'customer', view: 'register', tab: 'register' });
+  const replacements = history.replaceState.mock.callCount();
+  rendered.length = 0;
+
+  await traverse('?view=admin');
+  await traverse('?tab=register');
+  await traverse('?tab=register', '#details');
+  await traverse('?tab=register&mode=flex');
+  await traverse('?view=apply&slotId=slot-1');
+  await traverse('?view=apply&slotId=slot-2');
+  assert.deepEqual(rendered, [
+    ['admin', '?view=admin', 'キャンセル待ち | refill-ai'],
+    ['register', '?tab=register', 'キャンセル待ち | アキウメ'],
+    ['register', '?tab=register&mode=flex', 'キャンセル待ち | アキウメ'],
+    ['apply', '?view=apply&slotId=slot-1', 'キャンセル待ち | アキウメ'],
+    ['apply', '?view=apply&slotId=slot-2', 'キャンセル待ち | アキウメ'],
+  ]);
+  assert.equal(history.replaceState.mock.callCount(), replacements);
+});
+
+function setupPendingAdminMenus(t) {
+  const router = setupLiffRouter(t);
+  const menus = [];
+  t.mock.method(globalThis, 'fetch', async (path) => {
+    const endpoint = path.replace('/api/liff/shop-a', '');
+    if (endpoint === '/me') return Response.json({ userId: 'U_STAFF', isStaff: true });
+    if (endpoint === '/config' || endpoint === '/admin/billing') return Response.json({});
+    if (endpoint === '/admin/menus') {
+      const pending = Promise.withResolvers();
+      menus.push(pending);
+      return pending.promise;
+    }
+    assert.fail(`Unexpected API request: ${path}`);
+  });
+
+  const findText = (text) => collectNodes(router.root).find((node) => node.textContent === text);
+  const click = (text) => findText(text)._listeners.get('click')();
+  return { ...router, menus, findText, click };
+}
+
+test('LIFF retains a pending admin menu read on hash-only traversal', async (t) => {
+  const { root, document, location, history, traverse, menus, findText, click } = setupPendingAdminMenus(t);
+  await startLiffApp();
+  click('メニュー管理');
+  assert.equal(location.search, '?view=admin&section=menus');
+  const initialMount = root.firstChild;
+  const replacements = history.replaceState.mock.callCount();
+  location.hash = '#review';
+  await traverse('?view=admin&section=menus');
+  assert.equal(menus.length, 1);
+  assert.equal(root.firstChild, initialMount);
+  assert.equal(history.replaceState.mock.callCount(), replacements);
+  menus[0].resolve(Response.json({ menus: [] }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(findText('登録済みメニュー（0件）'));
+  assert.equal(document.title, 'キャンセル待ち | refill-ai');
+});
+
+test('LIFF isolates a pending admin menu read after forwarding to the customer view', async (t) => {
+  const { document, location, history, traverse, menus, findText, click } = setupPendingAdminMenus(t);
+  await startLiffApp();
+  location.hash = '#review';
+  await click('お客さま画面');
+  await traverse('?view=admin');
+  click('メニュー管理');
+  assert.equal(menus.length, 1);
+  await traverse('?tab=register');
+  const customerHeading = findText('キャンセル待ち');
+  assert.ok(customerHeading);
+  const customerReplacements = history.replaceState.mock.callCount();
+  menus[0].resolve(Response.json({ menus: [] }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(findText('キャンセル待ち'), customerHeading);
+  assert.equal(findText('スタッフ管理メニュー'), undefined);
+  assert.equal(location.search, '?tab=register');
+  assert.equal(document.title, 'キャンセル待ち | アキウメ');
+  assert.equal(history.replaceState.mock.callCount(), customerReplacements);
 });
 
 test('GET /liff/:tenantId returns 404 for unconfigured or invalid tenants and 503 for misconfigured LIFF ID without leaking secrets', async () => {
@@ -330,88 +580,6 @@ test('customer.js and admin.js cover all #102 customer and #103 staff API endpoi
 });
 
 test('Customer views omit staff admin link even for registered staff (isStaff: true), while admin routes remain accessible', async (t) => {
-  function createFakeNode(tag) {
-    const attrs = new Map();
-    const listeners = new Map();
-    const dataset = {};
-    const classSet = new Set();
-    const node = {
-      tagName: tag.toUpperCase(),
-      children: [],
-      textContent: '',
-      value: '',
-      checked: false,
-      disabled: false,
-      readOnly: false,
-      required: false,
-      dataset,
-      classList: {
-        toggle(name, force) {
-          if (force) classSet.add(name);
-          else classSet.delete(name);
-        },
-        contains(name) {
-          return classSet.has(name);
-        },
-      },
-      get className() {
-        return [...classSet].join(' ');
-      },
-      set className(val) {
-        classSet.clear();
-        for (const token of String(val || '').split(/\s+/).filter(Boolean)) {
-          classSet.add(token);
-        }
-      },
-      get firstChild() {
-        return this.children[0] ?? null;
-      },
-      appendChild(child) {
-        this.children.push(child);
-        return child;
-      },
-      removeChild(child) {
-        const idx = this.children.indexOf(child);
-        if (idx >= 0) this.children.splice(idx, 1);
-        return child;
-      },
-      setAttribute(name, val) {
-        attrs.set(name, String(val));
-        if (name.startsWith('data-')) {
-          const camel = name
-            .slice(5)
-            .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-          dataset[camel] = String(val);
-        }
-      },
-      getAttribute(name) {
-        return attrs.get(name) ?? null;
-      },
-      removeAttribute(name) {
-        attrs.delete(name);
-      },
-      addEventListener(event, fn) {
-        listeners.set(event, fn);
-      },
-      _attrs: attrs,
-      _listeners: listeners,
-    };
-    return node;
-  }
-
-  function collectNodes(rootNode) {
-    const out = [];
-    const visit = (n) => {
-      if (!n) return;
-      out.push(n);
-      if (Array.isArray(n.children)) {
-        for (const child of n.children) visit(child);
-      }
-    };
-    visit(rootNode);
-    return out;
-  }
-
   const prevDocument = globalThis.document;
   globalThis.document = {
     createElement: (tag) => createFakeNode(tag),
@@ -683,6 +851,7 @@ test('Customer register completion and manage tab render openSlots cards with ?v
   const waitlistsAfterReg = [];
   await mountCustomerView({
     root: registerRoot,
+    search: '?tab=register&mode=flex',
     api: {
       async get(path) {
         if (path === '/config') {
@@ -724,6 +893,16 @@ test('Customer register completion and manage tab render openSlots cards with ?v
     liff: { isInClient: () => true },
   });
 
+  const dateTab = collectNodes(registerRoot).find((n) => n.dataset?.registerMode === 'date');
+  assert.equal(dateTab.getAttribute('aria-selected'), 'false');
+  assert.deepEqual(dateTab.children.map((n) => n.textContent), ['日付で待つ']);
+  assert.ok(collectNodes(registerRoot).every((n) => !String(n.textContent || '').includes('今まで通り')));
+  dateTab._listeners.get('click')();
+  assert.equal(
+    collectNodes(registerRoot).find((n) => n.dataset?.registerMode === 'date').getAttribute('aria-selected'),
+    'true',
+  );
+
   // Before registering, no openSlots card is shown
   assert.equal(
     collectNodes(registerRoot).some((n) => n.textContent === 'この日に募集中の空き枠があります'),
@@ -733,9 +912,12 @@ test('Customer register completion and manage tab render openSlots cards with ?v
   // Submit registration when openSlots has 1 slot
   const registerForm = collectNodes(registerRoot).find((n) => n.tagName === 'FORM');
   assert.ok(registerForm);
+  const targetDate = collectNodes(registerForm).find((n) => n.getAttribute?.('id') === 'waitlist-target-date').value;
+  assert.match(targetDate, /^\d{4}-\d{2}-\d{2}$/);
   registerForm._listeners.get('submit')({ preventDefault() {} });
   // Wait for async submit handler microtasks to flush
   await new Promise((resolveFn) => setTimeout(resolveFn, 10));
+  assert.deepEqual(waitlistsAfterReg.map((entry) => entry.targetDate), [targetDate]);
 
   const afterRegNodes = collectNodes(registerRoot);
   assert.ok(afterRegNodes.some((n) => n.textContent === 'この日に募集中の空き枠があります'));
