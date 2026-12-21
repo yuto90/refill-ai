@@ -62,7 +62,22 @@ function extractRawPathname(url: string): string {
   return queryIndex === -1 ? withoutOrigin : withoutOrigin.slice(0, queryIndex);
 }
 
-function renderLiffShellHtml(tenantId: string, liffId: string): string {
+function resolveLiffTitle(url: string): string {
+  const params = new URL(url).searchParams;
+  let view = params.get('view');
+  const liffState = params.get('liff.state');
+  // Match the client route's LIFF redirect fallback when view and tab are absent.
+  if (!view && !params.get('tab') && liffState) {
+    const queryIndex = liffState.indexOf('?');
+    const stateQuery = queryIndex === -1 ? liffState.replace(/^\/+/, '') : liffState.slice(queryIndex + 1);
+    view = new URLSearchParams(stateQuery).get('view');
+  }
+  return view === 'admin' || view === 'admin-review'
+    ? 'キャンセル待ち | refill-ai'
+    : 'キャンセル待ち | アキウメ';
+}
+
+function renderLiffShellHtml(tenantId: string, liffId: string, title: string): string {
   const safeTenantId = escapeHtmlAttr(tenantId);
   const safeLiffId = escapeHtmlAttr(liffId);
   const safeApiBase = escapeHtmlAttr(`/api/liff/${encodeURIComponent(tenantId)}`);
@@ -74,7 +89,7 @@ function renderLiffShellHtml(tenantId: string, liffId: string): string {
     '  <meta charset="utf-8">',
     '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
     '  <meta name="referrer" content="no-referrer">',
-    '  <title>キャンセル待ち | refill-ai</title>',
+    `  <title>${title}</title>`,
     '  <link rel="stylesheet" href="/liff/assets/styles.css">',
     '  <script defer src="' + LIFF_SDK_URL + '"></script>',
     '  <script type="module" src="/liff/assets/common.js"></script>',
@@ -173,7 +188,8 @@ export function createLiffPagesApp(options: LiffPagesOptions = {}) {
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('Content-Security-Policy', LIFF_CSP);
     c.header('Referrer-Policy', 'no-referrer');
-    return c.body(renderLiffShellHtml(resolved.config.tenantId, resolved.config.liffId), 200);
+    const title = resolveLiffTitle(c.req.url);
+    return c.body(renderLiffShellHtml(resolved.config.tenantId, resolved.config.liffId, title), 200);
   });
 
   app.all('/liff', (c) => notFoundResponse(c));

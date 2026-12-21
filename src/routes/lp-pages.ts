@@ -113,7 +113,6 @@ export function createLpPagesApp(options: LpPagesOptions = {}) {
         forwardedProto: c.req.header('x-forwarded-proto'),
       },
       sessionId: c.req.query('session_id') ?? null,
-      plan: c.req.query('plan') ?? null,
       trial: c.req.query('trial') ?? null,
     });
     applyHtmlSecurityHeaders(c, rendered.csp);

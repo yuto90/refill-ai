@@ -147,16 +147,14 @@ function formatBillingShortDateJa(isoValue) {
   return `${parts.month}月${parts.day}日`;
 }
 
-function billingPlanLabel(planType) {
+function billingPlanLabel(planType, status) {
   switch (planType) {
-    case 'free_monitor':
-      return 'モニタープラン（無料）';
+    case 'unbilled':
+      return status === 'unbilled' ? '検証・課金連携前' : 'ご契約プラン';
     case 'monthly':
       return 'スタンダード（月額 2,980円）';
     case 'yearly':
       return 'スタンダード（年額 29,800円）';
-    case 'monitor':
-      return 'モニター継続（月額 1,980円）';
     default:
       return 'ご契約プラン';
   }
@@ -165,7 +163,7 @@ function billingPlanLabel(planType) {
 function billingStatusMeta(billing) {
   const status = billing?.status;
   const isCancelScheduled = Boolean(billing?.cancelAtPeriodEnd || billing?.cancelAt);
-  if (status === 'free_monitor') {
+  if (status === 'unbilled') {
     return { label: 'ご利用中', badgeClass: 'badge-active' };
   }
   if (status === 'trialing') {
@@ -263,7 +261,7 @@ function renderBillingStatusCard(main, { api, billingData }) {
 
   const dlItems = [
     el('dt', { textContent: 'プラン' }),
-    el('dd', { textContent: billingPlanLabel(billingData.planType) }),
+    el('dd', { textContent: billingPlanLabel(billingData.planType, billingData.status) }),
   ];
 
   const periodIso = billingData.currentPeriodEnd || billingData.trialEnd;
@@ -453,8 +451,8 @@ function normalizeMenusList(data) {
 }
 
 async function mountAdminDashboard(ctx) {
-  const { root, api, route, navigate } = ctx;
-  let activeSection = resolveAdminSection(route);
+  const { root, api, route, search, navigate, isActive = () => true, replaceRouteUrl = () => {}, signal } = ctx;
+  let activeSection = resolveAdminSection(route, search);
   const defaultTiming = defaultAdminTimeJst();
   const initialCurrentMonth = todayJst().slice(0, 7);
   let summaryDate = todayJst();
@@ -468,6 +466,7 @@ async function mountAdminDashboard(ctx) {
   let billingData = null;
   let bannerState = null;
   let disposeCurrentSection = null;
+  signal?.addEventListener('abort', () => disposeCurrentSection?.(), { once: true });
 
   const slotFormState = {
     date: defaultTiming.date,
@@ -520,12 +519,11 @@ async function mountAdminDashboard(ctx) {
   };
 
   const switchSection = async (nextSection, { preserveBanner = false } = {}) => {
+    if (!isActive()) return;
     activeSection = nextSection;
     if (!preserveBanner) bannerState = null;
-    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-      const qs = nextSection === 'register' ? '?view=admin' : `?view=admin&section=${encodeURIComponent(nextSection)}`;
-      history.replaceState(null, '', qs);
-    }
+    const qs = nextSection === 'register' ? '?view=admin' : `?view=admin&section=${encodeURIComponent(nextSection)}`;
+    replaceRouteUrl(qs);
     try {
       if (nextSection === 'summary') {
         await loadSummary(summaryDate);
@@ -535,12 +533,14 @@ async function mountAdminDashboard(ctx) {
         await loadReport(reportMonth);
       }
     } catch (err) {
+      if (!isActive()) return;
       bannerState = { type: 'error', message: err instanceof Error ? err.message : 'データの読み込みに失敗しました。' };
     }
     render();
   };
 
   const render = () => {
+    if (!isActive()) return;
     if (typeof disposeCurrentSection === 'function') {
       disposeCurrentSection();
       disposeCurrentSection = null;
@@ -698,6 +698,7 @@ async function mountAdminDashboard(ctx) {
   };
 
   await loadBilling();
+  if (!isActive()) return;
   if (activeSection === 'summary') {
     await loadSummary(summaryDate);
   } else if (activeSection === 'menus') {
@@ -2101,7 +2102,7 @@ function renderReportSection(main, opts) {
 }
 
 async function mountAdminReviewView(ctx) {
-  const { root, api, route, navigate } = ctx;
+  const { root, api, route, navigate, isActive = () => true } = ctx;
   const { slotId, applicationId } = route;
 
   if (!slotId || !applicationId) {
@@ -2139,6 +2140,7 @@ async function mountAdminReviewView(ctx) {
   };
 
   const render = () => {
+    if (!isActive()) return;
     if (typeof disposeCurrentSection === 'function') {
       disposeCurrentSection();
       disposeCurrentSection = null;
@@ -2289,7 +2291,9 @@ async function mountAdminReviewView(ctx) {
 }
 
 export async function mountAdminView(ctx) {
+  if (ctx.isActive?.() === false) return;
   const me = await ctx.api.get('/me');
+  if (ctx.isActive?.() === false) return;
   if (!me?.isStaff) {
     renderNonStaffIdView(ctx, me?.userId);
     return;
