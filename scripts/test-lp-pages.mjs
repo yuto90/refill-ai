@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 import { createPublicApp } from '../dist/index.js';
 import { DEFAULT_LP_CONTENT } from '../dist/lp/content.js';
@@ -2119,4 +2121,71 @@ test('GA4 adds only external scripts and required CSP sources to public pages, n
     assert.doesNotMatch(await liff.text(), analyticsMarkers);
     assert.doesNotMatch(liff.headers.get('content-security-policy'), analyticsMarkers);
   }
+});
+
+test('Checkout attribution uses compatible SHA-256 keys and bounds and cleans the session cache', async () => {
+  const source = await readFile(resolve(resolvePublicLpDir(), 'analytics.js'), 'utf8');
+  const now = Date.now();
+  const digest = (id) => createHash('sha256').update(id).digest('base64');
+  const values = new Map();
+  const storage = {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: (key) => values.delete(key),
+  };
+  const key = 'lp:checkout-plan';
+  const plans = () => JSON.parse(values.get(key) ?? '{}');
+  function load(path) {
+    const window = { sessionStorage: storage };
+    runInNewContext(source, {
+      window, sessionStorage: storage, btoa, URLSearchParams,
+      location: new URL(path, 'https://example.org'),
+      document: {
+        currentScript: { dataset: { ga4Id: 'G-TEST1234AB' } },
+        querySelectorAll: () => [],
+        querySelector: () => ({ dataset: { thanksVariant: 'trial' } }),
+      },
+    });
+    return window;
+  }
+  const { rememberCheckoutPlan } = load('/').__akiumeAnalytics;
+  // Include padding and block boundaries and the maximum allowed ID length.
+  for (const length of [16, 55, 56, 63, 64, 65, 119, 120, 128, 136]) {
+    const id = 'cs_test_'.padEnd(length, 'A');
+    rememberCheckoutPlan('monthly', id);
+    assert.equal(plans()[digest(id)].plan, 'monthly');
+    assert.ok(!values.get(key).includes(id));
+  }
+  const ids = Array.from({ length: 20 }, (_, i) => 'cs_test_dummy_202_' + i);
+  for (const id of ids) rememberCheckoutPlan('yearly', id);
+  assert.deepEqual(Object.keys(plans()), ids.slice(-16).map(digest));
+
+  const valid = { plan: 'monthly', ts: now };
+  const target = digest(ids[0]);
+  const other = digest(ids[1]);
+  values.set(key, JSON.stringify({
+    [target]: valid,
+    [other]: valid,
+    [digest(ids[2])]: { ...valid, ts: now - 7200000 },
+    [digest(ids[3])]: { ...valid, ts: now + 7200000 },
+    [digest(ids[4])]: { ...valid, plan: 'invalid' },
+    [digest(ids[5])]: { ...valid, ts: String(now) },
+    invalid: valid,
+  }));
+  for (const id of [undefined, '', 'cs_test_short', 'cs_test_'.padEnd(137, 'A')]) {
+    rememberCheckoutPlan('yearly', id);
+  }
+  assert.deepEqual(plans(), { [target]: valid, [other]: valid });
+  const complete = (id) => load('/signup/thanks?session_id=' + id).dataLayer
+    .find((args) => args[1] === 'signup_complete')?.[2];
+  const unrelated = complete(ids[2]);
+  assert.equal(unrelated.thanks_variant, 'trial');
+  assert.equal(unrelated.plan, undefined);
+  assert.deepEqual(plans(), { [target]: valid, [other]: valid });
+  assert.equal(complete(ids[0]).plan, 'monthly');
+  assert.deepEqual(plans(), { [other]: valid });
+  assert.equal(complete(ids[0]), undefined);
+  values.set(key, '{');
+  rememberCheckoutPlan('yearly', ids[6]);
+  assert.deepEqual(Object.keys(plans()), [digest(ids[6])]);
 });

@@ -359,7 +359,11 @@
 
       clearError();
       setLoadingState(button);
-      window.__akiumeAnalytics?.trackTrial(plan);
+      try {
+        window.__akiumeAnalytics?.trackTrial(plan);
+      } catch {
+        // A failing analytics hook must not prevent the POST.
+      }
 
       let myController = null;
       let myTimerId = null;
@@ -449,7 +453,11 @@
       if (activeController === myController) {
         activeController = null;
       }
-      window.__akiumeAnalytics?.rememberPlan(plan);
+      try {
+        window.__akiumeAnalytics?.rememberCheckoutPlan(plan, data.sessionId);
+      } catch {
+        // Attribution is optional, even when the hook itself fails.
+      }
       window.location.assign(safeUrl);
     }
 

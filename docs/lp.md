@@ -64,9 +64,11 @@
 | イベント | 発火条件とパラメータ |
 | --- | --- |
 | `page_view` | 公開4ページの `config` による自動送信。全イベントで `page_location` はオリジンとパスだけ、参照元はオリジンだけに限定し、`session_id` などのクエリは送信しません。 |
-| `consult_click` | 相談フォームへのリンク。既存の `data-sub-cta`（hero・pricing・final）とフォールバックの `data-cta`（header・hero・final）から `cta_location` を取得し、beacon を指定します。 |
+| `consult_click` | 相談フォームへのリンク。既存の `data-sub-cta`（hero・pricing・final）とフォールバックの `data-cta`（header・hero・final）から `cta_location` を取得し、通常のクリックと中クリックを beacon で計測します。右クリックは対象外です。 |
 | `trial_click` | 二重クリック防止後に月額（monthly、2,980 円）または年額（yearly、29,800 円）の `plan`、`value`、`currency`（JPY）を送ります。 |
-| `signup_complete` | サンクスページで `session_id` が1つだけあり、`/^cs_(?:test\|live)_[A-Za-z0-9_]{8,128}$/` に一致した場合に送信します。`thanks_variant`（trial・no_trial）と、Checkout 遷移直前に sessionStorage に保存したプランが2時間以内ならその金額・通貨・プランを付けます。 |
+| `signup_complete` | サンクスページで `session_id` が1つだけあり、`/^cs_(?:test\|live)_[A-Za-z0-9_]{8,128}$/` に一致した場合に送信します。`thanks_variant`（trial・no_trial）と、Checkout 応答のセッション ID と一致する有効な記録がある場合だけ、金額・通貨・プランを付けます。 |
+
+Checkout 遷移直前に、応答のセッション ID の SHA-256 ダイジェストごとにプランと保存時刻を sessionStorage に記録します。最新16件を上限とし、保存から2時間以上経過した記録や未来の時刻、不正な値は読み書き時に除外します。サンクスページでは一致した記録だけを消費します。計測や保存に失敗しても申込処理は続行します。
 
 重複防止のため、セッション ID の SHA-256 ダイジェストを使ったキーを sessionStorage と localStorage に記録します。両方のストレージが使えない場合、再読み込み時の重複排除は保証できません。CV は有効形式の URL への到達を示す指標で、決済や契約の確定は Stripe 側で確認してください。
 
