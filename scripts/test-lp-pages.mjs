@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 import { createPublicApp } from '../dist/index.js';
 import { DEFAULT_LP_CONTENT } from '../dist/lp/content.js';
@@ -753,6 +755,14 @@ test('GET /privacy renders required privacy policy sections, akiume.sagaraka.jp,
     '第三者提供',
     '外部サービスの利用',
     'Google Cloud',
+    '2026年12月28日',
+    'Cookie（クッキー）および類似技術',
+    'Google アナリティクス（提供元：Google LLC）',
+    'Cookie 識別子',
+    '個人を直接特定する情報は含まれません',
+    'ブラウザの設定で Cookie を無効',
+    'Google アナリティクス オプトアウト アドオン',
+    '業務画面（LIFF 画面）は Google アナリティクスの計測対象外',
     'Stripe（決済処理・課金管理に必要な情報の提供・連携）',
     '外部フォームサービス（Google フォーム／Tally 等：導入相談・お問い合わせの受付）',
     '開示・訂正・削除等の請求窓口',
@@ -1323,6 +1333,7 @@ test('GET /lp/assets/* serves allowlisted files (including line-art illustration
   for (const filename of [
     'styles.css',
     'lp.js',
+    'analytics.js',
     'og-image.png',
     'favicon.svg',
     'apple-touch-icon.png',
@@ -1433,16 +1444,13 @@ test('LP enforces strict CSP (Noto Sans JP only, no external JS/analytics), desi
     assert.ok(rem >= 0.8125, `CSS font-size must be >= 0.8125rem (13px), found ${rem}rem`);
   }
 
-  // lp.js syntax and unsafe sink checks
-  const jsPath = resolve(resolvePublicLpDir(), 'lp.js');
-  execFileSync(process.execPath, ['--check', jsPath], { stdio: 'pipe' });
-  const jsSource = await readFile(jsPath, 'utf8');
-  assert.equal(/\binnerHTML\b/.test(jsSource), false);
-  assert.equal(/\bouterHTML\b/.test(jsSource), false);
-  assert.equal(/\binsertAdjacentHTML\b/.test(jsSource), false);
-  assert.equal(/\bdocument\.write\b/.test(jsSource), false);
-  assert.equal(/\beval\s*\(/.test(jsSource), false);
-  assert.equal(/\bconsole\.(log|info|debug|warn|error)\b/.test(jsSource), false);
+  for (const name of ['lp.js', 'analytics.js']) {
+    const jsPath = resolve(resolvePublicLpDir(), name);
+    execFileSync(process.execPath, ['--check', jsPath], { stdio: 'pipe' });
+    const jsSource = await readFile(jsPath, 'utf8');
+    assert.doesNotMatch(jsSource, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write(?:ln)?|eval|Function)\b/);
+    assert.doesNotMatch(jsSource, /\bconsole\s*\./);
+  }
 });
 
 test('Initial code payload (HTML + CSS + JS + favicon) is <= 200KB and mobile CSS meets tap target and responsive rules', async () => {
@@ -1574,6 +1582,7 @@ test('createPublicApp preserves LP Cache-Control and LIFF security headers acros
   for (const filename of [
     'styles.css',
     'lp.js',
+    'analytics.js',
     'favicon.svg',
     'apple-touch-icon.png',
     'og-image.png',
@@ -2043,4 +2052,140 @@ test('Privacy and signup pages exclude retired offers and use only trial or no_t
     assert.ok(html.includes(immediate ? 'data-thanks-variant="no_trial"' : 'data-thanks-variant="trial"'));
     assert.equal(html.includes('30日間の無料お試し期間中'), !immediate);
   }
+});
+
+const publicPages = ['/', '/privacy', '/tokushoho', '/signup/thanks'];
+const analyticsMarkers = /googletagmanager|google-analytics|analytics\.google|analytics\.js|data-(?:ga4|analytics)|gtag\(/i;
+
+test('LP fails closed for missing, blank and malformed analytics IDs', async () => {
+  for (const id of [undefined, '', '  ', 'UA-TEST1234', 'AW-TEST1234', 'G-test1234', 'G-TEST1',
+    'G-TEST12345678901234567', 'G-TEST"123', "G-TEST'123", 'G-TEST 123', 'G-TEST123!', 'G-TEST123\nX']) {
+    const app = createLpPagesApp({ env: { LP_GA4_MEASUREMENT_ID: id, LP_CONSULT_FORM_URL: 'https://example.org' } });
+    for (const path of publicPages) {
+      const res = await app.request(path);
+      assert.equal(res.status, 200);
+      assert.doesNotMatch(await res.text(), analyticsMarkers);
+      assert.equal(res.headers.get('content-security-policy'), buildLpContentSecurityPolicy());
+    }
+  }
+});
+
+test('GA4 adds only external scripts and required CSP sources to public pages, never LIFF', async () => {
+  for (const stripe of [false, true]) {
+    const app = createPublicApp({ env: {
+      APP_ENV: 'staging',
+      LP_GA4_MEASUREMENT_ID: '  G-TEST1234AB\t',
+      LP_CONSULT_FORM_URL: 'https://forms.example.com/consult',
+      LP_SITE_URL: 'https://akiume.sagaraka.jp',
+      LINE_TENANT_LIFF_ID_DEMO_SALON: '2000000000-DemoSalonLiff',
+      ...(stripe && {
+        STRIPE_SECRET_KEY: 'sk_test_dummy_lp',
+        STRIPE_PRICE_ID_MONTHLY: 'price_test_monthly',
+        STRIPE_PRICE_ID_YEARLY: 'price_test_yearly',
+      }),
+    } });
+    for (const path of publicPages) {
+      const res = await app.request(path);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('cache-control'), path === '/signup/thanks' ? 'no-store' : 'public, max-age=300');
+      const html = await res.text();
+      const csp = res.headers.get('content-security-policy');
+      assert.doesNotMatch(csp + html, /unsafe-inline|unsafe-eval|nonce/i);
+      assert.deepEqual(html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi), [
+        '<script async src="https://www.googletagmanager.com/gtag/js?id=G-TEST1234AB"></script>',
+        '<script defer src="/lp/assets/analytics.js" data-ga4-id="G-TEST1234AB"></script>',
+        ...(path === '/' ? ['<script defer src="/lp/assets/lp.js"></script>'] : []),
+      ]);
+      const self = stripe && path === '/' ? "'self' " : '';
+      const collection = 'https://www.google-analytics.com https://*.google-analytics.com';
+      for (const directive of [
+        "script-src 'self' https://www.googletagmanager.com",
+        `connect-src ${self}${collection} https://*.analytics.google.com`,
+        `img-src 'self' ${collection} https://www.googletagmanager.com`,
+        "object-src 'none'", "form-action 'none'", "frame-ancestors 'none'",
+      ]) assert.ok(csp.split('; ').includes(directive), directive);
+
+      if (path === '/') {
+        let bytes = Buffer.byteLength(html);
+        for (const name of ['styles.css', 'favicon.svg', 'lp.js', 'analytics.js']) {
+          const asset = await app.request('/lp/assets/' + name);
+          assert.equal(asset.status, 200);
+          if (name === 'analytics.js') assert.equal(asset.headers.get('content-type'), 'text/javascript; charset=utf-8');
+          bytes += (await asset.arrayBuffer()).byteLength;
+        }
+        assert.ok(bytes <= 200 * 1024, `GA4 initial code payload: ${bytes} bytes`);
+      }
+    }
+    const liff = await app.request('/liff/demo-salon');
+    assert.equal(liff.status, 200);
+    assert.doesNotMatch(await liff.text(), analyticsMarkers);
+    assert.doesNotMatch(liff.headers.get('content-security-policy'), analyticsMarkers);
+  }
+});
+
+test('Checkout attribution uses compatible SHA-256 keys and bounds and cleans the session cache', async () => {
+  const source = await readFile(resolve(resolvePublicLpDir(), 'analytics.js'), 'utf8');
+  const now = Date.now();
+  const digest = (id) => createHash('sha256').update(id).digest('base64');
+  const values = new Map();
+  const storage = {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: (key) => values.delete(key),
+  };
+  const key = 'lp:checkout-plan';
+  const plans = () => JSON.parse(values.get(key) ?? '{}');
+  function load(path) {
+    const window = { sessionStorage: storage };
+    runInNewContext(source, {
+      window, sessionStorage: storage, btoa, URLSearchParams,
+      location: new URL(path, 'https://example.org'),
+      document: {
+        currentScript: { dataset: { ga4Id: 'G-TEST1234AB' } },
+        querySelectorAll: () => [],
+        querySelector: () => ({ dataset: { thanksVariant: 'trial' } }),
+      },
+    });
+    return window;
+  }
+  const { rememberCheckoutPlan } = load('/').__akiumeAnalytics;
+  // Include padding and block boundaries and the maximum allowed ID length.
+  for (const length of [16, 55, 56, 63, 64, 65, 119, 120, 128, 136]) {
+    const id = 'cs_test_'.padEnd(length, 'A');
+    rememberCheckoutPlan('monthly', id);
+    assert.equal(plans()[digest(id)].plan, 'monthly');
+    assert.ok(!values.get(key).includes(id));
+  }
+  const ids = Array.from({ length: 20 }, (_, i) => 'cs_test_dummy_202_' + i);
+  for (const id of ids) rememberCheckoutPlan('yearly', id);
+  assert.deepEqual(Object.keys(plans()), ids.slice(-16).map(digest));
+
+  const valid = { plan: 'monthly', ts: now };
+  const target = digest(ids[0]);
+  const other = digest(ids[1]);
+  values.set(key, JSON.stringify({
+    [target]: valid,
+    [other]: valid,
+    [digest(ids[2])]: { ...valid, ts: now - 7200000 },
+    [digest(ids[3])]: { ...valid, ts: now + 7200000 },
+    [digest(ids[4])]: { ...valid, plan: 'invalid' },
+    [digest(ids[5])]: { ...valid, ts: String(now) },
+    invalid: valid,
+  }));
+  for (const id of [undefined, '', 'cs_test_short', 'cs_test_'.padEnd(137, 'A')]) {
+    rememberCheckoutPlan('yearly', id);
+  }
+  assert.deepEqual(plans(), { [target]: valid, [other]: valid });
+  const complete = (id) => load('/signup/thanks?session_id=' + id).dataLayer
+    .find((args) => args[1] === 'signup_complete')?.[2];
+  const unrelated = complete(ids[2]);
+  assert.equal(unrelated.thanks_variant, 'trial');
+  assert.equal(unrelated.plan, undefined);
+  assert.deepEqual(plans(), { [target]: valid, [other]: valid });
+  assert.equal(complete(ids[0]).plan, 'monthly');
+  assert.deepEqual(plans(), { [other]: valid });
+  assert.equal(complete(ids[0]), undefined);
+  values.set(key, '{');
+  rememberCheckoutPlan('yearly', ids[6]);
+  assert.deepEqual(Object.keys(plans()), [digest(ids[6])]);
 });

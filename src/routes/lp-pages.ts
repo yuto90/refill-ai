@@ -14,7 +14,7 @@ import {
   renderTokushohoHtml,
 } from '../lp/render.js';
 
-export { ALLOWED_LP_ASSETS, buildLpContentSecurityPolicy } from '../lp/render.js';
+export { ALLOWED_LP_ASSETS, buildLpContentSecurityPolicy, resolveLpAnalyticsConfig } from '../lp/render.js';
 export type { AllowedLpAssetName } from '../lp/render.js';
 
 export interface LpPagesOptions {

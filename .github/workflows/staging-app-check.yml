@@ -57,6 +57,7 @@ jobs:
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/robots.txt")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/styles.css")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/lp.js")" == 200 ]]
+          [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/analytics.js")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/og-image.png")" == 200 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/..%2fpackage.json")" == 404 ]]
           [[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/lp/assets/unknown.js")" == 404 ]]
