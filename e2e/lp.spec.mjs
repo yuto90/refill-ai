@@ -361,6 +361,139 @@ async function assertHeadImageAssetValid(page, assetPath, expectedContentType, l
   ).toBeGreaterThan(0);
 }
 
+// Keep Google traffic mocked for every test, including visual checks against an enabled LP.
+test.beforeEach(async ({ page }) => {
+  await page.route('https://www.googletagmanager.com/gtag/js**', (route) =>
+    route.fulfill({ contentType: 'text/javascript', body: 'window.tagLoaded = true;' }));
+  await page.route(/^https:\/\/(?:[\w-]+\.)*(?:google-analytics\.com|analytics\.google\.com)\//,
+    (route) => route.fulfill({ status: 204 }));
+});
+
+test('public analytics respects CSP, strips sensitive URLs and counts each signup once', async ({ page }) => {
+  test.setTimeout(90_000);
+  const collectors = attachRuntimeCollectors(page);
+  const violations = [];
+  await page.exposeFunction('reportViolation', (directive) => violations.push(directive));
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (e) => window.reportViolation(e.violatedDirective));
+  });
+  const commands = () => page.evaluate(() => (window.dataLayer || []).map((args) => Array.from(args)));
+  const events = async (name) => (await commands())
+    .filter(([type, event]) => type === 'event' && name === event).map(([, , fields]) => fields);
+  const payloads = [];
+  await page.route('https://www.google-analytics.com/g/collect', (route) => {
+    payloads.push(route.request().postData());
+    return route.fulfill({ status: 204 });
+  });
+  await page.route('https://www.googletagmanager.com/gtag/js**', (route) => route.fulfill({
+    contentType: 'text/javascript',
+    // The async tag may execute before or after the deferred loader.
+    body: `{
+      const layer = window.dataLayer = window.dataLayer || [];
+      function collect(args) {
+        navigator.sendBeacon('https://www.google-analytics.com/g/collect', JSON.stringify(Array.from(args)));
+      }
+      layer.forEach(collect);
+      layer.push = function (args) {
+        collect(args);
+        return Array.prototype.push.call(this, args);
+      };
+    }`,
+  }));
+  const id = 'cs_test_dummy202123';
+  const origin = new URL((await page.goto('/')).url()).origin;
+  const enabled = await page.locator('script[data-ga4-id]').count() > 0;
+  if (process.env.LP_GA4_MEASUREMENT_ID?.trim() === 'G-TEST1234AB') expect(enabled).toBe(true);
+
+  async function checkPage(path) {
+    await collectors.waitForSettledRequests();
+    const calls = await commands();
+    if (!enabled) {
+      expect(calls).toEqual([]);
+      expect(await page.locator('script[data-ga4-id],script[src*="googletagmanager"]').count()).toBe(0);
+      return;
+    }
+    expect(calls[0][0]).toBe('js');
+    const configs = calls.filter(([type]) => type === 'config');
+    expect(configs).toEqual([['config', 'G-TEST1234AB', expect.objectContaining({ page_location: origin + path })]]);
+    expect(JSON.stringify(calls)).not.toMatch(/session_id|cs_test_|cs_live_/);
+    expect(payloads.some((body) => body.includes(origin + path))).toBe(true);
+  }
+
+  await checkPage('/');
+  if (enabled) {
+    const checkout = await page.locator('button[data-billing-plan]').count() > 0;
+    const selector = checkout ? 'a[data-sub-cta]' : 'a[data-cta][target="_blank"]';
+    const links = page.locator(selector);
+    if (await links.count() || process.env.LP_CONSULT_FORM_URL) {
+      const slots = checkout ? ['hero', 'pricing', 'final'] : ['header', 'hero', 'final'];
+      await expect(links).toHaveCount(slots.length);
+      for (const link of await links.all()) {
+        await link.evaluate((el) => el.addEventListener('click', (e) => e.preventDefault(), { once: true }));
+        await link.click();
+      }
+      expect(await events('consult_click')).toEqual(slots.map((cta_location) =>
+        expect.objectContaining({ cta_location, transport_type: 'beacon' })));
+    }
+
+    if (checkout) {
+      await page.route('https://checkout.stripe.com/**', (route) =>
+        route.fulfill({ contentType: 'text/html', body: '<title>Checkout</title>' }));
+      for (const [plan, value, variant] of [['monthly', 2980, 'trial'], ['yearly', 29800, 'no_trial']]) {
+        if (plan === 'yearly') await page.goto('/');
+        await collectors.waitForSettledRequests();
+        let release;
+        const hold = new Promise((resolve) => { release = resolve; });
+        const url = 'https://checkout.stripe.com/c/pay/' + plan;
+        await page.route('**/api/billing/checkout', async (route) => {
+          await hold;
+          await route.fulfill({ json: { url } });
+        }, { times: 1 });
+        const button = page.locator(`button[data-billing-plan="${plan}"]`);
+        await button.click();
+        await expect(button).toBeDisabled();
+        await button.dispatchEvent('click');
+        const fields = { plan, value, currency: 'JPY' };
+        expect(await events('trial_click')).toEqual([expect.objectContaining(fields)]);
+        await expect.poll(() => payloads.some((body) => body.includes('trial_click') && body.includes(plan))).toBe(true);
+        release();
+        await page.waitForURL(url);
+        await page.goto(`/signup/thanks?trial=${plan === 'monthly' ? 1 : 0}&session_id=${id}${plan}`);
+        await expect.poll(() => events('signup_complete')).toEqual([
+          expect.objectContaining({ ...fields, thanks_variant: variant, page_location: origin + '/signup/thanks' }),
+        ]);
+        await checkPage('/signup/thanks');
+        expect(await page.content()).not.toContain(id);
+      }
+    }
+  }
+
+  for (const path of ['/', '/privacy', '/tokushoho', '/signup/thanks']) {
+    await page.goto(path + '?session_id=' + id);
+    await checkPage(path);
+    expect(await page.content()).not.toContain(id);
+    if (enabled && path === '/signup/thanks') {
+      await expect.poll(() => events('signup_complete')).toEqual([
+        expect.objectContaining({ thanks_variant: 'trial', page_location: origin + path }),
+      ]);
+      expect(JSON.stringify(await commands())).not.toContain(id);
+      expect(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]))).not.toContain(id);
+      await page.reload();
+      await checkPage(path);
+    }
+    expect(await events('signup_complete')).toEqual([]);
+  }
+  for (const suffix of ['', '?session_id=cs_test_short', '?session_id=invalid']) {
+    await page.goto('/signup/thanks' + suffix);
+    await checkPage('/signup/thanks');
+    expect(await events('signup_complete')).toEqual([]);
+  }
+  expect(payloads.join('')).not.toMatch(/session_id|cs_test_|cs_live_/);
+  expect(violations).toEqual([]);
+  assertNoRuntimeErrors(collectors, 'LP analytics');
+  collectors.dispose();
+});
+
 test.describe('LP (/, /privacy, and /tokushoho) visual, asset, and UI E2E suite', () => {
   for (const target of PAGES) {
     for (const bp of BREAKPOINTS) {

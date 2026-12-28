@@ -15,6 +15,7 @@ import {
 
 export const ALLOWED_LP_ASSETS = Object.freeze({
   'styles.css': 'text/css; charset=utf-8',
+  'analytics.js': 'text/javascript; charset=utf-8',
   'lp.js': 'text/javascript; charset=utf-8',
   'og-image.png': 'image/png',
   'favicon.svg': 'image/svg+xml',
@@ -612,13 +613,31 @@ export function resolveContactTarget(
   return { kind: 'pending' };
 }
 
+interface LpAnalyticsConfig {
+  ga4Id?: string;
+}
+
+export function resolveLpAnalyticsConfig(env: NodeJS.ProcessEnv): LpAnalyticsConfig {
+  const ga4Id = env.LP_GA4_MEASUREMENT_ID?.trim();
+  return ga4Id && /^G-[A-Z0-9]{6,20}$/.test(ga4Id) ? { ga4Id } : {};
+}
+
+const TAG_ORIGIN = 'https://www.googletagmanager.com';
+
 export function buildLpContentSecurityPolicy(
   demoMedia?: ResolvedDemoMedia,
-  options?: { allowSelfConnect?: boolean },
+  options?: { allowSelfConnect?: boolean; analytics?: LpAnalyticsConfig },
 ): string {
   const imgSources = ["'self'"];
   const mediaSources = ["'self'"];
-  const connectSrc = options?.allowSelfConnect === true ? "'self'" : "'none'";
+  const scriptSources = ["'self'"];
+  const connectSources = options?.allowSelfConnect ? ["'self'"] : [];
+  if (options?.analytics?.ga4Id) {
+    const collection = ['https://www.google-analytics.com', 'https://*.google-analytics.com'];
+    scriptSources.push(TAG_ORIGIN);
+    connectSources.push(...collection, 'https://*.analytics.google.com');
+    imgSources.push(...collection, TAG_ORIGIN);
+  }
 
   if (demoMedia?.externalOrigin) {
     if (demoMedia.mode === 'video') {
@@ -637,12 +656,12 @@ export function buildLpContentSecurityPolicy(
 
   return [
     "default-src 'self'",
-    "script-src 'self'",
+    `script-src ${scriptSources.join(' ')}`,
     "style-src 'self' https://fonts.googleapis.com",
     `img-src ${imgSources.join(' ')}`,
     `media-src ${mediaSources.join(' ')}`,
     "font-src 'self' https://fonts.gstatic.com",
-    `connect-src ${connectSrc}`,
+    `connect-src ${connectSources.join(' ') || "'none'"}`,
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'none'",
@@ -1037,6 +1056,7 @@ function renderHead(params: {
   forceNoindex?: boolean;
   content: LpContent;
   includeScript: boolean;
+  analytics: LpAnalyticsConfig;
 }): string {
   const { title, description, canonicalUrl, ogImageUrl, isProd, forceNoindex, content, includeScript } = params;
   const lines = [
@@ -1076,6 +1096,13 @@ function renderHead(params: {
     '  <link rel="stylesheet" href="/lp/assets/styles.css">',
   );
 
+  const { ga4Id } = params.analytics;
+  if (ga4Id) {
+    lines.push(
+      `  <script async src="${TAG_ORIGIN}/gtag/js?id=${ga4Id}"></script>`,
+      `  <script defer src="/lp/assets/analytics.js" data-ga4-id="${ga4Id}"></script>`,
+    );
+  }
   if (includeScript) {
     lines.push('  <script defer src="/lp/assets/lp.js"></script>');
   }
@@ -1219,7 +1246,9 @@ export function renderLpHtml(ctx: RenderPageContext): {
   const contactEmail = resolveContactEmail(env);
   const demoMedia = resolveDemoMedia(env, content);
   const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
+  const analytics = resolveLpAnalyticsConfig(env);
   const csp = buildLpContentSecurityPolicy(demoMedia, {
+    analytics,
     allowSelfConnect: stripeCheckoutEnabled,
   });
 
@@ -1433,6 +1462,7 @@ export function renderLpHtml(ctx: RenderPageContext): {
       ogImageUrl,
       isProd,
       content,
+      analytics,
       includeScript: true,
     }),
     '<body>',
@@ -1596,7 +1626,8 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
   const contactEmail = resolveContactEmail(env);
   const contact = resolveContactTarget(env, consultFormUrl);
   const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
-  const csp = buildLpContentSecurityPolicy();
+  const analytics = resolveLpAnalyticsConfig(env);
+  const csp = buildLpContentSecurityPolicy(undefined, { analytics });
 
   const sectionsHtml = content.privacy.sections
     .map((section) => {
@@ -1634,6 +1665,7 @@ export function renderPrivacyHtml(ctx: RenderPageContext): {
       ogImageUrl,
       isProd,
       content,
+      analytics,
       includeScript: false,
     }),
     '<body>',
@@ -1681,7 +1713,8 @@ export function renderTokushohoHtml(ctx: RenderPageContext): {
   const footerContactEmail = resolveContactEmail(env);
   const tokushohoContactEmail = resolveTokushohoContactEmail(env, content);
   const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
-  const csp = buildLpContentSecurityPolicy();
+  const analytics = resolveLpAnalyticsConfig(env);
+  const csp = buildLpContentSecurityPolicy(undefined, { analytics });
   const fallbackText = content.tokushoho.disclosureOnRequestText;
 
   const rowsHtml = content.tokushoho.rows
@@ -1727,6 +1760,7 @@ export function renderTokushohoHtml(ctx: RenderPageContext): {
       ogImageUrl,
       isProd,
       content,
+      analytics,
       includeScript: false,
     }),
     '<body>',
@@ -1776,7 +1810,8 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
   const officialLineUrl = resolveOfficialLineUrl(env);
   const referenceCode = formatThanksReferenceCode(sessionId);
   const stripeCheckoutEnabled = resolveSelfServeCheckoutReadiness(env).enabled;
-  const csp = buildLpContentSecurityPolicy();
+  const analytics = resolveLpAnalyticsConfig(env);
+  const csp = buildLpContentSecurityPolicy(undefined, { analytics });
   const thanks = content.signupThanks;
   const variant = trial === '0' ? 'no_trial' : 'trial';
   const copy = variant === 'no_trial' ? thanks.noTrial : thanks;
@@ -1819,6 +1854,7 @@ export function renderSignupThanksHtml(ctx: RenderSignupThanksContext): {
       isProd,
       forceNoindex: true,
       content,
+      analytics,
       includeScript: false,
     }),
     '<body>',

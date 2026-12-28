@@ -359,6 +359,7 @@
 
       clearError();
       setLoadingState(button);
+      window.__akiumeAnalytics?.trackTrial(plan);
 
       let myController = null;
       let myTimerId = null;
@@ -448,6 +449,7 @@
       if (activeController === myController) {
         activeController = null;
       }
+      window.__akiumeAnalytics?.rememberPlan(plan);
       window.location.assign(safeUrl);
     }
 
