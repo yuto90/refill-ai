@@ -34,6 +34,7 @@
 | ファイル名 | Content-Type | 用途 |
 | --- | --- | --- |
 | `styles.css` | `text/css; charset=utf-8` | LP・プライバシーポリシー・特定商取引法に基づく表記 共通スタイルシート |
+| `analytics.js` | `text/javascript; charset=utf-8` | GA4 有効時の初期化・イベント計測・プラン引き継ぎ |
 | `lp.js` | `text/javascript; charset=utf-8` | ヘッダースクロール分離・FAQ 開閉 `aria-expanded` 同期・動画/GIF 拡大ダイアログ・`#pricing` スムーズスクロール・Stripe Checkout 呼び出し（二重クリック防止・エラー表示・bfcache 復元） |
 | `favicon.svg` | `image/svg+xml` | 16px/32px ブラウザタブ視認性特化の簡略化 Puzzle & Slot ファビコン（ライト／ダーク背景両対応の緑グラデ角丸バッジ） |
 | `apple-touch-icon.png` | `image/png` | 180×180 iOS ホーム画面アイコン（全面 `#00C897` → `#008E76` グラデ背景＋確定シンボル中央配置・余白約 17% 確保） |
@@ -46,7 +47,40 @@
 > `APP_ENV=prod` 以外の環境（staging やローカル等）では、`/`・`/privacy`・`/tokushoho` に `<meta name="robots" content="noindex, nofollow">` を出力し、`/robots.txt` も `Disallow: /` を返します。本番（`APP_ENV=prod`）では `noindex` を出力せず `/robots.txt` も `Allow: /` になります。なお、`/signup/thanks` は環境にかかわらず常に `<meta name="robots" content="noindex, nofollow">` および `X-Robots-Tag: noindex, nofollow` を付与します。
 
 > **CSP について**
-> Google Fonts（`Noto Sans JP`）読み込みのため `style-src 'self' https://fonts.googleapis.com` と `font-src 'self' https://fonts.gstatic.com` のみを最小限許可しています。`script-src 'self'` は維持し、外部 JS や解析タグは一切読み込みません。`connect-src` は既定で `'none'` とし、Stripe セルフサーブ課金が有効な LP（`/`）のみ同一オリジン `POST /api/billing/checkout` 用に `connect-src 'self'` を許可します。
+> Google Fonts（`Noto Sans JP`）読み込みのため `style-src 'self' https://fonts.googleapis.com` と `font-src 'self' https://fonts.gstatic.com` のみを最小限許可しています。GA4 無効時は `script-src 'self'` を維持し、外部 JS や解析タグは一切読み込みません。`connect-src` は既定で `'none'` とし、Stripe セルフサーブ課金が有効な LP（`/`）のみ同一オリジン `POST /api/billing/checkout` 用に `connect-src 'self'` を許可します。
+
+### 公開ページの Google アナリティクス 4（GA4）
+
+`LP_GA4_MEASUREMENT_ID` は前後の空白を除去し、`/^G-[A-Z0-9]{6,20}$/` に一致する場合だけ有効です。未設定・空文字・空白のみ・形式不正の場合はタグ、初期化 JS、計測用の属性、Google 向けの CSP 追加許可を出力しません。計測対象は `/`、`/privacy`、`/tokushoho`、`/signup/thanks` です。導入店舗の `/liff/:tenantId` は対象外です。
+
+有効時は外部の `gtag/js` を非同期で読み込み、同一オリジンの `analytics.js` が `data-ga4-id` を読み取って初期化します。`defer` で `lp.js` より先に実行します。インラインスクリプト、nonce、`unsafe-inline`、`unsafe-eval` は使いません。HTML のキャッシュは `public, max-age=300`、サンクスページのみ `no-store` を維持します。
+
+| CSP | GA4 有効時に既存の許可へ追加する送信先 |
+| --- | --- |
+| `script-src` | `https://www.googletagmanager.com` |
+| `connect-src` | `https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com`（`'none'` を置換。Stripe 有効時の `/` は `'self'` も維持） |
+| `img-src` | `https://www.google-analytics.com https://*.google-analytics.com https://www.googletagmanager.com` |
+
+| イベント | 発火条件とパラメータ |
+| --- | --- |
+| `page_view` | 公開4ページの `config` による自動送信。全イベントで `page_location` はオリジンとパスだけ、参照元はオリジンだけに限定し、`session_id` などのクエリは送信しません。 |
+| `consult_click` | 相談フォームへのリンク。既存の `data-sub-cta`（hero・pricing・final）とフォールバックの `data-cta`（header・hero・final）から `cta_location` を取得し、通常のクリックと中クリックを beacon で計測します。右クリックは対象外です。 |
+| `trial_click` | 二重クリック防止後に月額（monthly、2,980 円）または年額（yearly、29,800 円）の `plan`、`value`、`currency`（JPY）を送ります。 |
+| `signup_complete` | サンクスページで `session_id` が1つだけあり、`/^cs_(?:test\|live)_[A-Za-z0-9_]{8,128}$/` に一致した場合に送信します。`thanks_variant`（trial・no_trial）と、Checkout 応答のセッション ID と一致する有効な記録がある場合だけ、金額・通貨・プランを付けます。 |
+
+Checkout 遷移直前に、応答のセッション ID の SHA-256 ダイジェストごとにプランと保存時刻を sessionStorage に記録します。最新16件を上限とし、保存から2時間以上経過した記録や未来の時刻、不正な値は読み書き時に除外します。サンクスページでは一致した記録だけを消費します。計測や保存に失敗しても申込処理は続行します。
+
+重複防止のため、セッション ID の SHA-256 ダイジェストを使ったキーを sessionStorage と localStorage に記録します。両方のストレージが使えない場合、再読み込み時の重複排除は保証できません。CV は有効形式の URL への到達を示す指標で、決済や契約の確定は Stripe 側で確認してください。
+
+将来 Google 広告（`AW-...`）を追加するときは、`resolveLpAnalyticsConfig(env)` に専用の検証を追加し、`buildLpContentSecurityPolicy` のオプションと `analytics.js` の共通ローダー・`trackEvent` で送信先を拡張します。
+
+**本番設定**　対象のプロジェクトと公開サービスを確認し、運用端末で本番の測定 ID を `LP_GA4_MEASUREMENT_ID` に指定してから次のコマンドで更新します。反映後に公開4ページと LIFF のタグ・CSP を確認します。**staging の Cloud Run には本番 ID を設定せず、未設定のまま運用します。** ローカルではサーバーと Playwright の両方にダミー値 `G-TEST1234AB` を指定し、相談フォーム URL を設定して `npm run e2e:lp` を実行します。Google 向け通信はモックされます。
+
+```sh
+gcloud run services update "${PROD_CLOUD_RUN_SERVICE:?}" \
+  --project="${PROD_GCP_PROJECT_ID:?}" --region=asia-northeast1 \
+  --update-env-vars "LP_GA4_MEASUREMENT_ID=${LP_GA4_MEASUREMENT_ID:?}"
+```
 
 ---
 
@@ -152,6 +186,7 @@ node scripts/lp/generate-apple-touch-icon.mjs
 ```sh
 npm run build
 node --check public/lp/lp.js
+node --check public/lp/analytics.js
 node --test scripts/test-lp-pages.mjs
 
 # ローカルサーバー起動例
